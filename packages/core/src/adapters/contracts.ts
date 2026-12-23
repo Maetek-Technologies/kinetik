@@ -22,7 +22,10 @@ export interface IdempotencyRecord {
   key: string;
   tenantId: string;
   scope: string;
+  /** 0 while the request is still being processed (see claimIdempotencyRecord). */
   statusCode: number;
+  /** Fingerprint of the caller and request body, used to reject reuse of a key. */
+  requestHash?: string;
   responseBody: unknown;
   createdAt: string;
 }
@@ -48,7 +51,19 @@ export interface StorageAdapter {
   saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote>;
   getQuoteById(tenantId: string, quoteId: string): Promise<StoredQuote | null>;
 
+  /** Unconditional upsert, for seeding and imports. The server uses compareAndSaveSession. */
   saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession>;
+  /**
+   * Atomically saves the session only if the stored revision equals expectedRevision (a stored
+   * session without a revision counts as 0), or, when expectedRevision is null, only if no session
+   * with this ID exists. Returns false without writing otherwise. Payment safety depends on this
+   * being atomic across processes.
+   */
+  compareAndSaveSession(
+    tenantId: string,
+    session: CheckoutSession,
+    expectedRevision: number | null,
+  ): Promise<boolean>;
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
 
   getIdempotencyRecord(
@@ -56,6 +71,8 @@ export interface StorageAdapter {
     scope: string,
     key: string,
   ): Promise<IdempotencyRecord | null>;
+  /** Atomically inserts the record. Returns false without writing if the key already exists. */
+  claimIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<boolean>;
   saveIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<IdempotencyRecord>;
 }
 
@@ -114,6 +131,12 @@ export interface RefundPaymentInput {
   reason?: string;
 }
 
+/**
+ * Implementations must be idempotent per idempotencyKey, and must throw:
+ * - KinetixError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
+ *   The server retries these with the same key. Errors that are not a KinetixError count as this.
+ * - any other KinetixError only when the operation certainly did not take effect.
+ */
 export interface PaymentAdapter {
   createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord>;
   capture(input: CapturePaymentInput): Promise<PaymentIntentRecord>;

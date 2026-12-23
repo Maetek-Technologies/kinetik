@@ -138,6 +138,21 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return deepClone(cloned);
   }
 
+  async compareAndSaveSession(
+    tenantId: string,
+    session: CheckoutSession,
+    expectedRevision: number | null,
+  ): Promise<boolean> {
+    const bucket = getOrCreateBucket(this.sessions, tenantId);
+    const existing = bucket.get(session.id);
+    const currentRevision = existing ? (existing.revision ?? 0) : null;
+    if (currentRevision !== expectedRevision) {
+      return false;
+    }
+    bucket.set(session.id, deepClone(session));
+    return true;
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const found = this.sessions.get(tenantId)?.get(sessionId);
     return found ? deepClone(found) : null;
@@ -150,6 +165,16 @@ export class MemoryStorageAdapter implements StorageAdapter {
   ): Promise<IdempotencyRecord | null> {
     const found = this.idempotencyRecords.get(tenantId)?.get(`${scope}:${key}`);
     return found ? deepClone(found) : null;
+  }
+
+  async claimIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<boolean> {
+    const bucket = getOrCreateBucket(this.idempotencyRecords, tenantId);
+    const recordKey = `${record.scope}:${record.key}`;
+    if (bucket.has(recordKey)) {
+      return false;
+    }
+    bucket.set(recordKey, deepClone(record));
+    return true;
   }
 
   async saveIdempotencyRecord(

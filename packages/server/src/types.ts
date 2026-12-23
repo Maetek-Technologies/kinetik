@@ -2,6 +2,7 @@ import type {
   CheckoutSession,
   EventBusAdapter,
   PaymentAdapter,
+  Product,
   StorageAdapter,
   ValidationIssue,
   WorkflowActorRole,
@@ -45,6 +46,35 @@ export type CustomEffectHandler = (
   ctx: EffectExecutionContext,
 ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
 
+/** Facts that pricing rules can read and that therefore affect the price. */
+export interface ResolvedPricingContext {
+  metrics?: Record<string, unknown>;
+  environment?: Record<string, unknown>;
+  customer?: Record<string, unknown>;
+}
+
+export interface PricingContextRequest {
+  auth: KinetixAuthContext;
+  product: Product;
+  /** Product inputs, already validated against the product's inputSchema. */
+  inputs: Record<string, unknown>;
+  /** What the client sent. Untrusted when auth.role is "customer". */
+  requested: ResolvedPricingContext;
+  timestamp: string;
+}
+
+export type PricingContextResolver = (
+  request: PricingContextRequest,
+) => Promise<ResolvedPricingContext> | ResolvedPricingContext;
+
+export type SessionAction = 'read' | 'event' | 'telemetry' | 'stream';
+
+export interface SessionAuthorizationRequest {
+  auth: KinetixAuthContext;
+  session: CheckoutSession;
+  action: SessionAction;
+}
+
 export interface KinetixServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
@@ -54,6 +84,26 @@ export interface KinetixServerConfig {
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;
   customEffectHandlers?: Record<string, CustomEffectHandler>;
+  /**
+   * Computes trip distance, surge, geofences, loyalty tier and similar facts on the server. Its
+   * result replaces whatever a customer sent; operator, system and admin values take precedence.
+   */
+  resolvePricingContext?: PricingContextResolver;
+  /**
+   * Lets customers supply metrics, environment and customer attributes, and so choose their own
+   * price. For local simulators and tests only. Default: false.
+   */
+  allowClientPricingContext?: boolean;
+  /**
+   * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
+   * that customers own the session, and cannot widen it.
+   */
+  authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
+  /**
+   * How long an interrupted transition stays locked before it can be resumed. Set it above your
+   * payment provider's request timeout. Default: 120.
+   */
+  transitionLeaseSeconds?: number;
 }
 
 export interface ApiSuccessEnvelope<T> {

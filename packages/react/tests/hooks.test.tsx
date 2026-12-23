@@ -162,6 +162,7 @@ async function createTestEnv() {
     payments,
     eventBus,
     now: () => '2026-12-22T08:00:00Z',
+    allowClientPricingContext: true,
     auth: {
       verifyRequest: (req) => {
         const tok = req.headers.get('Authorization')?.replace('Bearer ', '');

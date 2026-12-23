@@ -9,7 +9,7 @@ import {
   type StorageAdapter,
   type StoredQuote,
 } from '@kinetix/core';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetixIdempotencyKeys,
@@ -245,6 +245,43 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return session;
   }
 
+  async compareAndSaveSession(
+    tenantId: string,
+    session: CheckoutSession,
+    expectedRevision: number | null,
+  ): Promise<boolean> {
+    const values = {
+      workflowId: session.workflowId,
+      productId: session.productId,
+      currentState: session.currentState,
+      status: session.status,
+      payload: session,
+      updatedAt: new Date(session.updatedAt),
+    };
+
+    if (expectedRevision === null) {
+      const inserted = await this.db
+        .insert(kinetixSessions)
+        .values({ tenantId, id: session.id, ...values })
+        .onConflictDoNothing()
+        .returning({ id: kinetixSessions.id });
+      return inserted.length > 0;
+    }
+
+    const updated = await this.db
+      .update(kinetixSessions)
+      .set(values)
+      .where(
+        and(
+          eq(kinetixSessions.tenantId, tenantId),
+          eq(kinetixSessions.id, session.id),
+          sql`coalesce((${kinetixSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+        ),
+      )
+      .returning({ id: kinetixSessions.id });
+    return updated.length > 0;
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const rows = await this.db
       .select({ payload: kinetixSessions.payload })
@@ -265,6 +302,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         tenantId: kinetixIdempotencyKeys.tenantId,
         scope: kinetixIdempotencyKeys.scope,
         statusCode: kinetixIdempotencyKeys.statusCode,
+        requestHash: kinetixIdempotencyKeys.requestHash,
         responseBody: kinetixIdempotencyKeys.responseBody,
         createdAt: kinetixIdempotencyKeys.createdAt,
       })
@@ -288,9 +326,27 @@ export class PostgresStorageAdapter implements StorageAdapter {
       tenantId: row.tenantId,
       scope: row.scope,
       statusCode: row.statusCode,
+      ...(row.requestHash ? { requestHash: row.requestHash } : {}),
       responseBody: row.responseBody,
       createdAt: row.createdAt.toISOString(),
     };
+  }
+
+  async claimIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<boolean> {
+    const inserted = await this.db
+      .insert(kinetixIdempotencyKeys)
+      .values({
+        tenantId,
+        scope: record.scope,
+        key: record.key,
+        statusCode: record.statusCode,
+        requestHash: record.requestHash,
+        responseBody: record.responseBody,
+        createdAt: new Date(record.createdAt),
+      })
+      .onConflictDoNothing()
+      .returning({ key: kinetixIdempotencyKeys.key });
+    return inserted.length > 0;
   }
 
   async saveIdempotencyRecord(
@@ -304,6 +360,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         scope: record.scope,
         key: record.key,
         statusCode: record.statusCode,
+        requestHash: record.requestHash,
         responseBody: record.responseBody,
         createdAt: new Date(record.createdAt),
       })
@@ -315,6 +372,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ],
         set: {
           statusCode: record.statusCode,
+          requestHash: record.requestHash,
           responseBody: record.responseBody,
         },
       });

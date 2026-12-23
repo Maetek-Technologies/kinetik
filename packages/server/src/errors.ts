@@ -125,8 +125,14 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
 
   if (err instanceof KinetixError) {
     let status = 400;
-    if (err.code === 'PAYMENT_FAILED') {
+    if (err.code === 'PAYMENT_FAILED' || err.code === 'PAYMENT_ACTION_REQUIRED') {
       status = 402;
+    } else if (err.code === 'PAYMENT_INDETERMINATE') {
+      status = 503;
+    } else if (err.code === 'UNTRUSTED_PRICING_INPUT') {
+      status = 403;
+    } else if (err.code === 'INVALID_QUOTE_TOTAL' || err.code === 'MISSING_PAYMENT_AMOUNT') {
+      status = 422;
     } else if (err.code === 'PAYMENT_NOT_FOUND' || err.code === 'NOT_FOUND') {
       status = 404;
     } else if (err.code === 'DUPLICATE_SLUG' || err.code === 'CONFLICT') {

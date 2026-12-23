@@ -387,6 +387,14 @@ function applyPricingAction(
         );
       }
 
+      if (rawUnits < 0) {
+        throw new KinetixRuleError(
+          'INVALID_METRIC_FACT',
+          `Rule "${rule.id}" received a negative value for fact "${action.fact}" in add_per_unit action "${action.code}"`,
+          { ruleId: rule.id, fact: action.fact, actual: rawUnits },
+        );
+      }
+
       let units = rawUnits;
       if (action.minUnits !== undefined && units < action.minUnits) {
         units = action.minUnits;
