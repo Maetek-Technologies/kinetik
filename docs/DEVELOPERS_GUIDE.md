@@ -828,6 +828,19 @@ On GitHub:
 | `studio.kinetik.build` | Static build `apps/studio-app/dist` |
 | `api.kinetik.build` | Docker image `examples/rideshare-reference/Dockerfile` (`PORT=4000`) |
 
+### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
+
+Every command supports `--json` so coding agents can consume pure structured JSON without scraping terminal ANSI output:
+
+```bash
+kinetik init --json
+kinetik tokens build --out generated/tokens --json
+kinetik generate screen trip-history --targets web,desktop,mobile --json
+kinetik validate --json
+kinetik simulate --input sim.json --json
+kinetik mcp   # Stdio JSON-RPC 2.0 server exposing tokens, taxonomy, archetypes, validate & simulate
+```
+
 ---
 
 ## Further Reading

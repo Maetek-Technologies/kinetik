@@ -443,6 +443,25 @@ importers:
         specifier: workspace:*
         version: link:../server
 
+  packages/cli:
+    dependencies:
+      '@maetek/kinetik-core':
+        specifier: workspace:*
+        version: link:../core
+      '@maetek/kinetik-tokens':
+        specifier: workspace:*
+        version: link:../tokens
+      '@maetek/kinetik-ui':
+        specifier: workspace:*
+        version: link:../ui
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.8
+
   packages/client:
     dependencies:
       '@maetek/kinetik-core':

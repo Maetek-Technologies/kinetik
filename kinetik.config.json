@@ -1,0 +1,21 @@
+{
+  "$schema": "https://kinetik.build/schemas/kinetik.config.v1.json",
+  "name": "kinetik",
+  "namespace": "@maetek/kinetik",
+  "targets": {
+    "web": "apps/web",
+    "desktop": "apps/studio-app",
+    "mobile": ["apps/customer-app", "apps/operator-app"]
+  },
+  "shared": {
+    "core": "packages/core",
+    "tokens": "packages/tokens",
+    "ui": "packages/ui"
+  },
+  "domain": {
+    "productsDir": "config/products",
+    "ruleSetsDir": "config/rulesets",
+    "workflowsDir": "config/workflows",
+    "screensDir": "config/screens"
+  }
+}

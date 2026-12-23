@@ -1,0 +1,54 @@
+{
+  "name": "@maetek/kinetik-cli",
+  "version": "0.1.0",
+  "description": "Agent-first scaffolding CLI, domain/archetype validator, in-process simulator, token compiler, and stdio MCP server for Kinetik.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://kinetik.build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Maetek-Technologies/kinetik.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/Maetek-Technologies/kinetik/issues"
+  },
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "kinetik": "./dist/cli.js"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": ["dist", "skill", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-tokens": "workspace:*",
+    "@maetek/kinetik-ui": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}

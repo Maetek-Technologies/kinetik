@@ -85,10 +85,10 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 
 ## Agent-First Platform Evolution Track
 
-### [ ] Phase 6: Agent-First Architecture ([Blueprint](./AGENT_FIRST_ARCHITECTURE.md))
+### [x] Phase 6: Agent-First Architecture ([Blueprint](./AGENT_FIRST_ARCHITECTURE.md))
 - [x] **6A — `@maetek/kinetik-tokens`** — Canonical brand marks (connector-node master mark + Web `#00C6FF`, Desktop `#0052FF`, Mobile `#FF5500`, Agent `#7B2CBF` sub-marks), W3C JSON/TS semantic tokens (`color.*`, `spacing.*`, `typography.*`, `density.*`, `touch.minTarget`), CSS/TS/ANSI/SVG emitters, and SwiftUI/Compose outputs.
 - [x] **6B — `@maetek/kinetik-ui` v0.2 Adaptive Primitives & Layout Archetypes** — `<KinetikTargetProvider target="web" | "desktop" | "mobile">`, runtime-adaptive primitives (`Kinetik.Page`, `Kinetik.DataGrid`, `Kinetik.Action`, `Kinetik.Sheet`, `Kinetik.StatusBanner`), and Zod layout archetype contracts (`@maetek/kinetik-ui/archetypes`, zero React) mapped to `studio-app` (Desktop), `customer-app`/`operator-app` (Mobile), and `web` (Web).
-- [ ] **6C — `@maetek/kinetik-cli` & `kinetik mcp`** — `kinetik.config.json` schema, scaffolding CLI (`kinetik generate screen <name> --targets web,desktop,mobile`), machine-readable `--json` commands (`validate --json`, `simulate --json`, `tokens build`), and built-in `kinetik mcp` server / Agent Skill.
+- [x] **6C — `@maetek/kinetik-cli` & `kinetik mcp`** — `kinetik.config.json` schema, scaffolding CLI (`kinetik init`, `kinetik generate screen <name> --targets web,desktop,mobile`), machine-readable `--json` commands (`validate --json`, `simulate --json`, `tokens build`), built-in stdio `kinetik mcp` server (7 tools, 3 resources), and bundled Agent Skill (`skill/SKILL.md`).
 
 ---
 
@@ -109,3 +109,5 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 | `0.2.1` Release (PR #6 ruleset versioning + Kinetik branding) | Pass (14/14) | Pass (14/14) | Pass | 155/155 + Rust tests | Published (`0.2.1` / `0.1.2`) |
 | Phase 6A (`@maetek/kinetik-tokens`) | Pass (15/15) | Pass (15/15) | Pass | 160/160 | Pass (`tokens@0.1.0`, 11 files) |
 | Phase 6B (`@maetek/kinetik-ui` adaptive primitives & archetypes) | Pass (15/15) | Pass (15/15) | Pass | 177/177 | Pass (`ui@0.2.1`, 15 files, zero-React `./archetypes`) |
+| npm Release (`tokens@0.1.0` + `ui@0.3.0`) | Pass (15/15) | Pass (15/15) | Pass | 177/177 | Published (Release Run `#51386611939`) |
+| Phase 6C (`@maetek/kinetik-cli`, `kinetik mcp`) | Pass (16/16) | Pass (16/16) | Pass | 186/186 | Pass (`cli@0.1.0`, 12 files, live smoke test OK) |
