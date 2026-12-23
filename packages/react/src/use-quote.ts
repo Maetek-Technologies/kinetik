@@ -1,4 +1,4 @@
-import { KinetixClientError } from '@maetek/kinetik-client';
+import { KinetikClientError } from '@maetek/kinetik-client';
 import type {
   EligibilityRejection,
   EnvironmentContext,
@@ -6,7 +6,7 @@ import type {
   StoredQuote,
 } from '@maetek/kinetik-core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useKinetixClient } from './context';
+import { useKinetikClient } from './context';
 
 export interface UseQuoteOptions {
   enabled?: boolean;
@@ -39,7 +39,7 @@ function isAbortError(error: unknown): boolean {
 
 function extractRejections(error: unknown): EligibilityRejection[] {
   if (
-    error instanceof KinetixClientError &&
+    error instanceof KinetikClientError &&
     error.code === 'QUOTE_INELIGIBLE' &&
     Array.isArray(error.details?.rejections)
   ) {
@@ -64,7 +64,7 @@ export function useQuote(
     ttlSeconds,
   } = options;
 
-  const client = useKinetixClient();
+  const client = useKinetikClient();
   const [quote, setQuote] = useState<StoredQuote | null>(null);
   const [rejections, setRejections] = useState<EligibilityRejection[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);

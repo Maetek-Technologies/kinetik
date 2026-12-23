@@ -1,10 +1,10 @@
 import { sql } from 'drizzle-orm';
-import type { KinetixPostgresDb } from './storage';
+import type { KinetikPostgresDb } from './storage';
 
-export const KINETIX_POSTGIS_EXTENSION_SQL = 'CREATE EXTENSION IF NOT EXISTS postgis;';
+export const KINETIK_POSTGIS_EXTENSION_SQL = 'CREATE EXTENSION IF NOT EXISTS postgis;';
 
-export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS kinetix_products (
+export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS kinetik_products (
     tenant_id text NOT NULL,
     id text NOT NULL,
     slug text NOT NULL,
@@ -13,23 +13,23 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS kinetix_products_tenant_slug_idx
-    ON kinetix_products (tenant_id, slug);`,
-  `CREATE TABLE IF NOT EXISTS kinetix_rulesets (
+  `CREATE UNIQUE INDEX IF NOT EXISTS kinetik_products_tenant_slug_idx
+    ON kinetik_products (tenant_id, slug);`,
+  `CREATE TABLE IF NOT EXISTS kinetik_rulesets (
     tenant_id text NOT NULL,
     id text NOT NULL,
     definition jsonb NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE TABLE IF NOT EXISTS kinetix_workflows (
+  `CREATE TABLE IF NOT EXISTS kinetik_workflows (
     tenant_id text NOT NULL,
     id text NOT NULL,
     definition jsonb NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE TABLE IF NOT EXISTS kinetix_workflow_versions (
+  `CREATE TABLE IF NOT EXISTS kinetik_workflow_versions (
     tenant_id text NOT NULL,
     id text NOT NULL,
     version bigint NOT NULL,
@@ -38,10 +38,10 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     PRIMARY KEY (tenant_id, id, version)
   );`,
   // Workflows saved before versions were kept.
-  `INSERT INTO kinetix_workflow_versions (tenant_id, id, version, definition)
-    SELECT tenant_id, id, (definition->>'version')::bigint, definition FROM kinetix_workflows
+  `INSERT INTO kinetik_workflow_versions (tenant_id, id, version, definition)
+    SELECT tenant_id, id, (definition->>'version')::bigint, definition FROM kinetik_workflows
     ON CONFLICT DO NOTHING;`,
-  `CREATE TABLE IF NOT EXISTS kinetix_quotes (
+  `CREATE TABLE IF NOT EXISTS kinetik_quotes (
     tenant_id text NOT NULL,
     id text NOT NULL,
     product_id text NOT NULL,
@@ -50,7 +50,7 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE TABLE IF NOT EXISTS kinetix_sessions (
+  `CREATE TABLE IF NOT EXISTS kinetik_sessions (
     tenant_id text NOT NULL,
     id text NOT NULL,
     workflow_id text NOT NULL,
@@ -61,7 +61,7 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE TABLE IF NOT EXISTS kinetix_idempotency_keys (
+  `CREATE TABLE IF NOT EXISTS kinetik_idempotency_keys (
     tenant_id text NOT NULL,
     scope text NOT NULL,
     key text NOT NULL,
@@ -71,15 +71,15 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, scope, key)
   );`,
-  'ALTER TABLE kinetix_idempotency_keys ADD COLUMN IF NOT EXISTS request_hash text;',
-  `CREATE TABLE IF NOT EXISTS kinetix_stock (
+  'ALTER TABLE kinetik_idempotency_keys ADD COLUMN IF NOT EXISTS request_hash text;',
+  `CREATE TABLE IF NOT EXISTS kinetik_stock (
     tenant_id text NOT NULL,
     sku text NOT NULL,
     on_hand integer NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, sku)
   );`,
-  `CREATE TABLE IF NOT EXISTS kinetix_reservations (
+  `CREATE TABLE IF NOT EXISTS kinetik_reservations (
     tenant_id text NOT NULL,
     id text NOT NULL,
     sku text NOT NULL,
@@ -89,9 +89,9 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
-  `CREATE INDEX IF NOT EXISTS kinetix_reservations_active_idx
-    ON kinetix_reservations (tenant_id, sku) WHERE status IN ('held', 'locked');`,
-  `CREATE TABLE IF NOT EXISTS kinetix_geofences (
+  `CREATE INDEX IF NOT EXISTS kinetik_reservations_active_idx
+    ON kinetik_reservations (tenant_id, sku) WHERE status IN ('held', 'locked');`,
+  `CREATE TABLE IF NOT EXISTS kinetik_geofences (
     tenant_id text NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
@@ -101,8 +101,8 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
   );`,
 ] as const;
 
-export async function bootstrapKinetixSchema(db: KinetixPostgresDb): Promise<void> {
-  for (const statement of KINETIX_POSTGRES_SCHEMA_SQL) {
+export async function bootstrapKinetikSchema(db: KinetikPostgresDb): Promise<void> {
+  for (const statement of KINETIK_POSTGRES_SCHEMA_SQL) {
     await db.execute(sql.raw(statement));
   }
 }

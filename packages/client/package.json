@@ -1,17 +1,17 @@
 {
   "name": "@maetek/kinetik-client",
   "version": "0.2.0",
-  "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetix, built for Tauri v2 desktop/mobile and web apps.",
+  "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetik, built for Tauri v2 desktop/mobile and web apps.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "url": "https://github.com/Maetek-Technologies/kinetik.git",
     "directory": "packages/client"
   },
   "bugs": {
-    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+    "url": "https://github.com/Maetek-Technologies/kinetik/issues"
   },
   "sideEffects": false,
   "publishConfig": {

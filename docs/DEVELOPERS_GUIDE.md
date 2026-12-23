@@ -1,12 +1,20 @@
-# Kinetix Developer's Guide
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../images/kinetik-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="../images/kinetik-logo-light.png" />
+    <img alt="Kinetik Logo" src="../images/kinetik.jpeg" width="180" />
+  </picture>
+</p>
 
-Welcome to **Kinetix** (`@maetek/kinetik-*`) — a modular, schema-driven commerce and fulfillment framework built for **commerce in motion**: ride-sharing, on-demand delivery, time-slotted bookings, rentals, and traditional retail.
+# Kinetik Developer's Guide
+
+Welcome to **Kinetik** (`@maetek/kinetik-*`) — a modular, schema-driven commerce and fulfillment framework built for **commerce in motion**: ride-sharing, on-demand delivery, time-slotted bookings, rentals, and traditional retail.
 
 - **Website:** [kinetik.build](https://kinetik.build)
 - **Docs Portal:** `docs.kinetik.build` (`apps/web`)
 - **Authoring Studio:** `studio.kinetik.build` (`apps/studio-app`)
 - **Reference Demo API:** `api.kinetik.build` (`examples/rideshare-reference`)
-- **Repository:** [github.com/Maetek-Technologies/kinetix](https://github.com/Maetek-Technologies/kinetix)
+- **Repository:** [github.com/Maetek-Technologies/kinetik](https://github.com/Maetek-Technologies/kinetik)
 - **Roadmap & Progress:** [PROJECT_PLAN.md](./PROJECT_PLAN.md)
 
 ---
@@ -15,8 +23,8 @@ Welcome to **Kinetix** (`@maetek/kinetik-*`) — a modular, schema-driven commer
 
 1. [Overview & Architecture](#1-overview--architecture)
 2. [5-Minute Quickstart](#2-5-minute-quickstart)
-3. [Domain Modeling with `@maetek/kinetik-core`](#3-domain-modeling-with-kinetixcore)
-4. [Building a Backend with `@maetek/kinetik-server`](#4-building-a-backend-with-kinetixserver)
+3. [Domain Modeling with `@maetek/kinetik-core`](#3-domain-modeling-with-maetekkinetik-core)
+4. [Building a Backend with `@maetek/kinetik-server`](#4-building-a-backend-with-maetekkinetik-server)
 5. [Production & Custom Adapters](#5-production--custom-adapters)
 6. [Frontend & Tauri v2 Client Development](#6-frontend--tauri-v2-client-development)
 7. [Local Apps, Studio & Reference Demo](#7-local-apps-studio--reference-demo)
@@ -26,7 +34,7 @@ Welcome to **Kinetix** (`@maetek/kinetik-*`) — a modular, schema-driven commer
 
 ## 1. Overview & Architecture
 
-Traditional e-commerce platforms assume static SKUs and linear one-step carts. Kinetix separates commerce into three composable, schema-driven primitives:
+Traditional e-commerce platforms assume static SKUs and linear one-step carts. Kinetik separates commerce into three composable, schema-driven primitives:
 
 1. **Configurable Products (`Product`):** Static physical goods, ephemeral on-demand services, time-slotted resources, or digital entitlements with tenant-defined JSON Schema `inputSchema`s.
 2. **Deterministic Rules & Pricing Engine (`RuleSet`):** A pure, stateless 4-phase pipeline (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing integer minor-unit quotes with an auditable execution trace.
@@ -40,7 +48,7 @@ flowchart LR
     CUST["@maetek/kinetik-customer-app\n(build.kinetik.customer)"]
     OP["@maetek/kinetik-operator-app\n(build.kinetik.operator)"]
     STUDIO["@maetek/kinetik-studio-app\n(build.kinetik.studio)"]
-    PLUGIN["tauri-plugin-kinetix\n(Rust Offline Queue)"]
+    PLUGIN["tauri-plugin-kinetik\n(Rust Offline Queue)"]
     OP --> PLUGIN
   end
 
@@ -52,7 +60,7 @@ flowchart LR
   end
 
   subgraph Backend["Backend (@maetek/kinetik-server)"]
-    SRV["Kinetix Hono App\n(REST + SSE + Effects)"]
+    SRV["Kinetik Hono App\n(REST + SSE + Effects)"]
     CORE["@maetek/kinetik-core\n(Schemas, Pricing, State Machine)"]
     SRV --> CORE
   end
@@ -84,7 +92,7 @@ flowchart LR
 | `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` generation. |
 | `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
 | `@maetek/kinetik-ui` | `packages/ui` | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`, `formatMinorUnits`). |
-| `tauri-plugin-kinetix` | `crates/tauri-plugin-kinetix` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
+| `tauri-plugin-kinetik` | `crates/tauri-plugin-kinetik` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 | `@maetek/kinetik-customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with `PlatformBridge` and Demo Mode. |
 | `@maetek/kinetik-operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with watch GPS and tunnel offline sync. |
 | `@maetek/kinetik-studio-app` | `apps/studio-app` | Desktop/web authoring Studio (`build.kinetik.studio` / `studio.kinetik.build`) with builders, sandbox, graph validator, and simulator. |
@@ -101,7 +109,7 @@ flowchart LR
 pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client
 ```
 
-### Boot a Kinetix Server
+### Boot a Kinetik Server
 
 ```ts
 import {
@@ -109,13 +117,13 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { createKinetikServer } from '@maetek/kinetik-server';
 
 const storage = new MemoryStorageAdapter();
 const payments = new MemoryPaymentAdapter();
 const eventBus = new MemoryEventBusAdapter();
 
-const kinetix = createKinetixServer({
+const kinetik = createKinetikServer({
   storage,
   payments,
   eventBus,
@@ -137,16 +145,16 @@ const kinetix = createKinetixServer({
 // Works directly with Bun, Deno, Cloudflare Workers, or @hono/node-server:
 export default {
   port: 4000,
-  fetch: kinetix.fetch,
+  fetch: kinetik.fetch,
 };
 ```
 
 ### Seed a Product, Quote & Complete Checkout via `@maetek/kinetik-client`
 
 ```ts
-import { createKinetixClient } from '@maetek/kinetik-client';
+import { createKinetikClient } from '@maetek/kinetik-client';
 
-const admin = createKinetixClient({
+const admin = createKinetikClient({
   baseUrl: 'http://localhost:4000',
   tenantId: 'tnt_demo',
   getAuthToken: () => 'admin_token',
@@ -226,7 +234,7 @@ await admin.admin.upsertWorkflow({
   },
 });
 
-const customer = createKinetixClient({
+const customer = createKinetikClient({
   baseUrl: 'http://localhost:4000',
   tenantId: 'tnt_demo',
   getAuthToken: () => 'customer_token',
@@ -260,7 +268,7 @@ console.log(done.toState, done.session.context.capturedAmountMinor); // 'Receipt
 | `'time_slot_resource'` | `slotDurationMinutes`, `minBookingSlots`, `maxBookingSlots?`, `capacityPerSlot`, `timezone?` | Validates `slotCount` within `[minBookingSlots, maxBookingSlots]` |
 | `'digital'` | `deliveryMethod` (`download` \| `license_key` \| `api_entitlement` \| `email`), `maxDownloads?` | Validates against `product.inputSchema` |
 
-`inputSchema` supports JSON Schema properties including `type`, `title`, `description`, `default`, `properties`, `required`, `additionalProperties`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`, `items`, `minItems`/`maxItems`, `format` (`date-time`, `date`, `email`, `uri`, `coordinates`), and UI hint `'x-kinetix-widget'` (`map_pin`, `tier_select`, `stepper`, etc.).
+`inputSchema` supports JSON Schema properties including `type`, `title`, `description`, `default`, `properties`, `required`, `additionalProperties`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`, `items`, `minItems`/`maxItems`, `format` (`date-time`, `date`, `email`, `uri`, `coordinates`), and UI hint `'x-kinetik-widget'` (`map_pin`, `tier_select`, `stepper`, etc.).
 
 ```ts
 import { safeValidateProduct, validateProduct, validateProductInputs } from '@maetek/kinetik-core';
@@ -336,19 +344,19 @@ When transitioning via `transitionSession(workflow, session, request)`:
 
 ## 4. Building a Backend with `@maetek/kinetik-server`
 
-`createKinetixServer(config)` (or `new Kinetix(config)`) builds a Web-Standard Hono application with zero implicit `process.env` reads.
+`createKinetikServer(config)` (or `new Kinetik(config)`) builds a Web-Standard Hono application with zero implicit `process.env` reads.
 
 ### Configuration Options
 
 ```ts
-export interface KinetixServerConfig {
+export interface KinetikServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
   eventBus: EventBusAdapter;
   auth: {
     verifyRequest: (
       request: Request,
-    ) => Promise<KinetixAuthContext | null> | KinetixAuthContext | null;
+    ) => Promise<KinetikAuthContext | null> | KinetikAuthContext | null;
   };
   now?: () => string;                     // Injectable ISO clock for tests
   generateId?: (prefix: string) => string; // Injectable ID generator
@@ -369,7 +377,7 @@ export interface KinetixServerConfig {
 - **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@maetek/kinetik-core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
 
 ```ts
-const kinetix = createKinetixServer({
+const kinetik = createKinetikServer({
   storage,
   payments,
   eventBus,
@@ -400,19 +408,19 @@ Before running effects, the server claims the session with a compare-and-swap wr
 
 Nothing retries in the background, so clients must resend the event. Payment webhooks also resume unfinished transitions. Provider idempotency keys expire (Stripe keeps them for at least 24 hours), so reconcile older unfinished transitions by hand.
 
-Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetixError` when the effect certainly did not happen; any other error counts as an unknown outcome.
+Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetikError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 
 ### Customer Authentication (3-D Secure)
 
 When a card needs authentication, the event (or session creation) returns `402 PAYMENT_ACTION_REQUIRED`. The session stays in its previous state and `GET /v1/checkout/sessions/:sessionId` returns a `pendingPayment`. Only the customer who owns the session gets its `clientSecret`. Never log or store it.
 
 ```ts
-import { KinetixClientError } from '@maetek/kinetik-client';
+import { KinetikClientError } from '@maetek/kinetik-client';
 
 try {
   await client.dispatchEvent(sessionId, { event: 'PAY', payload: { paymentMethodId } });
 } catch (error) {
-  if (!(error instanceof KinetixClientError) || error.code !== 'PAYMENT_ACTION_REQUIRED') throw error;
+  if (!(error instanceof KinetikClientError) || error.code !== 'PAYMENT_ACTION_REQUIRED') throw error;
 
   const { pendingPayment } = await client.getSession(sessionId);
   if (pendingPayment?.clientSecret) {
@@ -486,7 +494,7 @@ Then reserve before paying in the workflow. For most shops this is enough:
 
 ### REST & SSE Endpoint Reference
 
-All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` require authentication. If `X-Kinetix-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
+All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` require authentication. If `X-Kinetik-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
 
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
@@ -534,7 +542,7 @@ The server automatically runs emitted workflow effects sequentially:
 - `CUSTOM`: invokes `customEffectHandlers[effect.params.name]`:
 
 ```ts
-const kinetix = createKinetixServer({
+const kinetik = createKinetikServer({
   storage,
   payments,
   eventBus,
@@ -558,16 +566,16 @@ Works with any Drizzle `PgDatabase` driver (`node-postgres`, `postgres.js`, Neon
 
 ```ts
 import {
-  bootstrapKinetixSchema,
-  kinetixSchema,
+  bootstrapKinetikSchema,
+  kinetikSchema,
   PostgresStorageAdapter,
   stContainsPointSql,
   stWithinRadiusKmSql,
 } from '@maetek/kinetik-adapter-postgres';
 import { drizzle } from 'drizzle-orm/node-postgres';
 
-const db = drizzle(process.env.DATABASE_URL!, { schema: kinetixSchema });
-await bootstrapKinetixSchema(db); // Idempotent CREATE TABLE/INDEX IF NOT EXISTS
+const db = drizzle(process.env.DATABASE_URL!, { schema: kinetikSchema });
+await bootstrapKinetikSchema(db); // Idempotent CREATE TABLE/INDEX IF NOT EXISTS
 
 const storage = new PostgresStorageAdapter({ db });
 
@@ -576,7 +584,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_workflow_versions`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_stock`, `kinetix_reservations`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -600,7 +608,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
 - `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` should use `planWorkflowVersion()` and keep every earlier version for `getWorkflowVersion`.
-- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
+- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetikError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 
 ### D. `@maetek/kinetik-eventbus-redis` (Horizontal SSE Scaling)
@@ -636,9 +644,9 @@ Channels are URI-encoded (`{prefix}:{tenantId}:{sessionId}`), verified against i
 Isomorphic SDK built purely on Web-Standard `fetch`, `ReadableStream`, and `TextDecoder`.
 
 ```ts
-import { createKinetixClient, KinetixClientError } from '@maetek/kinetik-client';
+import { createKinetikClient, KinetikClientError } from '@maetek/kinetik-client';
 
-const client = createKinetixClient({
+const client = createKinetikClient({
   baseUrl: 'https://api.kinetik.build',
   tenantId: 'tnt_metroride',
   getAuthToken: async () => secureVault.get('auth_token'),
@@ -661,7 +669,7 @@ await subscription.done;
 ### B. `@maetek/kinetik-react` & `@maetek/kinetik-ui`
 
 ```tsx
-import { KinetixProvider, useProduct, useQuote } from '@maetek/kinetik-react';
+import { KinetikProvider, useProduct, useQuote } from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
@@ -710,11 +718,11 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
 - **Reverse-domain bundle IDs:** `build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`.
 - **Platform-scoped capabilities (`src-tauri/capabilities/`):** `default.json` (base IPC), `mobile.json` (`iOS`/`android`), `desktop.json` (`macOS`/`windows`/`linux`).
 - **`PlatformBridge` (`apps/customer-app/src/platform/bridge.ts`):** Wraps location, secure vault IPC commands, and payment sheet callbacks so the React UI runs seamlessly in both Tauri WebViews and standard browsers (`vite dev`).
-- **Offline Command Queue (`crates/tauri-plugin-kinetix`):** Atomic JSON-persisted FIFO queue registered via `.plugin(tauri_plugin_kinetix::init())` exposing:
-  - `plugin:kinetix|enqueue_command` (deduplicated by `idempotencyKey`)
-  - `plugin:kinetix|list_commands`
-  - `plugin:kinetix|ack_command`
-  - `plugin:kinetix|clear_commands`
+- **Offline Command Queue (`crates/tauri-plugin-kinetik`):** Atomic JSON-persisted FIFO queue registered via `.plugin(tauri_plugin_kinetik::init())` exposing:
+  - `plugin:kinetik|enqueue_command` (deduplicated by `idempotencyKey`)
+  - `plugin:kinetik|list_commands`
+  - `plugin:kinetik|ack_command`
+  - `plugin:kinetik|clear_commands`
 
   Use `flushOfflineQueue(queue, client)` from `apps/operator-app/src/offline/queue.ts` to replay queued transitions and telemetry strictly in FIFO order when connectivity returns.
 
@@ -728,7 +736,7 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
 | Reference API Server | `pnpm --filter @maetek/kinetik-example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_rider`, `metroride_driver`) |
 | Customer App (Web / Tauri) | `pnpm --filter @maetek/kinetik-customer-app dev` | `http://localhost:1420` (Demo Mode + Driver Simulator) |
 | Operator App (Web / Tauri) | `pnpm --filter @maetek/kinetik-operator-app dev` | `http://localhost:1421` (Tunnel Offline Queue Demo) |
-| Kinetix Studio (Web / Tauri) | `pnpm --filter @maetek/kinetik-studio-app dev` | `http://localhost:1422` (Product Builder, Rule Sandbox, Graph Editor, Mobile Simulator) |
+| Kinetik Studio (Web / Tauri) | `pnpm --filter @maetek/kinetik-studio-app dev` | `http://localhost:1422` (Product Builder, Rule Sandbox, Graph Editor, Mobile Simulator) |
 | `kinetik.build` Web/Docs | `pnpm --filter @maetek/kinetik-web dev` | `http://localhost:1423` (Landing, Playground, Searchable Docs) |
 
 To launch any Tauri desktop window, run `pnpm --filter @maetek/kinetik-<app-name> tauri dev`.
@@ -747,7 +755,7 @@ pnpm lint         # Biome formatting & lint checks
 pnpm test         # Vitest unit, contract, E2E & RTL suites (65+ tests)
 
 # Rust checks
-cargo test --manifest-path crates/tauri-plugin-kinetix/Cargo.toml
+cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml
 cargo check --manifest-path apps/customer-app/src-tauri/Cargo.toml
 cargo check --manifest-path apps/operator-app/src-tauri/Cargo.toml
 cargo check --manifest-path apps/studio-app/src-tauri/Cargo.toml
@@ -781,5 +789,5 @@ On GitHub:
 ## Further Reading
 
 - [PROJECT_PLAN.md](./PROJECT_PLAN.md) — Milestone tracker and Phase 5 launch checklist
-- [kinetix_backend_npm_framework_context.md](./kinetix_backend_npm_framework_context.md) — Original backend architecture context
-- [kinetix_tauri_v2_client_ui_sdk_context.md](./kinetix_tauri_v2_client_ui_sdk_context.md) — Original Tauri v2 client architecture context
+- [kinetik_backend_npm_framework_context.md](./kinetik_backend_npm_framework_context.md) — Original backend architecture context
+- [kinetik_tauri_v2_client_ui_sdk_context.md](./kinetik_tauri_v2_client_ui_sdk_context.md) — Original Tauri v2 client architecture context

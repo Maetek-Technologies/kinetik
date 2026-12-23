@@ -1,6 +1,8 @@
+<img src="../../images/kinetik-mark.png" alt="Kinetik Mark" width="56" />
+
 # `@maetek/kinetik-operator-app` (Tauri v2 Operator / Driver App)
 
-Mobile- and tablet-first Tauri v2 fulfillment app wired to `crates/tauri-plugin-kinetix` for offline-resilient, idempotent state transitions and GPS telemetry streaming.
+Mobile- and tablet-first Tauri v2 fulfillment app wired to `crates/tauri-plugin-kinetik` for offline-resilient, idempotent state transitions and GPS telemetry streaming.
 
 ## Commands
 

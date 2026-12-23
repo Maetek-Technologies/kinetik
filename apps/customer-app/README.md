@@ -1,3 +1,5 @@
+<img src="../../images/kinetik-mark.png" alt="Kinetik Mark" width="56" />
+
 # `@maetek/kinetik-customer-app` (Tauri v2 Customer / Rider App)
 
 Responsive desktop & mobile Tauri v2 client built with React 19, Vite 6, `@maetek/kinetik-react`, and `@maetek/kinetik-ui`.

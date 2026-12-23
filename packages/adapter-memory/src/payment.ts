@@ -1,7 +1,7 @@
 import {
   type CapturePaymentInput,
   type CreatePaymentHoldInput,
-  KinetixError,
+  KinetikError,
   type PaymentAdapter,
   type PaymentIntentRecord,
   type RefundPaymentInput,
@@ -80,7 +80,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     const existing = bucket.get(paymentIntentId);
     const success = this.awaitingAction.get(paymentIntentId);
     if (existing?.status !== 'requires_action' || !success) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_NOT_FOUND',
         `Payment intent "${paymentIntentId}" is not waiting for the customer`,
       );
@@ -97,7 +97,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
   private checkFailure(operation: MemoryPaymentOperation, input: unknown): void {
     const reason = this.shouldFail?.(operation, input);
     if (reason) {
-      throw new KinetixError('PAYMENT_FAILED', reason, { operation });
+      throw new KinetikError('PAYMENT_FAILED', reason, { operation });
     }
   }
 
@@ -115,7 +115,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     this.checkFailure('createHold', input);
 
     if (!Number.isInteger(input.amountMinor) || input.amountMinor < 0) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         `Hold amountMinor must be a non-negative integer, received ${input.amountMinor}`,
       );
@@ -159,7 +159,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     this.checkFailure('capture', input);
 
     if (!Number.isInteger(input.amountMinor) || input.amountMinor < 0) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         `Capture amountMinor must be a non-negative integer, received ${input.amountMinor}`,
       );
@@ -171,13 +171,13 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (input.paymentIntentId) {
       const existing = bucket.get(input.paymentIntentId);
       if (!existing) {
-        throw new KinetixError(
+        throw new KinetikError(
           'PAYMENT_NOT_FOUND',
           `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
         );
       }
       if (existing.status !== 'authorized') {
-        throw new KinetixError(
+        throw new KinetikError(
           'PAYMENT_FAILED',
           `Cannot capture payment intent "${existing.id}" in status "${existing.status}"`,
           { paymentIntentId: existing.id, status: existing.status },
@@ -201,7 +201,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     }
 
     if (!input.paymentMethodId) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         'Immediate capture requires paymentMethodId when paymentIntentId is not provided',
       );
@@ -246,13 +246,13 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     const bucket = this.getTenantBucket(input.tenantId);
     const existing = bucket.get(input.paymentIntentId);
     if (!existing) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_NOT_FOUND',
         `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
       );
     }
     if (!['authorized', 'requires_action', 'failed'].includes(existing.status)) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         `Cannot release payment intent "${existing.id}" in status "${existing.status}"`,
         { paymentIntentId: existing.id, status: existing.status },
@@ -291,13 +291,13 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     const bucket = this.getTenantBucket(input.tenantId);
     const existing = bucket.get(input.paymentIntentId);
     if (!existing) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_NOT_FOUND',
         `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
       );
     }
     if (existing.status !== 'captured' && existing.status !== 'refunded') {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         `Cannot refund payment intent "${existing.id}" in status "${existing.status}"`,
         { paymentIntentId: existing.id, status: existing.status },
@@ -307,7 +307,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     const refundable = existing.capturedAmountMinor - existing.refundedAmountMinor;
     const refundAmount = input.amountMinor ?? refundable;
     if (!Number.isInteger(refundAmount) || refundAmount <= 0 || refundAmount > refundable) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_FAILED',
         `Refund amount (${refundAmount}) must be an integer between 1 and ${refundable}`,
         { paymentIntentId: existing.id, refundable },

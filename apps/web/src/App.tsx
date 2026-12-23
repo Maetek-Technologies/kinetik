@@ -73,7 +73,16 @@ export function App({ initialView = 'overview' }: WebAppProps) {
     <div className="site-shell">
       <header className="nav">
         <div className="brand">
-          Kinetix <span>kinetik.build</span>
+          <img
+            src="/logo-mark.png"
+            alt="Kinetik logo"
+            className="brand-logo"
+            width={28}
+            height={28}
+          />
+          <div>
+            Kinetik <span className="brand-domain">kinetik.build</span>
+          </div>
         </div>
         <nav className="nav-links" aria-label="Primary navigation">
           <button
@@ -100,7 +109,7 @@ export function App({ initialView = 'overview' }: WebAppProps) {
           <a href="https://studio.kinetik.build" rel="noreferrer">
             Studio
           </a>
-          <a href="https://github.com/Maetek-Technologies/kinetix" rel="noreferrer">
+          <a href="https://github.com/Maetek-Technologies/kinetik" rel="noreferrer">
             GitHub
           </a>
         </nav>
@@ -110,6 +119,14 @@ export function App({ initialView = 'overview' }: WebAppProps) {
         {view === 'overview' ? (
           <>
             <section className="hero">
+              <img
+                src="/logo-mark-256.png"
+                alt="Kinetik mark"
+                className="hero-logo"
+                width={84}
+                height={84}
+                data-testid="hero-logo"
+              />
               <h1>Commerce in Motion.</h1>
               <p>
                 A modular, schema-driven TypeScript &amp; Tauri v2 framework for dynamic pricing,
@@ -150,7 +167,7 @@ export function App({ initialView = 'overview' }: WebAppProps) {
               <div className="grid">
                 <article className="panel">
                   <span className="tag">studio.kinetik.build</span>
-                  <h3>Kinetix Studio</h3>
+                  <h3>Kinetik Studio</h3>
                   <p className="muted">
                     Visual Product Builder, local Rule Sandbox, Workflow Graph editor, and embedded
                     mobile simulator.
@@ -181,6 +198,23 @@ export function App({ initialView = 'overview' }: WebAppProps) {
 
         {view === 'docs' ? (
           <section data-testid="docs-view">
+            <div className="docs-header">
+              <img
+                src="/logo-mark.png"
+                alt=""
+                aria-hidden="true"
+                className="docs-logo"
+                width={36}
+                height={36}
+              />
+              <div>
+                <h1>Kinetik Documentation</h1>
+                <p className="muted">
+                  Reference guides for <code>@maetek/kinetik-*</code> packages, adapters, and Tauri
+                  v2 apps.
+                </p>
+              </div>
+            </div>
             <div className="docs-toolbar">
               <input
                 type="search"
@@ -213,8 +247,18 @@ export function App({ initialView = 'overview' }: WebAppProps) {
       </main>
 
       <footer className="footer">
-        Kinetix · MIT License · <a href="https://kinetik.build">kinetik.build</a> ·{' '}
-        <a href="https://github.com/Maetek-Technologies/kinetix">Maetek-Technologies/kinetix</a>
+        <img
+          src="/logo-mark.png"
+          alt=""
+          aria-hidden="true"
+          className="footer-logo"
+          width={18}
+          height={18}
+        />
+        <span>
+          Kinetik · MIT License · <a href="https://kinetik.build">kinetik.build</a> ·{' '}
+          <a href="https://github.com/Maetek-Technologies/kinetik">Maetek-Technologies/kinetik</a>
+        </span>
       </footer>
     </div>
   );

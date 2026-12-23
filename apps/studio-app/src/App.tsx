@@ -1,4 +1,4 @@
-import { type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import { type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
 import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
@@ -16,7 +16,7 @@ import { WorkflowEditor } from './components/WorkflowEditor';
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
 
 export interface StudioAppProps {
-  publishClient?: KinetixClient;
+  publishClient?: KinetikClient;
   initialTab?: StudioTab;
 }
 
@@ -40,7 +40,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     try {
       const client =
         publishClient ??
-        createKinetixClient({
+        createKinetikClient({
           baseUrl: targetUrl,
           tenantId: METRORIDE_TENANT_ID,
           getAuthToken: () => adminToken,
@@ -61,8 +61,15 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     <div className="studio-shell">
       <header className="topbar">
         <div className="brand">
+          <img
+            src="/logo-mark.png"
+            alt="Kinetik logo"
+            className="brand-logo"
+            width={30}
+            height={30}
+          />
           <h1>
-            Kinetix Studio <small>kinetik.build</small>
+            Kinetik Studio <small>kinetik.build</small>
           </h1>
         </div>
 

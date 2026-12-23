@@ -1,9 +1,9 @@
 export {
-  type KinetixAdminClient,
-  KinetixClient,
-  createKinetixClient,
+  type KinetikAdminClient,
+  KinetikClient,
+  createKinetikClient,
 } from './client';
-export { KinetixClientError, type KinetixClientErrorOptions } from './errors';
+export { KinetikClientError, type KinetikClientErrorOptions } from './errors';
 export {
   parseSseChunk,
   type ParseSseChunkResult,
@@ -23,7 +23,7 @@ export type {
   FetchLike,
   GetSessionResponse,
   HealthResponse,
-  KinetixClientConfig,
+  KinetikClientConfig,
   PendingPayment,
   PublishTelemetryRequest,
   PublishTelemetryResponse,

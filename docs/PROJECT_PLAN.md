@@ -1,11 +1,11 @@
-# Kinetix Project Plan & Progress Tracker
+# Kinetik Project Plan & Progress Tracker
 
-This document tracks implementation progress across the **Kinetix (`@maetek/kinetik-*`)** monorepo — covering both the backend NPM framework and the Tauri v2 client ecosystem.
+This document tracks implementation progress across the **Kinetik (`@maetek/kinetik-*`)** monorepo — covering both the backend NPM framework and the Tauri v2 client ecosystem.
 
 ## Source-of-Truth Architecture Docs
 
-- [kinetix_backend_npm_framework_context.md](./kinetix_backend_npm_framework_context.md) — Monorepo, `@maetek/kinetik-core`, adapter contracts, `@maetek/kinetik-server`, and npm publishing standards.
-- [kinetix_tauri_v2_client_ui_sdk_context.md](./kinetix_tauri_v2_client_ui_sdk_context.md) — `@maetek/kinetik-react`, `@maetek/kinetik-ui`, Tauri v2 native capabilities, offline queue, and reference apps.
+- [kinetik_backend_npm_framework_context.md](./kinetik_backend_npm_framework_context.md) — Monorepo, `@maetek/kinetik-core`, adapter contracts, `@maetek/kinetik-server`, and npm publishing standards.
+- [kinetik_tauri_v2_client_ui_sdk_context.md](./kinetik_tauri_v2_client_ui_sdk_context.md) — `@maetek/kinetik-react`, `@maetek/kinetik-ui`, Tauri v2 native capabilities, offline queue, and reference apps.
 - [AGENT_FIRST_ARCHITECTURE.md](./AGENT_FIRST_ARCHITECTURE.md) — Phase 6+ Agent-First Platform Blueprint (brand architecture, `@maetek/kinetik-tokens`, adaptive UI primitives, layout archetype contracts, `@maetek/kinetik-cli`, and `kinetik mcp`).
 
 ## Status Legend
@@ -28,14 +28,14 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 - [x] Build MetroRide tenant fixture (Standard/XL tiers, geofence, 1.35x peak surge, 5-stage flow) + linear retail & time-slot fixtures and unit tests (28/28 passing).
 
 ### [x] Milestone 2: Adapter Contracts, `@maetek/kinetik-adapter-memory`, and `@maetek/kinetik-server`
-- [x] Define pure adapter contracts in `@maetek/kinetik-core` (`StorageAdapter`, `PaymentAdapter`, `EventBusAdapter`, `StoredQuote`, `IdempotencyRecord`, `PaymentIntentRecord`, `KinetixStreamEvent`).
+- [x] Define pure adapter contracts in `@maetek/kinetik-core` (`StorageAdapter`, `PaymentAdapter`, `EventBusAdapter`, `StoredQuote`, `IdempotencyRecord`, `PaymentIntentRecord`, `KinetikStreamEvent`).
 - [x] Build `@maetek/kinetik-adapter-memory` with tenant-isolated deep-cloned storage, simulated payment holds/captures/releases/refunds (with idempotency & failure hooks), and isolated per-session pub/sub event bus (5/5 tests passing).
-- [x] Build `@maetek/kinetik-server` on Hono (Web-Standard `Request`/`Response`/`ReadableStream`, `types: []`) with auth & `X-Kinetix-Tenant` middleware, admin config routes, catalog lookup, quote evaluation, session lifecycle, `Idempotency-Key` replay, live telemetry ingest, SSE streaming, and sequential side-effect execution.
+- [x] Build `@maetek/kinetik-server` on Hono (Web-Standard `Request`/`Response`/`ReadableStream`, `types: []`) with auth & `X-Kinetik-Tenant` middleware, admin config routes, catalog lookup, quote evaluation, session lifecycle, `Idempotency-Key` replay, live telemetry ingest, SSE streaming, and sequential side-effect execution.
 - [x] Verify end-to-end MetroRide 5-stage lifecycle, cancellation hold release, expired quote rejection, live SSE event frames, and linear retail immediate capture (3/3 E2E tests passing).
 
 ### [x] Milestone 3: `@maetek/kinetik-client` SDK & `examples/rideshare-reference`
 - [x] Scaffold `packages/client` (`@maetek/kinetik-client`) with dual ESM/CJS builds, `types: []`, `lib: ["ES2022", "DOM"]`, and zero Node-only runtime dependencies (Tauri v2 WebView ready).
-- [x] Implement `KinetixClientError`, typed `/v1/*` request/response contracts, and `KinetixClient` (`health`, `admin.*`, `getProduct`, `createQuote`, `createSession`, `getSession`, `dispatchEvent`, `publishTelemetry`, `subscribeSession`) with automatic UUID `Idempotency-Key` generation.
+- [x] Implement `KinetikClientError`, typed `/v1/*` request/response contracts, and `KinetikClient` (`health`, `admin.*`, `getProduct`, `createQuote`, `createSession`, `getSession`, `dispatchEvent`, `publishTelemetry`, `subscribeSession`) with automatic UUID `Idempotency-Key` generation.
 - [x] Implement Web-Standard `fetch` SSE parser and auto-reconnecting subscription helper with exponential backoff and `Last-Event-ID` propagation.
 - [x] Add `@maetek/kinetik-client` unit & integration tests covering full HTTP lifecycle against `@maetek/kinetik-server`, idempotency replay, and simulated SSE stream drop/reconnect (4/4 tests passing).
 - [x] Scaffold `examples/rideshare-reference` (`@maetek/kinetik-example-rideshare`) with MetroRide Standard & XL configs, `createMetroRideApp()`, runnable Node server (`@hono/node-server`), and runnable two-sided `demo` script (`riderClient` + `driverClient`).
@@ -52,7 +52,7 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 
 ### [x] Client Milestone 1: `@maetek/kinetik-react` & `@maetek/kinetik-ui`
 - [x] Scaffold `packages/react` and `packages/ui` with `tsup`, dual ESM/CJS exports, `peerDependencies` (`react`, `react-dom`), and Vitest + React Testing Library.
-- [x] Implement `<KinetixProvider />`, `useProduct`, `useQuote` (debounced live breakdowns + rejection extraction), and `useCheckoutSession` (SSE auto-reconnect + idempotency key dispatch + optimistic transition lock) (3/3 tests passing).
+- [x] Implement `<KinetikProvider />`, `useProduct`, `useQuote` (debounced live breakdowns + rejection extraction), and `useCheckoutSession` (SSE auto-reconnect + idempotency key dispatch + optimistic transition lock) (3/3 tests passing).
 - [x] Implement `<DynamicProductConfigurator />`, `<QuoteReceiptCard />`, and `<CheckoutOrchestrator />` with `customStepComponents` overrides and minor-unit currency formatting (4/4 tests passing).
 
 ### [x] Client Milestone 2: Tauri v2 Customer App (`apps/customer-app`)
@@ -61,10 +61,10 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 - [x] Build responsive Ride-Share storefront (mobile stacked bottom-sheet + desktop split-pane) with `RouteCanvas`, Demo Mode embedded MetroRide server, Driver Simulator bar, and Live Server Mode wired to `@maetek/kinetik-react` & `@maetek/kinetik-ui` (2/2 tests passing).
 
 ### [x] Client Milestone 3: Tauri v2 Operator App (`apps/operator-app`) & Offline Queue
-- [x] Scaffold `crates/tauri-plugin-kinetix` (atomic JSON-persisted FIFO Rust command queue for idempotent offline transitions & telemetry replay; `cargo test` passing).
-- [x] Scaffold `apps/operator-app` (React 19 + Vite 6 + Tauri v2 shell linked to `tauri-plugin-kinetix`; `cargo check` passing cleanly) with watch geolocation, dispatch offer alerts, tunnel offline simulation, and auto-flush reconciliation (2/2 tests passing).
+- [x] Scaffold `crates/tauri-plugin-kinetik` (atomic JSON-persisted FIFO Rust command queue for idempotent offline transitions & telemetry replay; `cargo test` passing).
+- [x] Scaffold `apps/operator-app` (React 19 + Vite 6 + Tauri v2 shell linked to `tauri-plugin-kinetik`; `cargo check` passing cleanly) with watch geolocation, dispatch offer alerts, tunnel offline simulation, and auto-flush reconciliation (2/2 tests passing).
 
-### [x] Client Milestone 4: Kinetix Studio Desktop App (`apps/studio-app`)
+### [x] Client Milestone 4: Kinetik Studio Desktop App (`apps/studio-app`)
 - [x] Build Tauri v2 desktop & web studio (`build.kinetik.studio`, `cargo check` passing cleanly) allowing tenants to visually author `ProductDefinition`, `CommerceRule`, and `CheckoutWorkflow` JSON configs.
 - [x] Integrate real-time local quote sandbox powered by `@maetek/kinetik-core`, live SVG workflow graph validator (`validateWorkflowGraph`), embedded `<CheckoutOrchestrator />` mobile simulator, JSON export, and server publish (`localhost:4000` & `https://api.kinetik.build`) (4/4 tests passing).
 
@@ -77,7 +77,7 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 - [x] **Namespace Migration (`@maetek/kinetik-*`)** — Renamed all 8 publishable packages and 5 workspace apps/examples under the `@maetek` npm scope and verified `0.1.0` release packaging.
 - [x] **Tauri v2 Bundle Identifiers** — Aligned all three Tauri apps under reverse-domain `build.kinetik.*` (`build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`).
 - [x] **`apps/web` (`kinetik.build` Landing, Live Playground & Docs Portal)** — Built React 19 + Vite 6 static site with `public/CNAME`, copyable install bar, browser-side `@maetek/kinetik-core` pricing playground, and searchable documentation (2/2 tests passing).
-- [x] **First Public npm Release (`0.1.0`) — Priority 1** — Merged PR #1 + 4 payment audit fixes, pushed to `main`, and published all 8 `@maetek/kinetik-*@0.1.0` packages via [Release Run #51233755464](https://github.com/Maetek-Technologies/kinetix/actions/runs/51233755464) (with git tags).
+- [x] **First Public npm Release (`0.1.0`) — Priority 1** — Merged PR #1 + 4 payment audit fixes, pushed to `main`, and published all 8 `@maetek/kinetik-*@0.1.0` packages via [Release Run #51233755464](https://github.com/Maetek-Technologies/kinetik/actions/runs/51233755464) (with git tags).
 - [x] **Post-Release Engineering Enhancements (Item 3) — Priority 2** — Added `@maetek/kinetik-eventbus-redis` (distributed multi-instance SSE fan-out for `ioredis` & `node-redis`) and `.github/workflows/tauri-release.yml` (tag-triggered cross-platform Tauri v2 desktop builds).
 - [ ] **Live DNS & Hosting Deployment (`kinetik.build`) — Deferred to Last** — Optionally point `kinetik.build` / `docs.kinetik.build` to `apps/web/dist`, `studio.kinetik.build` to `apps/studio-app/dist`, and `api.kinetik.build` to the containerized `examples/rideshare-reference` server.
 
@@ -102,7 +102,7 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 | Milestone 4 (`@maetek/kinetik-adapter-postgres`, `@maetek/kinetik-payment-stripe`) | Pass (7/7) | Pass (7/7) | Pass | 48/48 | Pass (6/6) |
 | Client Milestone 1 (`@maetek/kinetik-react`, `@maetek/kinetik-ui`) | Pass (9/9) | Pass (9/9) | Pass | 55/55 | Pass (8/8) |
 | Client Milestone 2 (`apps/customer-app` + Tauri v2 Rust) | Pass (10/10 + `cargo check`) | Pass (10/10) | Pass | 57/57 | N/A (app) |
-| Client Milestone 3 (`crates/tauri-plugin-kinetix`, `apps/operator-app`) | Pass (11/11 + `cargo check`) | Pass (11/11) | Pass | 59/59 + Rust tests | N/A (app/crate) |
+| Client Milestone 3 (`crates/tauri-plugin-kinetik`, `apps/operator-app`) | Pass (11/11 + `cargo check`) | Pass (11/11) | Pass | 59/59 + Rust tests | N/A (app/crate) |
 | Client Milestone 4 (`apps/studio-app` + Tauri v2 Rust) | Pass (12/12 + `cargo check`) | Pass (12/12) | Pass | 63/63 + Rust tests | N/A (app) |
 | Phase 5 Prep (`apps/web`, CI/CD, Dockerfile, `build.kinetik.*`) | Pass (13/13 + `cargo check`) | Pass (13/13) | Pass | 65/65 + Rust tests | Ready (8/8 metadata complete) |
 | Item 3 (`@maetek/kinetik-eventbus-redis`, `tauri-release.yml`) | Pass (14/14) | Pass (14/14) | Pass | 103/103 + Rust tests | Pass (`eventbus-redis@0.1.0`) |

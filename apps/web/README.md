@@ -1,6 +1,8 @@
+<img src="../../images/kinetik-mark.png" alt="Kinetik Mark" width="56" />
+
 # `@maetek/kinetik-web` (`kinetik.build`)
 
-Official landing page, interactive browser-side pricing playground powered by `@maetek/kinetik-core`, and searchable documentation portal for the Kinetix framework.
+Official landing page, interactive browser-side pricing playground powered by `@maetek/kinetik-core`, and searchable documentation portal for the Kinetik framework.
 
 ## Commands
 

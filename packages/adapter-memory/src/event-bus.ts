@@ -1,4 +1,4 @@
-import type { EventBusAdapter, EventSubscriber, KinetixStreamEvent } from '@maetek/kinetik-core';
+import type { EventBusAdapter, EventSubscriber, KinetikStreamEvent } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
 function channelKey(tenantId: string, sessionId: string): string {
@@ -7,9 +7,9 @@ function channelKey(tenantId: string, sessionId: string): string {
 
 export class MemoryEventBusAdapter implements EventBusAdapter {
   private readonly subscribers = new Map<string, Set<EventSubscriber>>();
-  private readonly events: KinetixStreamEvent[] = [];
+  private readonly events: KinetikStreamEvent[] = [];
 
-  async publish(event: KinetixStreamEvent): Promise<void> {
+  async publish(event: KinetikStreamEvent): Promise<void> {
     const cloned = deepClone(event);
     this.events.push(cloned);
 
@@ -53,7 +53,7 @@ export class MemoryEventBusAdapter implements EventBusAdapter {
     };
   }
 
-  getPublishedEvents(tenantId?: string, sessionId?: string): KinetixStreamEvent[] {
+  getPublishedEvents(tenantId?: string, sessionId?: string): KinetikStreamEvent[] {
     return this.events
       .filter((event) => {
         if (tenantId !== undefined && event.tenantId !== tenantId) {

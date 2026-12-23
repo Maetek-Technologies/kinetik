@@ -37,7 +37,7 @@ export interface JsonSchemaProperty {
   minItems?: number;
   maxItems?: number;
   format?: JsonSchemaFormat;
-  'x-kinetix-widget'?: string;
+  'x-kinetik-widget'?: string;
 }
 
 function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementCtx): void {
@@ -136,7 +136,7 @@ export const JsonSchemaPropertySchema: z.ZodType<JsonSchemaProperty> = z.lazy(()
       minItems: z.number().int().min(0).optional(),
       maxItems: z.number().int().min(0).optional(),
       format: JsonSchemaFormatSchema.optional(),
-      'x-kinetix-widget': z.string().min(1).optional(),
+      'x-kinetik-widget': z.string().min(1).optional(),
     })
     .superRefine(refineJsonSchemaProperty),
 );
@@ -155,7 +155,7 @@ export const JsonSchemaObjectSchema: z.ZodType<JsonSchemaObject> = z
     properties: z.record(z.string(), JsonSchemaPropertySchema),
     required: z.array(z.string().min(1)).optional(),
     additionalProperties: z.boolean().optional(),
-    'x-kinetix-widget': z.string().min(1).optional(),
+    'x-kinetik-widget': z.string().min(1).optional(),
   })
   .superRefine(refineJsonSchemaProperty);
 

@@ -9,6 +9,8 @@ afterEach(() => {
 describe('@maetek/kinetik-web (kinetik.build)', () => {
   it('renders the hero, install command, and navigates to Live Playground', () => {
     render(<App />);
+    expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
+    expect(screen.getByTestId('hero-logo')).toBeTruthy();
     expect(screen.getByText('Commerce in Motion.')).toBeTruthy();
     expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');
 

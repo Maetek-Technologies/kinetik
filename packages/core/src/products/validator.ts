@@ -1,11 +1,11 @@
-import { KinetixValidationError, type ValidationIssue } from '../errors';
+import { KinetikValidationError, type ValidationIssue } from '../errors';
 import { GeoPointSchema } from '../primitives/geo';
 import { validateAgainstJsonSchema } from '../primitives/json-schema';
 import { type Product, ProductSchema } from './schema';
 
 export type SafeValidationResult<T> =
   | { success: true; data: T }
-  | { success: false; error: KinetixValidationError };
+  | { success: false; error: KinetikValidationError };
 
 function formatZodIssues(
   issues: { path: (string | number)[]; message: string; code: string }[],
@@ -24,7 +24,7 @@ export function safeValidateProduct(input: unknown): SafeValidationResult<Produc
   }
   return {
     success: false,
-    error: new KinetixValidationError(
+    error: new KinetikValidationError(
       'Invalid product definition',
       formatZodIssues(parsed.error.issues),
     ),
@@ -123,7 +123,7 @@ export function validateProductInputs(
   if (issues.length > 0) {
     return {
       success: false,
-      error: new KinetixValidationError(`Invalid inputs for product "${product.slug}"`, issues, {
+      error: new KinetikValidationError(`Invalid inputs for product "${product.slug}"`, issues, {
         productId: product.id,
         archetype: product.archetype,
       }),

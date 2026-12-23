@@ -1,4 +1,4 @@
-import { KinetixError, type Product } from '@maetek/kinetik-core';
+import { KinetikError, type Product } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '../src/index';
 
@@ -34,7 +34,7 @@ describe('MemoryStorageAdapter', () => {
     await storage.saveProduct('tnt_a', sampleProduct);
 
     await expect(storage.saveProduct('tnt_a', { ...sampleProduct, id: 'prod_2' })).rejects.toThrow(
-      KinetixError,
+      KinetikError,
     );
 
     await storage.saveProduct('tnt_a', { ...sampleProduct, slug: 'metro-ride' });
@@ -132,7 +132,7 @@ describe('MemoryPaymentAdapter', () => {
         amountMinor: 1000,
         currency: 'USD',
       }),
-    ).rejects.toThrow(KinetixError);
+    ).rejects.toThrow(KinetikError);
 
     const failing = new MemoryPaymentAdapter({
       shouldFail: (op) => (op === 'createHold' ? 'Card declined' : null),

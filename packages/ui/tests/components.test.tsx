@@ -3,10 +3,10 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import type { CheckoutWorkflow, OnDemandService, QuoteResult, RuleSet } from '@maetek/kinetik-core';
-import { KinetixProvider } from '@maetek/kinetik-react';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { KinetikProvider } from '@maetek/kinetik-react';
+import { createKinetikServer } from '@maetek/kinetik-server';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -39,7 +39,7 @@ const rideProduct: OnDemandService = {
         type: 'object',
         format: 'coordinates',
         title: 'Pickup',
-        'x-kinetix-widget': 'map_pin',
+        'x-kinetik-widget': 'map_pin',
         properties: {
           lat: { type: 'number', minimum: -90, maximum: 90 },
           lng: { type: 'number', minimum: -180, maximum: 180 },
@@ -50,7 +50,7 @@ const rideProduct: OnDemandService = {
         type: 'object',
         format: 'coordinates',
         title: 'Dropoff',
-        'x-kinetix-widget': 'map_pin',
+        'x-kinetik-widget': 'map_pin',
         properties: {
           lat: { type: 'number', minimum: -90, maximum: 90 },
           lng: { type: 'number', minimum: -180, maximum: 180 },
@@ -61,14 +61,14 @@ const rideProduct: OnDemandService = {
         type: 'string',
         enum: ['standard', 'xl'],
         title: 'Vehicle Tier',
-        'x-kinetix-widget': 'tier_select',
+        'x-kinetik-widget': 'tier_select',
       },
       passengerCount: {
         type: 'integer',
         minimum: 1,
         maximum: 4,
         title: 'Passengers',
-        'x-kinetix-widget': 'stepper',
+        'x-kinetik-widget': 'stepper',
       },
     },
   },
@@ -164,7 +164,7 @@ async function createCheckout(requiresAction = false) {
   await storage.saveRuleSet('tnt_ui', rideRuleSet);
   await storage.saveWorkflow('tnt_ui', rideWorkflow);
 
-  const server = createKinetixServer({
+  const server = createKinetikServer({
     storage,
     payments,
     eventBus,
@@ -176,8 +176,8 @@ async function createCheckout(requiresAction = false) {
     const { signal: _signal, ...rest } = init ?? {};
     return server.fetch(new Request(input, rest));
   };
-  const client = createKinetixClient({
-    baseUrl: 'http://kinetix.local',
+  const client = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
     tenantId: 'tnt_ui',
     fetch: serverFetch,
   });
@@ -290,7 +290,7 @@ describe('@maetek/kinetik-ui components', () => {
     const { client, session } = await createCheckout();
 
     render(
-      <KinetixProvider client={client} tenantId="tnt_ui">
+      <KinetikProvider client={client} tenantId="tnt_ui">
         <CheckoutOrchestrator
           sessionId={session.id}
           customStepComponents={{
@@ -304,7 +304,7 @@ describe('@maetek/kinetik-ui components', () => {
             ),
           }}
         />
-      </KinetixProvider>,
+      </KinetikProvider>,
     );
 
     await waitFor(() => {
@@ -330,7 +330,7 @@ describe('@maetek/kinetik-ui components', () => {
     let result: 'succeeded' | 'failed' = 'failed';
     const secrets: string[] = [];
     const { unmount } = render(
-      <KinetixProvider client={client} tenantId="tnt_ui">
+      <KinetikProvider client={client} tenantId="tnt_ui">
         <CheckoutOrchestrator
           sessionId={session.id}
           onPaymentAction={async ({ clientSecret, paymentIntentId }) => {
@@ -343,7 +343,7 @@ describe('@maetek/kinetik-ui components', () => {
             }
           }}
         />
-      </KinetixProvider>,
+      </KinetikProvider>,
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'AUTHORIZE_PAYMENT' }));

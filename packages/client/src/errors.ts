@@ -1,6 +1,6 @@
-import { KinetixError, type ValidationIssue } from '@maetek/kinetik-core';
+import { KinetikError, type ValidationIssue } from '@maetek/kinetik-core';
 
-export interface KinetixClientErrorOptions {
+export interface KinetikClientErrorOptions {
   status: number;
   code: string;
   message: string;
@@ -8,13 +8,13 @@ export interface KinetixClientErrorOptions {
   issues?: ValidationIssue[];
 }
 
-export class KinetixClientError extends KinetixError {
+export class KinetikClientError extends KinetikError {
   public readonly status: number;
   public readonly issues?: ValidationIssue[];
 
-  constructor(options: KinetixClientErrorOptions) {
+  constructor(options: KinetikClientErrorOptions) {
     super(options.code, options.message, options.details);
-    this.name = 'KinetixClientError';
+    this.name = 'KinetikClientError';
     this.status = options.status;
     this.issues = options.issues;
     Object.setPrototypeOf(this, new.target.prototype);

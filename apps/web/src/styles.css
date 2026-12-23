@@ -42,13 +42,19 @@ a {
 
 .brand {
   display: flex;
-  align-items: baseline;
-  gap: 0.5rem;
+  align-items: center;
+  gap: 0.6rem;
   font-weight: 800;
   font-size: 1.15rem;
 }
 
-.brand span {
+.brand-logo {
+  display: block;
+  flex-shrink: 0;
+}
+
+.brand span,
+.brand-domain {
   color: #38bdf8;
   font-size: 0.9rem;
   font-weight: 600;
@@ -91,6 +97,12 @@ button.active {
 .hero {
   text-align: center;
   padding: 2rem 0 2.5rem;
+}
+
+.hero-logo {
+  display: block;
+  margin: 0 auto 1rem;
+  filter: drop-shadow(0 10px 28px rgba(56, 189, 248, 0.22));
 }
 
 .hero h1 {
@@ -188,6 +200,27 @@ select {
   color: #f8fafc;
 }
 
+.docs-header {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  margin-bottom: 1.25rem;
+}
+
+.docs-header h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+
+.docs-header p {
+  margin: 0.2rem 0 0;
+}
+
+.docs-logo {
+  display: block;
+  flex-shrink: 0;
+}
+
 .docs-toolbar {
   display: flex;
   justify-content: space-between;
@@ -225,7 +258,7 @@ select {
   margin-bottom: 0.25rem;
 }
 
-[data-kinetix-line-items="true"] {
+[data-kinetik-line-items="true"] {
   list-style: none;
   padding: 0;
   display: flex;
@@ -233,12 +266,12 @@ select {
   gap: 0.4rem;
 }
 
-[data-kinetix-line-items="true"] li {
+[data-kinetik-line-items="true"] li {
   display: flex;
   justify-content: space-between;
 }
 
-[data-kinetix-badge="surge"] {
+[data-kinetik-badge="surge"] {
   background: #fef3c7;
   color: #92400e;
   font-size: 0.72rem;
@@ -259,7 +292,16 @@ select {
 .footer {
   border-top: 1px solid #1e293b;
   padding: 1.25rem 1.5rem;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5rem;
   text-align: center;
   font-size: 0.82rem;
   color: #64748b;
+}
+
+.footer-logo {
+  display: block;
+  opacity: 0.9;
 }

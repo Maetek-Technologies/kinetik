@@ -11,17 +11,17 @@ import type {
   WorkflowEffectType,
 } from '@maetek/kinetik-core';
 
-export interface KinetixAuthContext {
+export interface KinetikAuthContext {
   userId: string;
   role: WorkflowActorRole;
   tenantId: string;
   metadata?: Record<string, unknown>;
 }
 
-export interface KinetixAuthConfig {
+export interface KinetikAuthConfig {
   verifyRequest: (
     request: Request,
-  ) => Promise<KinetixAuthContext | null> | KinetixAuthContext | null;
+  ) => Promise<KinetikAuthContext | null> | KinetikAuthContext | null;
 }
 
 /** A payment that waits for the customer to authenticate, e.g. with 3-D Secure. */
@@ -65,7 +65,7 @@ export interface ResolvedPricingContext {
 }
 
 export interface PricingContextRequest {
-  auth: KinetixAuthContext;
+  auth: KinetikAuthContext;
   product: Product;
   /** Product inputs, already validated against the product's inputSchema. */
   inputs: Record<string, unknown>;
@@ -81,16 +81,16 @@ export type PricingContextResolver = (
 export type SessionAction = 'read' | 'event' | 'telemetry' | 'stream';
 
 export interface SessionAuthorizationRequest {
-  auth: KinetixAuthContext;
+  auth: KinetikAuthContext;
   session: CheckoutSession;
   action: SessionAction;
 }
 
-export interface KinetixServerConfig {
+export interface KinetikServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
   eventBus: EventBusAdapter;
-  auth: KinetixAuthConfig;
+  auth: KinetikAuthConfig;
   now?: () => string;
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;

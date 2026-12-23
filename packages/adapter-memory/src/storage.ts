@@ -3,7 +3,7 @@ import {
   type CheckoutWorkflow,
   type IdempotencyRecord,
   type InventoryReservation,
-  KinetixError,
+  KinetikError,
   type ListProductsOptions,
   type Product,
   type RuleSet,
@@ -46,7 +46,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
 
     const existingOwner = slugIndex.get(product.slug);
     if (existingOwner !== undefined && existingOwner !== product.id) {
-      throw new KinetixError(
+      throw new KinetikError(
         'DUPLICATE_SLUG',
         `Product slug "${product.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
         { tenantId, slug: product.slug, existingProductId: existingOwner },

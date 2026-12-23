@@ -1,6 +1,6 @@
 # Kinetik Agent-First Platform Architecture (Phase 6 Blueprint)
 
-This blueprint defines how the **Kinetix / Kinetik (`@maetek/kinetik-*`)** monorepo evolves into an **agent-native multi-platform framework** covering Web, Desktop, and Mobile without rewriting business logic or losing deterministic safety guarantees.
+This blueprint defines how the **Kinetik (`@maetek/kinetik-*`)** monorepo evolves into an **agent-native multi-platform framework** covering Web, Desktop, and Mobile without rewriting business logic or losing deterministic safety guarantees.
 
 It builds directly on the existing zero-IO core (`@maetek/kinetik-core`), Web-Standard HTTP/SSE server (`@maetek/kinetik-server`), client/React/UI SDKs (`@maetek/kinetik-client`, `@maetek/kinetik-react`, `@maetek/kinetik-ui`), and Tauri v2 runtime (`apps/customer-app`, `apps/operator-app`, `apps/studio-app`, `apps/web`).
 
@@ -8,7 +8,15 @@ It builds directly on the existing zero-IO core (`@maetek/kinetik-core`), Web-St
 
 ## 1. Visual Identity & Brand Architecture
 
-The Kinetik brand ecosystem evolves the initial **K** mark into a unified platform family anchored by an agent-driven connector node at its pivot point—symbolizing autonomous orchestration linking shared commerce logic to multiple runtimes.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../images/kinetik-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="../images/kinetik-logo-light.png" />
+    <img alt="Kinetik Master Brand Lockup" src="../images/kinetik.jpeg" width="200" />
+  </picture>
+</p>
+
+The Kinetik brand ecosystem evolves the initial **K** mark (`images/kinetik.jpeg` and transparent derivatives `images/kinetik-mark.png`, `images/kinetik-logo-light.png`, `images/kinetik-logo-dark.png`) into a unified platform family anchored by an agent-driven connector node at its pivot point—symbolizing autonomous orchestration linking shared commerce logic to multiple runtimes.
 
 ### Core Master Mark & Platform Sub-Marks
 
@@ -73,7 +81,7 @@ Because Tauri v2 shares one React runtime across Desktop and Mobile alongside We
 | `Kinetik.DataGrid` | Responsive HTML grid with pagination / infinite scroll | High-density multi-sort table with keyboard navigation & export hooks | Thumb-friendly stacked list with swipe actions & tap detail |
 | `Kinetik.Action` | Standard button / toolbar action | Compact toolbar action with keyboard shortcut tooltip | Floating Action Button (FAB) / sticky bottom CTA (`>= 48px` target) |
 | `Kinetik.Sheet` | Accessible centered modal dialog | Docked inspector pane / resizable drawer | Gesture-friendly bottom-sheet drawer |
-| `Kinetik.StatusBanner` | Non-blocking toast / inline alert | Persistent footer status strip | Offline-first banner bound to `tauri-plugin-kinetix` queue state |
+| `Kinetik.StatusBanner` | Non-blocking toast / inline alert | Persistent footer status strip | Offline-first banner bound to `tauri-plugin-kinetik` queue state |
 
 These primitives complement the existing commerce-domain components: `<DynamicProductConfigurator />`, `<QuoteReceiptCard />`, and `<CheckoutOrchestrator />`.
 
@@ -86,7 +94,7 @@ Agents frequently leak mobile patterns into desktop views (or dense multi-pane t
 | Archetype | Existing Reference App | Required Patterns | Disallowed Patterns |
 | --- | --- | --- | --- |
 | **Administrative Desktop** | `apps/studio-app` | Multi-pane split views, collapsible navigation sidebar, persistent filter panels, keyboard shortcuts, export actions | Bottom-sheet primary navigation, mandatory swipe gestures, oversized touch-only spacing |
-| **Client-Facing Mobile** | `apps/customer-app`, `apps/operator-app` | Bottom-sheet drawers, swipe actions, `>= 48px` touch targets, `PlatformBridge` biometrics/location, offline-first status banner (`tauri-plugin-kinetix`) | Persistent multi-column filter sidebars, hover-only interactions, dense horizontal multi-sort grids |
+| **Client-Facing Mobile** | `apps/customer-app`, `apps/operator-app` | Bottom-sheet drawers, swipe actions, `>= 48px` touch targets, `PlatformBridge` biometrics/location, offline-first status banner (`tauri-plugin-kinetik`) | Persistent multi-column filter sidebars, hover-only interactions, dense horizontal multi-sort grids |
 | **Web Application** | `apps/web` | Progressive disclosure, responsive breakpoints, semantic headings/SEO, fast onboarding & live sandbox | OS-only window chrome, native-only plugin calls without web fallback |
 
 Validating screen definitions against these Zod contracts lets both humans and CI/agents catch platform mismatches before build time.

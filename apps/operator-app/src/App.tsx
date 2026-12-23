@@ -1,4 +1,4 @@
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
 import type { CheckoutSession, GeoPoint } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
@@ -23,8 +23,8 @@ export interface OperatorAppProps {
 }
 
 interface DemoEnv {
-  riderClient: KinetixClient;
-  driverClient: KinetixClient;
+  riderClient: KinetikClient;
+  driverClient: KinetikClient;
 }
 
 export function App({ queue: providedQueue }: OperatorAppProps) {
@@ -82,19 +82,19 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
   useEffect(() => {
     let active = true;
     const boot = async () => {
-      const { kinetix } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
+      const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
       const inProcessFetch: FetchLike = async (input, init) => {
         const { signal: _signal, ...rest } = init ?? {};
-        return kinetix.fetch(new Request(input, rest));
+        return kinetik.fetch(new Request(input, rest));
       };
       const runtime: DemoEnv = {
-        riderClient: createKinetixClient({
+        riderClient: createKinetikClient({
           baseUrl: 'http://metroride.local',
           tenantId: METRORIDE_TENANT_ID,
           getAuthToken: () => DEMO_TOKENS.rider,
           fetch: inProcessFetch,
         }),
-        driverClient: createKinetixClient({
+        driverClient: createKinetikClient({
           baseUrl: 'http://metroride.local',
           tenantId: METRORIDE_TENANT_ID,
           getAuthToken: () => DEMO_TOKENS.driver,
@@ -230,9 +230,18 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
   return (
     <main className="op-shell">
       <header className="op-header">
-        <div>
-          <h1>Kinetix Operator</h1>
-          <small style={{ color: '#94a3b8' }}>Driver drv_42 · MetroRide Dispatch</small>
+        <div className="op-brand">
+          <img
+            src="/logo-mark.png"
+            alt="Kinetik logo"
+            className="brand-logo"
+            width={36}
+            height={36}
+          />
+          <div>
+            <h1>Kinetik Operator</h1>
+            <small style={{ color: '#94a3b8' }}>Driver drv_42 · MetroRide Dispatch</small>
+          </div>
         </div>
         <div className="btn-row" style={{ marginTop: 0 }}>
           <span

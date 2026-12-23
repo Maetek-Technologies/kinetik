@@ -1,5 +1,5 @@
 export { HttpError, mapErrorToHttp, type MappedHttpError } from './errors';
-export { createKinetixServer, Kinetix } from './kinetix';
+export { createKinetikServer, Kinetik } from './kinetik';
 export {
   executeEffects,
   type ExecuteEffectsInput,
@@ -12,9 +12,9 @@ export type {
   CustomEffectHandler,
   EffectExecutionContext,
   ExecutedEffectRecord,
-  KinetixAuthConfig,
-  KinetixAuthContext,
-  KinetixServerConfig,
+  KinetikAuthConfig,
+  KinetikAuthContext,
+  KinetikServerConfig,
   PendingPayment,
   PricingContextRequest,
   PricingContextResolver,

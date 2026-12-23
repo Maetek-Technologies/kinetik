@@ -1,4 +1,4 @@
-import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import { describe, expect, it } from 'vitest';
 import {
   DEMO_TOKENS,
@@ -11,20 +11,20 @@ import {
 describe('MetroRide reference app', () => {
   it('completes both Standard off-peak and XL peak-hour two-sided flows via @maetek/kinetik-client', async () => {
     let now = '2026-12-22T18:00:00Z';
-    const { kinetix, payments } = await createMetroRideApp({
+    const { kinetik, payments } = await createMetroRideApp({
       now: () => now,
     });
 
     const inProcessFetch: FetchLike = async (input, init) =>
-      kinetix.fetch(new Request(input, init));
+      kinetik.fetch(new Request(input, init));
 
-    const rider = createKinetixClient({
+    const rider = createKinetikClient({
       baseUrl: 'http://metroride.local',
       tenantId: METRORIDE_TENANT_ID,
       getAuthToken: () => DEMO_TOKENS.rider,
       fetch: inProcessFetch,
     });
-    const driver = createKinetixClient({
+    const driver = createKinetikClient({
       baseUrl: 'http://metroride.local',
       tenantId: METRORIDE_TENANT_ID,
       getAuthToken: () => DEMO_TOKENS.driver,

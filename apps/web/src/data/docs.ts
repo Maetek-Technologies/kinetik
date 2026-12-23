@@ -13,7 +13,7 @@ export const DOC_SECTIONS: DocSection[] = [
     title: 'Quickstart',
     category: 'Getting Started',
     summary:
-      'Spin up a Web-Standard Kinetix server in minutes using in-memory adapters and swap in Postgres/Stripe when ready for production.',
+      'Spin up a Web-Standard Kinetik server in minutes using in-memory adapters and swap in Postgres/Stripe when ready for production.',
     bullets: [
       'Zero process.env coupling — pass adapters and auth hooks explicitly.',
       'Runs on Node.js, Bun, Deno, and Cloudflare Workers via standard Request/Response.',
@@ -24,9 +24,9 @@ export const DOC_SECTIONS: DocSection[] = [
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { createKinetikServer } from '@maetek/kinetik-server';
 
-const kinetix = createKinetixServer({
+const kinetik = createKinetikServer({
   storage: new MemoryStorageAdapter(),
   payments: new MemoryPaymentAdapter(),
   eventBus: new MemoryEventBusAdapter(),
@@ -39,7 +39,7 @@ const kinetix = createKinetixServer({
   },
 });
 
-export default { port: 4000, fetch: kinetix.fetch };`,
+export default { port: 4000, fetch: kinetik.fetch };`,
   },
   {
     id: 'core-schemas',
@@ -159,20 +159,20 @@ const payments = new StripePaymentAdapter({ apiKey: stripeSecretKey });`,
     title: 'React, UI & Tauri v2 Apps',
     category: 'Client SDK',
     summary:
-      'Ship dynamic desktop and mobile apps with @maetek/kinetik-react hooks, @maetek/kinetik-ui schema-driven components, and the shared tauri-plugin-kinetix Rust offline queue.',
+      'Ship dynamic desktop and mobile apps with @maetek/kinetik-react hooks, @maetek/kinetik-ui schema-driven components, and the shared tauri-plugin-kinetik Rust offline queue.',
     bullets: [
       'apps/customer-app (build.kinetik.customer): responsive rider storefront + RouteCanvas.',
       'apps/operator-app (build.kinetik.operator): driver console + offline queue auto-flush.',
       'apps/studio-app (build.kinetik.studio): visual authoring workspace for studio.kinetik.build.',
     ],
-    code: `import { KinetixProvider } from '@maetek/kinetik-react';
+    code: `import { KinetikProvider } from '@maetek/kinetik-react';
 import { CheckoutOrchestrator } from '@maetek/kinetik-ui';
 
 export function BookingScreen({ sessionId }: { sessionId: string }) {
   return (
-    <KinetixProvider client={client} tenantId="tnt_metroride">
+    <KinetikProvider client={client} tenantId="tnt_metroride">
       <CheckoutOrchestrator sessionId={sessionId} />
-    </KinetixProvider>
+    </KinetikProvider>
   );
 }`,
   },

@@ -2,7 +2,7 @@
   "name": "@maetek/kinetik-studio-app",
   "version": "0.1.1",
   "private": true,
-  "description": "Kinetix Studio desktop & web authoring workspace (studio.kinetik.build) for products, pricing rules, and checkout workflows.",
+  "description": "Kinetik Studio desktop & web authoring workspace (studio.kinetik.build) for products, pricing rules, and checkout workflows.",
   "type": "module",
   "scripts": {
     "dev": "vite",

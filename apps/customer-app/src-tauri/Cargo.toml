@@ -1,11 +1,11 @@
 [package]
-name = "kinetix-customer-app"
+name = "kinetik-customer-app"
 version = "0.1.0"
-description = "Kinetix Tauri v2 Customer / Rider Application"
+description = "Kinetik Tauri v2 Customer / Rider Application"
 edition = "2021"
 
 [lib]
-name = "kinetix_customer_app_lib"
+name = "kinetik_customer_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

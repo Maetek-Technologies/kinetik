@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  KinetixRuleError,
-  KinetixValidationError,
+  KinetikRuleError,
+  KinetikValidationError,
   evaluatePricing,
   resolveFact,
   safeValidateRuleSet,
@@ -284,7 +284,7 @@ describe('pricing & rules engine (MetroRide)', () => {
         { timestamp: '2026-12-22T12:00:00Z' },
         metrorideRuleSet,
       ),
-    ).toThrow(KinetixRuleError);
+    ).toThrow(KinetikRuleError);
 
     expect(() =>
       evaluatePricing(
@@ -293,7 +293,7 @@ describe('pricing & rules engine (MetroRide)', () => {
         { timestamp: '2026-12-22T12:00:00Z' },
         { ...metrorideRuleSet, currency: 'invalid' },
       ),
-    ).toThrow(KinetixValidationError);
+    ).toThrow(KinetikValidationError);
   });
 
   it('blocks prototype-pollution segments in resolveFact', () => {

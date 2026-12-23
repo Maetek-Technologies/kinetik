@@ -1498,7 +1498,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kinetix-customer-app"
+name = "kinetik-customer-app"
 version = "0.1.0"
 dependencies = [
  "serde",

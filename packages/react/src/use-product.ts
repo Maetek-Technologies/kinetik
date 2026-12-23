@@ -1,7 +1,7 @@
 import type { CatalogProductResponse } from '@maetek/kinetik-client';
 import type { CheckoutWorkflow, Product } from '@maetek/kinetik-core';
 import { useCallback, useEffect, useState } from 'react';
-import { useKinetixClient } from './context';
+import { useKinetikClient } from './context';
 
 export interface UseProductOptions {
   enabled?: boolean;
@@ -30,7 +30,7 @@ export function useProduct(
   options: UseProductOptions = {},
 ): UseProductResult {
   const { enabled = true } = options;
-  const client = useKinetixClient();
+  const client = useKinetikClient();
   const [data, setData] = useState<CatalogProductResponse | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(slug && enabled));
   const [error, setError] = useState<Error | null>(null);

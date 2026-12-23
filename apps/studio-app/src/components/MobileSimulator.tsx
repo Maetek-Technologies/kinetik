@@ -3,15 +3,15 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
 import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
 import {
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
   METRORIDE_GEOFENCE,
 } from '@maetek/kinetik-example-rideshare';
-import { KinetixProvider } from '@maetek/kinetik-react';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { KinetikProvider } from '@maetek/kinetik-react';
+import { createKinetikServer } from '@maetek/kinetik-server';
 import { CheckoutOrchestrator } from '@maetek/kinetik-ui';
 import { useState } from 'react';
 
@@ -22,7 +22,7 @@ export interface MobileSimulatorProps {
 }
 
 export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorProps) {
-  const [client, setClient] = useState<KinetixClient | null>(null);
+  const [client, setClient] = useState<KinetikClient | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -39,7 +39,7 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
       await storage.saveRuleSet(product.tenantId, ruleSet);
       await storage.saveWorkflow(product.tenantId, workflow);
 
-      const server = createKinetixServer({
+      const server = createKinetikServer({
         storage,
         payments,
         eventBus,
@@ -58,7 +58,7 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         const { signal: _signal, ...rest } = init ?? {};
         return server.fetch(new Request(input, rest));
       };
-      const simClient = createKinetixClient({
+      const simClient = createKinetikClient({
         baseUrl: 'http://studio-sim.local',
         tenantId: product.tenantId,
         fetch: inProcessFetch,
@@ -102,9 +102,9 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
       {error ? <p role="alert">{error}</p> : null}
       <div className="phone-frame">
         {client && sessionId ? (
-          <KinetixProvider client={client} tenantId={product.tenantId}>
+          <KinetikProvider client={client} tenantId={product.tenantId}>
             <CheckoutOrchestrator sessionId={sessionId} />
-          </KinetixProvider>
+          </KinetikProvider>
         ) : (
           <p className="muted">
             Click <strong>Launch Simulated Session</strong> to run your live Product, RuleSet, and

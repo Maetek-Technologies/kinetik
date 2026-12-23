@@ -1,6 +1,6 @@
 import type { CartContext, Product } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import type { KinetixAuthContext, KinetixServerConfig, ResolvedPricingContext } from '../types';
+import type { KinetikAuthContext, KinetikServerConfig, ResolvedPricingContext } from '../types';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -9,12 +9,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export interface QuoteContextInput {
-  auth: KinetixAuthContext;
+  auth: KinetikAuthContext;
   body: Record<string, unknown>;
   product: Product;
   inputs: Record<string, unknown>;
   timestamp: string;
-  config: Pick<KinetixServerConfig, 'resolvePricingContext' | 'allowClientPricingContext'>;
+  config: Pick<KinetikServerConfig, 'resolvePricingContext' | 'allowClientPricingContext'>;
 }
 
 export interface QuoteContext {

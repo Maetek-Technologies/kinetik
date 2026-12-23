@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  KinetixWorkflowError,
+  KinetikWorkflowError,
   canTransition,
   createCheckoutSession,
   getAvailableTransitions,
@@ -153,7 +153,7 @@ describe('checkout workflow state machine', () => {
         actor: operator,
         timestamp: '2026-12-22T11:00:05Z',
       }),
-    ).toThrow(KinetixWorkflowError);
+    ).toThrow(KinetikWorkflowError);
     expect(
       canTransition(metrorideCheckoutWorkflow, init.session, {
         event: 'TRIP_STARTED',

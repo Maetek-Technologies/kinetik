@@ -31,6 +31,17 @@ body {
   gap: 1rem;
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.brand-logo {
+  display: block;
+  flex-shrink: 0;
+}
+
 .brand h1 {
   margin: 0;
   font-size: 1.25rem;
@@ -176,13 +187,13 @@ button.primary {
   color: #1d4ed8;
 }
 
-[data-kinetix-component="dynamic-product-configurator"] {
+[data-kinetik-component="dynamic-product-configurator"] {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
 }
 
-[data-kinetix-component="dynamic-product-configurator"] fieldset {
+[data-kinetik-component="dynamic-product-configurator"] fieldset {
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   padding: 0.65rem;
@@ -191,16 +202,16 @@ button.primary {
   gap: 0.5rem;
 }
 
-[data-kinetix-component="dynamic-product-configurator"] input,
-[data-kinetix-component="dynamic-product-configurator"] select,
-[data-kinetix-component="checkout-orchestrator"] input {
+[data-kinetik-component="dynamic-product-configurator"] input,
+[data-kinetik-component="dynamic-product-configurator"] select,
+[data-kinetik-component="checkout-orchestrator"] input {
   width: 100%;
   padding: 0.45rem 0.6rem;
   border: 1px solid #cbd5e1;
   border-radius: 6px;
 }
 
-[data-kinetix-line-items="true"] {
+[data-kinetik-line-items="true"] {
   list-style: none;
   padding: 0;
   margin: 0.75rem 0;
@@ -209,13 +220,13 @@ button.primary {
   gap: 0.4rem;
 }
 
-[data-kinetix-line-items="true"] li {
+[data-kinetik-line-items="true"] li {
   display: flex;
   justify-content: space-between;
   font-size: 0.9rem;
 }
 
-[data-kinetix-badge="surge"] {
+[data-kinetik-badge="surge"] {
   background: #fef3c7;
   color: #92400e;
   font-size: 0.72rem;

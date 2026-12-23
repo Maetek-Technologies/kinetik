@@ -2,7 +2,7 @@ import {
   type CheckoutSession,
   type CurrencyCode,
   type EventBusAdapter,
-  KinetixError,
+  KinetikError,
   type PaymentAdapter,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
@@ -65,14 +65,14 @@ function requireAmount(...candidates: unknown[]): number {
       return amount;
     }
   }
-  throw new KinetixError(
+  throw new KinetikError(
     'MISSING_PAYMENT_AMOUNT',
     'No trusted payment amount is available; create the session from a quote',
   );
 }
 
 /** The payment exists, but the customer has to authenticate before the transition can continue. */
-export class CustomerActionRequiredError extends KinetixError {
+export class CustomerActionRequiredError extends KinetikError {
   constructor(
     sessionId: string,
     public readonly paymentIntentId: string,
@@ -91,7 +91,7 @@ function requireStatus(
   allowed: readonly PaymentIntentStatus[],
 ): void {
   if (!allowed.includes(intent.status)) {
-    throw new KinetixError(
+    throw new KinetikError(
       intent.status === 'processing' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
       `Payment ${operation} did not succeed (status "${intent.status}")`,
       { operation, paymentIntentId: intent.id, status: intent.status },
@@ -137,7 +137,7 @@ async function obtainPayment(
     throw new CustomerActionRequiredError(session.id, intent.id);
   }
   if (intent?.status !== 'failed' && intent?.status !== 'released') {
-    throw new KinetixError(
+    throw new KinetikError(
       'PAYMENT_INDETERMINATE',
       `Payment ${operation} has no usable result yet (status "${intent?.status ?? 'unknown'}")`,
       { operation, paymentIntentId: awaitedPaymentIntentId, status: intent?.status },
@@ -153,7 +153,7 @@ async function obtainPayment(
         idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:abandon` : undefined,
       });
     } catch (error) {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_INDETERMINATE',
         `Could not cancel the failed payment: ${error instanceof Error ? error.message : error}`,
         { operation, paymentIntentId: intent.id },
@@ -161,7 +161,7 @@ async function obtainPayment(
     }
   }
   await publishStatus(intent, 'failed');
-  throw new KinetixError('PAYMENT_FAILED', 'The customer did not complete the payment', {
+  throw new KinetikError('PAYMENT_FAILED', 'The customer did not complete the payment', {
     operation,
     paymentIntentId: intent.id,
   });
@@ -216,7 +216,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
         if (!paymentMethodId) {
-          throw new KinetixError(
+          throw new KinetikError(
             'MISSING_PAYMENT_METHOD',
             'CREATE_PAYMENT_HOLD requires paymentMethodId in session context or event payload',
           );
@@ -295,7 +295,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           payload.actualDurationMinutes !== undefined ||
           payload.actualMetrics !== undefined;
         if (hasMeteredPayload && !trustedActor && !input.allowClientPricingContext) {
-          throw new KinetixError(
+          throw new KinetikError(
             'UNTRUSTED_PRICING_INPUT',
             'Customers cannot supply the metered usage that determines their final price',
           );
@@ -303,7 +303,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
         const storedQuote = await storage.getQuoteById(tenantId, input.session.quoteId);
         if (!storedQuote) {
-          throw new KinetixError(
+          throw new KinetikError(
             'NOT_FOUND',
             `Original quote "${input.session.quoteId}" not found for recalculation`,
           );
@@ -312,7 +312,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const product = await storage.getProductById(tenantId, storedQuote.productId);
         const ruleSet = await storage.getRuleSetById(tenantId, storedQuote.ruleSetId);
         if (!product || !ruleSet) {
-          throw new KinetixError(
+          throw new KinetikError(
             'NOT_FOUND',
             'Product or ruleset for original quote is no longer available',
           );
@@ -345,7 +345,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
 
         if (!recalculated.eligible) {
-          throw new KinetixError(
+          throw new KinetikError(
             'FINAL_QUOTE_INELIGIBLE',
             'Final metered quote failed eligibility checks',
             { rejections: recalculated.rejections },
@@ -356,13 +356,13 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           asNonNegativeInt(payload.tipMinor) ?? asNonNegativeInt(context.tipMinor) ?? 0;
         const finalChargeMinor = recalculated.totalMinor + tipMinor;
         if (recalculated.totalMinor < 0) {
-          throw new KinetixError(
+          throw new KinetikError(
             'INVALID_QUOTE_TOTAL',
             `Final quote total cannot be negative (${recalculated.totalMinor})`,
           );
         }
         if (!Number.isSafeInteger(finalChargeMinor)) {
-          throw new KinetixError(
+          throw new KinetikError(
             'INVALID_QUOTE_TOTAL',
             `Final charge amount overflows safe integer range (${finalChargeMinor})`,
           );

@@ -1,0 +1,10 @@
+[package]
+name = "tauri-plugin-kinetik"
+version = "0.1.0"
+description = "Shared Tauri v2 plugin providing a persistent, idempotent offline command queue for Kinetik operators."
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }

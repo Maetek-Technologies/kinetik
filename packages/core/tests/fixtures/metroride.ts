@@ -32,7 +32,7 @@ const rideInputSchema = {
       type: 'object' as const,
       format: 'coordinates' as const,
       title: 'Pickup Location',
-      'x-kinetix-widget': 'map_pin',
+      'x-kinetik-widget': 'map_pin',
       properties: {
         lat: { type: 'number' as const, minimum: -90, maximum: 90 },
         lng: { type: 'number' as const, minimum: -180, maximum: 180 },
@@ -43,7 +43,7 @@ const rideInputSchema = {
       type: 'object' as const,
       format: 'coordinates' as const,
       title: 'Dropoff Location',
-      'x-kinetix-widget': 'map_pin',
+      'x-kinetik-widget': 'map_pin',
       properties: {
         lat: { type: 'number' as const, minimum: -90, maximum: 90 },
         lng: { type: 'number' as const, minimum: -180, maximum: 180 },
@@ -54,14 +54,14 @@ const rideInputSchema = {
       type: 'string' as const,
       enum: ['standard', 'xl'],
       title: 'Vehicle Tier',
-      'x-kinetix-widget': 'tier_select',
+      'x-kinetik-widget': 'tier_select',
     },
     passengerCount: {
       type: 'integer' as const,
       minimum: 1,
       maximum: 6,
       title: 'Passengers',
-      'x-kinetix-widget': 'stepper',
+      'x-kinetik-widget': 'stepper',
     },
     notes: {
       type: 'string' as const,

@@ -1,17 +1,17 @@
 {
   "name": "@maetek/kinetik-eventbus-redis",
   "version": "0.1.1",
-  "description": "Redis Pub/Sub EventBusAdapter for horizontally scaled multi-instance Kinetix SSE fan-out.",
+  "description": "Redis Pub/Sub EventBusAdapter for horizontally scaled multi-instance Kinetik SSE fan-out.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "url": "https://github.com/Maetek-Technologies/kinetik.git",
     "directory": "packages/eventbus-redis"
   },
   "bugs": {
-    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+    "url": "https://github.com/Maetek-Technologies/kinetik/issues"
   },
   "sideEffects": false,
   "publishConfig": {

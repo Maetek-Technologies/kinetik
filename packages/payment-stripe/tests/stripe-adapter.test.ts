@@ -1,11 +1,11 @@
 import { MemoryEventBusAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutWorkflow,
-  KinetixError,
+  KinetikError,
   type OnDemandService,
   type RuleSet,
 } from '@maetek/kinetik-core';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { createKinetikServer } from '@maetek/kinetik-server';
 import Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -148,8 +148,8 @@ describe('StripePaymentAdapter', () => {
         capture_method: 'manual',
         confirm: true,
         metadata: expect.objectContaining({
-          kinetix_tenant_id: 'tnt_metroride',
-          kinetix_session_id: 'sess_1',
+          kinetik_tenant_id: 'tnt_metroride',
+          kinetik_session_id: 'sess_1',
         }),
       }),
       { idempotencyKey: 'idem_hold_1' },
@@ -246,7 +246,7 @@ describe('StripePaymentAdapter', () => {
     const eventPayload = JSON.stringify({ id: 'evt_1', type: 'payment_intent.succeeded' });
     expect(adapter.verifyWebhookEvent(eventPayload, 'sig_valid', 'whsec_test').id).toBe('evt_1');
     expect(() => adapter.verifyWebhookEvent(eventPayload, 'sig_bad', 'whsec_test')).toThrow(
-      KinetixError,
+      KinetikError,
     );
   });
 
@@ -351,7 +351,7 @@ describe('StripePaymentAdapter', () => {
     await storage.saveWorkflow('tnt_metroride', workflow);
 
     let role: 'customer' | 'operator' = 'customer';
-    const server = createKinetixServer({
+    const server = createKinetikServer({
       storage,
       payments,
       eventBus,
@@ -524,7 +524,7 @@ describe('StripePaymentAdapter.parseWebhook', () => {
       getHeader: (name: string) => (name === 'stripe-signature' ? signature : undefined),
     };
   }
-  const metadata = { kinetix_tenant_id: 'tnt_1', kinetix_session_id: 'sess_1' };
+  const metadata = { kinetik_tenant_id: 'tnt_1', kinetik_session_id: 'sess_1' };
 
   it('identifies the payment of a signed event', () => {
     for (const type of [

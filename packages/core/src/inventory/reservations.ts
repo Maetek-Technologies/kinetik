@@ -1,4 +1,4 @@
-import { KinetixError } from '../errors';
+import { KinetikError } from '../errors';
 
 /**
  * - held: set aside until expiresAt, then available to others again.
@@ -57,7 +57,7 @@ export function planReservation(input: {
   const ownsUnits = previous !== null && (wasCommitted || isReservationActive(previous, input.now));
 
   if (ownsUnits && previous.sku !== next.sku) {
-    throw new KinetixError(
+    throw new KinetikError(
       'CONFLICT',
       `Reservation "${next.id}" already holds SKU "${previous.sku}"`,
     );

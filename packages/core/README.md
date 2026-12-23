@@ -1,6 +1,6 @@
 # `@maetek/kinetik-core`
 
-Zero-IO domain engine for the Kinetix commerce and fulfillment framework. Runs identically in Node.js, Bun, Cloudflare Workers, browsers, and Tauri v2 WebViews.
+Zero-IO domain engine for the Kinetik commerce and fulfillment framework. Runs identically in Node.js, Bun, Cloudflare Workers, browsers, and Tauri v2 WebViews.
 
 ## Features
 

@@ -21,8 +21,8 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
-export const kinetixProducts = pgTable(
-  'kinetix_products',
+export const kinetikProducts = pgTable(
+  'kinetik_products',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -33,12 +33,12 @@ export const kinetixProducts = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
-    uniqueIndex('kinetix_products_tenant_slug_idx').on(table.tenantId, table.slug),
+    uniqueIndex('kinetik_products_tenant_slug_idx').on(table.tenantId, table.slug),
   ],
 );
 
-export const kinetixRuleSets = pgTable(
-  'kinetix_rulesets',
+export const kinetikRuleSets = pgTable(
+  'kinetik_rulesets',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -49,8 +49,8 @@ export const kinetixRuleSets = pgTable(
 );
 
 /** The latest version of each workflow. */
-export const kinetixWorkflows = pgTable(
-  'kinetix_workflows',
+export const kinetikWorkflows = pgTable(
+  'kinetik_workflows',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -61,8 +61,8 @@ export const kinetixWorkflows = pgTable(
 );
 
 /** Every version of each workflow. Rows are never changed, since running sessions use them. */
-export const kinetixWorkflowVersions = pgTable(
-  'kinetix_workflow_versions',
+export const kinetikWorkflowVersions = pgTable(
+  'kinetik_workflow_versions',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -73,8 +73,8 @@ export const kinetixWorkflowVersions = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.id, table.version] })],
 );
 
-export const kinetixQuotes = pgTable(
-  'kinetix_quotes',
+export const kinetikQuotes = pgTable(
+  'kinetik_quotes',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -86,8 +86,8 @@ export const kinetixQuotes = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
 );
 
-export const kinetixSessions = pgTable(
-  'kinetix_sessions',
+export const kinetikSessions = pgTable(
+  'kinetik_sessions',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -101,8 +101,8 @@ export const kinetixSessions = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
 );
 
-export const kinetixIdempotencyKeys = pgTable(
-  'kinetix_idempotency_keys',
+export const kinetikIdempotencyKeys = pgTable(
+  'kinetik_idempotency_keys',
   {
     tenantId: text('tenant_id').notNull(),
     scope: text('scope').notNull(),
@@ -115,8 +115,8 @@ export const kinetixIdempotencyKeys = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.scope, table.key] })],
 );
 
-export const kinetixStock = pgTable(
-  'kinetix_stock',
+export const kinetikStock = pgTable(
+  'kinetik_stock',
   {
     tenantId: text('tenant_id').notNull(),
     sku: text('sku').notNull(),
@@ -126,8 +126,8 @@ export const kinetixStock = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.sku] })],
 );
 
-export const kinetixReservations = pgTable(
-  'kinetix_reservations',
+export const kinetikReservations = pgTable(
+  'kinetik_reservations',
   {
     tenantId: text('tenant_id').notNull(),
     id: text('id').notNull(),
@@ -139,14 +139,14 @@ export const kinetixReservations = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
-    index('kinetix_reservations_active_idx')
+    index('kinetik_reservations_active_idx')
       .on(table.tenantId, table.sku)
       .where(sql`status IN ('held', 'locked')`),
   ],
 );
 
-export const kinetixGeofences = pgTable(
-  'kinetix_geofences',
+export const kinetikGeofences = pgTable(
+  'kinetik_geofences',
   {
     tenantId: text('tenant_id').notNull(),
     code: text('code').notNull(),
@@ -157,15 +157,15 @@ export const kinetixGeofences = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.code] })],
 );
 
-export const kinetixSchema = {
-  kinetixProducts,
-  kinetixRuleSets,
-  kinetixWorkflows,
-  kinetixWorkflowVersions,
-  kinetixQuotes,
-  kinetixSessions,
-  kinetixIdempotencyKeys,
-  kinetixStock,
-  kinetixReservations,
-  kinetixGeofences,
+export const kinetikSchema = {
+  kinetikProducts,
+  kinetikRuleSets,
+  kinetikWorkflows,
+  kinetikWorkflowVersions,
+  kinetikQuotes,
+  kinetikSessions,
+  kinetikIdempotencyKeys,
+  kinetikStock,
+  kinetikReservations,
+  kinetikGeofences,
 } as const;

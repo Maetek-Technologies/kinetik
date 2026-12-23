@@ -1,4 +1,4 @@
-import type { KinetixClient, PublishTelemetryRequest } from '@maetek/kinetik-client';
+import type { KinetikClient, PublishTelemetryRequest } from '@maetek/kinetik-client';
 import { invoke } from '@tauri-apps/api/core';
 
 export interface QueuedOperatorCommand {
@@ -42,10 +42,10 @@ export function createOfflineCommandQueue(
   if (runtime === 'tauri') {
     return {
       enqueue: (command) =>
-        invoke<QueuedOperatorCommand>('plugin:kinetix|enqueue_command', { command }),
-      list: () => invoke<QueuedOperatorCommand[]>('plugin:kinetix|list_commands'),
-      ack: (idempotencyKey) => invoke<boolean>('plugin:kinetix|ack_command', { idempotencyKey }),
-      clear: () => invoke<number>('plugin:kinetix|clear_commands'),
+        invoke<QueuedOperatorCommand>('plugin:kinetik|enqueue_command', { command }),
+      list: () => invoke<QueuedOperatorCommand[]>('plugin:kinetik|list_commands'),
+      ack: (idempotencyKey) => invoke<boolean>('plugin:kinetik|ack_command', { idempotencyKey }),
+      clear: () => invoke<number>('plugin:kinetik|clear_commands'),
     };
   }
 
@@ -77,7 +77,7 @@ export function createOfflineCommandQueue(
 
 export async function flushOfflineQueue(
   queue: OfflineCommandQueue,
-  client: KinetixClient,
+  client: KinetikClient,
 ): Promise<FlushResult> {
   const pending = await queue.list();
   let flushed = 0;

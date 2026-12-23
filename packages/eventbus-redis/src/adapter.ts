@@ -1,8 +1,8 @@
 import {
   type EventBusAdapter,
   type EventSubscriber,
-  KinetixError,
-  type KinetixStreamEvent,
+  KinetikError,
+  type KinetikStreamEvent,
 } from '@maetek/kinetik-core';
 import type {
   RedisEventBusAdapterConfig,
@@ -14,8 +14,8 @@ import type {
 
 const DEFAULT_CHANNEL_PREFIX = 'kinetik:events';
 
-function deepCloneEvent(event: KinetixStreamEvent): KinetixStreamEvent {
-  return JSON.parse(JSON.stringify(event)) as KinetixStreamEvent;
+function deepCloneEvent(event: KinetikStreamEvent): KinetikStreamEvent {
+  return JSON.parse(JSON.stringify(event)) as KinetikStreamEvent;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -26,7 +26,7 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-function isValidStreamEvent(value: unknown): value is KinetixStreamEvent {
+function isValidStreamEvent(value: unknown): value is KinetikStreamEvent {
   if (!isPlainRecord(value)) {
     return false;
   }
@@ -53,7 +53,7 @@ export function formatRedisEventChannel(
 }
 
 /**
- * Distributed Redis Pub/Sub `EventBusAdapter` for multi-instance Kinetix deployments.
+ * Distributed Redis Pub/Sub `EventBusAdapter` for multi-instance Kinetik deployments.
  * Accepts any minimal `ioredis`-compatible publisher/subscriber clients (or `node-redis`
  * via `createNodeRedisSubscriberAdapter`), with zero native dependencies and zero `process.env` reads.
  */
@@ -83,9 +83,9 @@ export class RedisEventBusAdapter implements EventBusAdapter {
     this.subscriber.on('message', this.messageListener);
   }
 
-  async publish(event: KinetixStreamEvent): Promise<void> {
+  async publish(event: KinetikStreamEvent): Promise<void> {
     if (this.closed) {
-      throw new KinetixError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
+      throw new KinetikError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
     }
     const channel = formatRedisEventChannel(this.channelPrefix, event.tenantId, event.sessionId);
     await this.publisher.publish(channel, JSON.stringify(event));
@@ -93,7 +93,7 @@ export class RedisEventBusAdapter implements EventBusAdapter {
 
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void {
     if (this.closed) {
-      throw new KinetixError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
+      throw new KinetikError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
     }
 
     const channel = formatRedisEventChannel(this.channelPrefix, tenantId, sessionId);
@@ -250,7 +250,7 @@ export class RedisEventBusAdapter implements EventBusAdapter {
       this.reportError({
         phase: 'deserialize',
         channel,
-        error: new Error('Received payload does not match KinetixStreamEvent shape'),
+        error: new Error('Received payload does not match KinetikStreamEvent shape'),
       });
       return;
     }

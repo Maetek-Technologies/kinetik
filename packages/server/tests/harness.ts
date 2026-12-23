@@ -7,7 +7,7 @@ import {
 } from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutSession,
-  type KinetixError,
+  type KinetikError,
   type PaymentAdapter,
   type PaymentWebhookEvent,
   type WorkflowEffect,
@@ -16,15 +16,15 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import {
-  type KinetixAuthContext,
-  type KinetixServerConfig,
+  type KinetikAuthContext,
+  type KinetikServerConfig,
   type PendingPayment,
-  createKinetixServer,
+  createKinetikServer,
 } from '../src';
 
 export const TENANT = 'tnt_1';
 export const PRICE = 12000;
-const USERS: Record<string, KinetixAuthContext> = {
+const USERS: Record<string, KinetikAuthContext> = {
   admin: { userId: 'admin', role: 'admin', tenantId: TENANT },
   alice: { userId: 'alice', role: 'customer', tenantId: TENANT },
   bob: { userId: 'bob', role: 'customer', tenantId: TENANT },
@@ -88,10 +88,10 @@ export async function setup(
   options: {
     effects?: WorkflowEffect[];
     initialEffects?: WorkflowEffect[];
-    fail?: (operation: MemoryPaymentOperation) => KinetixError | Error | null;
+    fail?: (operation: MemoryPaymentOperation) => KinetikError | Error | null;
     requiresAction?: MemoryPaymentAdapterOptions['requiresAction'];
     wrapPayments?: (payments: MemoryPaymentAdapter) => PaymentAdapter;
-    config?: Partial<KinetixServerConfig>;
+    config?: Partial<KinetikServerConfig>;
   } = {},
 ) {
   let now = Date.parse('2026-12-22T08:00:00Z');
@@ -182,7 +182,7 @@ export async function setup(
   );
   await storage.saveWorkflow(TENANT, workflow('free', []));
 
-  const server = createKinetixServer({
+  const server = createKinetikServer({
     storage,
     payments: options.wrapPayments?.(payments) ?? payments,
     eventBus: new MemoryEventBusAdapter(),

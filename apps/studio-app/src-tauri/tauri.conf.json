@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Kinetix Studio",
+  "productName": "Kinetik Studio",
   "version": "0.1.0",
   "identifier": "build.kinetik.studio",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Kinetix Studio · kinetik.build",
+        "title": "Kinetik Studio · kinetik.build",
         "width": 1360,
         "height": 860,
         "minWidth": 900,
@@ -25,6 +25,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/icon.png"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

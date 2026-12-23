@@ -7,17 +7,17 @@ import type {
   CheckoutWorkflow,
   GeoPoint,
   GeoPolygon,
-  KinetixStreamEvent,
+  KinetikStreamEvent,
   OnDemandService,
   RuleSet,
 } from '@maetek/kinetik-core';
-import { type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
+import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { describe, expect, it } from 'vitest';
 import {
   type FetchLike,
-  KinetixClientError,
+  KinetikClientError,
   type StreamConnectionState,
-  createKinetixClient,
+  createKinetikClient,
   parseSseChunk,
   subscribeToSessionStream,
 } from '../src/index';
@@ -157,14 +157,14 @@ function createHarness() {
   const storage = new MemoryStorageAdapter();
   const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
   const eventBus = new MemoryEventBusAdapter();
-  const users: Record<string, KinetixAuthContext> = {
+  const users: Record<string, KinetikAuthContext> = {
     tok_admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
     tok_cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
     tok_op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
   };
   let seq = 0;
 
-  const server = createKinetixServer({
+  const server = createKinetikServer({
     storage,
     payments,
     eventBus,
@@ -182,8 +182,8 @@ function createHarness() {
   const serverFetch: FetchLike = async (input, init) => server.fetch(new Request(input, init));
 
   const makeClient = (token?: string) =>
-    createKinetixClient({
-      baseUrl: 'https://kinetix.test/',
+    createKinetikClient({
+      baseUrl: 'https://kinetik.test/',
       tenantId: TENANT_ID,
       getAuthToken: () => token,
       fetch: serverFetch,
@@ -230,7 +230,7 @@ describe('@maetek/kinetik-client', () => {
     expect(catalog.product.slug).toBe('city-ride');
     expect(catalog.workflow?.id).toBe('wf_ride');
 
-    // Ineligible quote throws typed KinetixClientError
+    // Ineligible quote throws typed KinetikClientError
     await expect(
       customer.createQuote({
         productSlug: 'city-ride',
@@ -239,7 +239,7 @@ describe('@maetek/kinetik-client', () => {
         environment: { geofences: { downtown: GEOFENCE } },
       }),
     ).rejects.toMatchObject({
-      name: 'KinetixClientError',
+      name: 'KinetikClientError',
       status: 422,
       code: 'QUOTE_INELIGIBLE',
     });
@@ -254,7 +254,7 @@ describe('@maetek/kinetik-client', () => {
     expect(quote.result.totalMinor).toBe(1000);
 
     const { session } = await customer.createSession({ quoteId: quote.id });
-    const receivedEvents: KinetixStreamEvent[] = [];
+    const receivedEvents: KinetikStreamEvent[] = [];
     const states: StreamConnectionState[] = [];
 
     const subscription = customer.subscribeSession(session.id, {
@@ -373,7 +373,7 @@ describe('@maetek/kinetik-client', () => {
     };
 
     const sub = subscribeToSessionStream({
-      url: 'https://kinetix.test/v1/checkout/sessions/sess_1/stream',
+      url: 'https://kinetik.test/v1/checkout/sessions/sess_1/stream',
       fetchImpl: mockFetch,
       buildHeaders: async () => ({ Authorization: 'Bearer tok_cust' }),
       options: {
@@ -394,24 +394,24 @@ describe('@maetek/kinetik-client', () => {
     expect(states[states.length - 1]).toBe('closed');
   });
 
-  it('surfaces network/HTTP errors as KinetixClientError', async () => {
+  it('surfaces network/HTTP errors as KinetikClientError', async () => {
     const harness = createHarness();
     const anon = harness.makeClient();
     try {
       await anon.getProduct('city-ride');
       expect.unreachable('should have thrown');
     } catch (err) {
-      expect(err).toBeInstanceOf(KinetixClientError);
-      expect((err as KinetixClientError).status).toBe(401);
-      expect((err as KinetixClientError).code).toBe('UNAUTHORIZED');
+      expect(err).toBeInstanceOf(KinetikClientError);
+      expect((err as KinetikClientError).status).toBe(401);
+      expect((err as KinetikClientError).code).toBe('UNAUTHORIZED');
     }
   });
 
   it('retries confirmPayment while a webhook is finishing the same payment', async () => {
     const codes = ['TRANSITION_IN_PROGRESS', 'SESSION_CONFLICT'];
     let calls = 0;
-    const client = createKinetixClient({
-      baseUrl: 'https://kinetix.test',
+    const client = createKinetikClient({
+      baseUrl: 'https://kinetik.test',
       fetch: async () => {
         const code = codes[calls];
         calls += 1;

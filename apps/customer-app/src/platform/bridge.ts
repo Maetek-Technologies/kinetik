@@ -123,7 +123,7 @@ function createDefaultPaymentSheet(runtime: 'tauri' | 'web'): PaymentSheetBridge
       if (runtime === 'tauri') {
         return {
           paymentMethodId,
-          callbackUrl: 'kinetix://checkout/callback',
+          callbackUrl: 'kinetik://checkout/callback',
         };
       }
       return { paymentMethodId };

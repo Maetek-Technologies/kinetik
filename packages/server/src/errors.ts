@@ -1,9 +1,9 @@
 import {
-  KinetixEligibilityError,
-  KinetixError,
-  KinetixRuleError,
-  KinetixValidationError,
-  KinetixWorkflowError,
+  KinetikEligibilityError,
+  KinetikError,
+  KinetikRuleError,
+  KinetikValidationError,
+  KinetikWorkflowError,
   type ValidationIssue,
 } from '@maetek/kinetik-core';
 import type { ApiErrorEnvelope } from './types';
@@ -54,7 +54,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  if (err instanceof KinetixValidationError) {
+  if (err instanceof KinetikValidationError) {
     return {
       status: 422,
       body: {
@@ -69,7 +69,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  if (err instanceof KinetixEligibilityError) {
+  if (err instanceof KinetikEligibilityError) {
     return {
       status: 422,
       body: {
@@ -83,7 +83,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  if (err instanceof KinetixWorkflowError) {
+  if (err instanceof KinetikWorkflowError) {
     let status = 409;
     if (err.code === 'UNAUTHORIZED_ACTOR') {
       status = 403;
@@ -109,7 +109,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  if (err instanceof KinetixRuleError) {
+  if (err instanceof KinetikRuleError) {
     return {
       status: 422,
       body: {
@@ -123,7 +123,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  if (err instanceof KinetixError) {
+  if (err instanceof KinetikError) {
     let status = 400;
     if (err.code === 'PAYMENT_FAILED' || err.code === 'PAYMENT_ACTION_REQUIRED') {
       status = 402;

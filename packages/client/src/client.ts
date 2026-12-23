@@ -5,7 +5,7 @@ import type {
   StockLevel,
   ValidationIssue,
 } from '@maetek/kinetik-core';
-import { KinetixClientError } from './errors';
+import { KinetikClientError } from './errors';
 import { subscribeToSessionStream } from './sse';
 import type {
   CatalogProductResponse,
@@ -18,7 +18,7 @@ import type {
   FetchLike,
   GetSessionResponse,
   HealthResponse,
-  KinetixClientConfig,
+  KinetikClientConfig,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   RequestOptions,
@@ -58,7 +58,7 @@ interface EnvelopeError {
 
 type ApiEnvelope<T> = EnvelopeSuccess<T> | EnvelopeError;
 
-export interface KinetixAdminClient {
+export interface KinetikAdminClient {
   upsertProduct(product: Product, options?: RequestOptions): Promise<Product>;
   listProducts(options?: { activeOnly?: boolean } & RequestOptions): Promise<Product[]>;
   upsertRuleSet(ruleSet: RuleSet, options?: RequestOptions): Promise<RuleSet>;
@@ -73,17 +73,17 @@ export interface KinetixAdminClient {
   adjustStock(sku: string, delta: number, options?: RequestOptions): Promise<StockLevel>;
 }
 
-export class KinetixClient {
-  public readonly admin: KinetixAdminClient;
+export class KinetikClient {
+  public readonly admin: KinetikAdminClient;
 
   private readonly baseUrl: string;
   private readonly tenantId?: string;
-  private readonly getAuthToken?: KinetixClientConfig['getAuthToken'];
+  private readonly getAuthToken?: KinetikClientConfig['getAuthToken'];
   private readonly defaultHeaders: Record<string, string>;
   private readonly fetchImpl: FetchLike;
   private readonly generateIdempotencyKey: () => string;
 
-  constructor(config: KinetixClientConfig) {
+  constructor(config: KinetikClientConfig) {
     this.baseUrl = normalizeBaseUrl(config.baseUrl);
     this.tenantId = config.tenantId;
     this.getAuthToken = config.getAuthToken;
@@ -173,7 +173,7 @@ export class KinetixClient {
     }
 
     if (this.tenantId) {
-      headers['X-Kinetix-Tenant'] = this.tenantId;
+      headers['X-Kinetik-Tenant'] = this.tenantId;
     }
 
     if (this.getAuthToken) {
@@ -214,7 +214,7 @@ export class KinetixClient {
     try {
       payload = (await response.json()) as ApiEnvelope<T>;
     } catch {
-      throw new KinetixClientError({
+      throw new KinetikClientError({
         status: response.status,
         code: 'INVALID_RESPONSE',
         message: `Expected JSON response from ${method} ${path} (status ${response.status})`,
@@ -223,7 +223,7 @@ export class KinetixClient {
 
     if (!response.ok || !payload.ok) {
       if (!payload.ok && payload.error) {
-        throw new KinetixClientError({
+        throw new KinetikClientError({
           status: response.status,
           code: payload.error.code,
           message: payload.error.message,
@@ -231,7 +231,7 @@ export class KinetixClient {
           issues: payload.error.issues,
         });
       }
-      throw new KinetixClientError({
+      throw new KinetikClientError({
         status: response.status,
         code: 'REQUEST_FAILED',
         message: `Request ${method} ${path} failed with status ${response.status}`,
@@ -313,7 +313,7 @@ export class KinetixClient {
       } catch (error) {
         // The provider's webhook usually arrives at the same moment and may be finishing it.
         const busy =
-          error instanceof KinetixClientError &&
+          error instanceof KinetikClientError &&
           (error.code === 'TRANSITION_IN_PROGRESS' || error.code === 'SESSION_CONFLICT');
         if (!busy || attempt === CONFIRM_ATTEMPTS || options?.signal?.aborted) {
           throw error;
@@ -349,6 +349,6 @@ export class KinetixClient {
   }
 }
 
-export function createKinetixClient(config: KinetixClientConfig): KinetixClient {
-  return new KinetixClient(config);
+export function createKinetikClient(config: KinetikClientConfig): KinetikClient {
+  return new KinetikClient(config);
 }

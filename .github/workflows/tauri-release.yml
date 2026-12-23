@@ -130,5 +130,5 @@ jobs:
           gh release create "${{ github.ref_name }}" \
             --draft \
             --generate-notes \
-            --title "Kinetix Desktop ${{ github.ref_name }}" \
+            --title "Kinetik Desktop ${{ github.ref_name }}" \
             "${files[@]}"

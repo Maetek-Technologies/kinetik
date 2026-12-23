@@ -1,5 +1,5 @@
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
-import type { GeoPoint, KinetixStreamEvent } from '@maetek/kinetik-core';
+import { type FetchLike, type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
+import type { GeoPoint, KinetikStreamEvent } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
@@ -8,7 +8,7 @@ import {
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@maetek/kinetik-example-rideshare';
-import { KinetixProvider, useProduct, useQuote } from '@maetek/kinetik-react';
+import { KinetikProvider, useProduct, useQuote } from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
@@ -19,12 +19,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { RouteCanvas } from './components/RouteCanvas';
 import { type PlatformBridge, createPlatformBridge } from './platform/bridge';
 
-const VAULT_TOKEN_KEY = 'kinetix_customer_token';
+const VAULT_TOKEN_KEY = 'kinetik_customer_token';
 
 interface RuntimeContext {
   mode: 'demo' | 'live';
-  riderClient: KinetixClient;
-  driverClient: KinetixClient | null;
+  riderClient: KinetikClient;
+  driverClient: KinetikClient | null;
 }
 
 export interface AppProps {
@@ -35,8 +35,8 @@ export interface AppProps {
 interface BookingWorkspaceProps {
   slug: string;
   bridge: PlatformBridge;
-  riderClient: KinetixClient;
-  driverClient: KinetixClient | null;
+  riderClient: KinetikClient;
+  driverClient: KinetikClient | null;
   sessionId: string | null;
   onSessionCreated: (id: string | null) => void;
 }
@@ -96,7 +96,7 @@ function BookingWorkspace({
     }
   };
 
-  const handleStreamEvent = (event: KinetixStreamEvent) => {
+  const handleStreamEvent = (event: KinetikStreamEvent) => {
     if (event.type === 'session.telemetry') {
       const coords = event.data.coordinates as GeoPoint | undefined;
       if (coords && typeof coords.lat === 'number' && typeof coords.lng === 'number') {
@@ -338,20 +338,20 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
 
     const init = async () => {
       if (mode === 'demo') {
-        const { kinetix } = await createMetroRideApp({
+        const { kinetik } = await createMetroRideApp({
           now: () => '2026-12-22T08:00:00Z',
         });
         const inProcessFetch: FetchLike = async (input, initReq) => {
           const { signal: _signal, ...rest } = initReq ?? {};
-          return kinetix.fetch(new Request(input, rest));
+          return kinetik.fetch(new Request(input, rest));
         };
-        const riderClient = createKinetixClient({
+        const riderClient = createKinetikClient({
           baseUrl: 'http://metroride.local',
           tenantId: METRORIDE_TENANT_ID,
           getAuthToken: () => DEMO_TOKENS.rider,
           fetch: inProcessFetch,
         });
-        const driverClient = createKinetixClient({
+        const driverClient = createKinetikClient({
           baseUrl: 'http://metroride.local',
           tenantId: METRORIDE_TENANT_ID,
           getAuthToken: () => DEMO_TOKENS.driver,
@@ -364,7 +364,7 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
       }
 
       const stored = (await bridge.vault.get(VAULT_TOKEN_KEY)) ?? authToken;
-      const riderClient = createKinetixClient({
+      const riderClient = createKinetikClient({
         baseUrl: serverUrl,
         tenantId: METRORIDE_TENANT_ID,
         getAuthToken: () => stored,
@@ -390,8 +390,17 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
     <div className="app-shell" data-runtime={bridge.runtime}>
       <aside className="sidebar">
         <div className="brand">
-          <h1>Kinetix Customer</h1>
-          <p>Runtime: {bridge.runtime} · Schema-driven UI</p>
+          <img
+            src="/logo-mark.png"
+            alt="Kinetik logo"
+            className="brand-logo"
+            width={36}
+            height={36}
+          />
+          <div>
+            <h1>Kinetik Customer</h1>
+            <p>Runtime: {bridge.runtime} · Schema-driven UI</p>
+          </div>
         </div>
 
         <div className="mode-switch">
@@ -419,16 +428,16 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
 
         {mode === 'live' ? (
           <div className="server-settings">
-            <label htmlFor="kinetix-server-url">Server URL</label>
+            <label htmlFor="kinetik-server-url">Server URL</label>
             <input
-              id="kinetix-server-url"
+              id="kinetik-server-url"
               type="url"
               value={serverUrl}
               onChange={(e) => setServerUrl(e.target.value)}
             />
-            <label htmlFor="kinetix-auth-token">Bearer Token</label>
+            <label htmlFor="kinetik-auth-token">Bearer Token</label>
             <input
-              id="kinetix-auth-token"
+              id="kinetik-auth-token"
               type="text"
               value={authToken}
               onChange={(e) => void handleSaveToken(e.target.value)}
@@ -467,7 +476,7 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
 
       <main>
         {runtimeCtx ? (
-          <KinetixProvider client={runtimeCtx.riderClient} tenantId={METRORIDE_TENANT_ID}>
+          <KinetikProvider client={runtimeCtx.riderClient} tenantId={METRORIDE_TENANT_ID}>
             <BookingWorkspace
               slug={selectedSlug}
               bridge={bridge}
@@ -476,10 +485,10 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
               sessionId={sessionId}
               onSessionCreated={setSessionId}
             />
-          </KinetixProvider>
+          </KinetikProvider>
         ) : (
           <div className="workspace">
-            <div className="card">Initializing Kinetix runtime...</div>
+            <div className="card">Initializing Kinetik runtime...</div>
           </div>
         )}
       </main>

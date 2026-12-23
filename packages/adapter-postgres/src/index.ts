@@ -1,7 +1,7 @@
 export {
-  bootstrapKinetixSchema,
-  KINETIX_POSTGIS_EXTENSION_SQL,
-  KINETIX_POSTGRES_SCHEMA_SQL,
+  bootstrapKinetikSchema,
+  KINETIK_POSTGIS_EXTENSION_SQL,
+  KINETIK_POSTGRES_SCHEMA_SQL,
 } from './migrations';
 export {
   pointToWkt,
@@ -10,17 +10,17 @@ export {
   stWithinRadiusKmSql,
 } from './postgis';
 export {
-  kinetixGeofences,
-  kinetixIdempotencyKeys,
-  kinetixProducts,
-  kinetixQuotes,
-  kinetixRuleSets,
-  kinetixSchema,
-  kinetixSessions,
-  kinetixWorkflows,
+  kinetikGeofences,
+  kinetikIdempotencyKeys,
+  kinetikProducts,
+  kinetikQuotes,
+  kinetikRuleSets,
+  kinetikSchema,
+  kinetikSessions,
+  kinetikWorkflows,
 } from './schema';
 export {
-  type KinetixPostgresDb,
+  type KinetikPostgresDb,
   PostgresStorageAdapter,
   type PostgresStorageAdapterOptions,
 } from './storage';

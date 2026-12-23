@@ -18,7 +18,7 @@ fn get_platform_info() -> PlatformInfo {
     PlatformInfo {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        app: "kinetix-customer-app",
+        app: "kinetik-customer-app",
     }
 }
 
@@ -53,5 +53,5 @@ pub fn run() {
             vault_remove,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Kinetix Customer application");
+        .expect("error while running Kinetik Customer application");
 }

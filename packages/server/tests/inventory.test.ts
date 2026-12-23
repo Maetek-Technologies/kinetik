@@ -1,4 +1,4 @@
-import { KinetixError, type WorkflowEffect } from '@maetek/kinetik-core';
+import { KinetikError, type WorkflowEffect } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { TENANT, setup, workflow } from './harness';
 
@@ -56,7 +56,7 @@ describe('inventory reservations', () => {
   it('gives the stock back when the card is declined', async () => {
     let declined = true;
     const t = await setupShop(1, {
-      fail: () => (declined ? new KinetixError('PAYMENT_FAILED', 'declined') : null),
+      fail: () => (declined ? new KinetikError('PAYMENT_FAILED', 'declined') : null),
     });
     const id = await t.shoe();
     expect((await t.send(id, 'PAY', CARD)).status).toBe(402);
@@ -75,7 +75,7 @@ describe('inventory reservations', () => {
           const intent = await capture(input);
           if (lost) {
             lost = false;
-            throw new KinetixError('PAYMENT_INDETERMINATE', 'timeout');
+            throw new KinetikError('PAYMENT_INDETERMINATE', 'timeout');
           }
           return intent;
         };

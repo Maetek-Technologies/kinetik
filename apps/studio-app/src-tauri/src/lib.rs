@@ -10,7 +10,7 @@ struct StudioInfo {
 #[tauri::command]
 fn get_studio_info() -> StudioInfo {
     StudioInfo {
-        name: "Kinetix Studio",
+        name: "Kinetik Studio",
         domain: "kinetik.build",
         api_default: "https://api.kinetik.build",
     }
@@ -31,5 +31,5 @@ pub fn run() {
             validate_bundle_json,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Kinetix Studio application");
+        .expect("error while running Kinetik Studio application");
 }

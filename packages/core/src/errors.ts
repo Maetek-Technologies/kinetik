@@ -19,37 +19,37 @@ export type WorkflowErrorCode =
   | 'GUARD_FAILED'
   | 'INVALID_TRANSITION_PAYLOAD';
 
-export class KinetixError extends Error {
+export class KinetikError extends Error {
   public readonly code: string;
   public readonly details?: Record<string, unknown>;
 
   constructor(code: string, message: string, details?: Record<string, unknown>) {
     super(message);
-    this.name = 'KinetixError';
+    this.name = 'KinetikError';
     this.code = code;
     this.details = details;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
-export class KinetixValidationError extends KinetixError {
+export class KinetikValidationError extends KinetikError {
   public readonly issues: ValidationIssue[];
 
   constructor(message: string, issues: ValidationIssue[], details?: Record<string, unknown>) {
     super('VALIDATION_ERROR', message, details);
-    this.name = 'KinetixValidationError';
+    this.name = 'KinetikValidationError';
     this.issues = issues;
   }
 }
 
-export class KinetixRuleError extends KinetixError {
+export class KinetikRuleError extends KinetikError {
   constructor(code: string, message: string, details?: Record<string, unknown>) {
     super(code, message, details);
-    this.name = 'KinetixRuleError';
+    this.name = 'KinetikRuleError';
   }
 }
 
-export class KinetixEligibilityError extends KinetixError {
+export class KinetikEligibilityError extends KinetikError {
   public readonly rejections: EligibilityRejection[];
 
   constructor(
@@ -58,7 +58,7 @@ export class KinetixEligibilityError extends KinetixError {
     details?: Record<string, unknown>,
   ) {
     super('ELIGIBILITY_REJECTED', message, details);
-    this.name = 'KinetixEligibilityError';
+    this.name = 'KinetikEligibilityError';
     this.rejections = rejections;
   }
 }
@@ -70,7 +70,7 @@ export interface WorkflowErrorContext {
   details?: Record<string, unknown>;
 }
 
-export class KinetixWorkflowError extends KinetixError {
+export class KinetikWorkflowError extends KinetikError {
   public override readonly code: WorkflowErrorCode;
   public readonly fromState?: string;
   public readonly event?: string;
@@ -78,7 +78,7 @@ export class KinetixWorkflowError extends KinetixError {
 
   constructor(code: WorkflowErrorCode, message: string, context: WorkflowErrorContext = {}) {
     super(code, message, context.details);
-    this.name = 'KinetixWorkflowError';
+    this.name = 'KinetikWorkflowError';
     this.code = code;
     this.fromState = context.fromState;
     this.event = context.event;

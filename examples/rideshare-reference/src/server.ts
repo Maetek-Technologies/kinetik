@@ -4,9 +4,9 @@ import { DEMO_TOKENS, METRORIDE_TENANT_ID } from './metroride-config';
 
 async function main() {
   const port = Number(process.env.PORT ?? 4000);
-  const { kinetix } = await createMetroRideApp();
+  const { kinetik } = await createMetroRideApp();
 
-  serve({ fetch: kinetix.fetch, port }, (info) => {
+  serve({ fetch: kinetik.fetch, port }, (info) => {
     console.log(`MetroRide reference server listening on http://localhost:${info.port}`);
     console.log(`Tenant ID: ${METRORIDE_TENANT_ID}`);
     console.log(

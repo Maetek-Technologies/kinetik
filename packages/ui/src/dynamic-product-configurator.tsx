@@ -96,8 +96,8 @@ export function DynamicProductConfigurator({
     <form
       onSubmit={handleSubmit}
       className={className}
-      data-kinetix-component="dynamic-product-configurator"
-      data-kinetix-product={product.slug}
+      data-kinetik-component="dynamic-product-configurator"
+      data-kinetik-product={product.slug}
       noValidate
     >
       <h3>{product.name}</h3>
@@ -107,7 +107,7 @@ export function DynamicProductConfigurator({
         const label = getFieldLabel(key, schema);
         const required = requiredSet.has(key);
         const fieldId = `${formId}-${key}`;
-        const widget = schema['x-kinetix-widget'];
+        const widget = schema['x-kinetik-widget'];
         const fieldError = getFieldError(key);
         const currentValue = values[key];
 
@@ -119,7 +119,7 @@ export function DynamicProductConfigurator({
           ) as { lat?: number; lng?: number };
 
           return (
-            <fieldset key={key} data-kinetix-field={key} data-kinetix-widget="coordinates">
+            <fieldset key={key} data-kinetik-field={key} data-kinetik-widget="coordinates">
               <legend>
                 {label}
                 {required ? ' *' : ''}
@@ -164,7 +164,7 @@ export function DynamicProductConfigurator({
         if (schema.enum && schema.enum.length > 0) {
           const stringVal = currentValue === undefined ? '' : String(currentValue);
           return (
-            <div key={key} data-kinetix-field={key} data-kinetix-widget={widget ?? 'select'}>
+            <div key={key} data-kinetik-field={key} data-kinetik-widget={widget ?? 'select'}>
               <label htmlFor={fieldId}>
                 {label}
                 {required ? ' *' : ''}
@@ -200,7 +200,7 @@ export function DynamicProductConfigurator({
           const max = schema.maximum;
 
           return (
-            <div key={key} data-kinetix-field={key} data-kinetix-widget="stepper">
+            <div key={key} data-kinetik-field={key} data-kinetik-widget="stepper">
               <label htmlFor={fieldId}>
                 {label}
                 {required ? ' *' : ''}
@@ -249,7 +249,7 @@ export function DynamicProductConfigurator({
 
         if (schema.type === 'boolean') {
           return (
-            <div key={key} data-kinetix-field={key} data-kinetix-widget="checkbox">
+            <div key={key} data-kinetik-field={key} data-kinetik-widget="checkbox">
               <label htmlFor={fieldId}>
                 <input
                   id={fieldId}
@@ -267,7 +267,7 @@ export function DynamicProductConfigurator({
 
         if (schema.type === 'number') {
           return (
-            <div key={key} data-kinetix-field={key} data-kinetix-widget="number">
+            <div key={key} data-kinetik-field={key} data-kinetik-widget="number">
               <label htmlFor={fieldId}>
                 {label}
                 {required ? ' *' : ''}
@@ -299,7 +299,7 @@ export function DynamicProductConfigurator({
                 : 'text';
 
         return (
-          <div key={key} data-kinetix-field={key} data-kinetix-widget={widget ?? inputType}>
+          <div key={key} data-kinetik-field={key} data-kinetik-widget={widget ?? inputType}>
             <label htmlFor={fieldId}>
               {label}
               {required ? ' *' : ''}

@@ -1,12 +1,12 @@
 import {
   type InventoryReservation,
-  KinetixError,
+  KinetikError,
   type Product,
   type StorageAdapter,
   isReservationActive,
 } from '@maetek/kinetik-core';
 
-export class OutOfStockError extends KinetixError {
+export class OutOfStockError extends KinetikError {
   constructor(
     public readonly sku: string,
     quantity: number,

@@ -3,14 +3,14 @@ import {
   GeoPointSchema,
   type GeoPolygon,
   GeoPolygonSchema,
-  KinetixValidationError,
+  KinetikValidationError,
 } from '@maetek/kinetik-core';
 import { type SQL, sql } from 'drizzle-orm';
 
 function assertPoint(point: GeoPoint): GeoPoint {
   const parsed = GeoPointSchema.safeParse(point);
   if (!parsed.success) {
-    throw new KinetixValidationError(
+    throw new KinetikValidationError(
       'Invalid GeoPoint for PostGIS helper',
       parsed.error.issues.map((i) => ({
         path: i.path.join('.'),
@@ -25,7 +25,7 @@ function assertPoint(point: GeoPoint): GeoPoint {
 function assertPolygon(polygon: GeoPolygon): GeoPolygon {
   const parsed = GeoPolygonSchema.safeParse(polygon);
   if (!parsed.success) {
-    throw new KinetixValidationError(
+    throw new KinetikValidationError(
       'Invalid GeoPolygon for PostGIS helper',
       parsed.error.issues.map((i) => ({
         path: i.path.join('.'),

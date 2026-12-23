@@ -1,4 +1,4 @@
-import type { KinetixClient } from '@maetek/kinetik-client';
+import type { KinetikClient } from '@maetek/kinetik-client';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
@@ -54,7 +54,7 @@ describe('OfflineCommandQueue', () => {
       publishTelemetry: vi.fn(async () => {
         throw new Error('network down');
       }),
-    } as unknown as KinetixClient;
+    } as unknown as KinetikClient;
 
     const firstFlush = await flushOfflineQueue(queue, mockClient);
     expect(firstFlush.flushed).toBe(1);
@@ -64,7 +64,7 @@ describe('OfflineCommandQueue', () => {
     // Now network recovers; remaining 2 flush cleanly in FIFO order.
     mockClient.publishTelemetry = vi.fn(
       async () => ({}),
-    ) as unknown as KinetixClient['publishTelemetry'];
+    ) as unknown as KinetikClient['publishTelemetry'];
     const secondFlush = await flushOfflineQueue(queue, mockClient);
     expect(secondFlush.flushed).toBe(2);
     expect(secondFlush.remaining).toBe(0);
@@ -75,6 +75,7 @@ describe('@maetek/kinetik-operator-app', () => {
   it('accepts dispatch, sends GPS, queues TRIP_COMPLETED offline in a tunnel, and flushes on reconnect', async () => {
     const queue = createOfflineCommandQueue('web');
     render(<App queue={queue} />);
+    expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
 
     // Pre-seeded PreAuthHold dispatch offer loads
     await waitFor(() => {

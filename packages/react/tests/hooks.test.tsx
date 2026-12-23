@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import type {
   CheckoutWorkflow,
   GeoPoint,
@@ -11,11 +11,11 @@ import type {
   OnDemandService,
   RuleSet,
 } from '@maetek/kinetik-core';
-import { type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
+import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { KinetixProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
+import { KinetikProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
 
 afterEach(() => {
   cleanup();
@@ -155,12 +155,12 @@ async function createTestEnv() {
   await storage.saveRuleSet(TENANT_ID, ruleSet);
   await storage.saveWorkflow(TENANT_ID, workflow);
 
-  const users: Record<string, KinetixAuthContext> = {
+  const users: Record<string, KinetikAuthContext> = {
     cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
     op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
   };
 
-  const server = createKinetixServer({
+  const server = createKinetikServer({
     storage,
     payments,
     eventBus,
@@ -179,23 +179,23 @@ async function createTestEnv() {
     const { signal: _signal, ...rest } = init ?? {};
     return server.fetch(new Request(input, rest));
   };
-  const customerClient = createKinetixClient({
-    baseUrl: 'http://kinetix.local',
+  const customerClient = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
     tenantId: TENANT_ID,
     getAuthToken: () => 'cust',
     fetch: serverFetch,
   });
-  const operatorClient = createKinetixClient({
-    baseUrl: 'http://kinetix.local',
+  const operatorClient = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
     tenantId: TENANT_ID,
     getAuthToken: () => 'op',
     fetch: serverFetch,
   });
 
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <KinetixProvider client={customerClient} tenantId={TENANT_ID}>
+    <KinetikProvider client={customerClient} tenantId={TENANT_ID}>
       {children}
-    </KinetixProvider>
+    </KinetikProvider>
   );
 
   return { customerClient, operatorClient, payments, wrapper };

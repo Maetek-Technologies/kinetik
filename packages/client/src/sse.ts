@@ -1,5 +1,5 @@
-import type { KinetixStreamEvent } from '@maetek/kinetik-core';
-import { KinetixClientError } from './errors';
+import type { KinetikStreamEvent } from '@maetek/kinetik-core';
+import { KinetikClientError } from './errors';
 import type { FetchLike, SessionSubscription, StreamSessionOptions } from './types';
 
 export interface ParsedSseFrame {
@@ -174,11 +174,11 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
           } catch {
             // Ignore non-JSON error body
           }
-          throw new KinetixClientError({ status: response.status, code, message });
+          throw new KinetikClientError({ status: response.status, code, message });
         }
 
         if (!response.body) {
-          throw new KinetixClientError({
+          throw new KinetikClientError({
             status: 0,
             code: 'STREAM_UNSUPPORTED',
             message: 'Response body stream is unavailable',
@@ -207,7 +207,7 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
                 lastEventId = frame.id;
               }
               try {
-                const event = JSON.parse(frame.data) as KinetixStreamEvent;
+                const event = JSON.parse(frame.data) as KinetikStreamEvent;
                 options.onEvent(event);
               } catch (err) {
                 options.onError?.(err);

@@ -3,7 +3,7 @@ import {
   type CheckoutWorkflow,
   type IdempotencyRecord,
   type InventoryReservation,
-  KinetixError,
+  KinetikError,
   type ListProductsOptions,
   type Product,
   type RuleSet,
@@ -16,22 +16,22 @@ import {
 import { and, asc, desc, eq, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
-  kinetixIdempotencyKeys,
-  kinetixProducts,
-  kinetixQuotes,
-  kinetixReservations,
-  kinetixRuleSets,
-  kinetixSessions,
-  kinetixStock,
-  kinetixWorkflowVersions,
-  kinetixWorkflows,
+  kinetikIdempotencyKeys,
+  kinetikProducts,
+  kinetikQuotes,
+  kinetikReservations,
+  kinetikRuleSets,
+  kinetikSessions,
+  kinetikStock,
+  kinetikWorkflowVersions,
+  kinetikWorkflows,
 } from './schema';
 
 // biome-ignore lint/suspicious/noExplicitAny: Accepts any Drizzle Postgres driver (pg, postgres.js, Neon, PGlite).
-export type KinetixPostgresDb = PgDatabase<PgQueryResultHKT, any, any>;
+export type KinetikPostgresDb = PgDatabase<PgQueryResultHKT, any, any>;
 
 export interface PostgresStorageAdapterOptions {
-  db: KinetixPostgresDb;
+  db: KinetikPostgresDb;
 }
 
 function getPgErrorCode(error: unknown): string | undefined {
@@ -53,7 +53,7 @@ function getPgErrorCode(error: unknown): string | undefined {
 
 const MAX_VERSION_ATTEMPTS = 50;
 
-type ReservationRow = typeof kinetixReservations.$inferSelect;
+type ReservationRow = typeof kinetikReservations.$inferSelect;
 
 function toReservation(row: ReservationRow): InventoryReservation {
   return {
@@ -67,13 +67,13 @@ function toReservation(row: ReservationRow): InventoryReservation {
 
 /** SQL counterpart of isReservationActive(). */
 function isActiveSql(now: string) {
-  return sql`(${kinetixReservations.status} = 'locked' OR (${kinetixReservations.status} = 'held' AND ${kinetixReservations.expiresAt} > ${now}::timestamptz))`;
+  return sql`(${kinetikReservations.status} = 'locked' OR (${kinetikReservations.status} = 'held' AND ${kinetikReservations.expiresAt} > ${now}::timestamptz))`;
 }
 
-const reservedUnitsSql = sql<number>`coalesce(sum(${kinetixReservations.quantity}), 0)::integer`;
+const reservedUnitsSql = sql<number>`coalesce(sum(${kinetikReservations.quantity}), 0)::integer`;
 
 export class PostgresStorageAdapter implements StorageAdapter {
-  private readonly db: KinetixPostgresDb;
+  private readonly db: KinetikPostgresDb;
 
   constructor(options: PostgresStorageAdapterOptions) {
     this.db = options.db;
@@ -82,7 +82,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
   async saveProduct(tenantId: string, product: Product): Promise<Product> {
     try {
       await this.db
-        .insert(kinetixProducts)
+        .insert(kinetikProducts)
         .values({
           tenantId,
           id: product.id,
@@ -92,7 +92,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
           updatedAt: new Date(),
         })
         .onConflictDoUpdate({
-          target: [kinetixProducts.tenantId, kinetixProducts.id],
+          target: [kinetikProducts.tenantId, kinetikProducts.id],
           set: {
             slug: product.slug,
             active: product.active,
@@ -103,7 +103,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       return product;
     } catch (error) {
       if (getPgErrorCode(error) === '23505') {
-        throw new KinetixError(
+        throw new KinetikError(
           'DUPLICATE_SLUG',
           `Product slug "${product.slug}" is already used by another product in tenant "${tenantId}"`,
           { tenantId, slug: product.slug },
@@ -115,37 +115,37 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async getProductById(tenantId: string, productId: string): Promise<Product | null> {
     const rows = await this.db
-      .select({ definition: kinetixProducts.definition })
-      .from(kinetixProducts)
-      .where(and(eq(kinetixProducts.tenantId, tenantId), eq(kinetixProducts.id, productId)))
+      .select({ definition: kinetikProducts.definition })
+      .from(kinetikProducts)
+      .where(and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.id, productId)))
       .limit(1);
     return rows[0]?.definition ?? null;
   }
 
   async getProductBySlug(tenantId: string, slug: string): Promise<Product | null> {
     const rows = await this.db
-      .select({ definition: kinetixProducts.definition })
-      .from(kinetixProducts)
-      .where(and(eq(kinetixProducts.tenantId, tenantId), eq(kinetixProducts.slug, slug)))
+      .select({ definition: kinetikProducts.definition })
+      .from(kinetikProducts)
+      .where(and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.slug, slug)))
       .limit(1);
     return rows[0]?.definition ?? null;
   }
 
   async listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]> {
     const condition = options?.activeOnly
-      ? and(eq(kinetixProducts.tenantId, tenantId), eq(kinetixProducts.active, true))
-      : eq(kinetixProducts.tenantId, tenantId);
+      ? and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.active, true))
+      : eq(kinetikProducts.tenantId, tenantId);
 
     const rows = await this.db
-      .select({ definition: kinetixProducts.definition })
-      .from(kinetixProducts)
+      .select({ definition: kinetikProducts.definition })
+      .from(kinetikProducts)
       .where(condition);
     return rows.map((row) => row.definition);
   }
 
   async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
     await this.db
-      .insert(kinetixRuleSets)
+      .insert(kinetikRuleSets)
       .values({
         tenantId,
         id: ruleSet.id,
@@ -153,7 +153,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
-        target: [kinetixRuleSets.tenantId, kinetixRuleSets.id],
+        target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
         set: {
           definition: ruleSet,
           updatedAt: new Date(),
@@ -164,18 +164,18 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
     const rows = await this.db
-      .select({ definition: kinetixRuleSets.definition })
-      .from(kinetixRuleSets)
-      .where(and(eq(kinetixRuleSets.tenantId, tenantId), eq(kinetixRuleSets.id, ruleSetId)))
+      .select({ definition: kinetikRuleSets.definition })
+      .from(kinetikRuleSets)
+      .where(and(eq(kinetikRuleSets.tenantId, tenantId), eq(kinetikRuleSets.id, ruleSetId)))
       .limit(1);
     return rows[0]?.definition ?? null;
   }
 
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
     const rows = await this.db
-      .select({ definition: kinetixRuleSets.definition })
-      .from(kinetixRuleSets)
-      .where(eq(kinetixRuleSets.tenantId, tenantId));
+      .select({ definition: kinetikRuleSets.definition })
+      .from(kinetikRuleSets)
+      .where(eq(kinetikRuleSets.tenantId, tenantId));
     return rows.map((row) => row.definition);
   }
 
@@ -184,13 +184,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
     // Also when nothing changed, in case an earlier save was interrupted before this step.
     const values = { definition: saved, updatedAt: new Date() };
     await this.db
-      .insert(kinetixWorkflows)
+      .insert(kinetikWorkflows)
       .values({ tenantId, id: saved.id, ...values })
       .onConflictDoUpdate({
-        target: [kinetixWorkflows.tenantId, kinetixWorkflows.id],
+        target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
         set: values,
         // A concurrent save may already have published a later version.
-        setWhere: sql`(${kinetixWorkflows.definition}->>'version')::bigint < ${saved.version}`,
+        setWhere: sql`(${kinetikWorkflows.definition}->>'version')::bigint < ${saved.version}`,
       });
     return saved;
   }
@@ -201,15 +201,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<CheckoutWorkflow> {
     for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
       const rows = await this.db
-        .select({ definition: kinetixWorkflowVersions.definition })
-        .from(kinetixWorkflowVersions)
+        .select({ definition: kinetikWorkflowVersions.definition })
+        .from(kinetikWorkflowVersions)
         .where(
           and(
-            eq(kinetixWorkflowVersions.tenantId, tenantId),
-            eq(kinetixWorkflowVersions.id, workflow.id),
+            eq(kinetikWorkflowVersions.tenantId, tenantId),
+            eq(kinetikWorkflowVersions.id, workflow.id),
           ),
         )
-        .orderBy(desc(kinetixWorkflowVersions.version))
+        .orderBy(desc(kinetikWorkflowVersions.version))
         .limit(1);
       const latest = rows[0]?.definition ?? null;
       const next = planWorkflowVersion(latest, workflow);
@@ -217,16 +217,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
         return latest;
       }
       const inserted = await this.db
-        .insert(kinetixWorkflowVersions)
+        .insert(kinetikWorkflowVersions)
         .values({ tenantId, id: next.id, version: next.version, definition: next })
         .onConflictDoNothing()
-        .returning({ version: kinetixWorkflowVersions.version });
+        .returning({ version: kinetikWorkflowVersions.version });
       if (inserted.length > 0) {
         return next;
       }
       // Another save took this version number.
     }
-    throw new KinetixError(
+    throw new KinetikError(
       'CONFLICT',
       `Workflow "${workflow.id}" is being changed by other requests; try again`,
     );
@@ -234,9 +234,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
     const rows = await this.db
-      .select({ definition: kinetixWorkflows.definition })
-      .from(kinetixWorkflows)
-      .where(and(eq(kinetixWorkflows.tenantId, tenantId), eq(kinetixWorkflows.id, workflowId)))
+      .select({ definition: kinetikWorkflows.definition })
+      .from(kinetikWorkflows)
+      .where(and(eq(kinetikWorkflows.tenantId, tenantId), eq(kinetikWorkflows.id, workflowId)))
       .limit(1);
     return rows[0]?.definition ?? null;
   }
@@ -247,13 +247,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
     version: number,
   ): Promise<CheckoutWorkflow | null> {
     const rows = await this.db
-      .select({ definition: kinetixWorkflowVersions.definition })
-      .from(kinetixWorkflowVersions)
+      .select({ definition: kinetikWorkflowVersions.definition })
+      .from(kinetikWorkflowVersions)
       .where(
         and(
-          eq(kinetixWorkflowVersions.tenantId, tenantId),
-          eq(kinetixWorkflowVersions.id, workflowId),
-          eq(kinetixWorkflowVersions.version, version),
+          eq(kinetikWorkflowVersions.tenantId, tenantId),
+          eq(kinetikWorkflowVersions.id, workflowId),
+          eq(kinetikWorkflowVersions.version, version),
         ),
       )
       .limit(1);
@@ -262,15 +262,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
     const rows = await this.db
-      .select({ definition: kinetixWorkflows.definition })
-      .from(kinetixWorkflows)
-      .where(eq(kinetixWorkflows.tenantId, tenantId));
+      .select({ definition: kinetikWorkflows.definition })
+      .from(kinetikWorkflows)
+      .where(eq(kinetikWorkflows.tenantId, tenantId));
     return rows.map((row) => row.definition);
   }
 
   async saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote> {
     await this.db
-      .insert(kinetixQuotes)
+      .insert(kinetikQuotes)
       .values({
         tenantId,
         id: quote.id,
@@ -280,7 +280,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         createdAt: new Date(quote.createdAt),
       })
       .onConflictDoUpdate({
-        target: [kinetixQuotes.tenantId, kinetixQuotes.id],
+        target: [kinetikQuotes.tenantId, kinetikQuotes.id],
         set: {
           productId: quote.productId,
           expiresAt: new Date(quote.expiresAt),
@@ -292,16 +292,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async getQuoteById(tenantId: string, quoteId: string): Promise<StoredQuote | null> {
     const rows = await this.db
-      .select({ payload: kinetixQuotes.payload })
-      .from(kinetixQuotes)
-      .where(and(eq(kinetixQuotes.tenantId, tenantId), eq(kinetixQuotes.id, quoteId)))
+      .select({ payload: kinetikQuotes.payload })
+      .from(kinetikQuotes)
+      .where(and(eq(kinetikQuotes.tenantId, tenantId), eq(kinetikQuotes.id, quoteId)))
       .limit(1);
     return rows[0]?.payload ?? null;
   }
 
   async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
     await this.db
-      .insert(kinetixSessions)
+      .insert(kinetikSessions)
       .values({
         tenantId,
         id: session.id,
@@ -313,7 +313,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         updatedAt: new Date(session.updatedAt),
       })
       .onConflictDoUpdate({
-        target: [kinetixSessions.tenantId, kinetixSessions.id],
+        target: [kinetikSessions.tenantId, kinetikSessions.id],
         set: {
           workflowId: session.workflowId,
           productId: session.productId,
@@ -342,32 +342,32 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
     if (expectedRevision === null) {
       const inserted = await this.db
-        .insert(kinetixSessions)
+        .insert(kinetikSessions)
         .values({ tenantId, id: session.id, ...values })
         .onConflictDoNothing()
-        .returning({ id: kinetixSessions.id });
+        .returning({ id: kinetikSessions.id });
       return inserted.length > 0;
     }
 
     const updated = await this.db
-      .update(kinetixSessions)
+      .update(kinetikSessions)
       .set(values)
       .where(
         and(
-          eq(kinetixSessions.tenantId, tenantId),
-          eq(kinetixSessions.id, session.id),
-          sql`coalesce((${kinetixSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+          eq(kinetikSessions.tenantId, tenantId),
+          eq(kinetikSessions.id, session.id),
+          sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
         ),
       )
-      .returning({ id: kinetixSessions.id });
+      .returning({ id: kinetikSessions.id });
     return updated.length > 0;
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const rows = await this.db
-      .select({ payload: kinetixSessions.payload })
-      .from(kinetixSessions)
-      .where(and(eq(kinetixSessions.tenantId, tenantId), eq(kinetixSessions.id, sessionId)))
+      .select({ payload: kinetikSessions.payload })
+      .from(kinetikSessions)
+      .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, sessionId)))
       .limit(1);
     return rows[0]?.payload ?? null;
   }
@@ -379,20 +379,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<IdempotencyRecord | null> {
     const rows = await this.db
       .select({
-        key: kinetixIdempotencyKeys.key,
-        tenantId: kinetixIdempotencyKeys.tenantId,
-        scope: kinetixIdempotencyKeys.scope,
-        statusCode: kinetixIdempotencyKeys.statusCode,
-        requestHash: kinetixIdempotencyKeys.requestHash,
-        responseBody: kinetixIdempotencyKeys.responseBody,
-        createdAt: kinetixIdempotencyKeys.createdAt,
+        key: kinetikIdempotencyKeys.key,
+        tenantId: kinetikIdempotencyKeys.tenantId,
+        scope: kinetikIdempotencyKeys.scope,
+        statusCode: kinetikIdempotencyKeys.statusCode,
+        requestHash: kinetikIdempotencyKeys.requestHash,
+        responseBody: kinetikIdempotencyKeys.responseBody,
+        createdAt: kinetikIdempotencyKeys.createdAt,
       })
-      .from(kinetixIdempotencyKeys)
+      .from(kinetikIdempotencyKeys)
       .where(
         and(
-          eq(kinetixIdempotencyKeys.tenantId, tenantId),
-          eq(kinetixIdempotencyKeys.scope, scope),
-          eq(kinetixIdempotencyKeys.key, key),
+          eq(kinetikIdempotencyKeys.tenantId, tenantId),
+          eq(kinetikIdempotencyKeys.scope, scope),
+          eq(kinetikIdempotencyKeys.key, key),
         ),
       )
       .limit(1);
@@ -415,7 +415,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async claimIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<boolean> {
     const inserted = await this.db
-      .insert(kinetixIdempotencyKeys)
+      .insert(kinetikIdempotencyKeys)
       .values({
         tenantId,
         scope: record.scope,
@@ -426,7 +426,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         createdAt: new Date(record.createdAt),
       })
       .onConflictDoNothing()
-      .returning({ key: kinetixIdempotencyKeys.key });
+      .returning({ key: kinetikIdempotencyKeys.key });
     return inserted.length > 0;
   }
 
@@ -435,7 +435,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     record: IdempotencyRecord,
   ): Promise<IdempotencyRecord> {
     await this.db
-      .insert(kinetixIdempotencyKeys)
+      .insert(kinetikIdempotencyKeys)
       .values({
         tenantId,
         scope: record.scope,
@@ -447,9 +447,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
       })
       .onConflictDoUpdate({
         target: [
-          kinetixIdempotencyKeys.tenantId,
-          kinetixIdempotencyKeys.scope,
-          kinetixIdempotencyKeys.key,
+          kinetikIdempotencyKeys.tenantId,
+          kinetikIdempotencyKeys.scope,
+          kinetikIdempotencyKeys.key,
         ],
         set: {
           statusCode: record.statusCode,
@@ -476,53 +476,53 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<StockLevel[]> {
     const rows = await this.db
       .select({
-        sku: kinetixStock.sku,
-        onHand: kinetixStock.onHand,
+        sku: kinetikStock.sku,
+        onHand: kinetikStock.onHand,
         reserved: reservedUnitsSql,
       })
-      .from(kinetixStock)
+      .from(kinetikStock)
       .leftJoin(
-        kinetixReservations,
+        kinetikReservations,
         and(
-          eq(kinetixReservations.tenantId, kinetixStock.tenantId),
-          eq(kinetixReservations.sku, kinetixStock.sku),
+          eq(kinetikReservations.tenantId, kinetikStock.tenantId),
+          eq(kinetikReservations.sku, kinetikStock.sku),
           isActiveSql(now),
         ),
       )
-      .where(and(eq(kinetixStock.tenantId, tenantId), sku ? eq(kinetixStock.sku, sku) : undefined))
-      .groupBy(kinetixStock.sku, kinetixStock.onHand)
-      .orderBy(asc(kinetixStock.sku));
+      .where(and(eq(kinetikStock.tenantId, tenantId), sku ? eq(kinetikStock.sku, sku) : undefined))
+      .groupBy(kinetikStock.sku, kinetikStock.onHand)
+      .orderBy(asc(kinetikStock.sku));
     return rows.map((row) => ({ ...row, available: Math.max(0, row.onHand - row.reserved) }));
   }
 
   async setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void> {
     const values = { onHand, updatedAt: new Date() };
     await this.db
-      .insert(kinetixStock)
+      .insert(kinetikStock)
       .values({ tenantId, sku, ...values })
-      .onConflictDoUpdate({ target: [kinetixStock.tenantId, kinetixStock.sku], set: values });
+      .onConflictDoUpdate({ target: [kinetikStock.tenantId, kinetikStock.sku], set: values });
   }
 
   async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {
-    const set = { onHand: sql`${kinetixStock.onHand} + ${delta}`, updatedAt: new Date() };
+    const set = { onHand: sql`${kinetikStock.onHand} + ${delta}`, updatedAt: new Date() };
     if (delta >= 0) {
       await this.db
-        .insert(kinetixStock)
+        .insert(kinetikStock)
         .values({ tenantId, sku, onHand: delta })
-        .onConflictDoUpdate({ target: [kinetixStock.tenantId, kinetixStock.sku], set });
+        .onConflictDoUpdate({ target: [kinetikStock.tenantId, kinetikStock.sku], set });
       return true;
     }
     const updated = await this.db
-      .update(kinetixStock)
+      .update(kinetikStock)
       .set(set)
       .where(
         and(
-          eq(kinetixStock.tenantId, tenantId),
-          eq(kinetixStock.sku, sku),
-          sql`${kinetixStock.onHand} + ${delta} >= 0`,
+          eq(kinetikStock.tenantId, tenantId),
+          eq(kinetikStock.sku, sku),
+          sql`${kinetikStock.onHand} + ${delta} >= 0`,
         ),
       )
-      .returning({ sku: kinetixStock.sku });
+      .returning({ sku: kinetikStock.sku });
     return updated.length > 0;
   }
 
@@ -532,9 +532,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<InventoryReservation | null> {
     const rows = await this.db
       .select()
-      .from(kinetixReservations)
+      .from(kinetikReservations)
       .where(
-        and(eq(kinetixReservations.tenantId, tenantId), eq(kinetixReservations.id, reservationId)),
+        and(eq(kinetikReservations.tenantId, tenantId), eq(kinetikReservations.id, reservationId)),
       )
       .limit(1);
     return rows[0] ? toReservation(rows[0]) : null;
@@ -545,29 +545,29 @@ export class PostgresStorageAdapter implements StorageAdapter {
     next: InventoryReservation,
     now: string,
   ): Promise<boolean> {
-    const isStock = and(eq(kinetixStock.tenantId, tenantId), eq(kinetixStock.sku, next.sku));
+    const isStock = and(eq(kinetikStock.tenantId, tenantId), eq(kinetikStock.sku, next.sku));
     // Read committed, so that the reads after the row lock see what earlier holders of it wrote.
     return this.db.transaction(
       async (tx) => {
         const [stock] = await tx
-          .select({ onHand: kinetixStock.onHand })
-          .from(kinetixStock)
+          .select({ onHand: kinetikStock.onHand })
+          .from(kinetikStock)
           .where(isStock)
           .for('update');
         const [previous] = await tx
           .select()
-          .from(kinetixReservations)
+          .from(kinetikReservations)
           .where(
-            and(eq(kinetixReservations.tenantId, tenantId), eq(kinetixReservations.id, next.id)),
+            and(eq(kinetikReservations.tenantId, tenantId), eq(kinetikReservations.id, next.id)),
           );
         const [others] = await tx
           .select({ units: reservedUnitsSql })
-          .from(kinetixReservations)
+          .from(kinetikReservations)
           .where(
             and(
-              eq(kinetixReservations.tenantId, tenantId),
-              eq(kinetixReservations.sku, next.sku),
-              ne(kinetixReservations.id, next.id),
+              eq(kinetikReservations.tenantId, tenantId),
+              eq(kinetikReservations.sku, next.sku),
+              ne(kinetikReservations.id, next.id),
               isActiveSql(now),
             ),
           );
@@ -585,7 +585,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
         if (stock && plan.onHand !== stock.onHand) {
           await tx
-            .update(kinetixStock)
+            .update(kinetikStock)
             .set({ onHand: plan.onHand, updatedAt: new Date() })
             .where(isStock);
         }
@@ -597,10 +597,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
           updatedAt: new Date(),
         };
         await tx
-          .insert(kinetixReservations)
+          .insert(kinetikReservations)
           .values({ tenantId, id: next.id, ...values })
           .onConflictDoUpdate({
-            target: [kinetixReservations.tenantId, kinetixReservations.id],
+            target: [kinetikReservations.tenantId, kinetikReservations.id],
             set: values,
           });
         return true;
@@ -617,16 +617,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<InventoryReservation[]> {
     const rows = await this.db
       .select()
-      .from(kinetixReservations)
+      .from(kinetikReservations)
       .where(
         and(
-          eq(kinetixReservations.tenantId, tenantId),
-          eq(kinetixReservations.sku, sku),
-          eq(kinetixReservations.status, 'locked'),
-          lte(kinetixReservations.expiresAt, new Date(now)),
+          eq(kinetikReservations.tenantId, tenantId),
+          eq(kinetikReservations.sku, sku),
+          eq(kinetikReservations.status, 'locked'),
+          lte(kinetikReservations.expiresAt, new Date(now)),
         ),
       )
-      .orderBy(asc(kinetixReservations.expiresAt))
+      .orderBy(asc(kinetikReservations.expiresAt))
       .limit(limit);
     return rows.map(toReservation);
   }

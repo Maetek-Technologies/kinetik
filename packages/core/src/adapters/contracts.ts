@@ -194,9 +194,9 @@ export interface RefundPaymentInput {
 
 /**
  * Implementations must be idempotent per idempotencyKey, and must throw:
- * - KinetixError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
- *   The server retries these with the same key. Errors that are not a KinetixError count as this.
- * - any other KinetixError only when the operation certainly did not take effect.
+ * - KinetikError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
+ *   The server retries these with the same key. Errors that are not a KinetikError count as this.
+ * - any other KinetikError only when the operation certainly did not take effect.
  *
  * createHold and capture may return status "requires_action". The server then waits for the customer
  * and reads the result with getPaymentIntent, which must return a clientSecret while the status is
@@ -211,14 +211,14 @@ export interface PaymentAdapter {
   getPaymentIntent(tenantId: string, paymentIntentId: string): Promise<PaymentIntentRecord | null>;
   /**
    * Verifies a webhook and returns the payment it is about, or null for irrelevant events. Must
-   * throw a KinetixError when the signature is invalid.
+   * throw a KinetikError when the signature is invalid.
    */
   parseWebhook?(
     request: PaymentWebhookRequest,
   ): Promise<PaymentWebhookEvent | null> | PaymentWebhookEvent | null;
 }
 
-export type KinetixStreamEventType =
+export type KinetikStreamEventType =
   | 'session.snapshot'
   | 'session.created'
   | 'session.transitioned'
@@ -227,18 +227,18 @@ export type KinetixStreamEventType =
   | 'payment.updated'
   | 'notification.sent';
 
-export interface KinetixStreamEvent {
+export interface KinetikStreamEvent {
   id: string;
-  type: KinetixStreamEventType;
+  type: KinetikStreamEventType;
   tenantId: string;
   sessionId: string;
   timestamp: string;
   data: Record<string, unknown>;
 }
 
-export type EventSubscriber = (event: KinetixStreamEvent) => void;
+export type EventSubscriber = (event: KinetikStreamEvent) => void;
 
 export interface EventBusAdapter {
-  publish(event: KinetixStreamEvent): Promise<void>;
+  publish(event: KinetikStreamEvent): Promise<void>;
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void;
 }

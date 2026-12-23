@@ -20,7 +20,7 @@ export function QuoteReceiptCard({
 }: QuoteReceiptCardProps) {
   if (isLoading) {
     return (
-      <section className={className} data-kinetix-component="quote-receipt-card" aria-busy="true">
+      <section className={className} data-kinetik-component="quote-receipt-card" aria-busy="true">
         <h3>{title}</h3>
         <p>Calculating quote...</p>
       </section>
@@ -31,8 +31,8 @@ export function QuoteReceiptCard({
     return (
       <section
         className={className}
-        data-kinetix-component="quote-receipt-card"
-        data-kinetix-eligible="false"
+        data-kinetik-component="quote-receipt-card"
+        data-kinetik-eligible="false"
         role="alert"
       >
         <h3>{title}</h3>
@@ -40,7 +40,7 @@ export function QuoteReceiptCard({
           {rejections.map((rejection) => (
             <li
               key={`${rejection.ruleId}-${rejection.code}`}
-              data-kinetix-rejection={rejection.code}
+              data-kinetik-rejection={rejection.code}
             >
               <strong>{rejection.code}:</strong> {rejection.message}
             </li>
@@ -52,7 +52,7 @@ export function QuoteReceiptCard({
 
   if (!breakdown) {
     return (
-      <section className={className} data-kinetix-component="quote-receipt-card">
+      <section className={className} data-kinetik-component="quote-receipt-card">
         <h3>{title}</h3>
         <p>Complete configuration to view your itemized quote.</p>
       </section>
@@ -62,21 +62,21 @@ export function QuoteReceiptCard({
   return (
     <section
       className={className}
-      data-kinetix-component="quote-receipt-card"
-      data-kinetix-eligible="true"
+      data-kinetik-component="quote-receipt-card"
+      data-kinetik-eligible="true"
     >
       <h3>{title}</h3>
-      <ul data-kinetix-line-items="true">
+      <ul data-kinetik-line-items="true">
         {breakdown.lineItems.map((item, idx) => {
           const isSurge = item.phase === 'modifiers' && item.code.toUpperCase().includes('SURGE');
           return (
             <li
               key={`${item.ruleId}-${item.code}-${idx}`}
-              data-kinetix-phase={item.phase}
-              data-kinetix-line-code={item.code}
+              data-kinetik-phase={item.phase}
+              data-kinetik-line-code={item.code}
             >
               <span>
-                {item.label} {isSurge ? <span data-kinetix-badge="surge">Surge</span> : null}
+                {item.label} {isSurge ? <span data-kinetik-badge="surge">Surge</span> : null}
               </span>
               <span>{formatMinorUnits(item.amountMinor, breakdown.currency, locale)}</span>
             </li>
@@ -90,7 +90,7 @@ export function QuoteReceiptCard({
         </div>
         <div>
           <dt>Total</dt>
-          <dd data-kinetix-total="true">
+          <dd data-kinetik-total="true">
             {formatMinorUnits(breakdown.totalMinor, breakdown.currency, locale)}
           </dd>
         </div>

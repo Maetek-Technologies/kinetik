@@ -1,0 +1,1318 @@
+import {
+  type CartContext,
+  CartContextSchema,
+  type CheckoutSession,
+  type CheckoutWorkflow,
+  type EnvironmentContext,
+  EnvironmentContextSchema,
+  GeoPointSchema,
+  KinetikError,
+  KinetikValidationError,
+  KinetikWorkflowError,
+  type PendingTransition,
+  type StockLevel,
+  type StoredQuote,
+  type WorkflowActor,
+  canTransition,
+  createCheckoutSession,
+  evaluatePricing,
+  findReservedContextKeys,
+  getAvailableTransitions,
+  transitionSession,
+  validateProduct,
+  validateProductInputs,
+  validateRuleSet,
+  validateWorkflow,
+} from '@maetek/kinetik-core';
+import { type Context, Hono } from 'hono';
+import { HttpError, mapErrorToHttp } from './errors';
+import { trackedSku } from './services/inventory';
+import { resolveQuoteContext } from './services/quote-context';
+import { hashRequest } from './services/request-hash';
+import { TransitionRunner, withoutPending } from './services/transition-runner';
+import type {
+  ApiSuccessEnvelope,
+  ExecutedEffectRecord,
+  KinetikAuthContext,
+  KinetikServerConfig,
+  PendingPayment,
+  SessionAction,
+} from './types';
+
+type AppVariables = {
+  auth: KinetikAuthContext;
+};
+
+type AppContext = Context<{ Variables: AppVariables }>;
+
+function defaultGenerateId(prefix: string): string {
+  const globalCrypto = globalThis.crypto;
+  if (globalCrypto && typeof globalCrypto.randomUUID === 'function') {
+    return `${prefix}_${globalCrypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+  }
+  if (!isPlainRecord(body)) {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
+  }
+  return body;
+}
+
+function success<T>(data: T): ApiSuccessEnvelope<T> {
+  return { ok: true, data };
+}
+
+/** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
+const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
+
+function requireAdmin(auth: KinetikAuthContext): void {
+  if (auth.role !== 'admin') {
+    throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
+  }
+}
+
+const MAX_STOCK = 2_147_483_647;
+
+function requireStockInteger(body: Record<string, unknown>, field: string, min: number): number {
+  const value = body[field];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > MAX_STOCK) {
+    throw new HttpError(
+      422,
+      'VALIDATION_ERROR',
+      `"${field}" must be an integer from ${min} to ${MAX_STOCK}`,
+    );
+  }
+  return value;
+}
+
+function requireSameRequest(storedHash: string | undefined, requestHash: string): void {
+  if (storedHash !== undefined && storedHash !== requestHash) {
+    throw new HttpError(
+      422,
+      'IDEMPOTENCY_KEY_REUSED',
+      'This Idempotency-Key was already used for a different request',
+    );
+  }
+}
+
+/** The session fields a transition changes. */
+function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
+  const { currentState, status, context, history, processedIdempotencyKeys, updatedAt } = session;
+  return { currentState, status, context, history, processedIdempotencyKeys, updatedAt };
+}
+
+function formatSseFrame(event: {
+  id: string;
+  type: string;
+  timestamp: string;
+  sessionId: string;
+  tenantId: string;
+  data: Record<string, unknown>;
+}): string {
+  const payload = JSON.stringify(event);
+  return `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`;
+}
+
+export class Kinetik {
+  public readonly app: Hono<{ Variables: AppVariables }>;
+  public readonly fetch: (request: Request) => Response | Promise<Response>;
+
+  private readonly config: KinetikServerConfig;
+  private readonly now: () => string;
+  private readonly generateId: (prefix: string) => string;
+  private readonly defaultQuoteTtlSeconds: number;
+  private readonly runner: TransitionRunner;
+
+  constructor(config: KinetikServerConfig) {
+    this.config = config;
+    this.now = config.now ?? (() => new Date().toISOString());
+    this.generateId = config.generateId ?? defaultGenerateId;
+    this.defaultQuoteTtlSeconds = config.defaultQuoteTtlSeconds ?? 900;
+    this.runner = new TransitionRunner({
+      storage: config.storage,
+      payments: config.payments,
+      eventBus: config.eventBus,
+      customEffectHandlers: config.customEffectHandlers,
+      now: this.now,
+      generateId: this.generateId,
+      leaseSeconds: config.transitionLeaseSeconds ?? 120,
+      inventoryTtlSeconds: config.inventoryReservationTtlSeconds ?? 900,
+      allowClientPricingContext: config.allowClientPricingContext ?? false,
+    });
+
+    this.app = new Hono<{ Variables: AppVariables }>();
+    this.registerErrorHandling();
+    this.registerRoutes();
+    this.fetch = (request: Request) => this.app.fetch(request);
+  }
+
+  /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
+  private async loadSession(
+    auth: KinetikAuthContext,
+    sessionId: string,
+    action: SessionAction,
+  ): Promise<CheckoutSession> {
+    const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+    const allowed =
+      session !== null &&
+      (auth.role !== 'customer' || session.customerId === auth.userId) &&
+      (await (this.config.authorizeSession?.({
+        auth,
+        session: withoutPending(session),
+        action,
+      }) ?? true));
+    if (!session || !allowed) {
+      throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
+    }
+    return session;
+  }
+
+  private async loadWorkflow(tenantId: string, workflowId: string): Promise<CheckoutWorkflow> {
+    const workflow = await this.config.storage.getWorkflowById(tenantId, workflowId);
+    if (!workflow) {
+      throw new HttpError(404, 'WORKFLOW_NOT_FOUND', `Workflow "${workflowId}" not found`);
+    }
+    return workflow;
+  }
+
+  /** The workflow version the session started with, whatever was published since. */
+  private async loadSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow> {
+    const { tenantId, workflowId, workflowVersion } = session;
+    return (
+      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
+      // Sessions from before versions were kept can only continue on the current one.
+      (await this.loadWorkflow(tenantId, workflowId))
+    );
+  }
+
+  private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
+    const stock = await this.config.storage.getStockLevel(tenantId, sku, this.now());
+    if (!stock) {
+      throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
+    }
+    return stock;
+  }
+
+  private requireUnlocked(session: CheckoutSession): void {
+    if (session.pendingTransition && this.runner.isLeased(session.pendingTransition)) {
+      throw new HttpError(
+        409,
+        'TRANSITION_IN_PROGRESS',
+        `Another transition is in progress for checkout session "${session.id}"`,
+      );
+    }
+  }
+
+  private async completeSessionCreation(
+    auth: KinetikAuthContext,
+    session: CheckoutSession,
+    workflow: CheckoutWorkflow,
+    effectsExecuted: ExecutedEffectRecord[],
+    idempotency: { key: string; scope: string; requestHash: string } | undefined,
+  ) {
+    const timestamp = this.now();
+    await this.config.eventBus.publish({
+      id: this.generateId('evt'),
+      type: 'session.created',
+      tenantId: auth.tenantId,
+      sessionId: session.id,
+      timestamp,
+      data: {
+        currentState: session.currentState,
+        status: session.status,
+        productId: session.productId,
+        quoteId: session.quoteId,
+      },
+    });
+
+    const responseBody = success({
+      session,
+      currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
+      availableTransitions: getAvailableTransitions(workflow, session, {
+        id: auth.userId,
+        role: auth.role,
+      }),
+      effectsExecuted,
+    });
+
+    if (idempotency) {
+      await this.config.storage.saveIdempotencyRecord(auth.tenantId, {
+        ...idempotency,
+        tenantId: auth.tenantId,
+        statusCode: 201,
+        responseBody,
+        createdAt: timestamp,
+      });
+    }
+    return responseBody;
+  }
+
+  private async publishTransition(
+    session: CheckoutSession,
+    event: string | undefined,
+    fromState: string,
+    actor: WorkflowActor,
+    effectsExecuted: ExecutedEffectRecord[],
+    timestamp: string,
+  ): Promise<void> {
+    await this.config.eventBus.publish({
+      id: this.generateId('evt'),
+      type: 'session.transitioned',
+      tenantId: session.tenantId,
+      sessionId: session.id,
+      timestamp,
+      data: {
+        event,
+        fromState,
+        toState: session.currentState,
+        status: session.status,
+        actor,
+        effectsExecuted,
+      },
+    });
+  }
+
+  /** The payment the customer has to authenticate. Only the session's owner gets its secret. */
+  private async describePendingPayment(
+    auth: KinetikAuthContext,
+    session: CheckoutSession,
+  ): Promise<PendingPayment | null> {
+    const pending = session.pendingTransition;
+    if (!pending?.awaitingPayment) {
+      return null;
+    }
+    const { paymentIntentId } = pending.awaitingPayment;
+    const base = { event: pending.event, paymentIntentId };
+    if (auth.role !== 'customer') {
+      return { ...base, status: 'requires_action' };
+    }
+    try {
+      const intent = await this.config.payments.getPaymentIntent(auth.tenantId, paymentIntentId);
+      return {
+        ...base,
+        status: intent?.status ?? 'requires_action',
+        ...(intent?.clientSecret ? { clientSecret: intent.clientSecret } : {}),
+      };
+    } catch {
+      // The session stays readable while the payment provider is down.
+      return { ...base, status: 'requires_action' };
+    }
+  }
+
+  private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
+    const session = withoutPending(stored);
+    const workflow = await this.loadSessionWorkflow(session);
+    return {
+      session,
+      currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
+      availableTransitions: getAvailableTransitions(workflow, session, {
+        id: auth.userId,
+        role: auth.role,
+      }),
+      pendingPayment: await this.describePendingPayment(auth, stored),
+    };
+  }
+
+  /** Continues an unfinished transition on behalf of the actor who started it. */
+  private async finishPending(
+    session: CheckoutSession,
+    pending: PendingTransition,
+  ): Promise<CheckoutSession> {
+    const { tenantId } = session;
+    const { actor } = pending;
+    this.requireUnlocked(session);
+    const workflow = await this.loadSessionWorkflow(session);
+    const result = await this.runner.resume(tenantId, session, pending);
+
+    if (pending.kind === 'create') {
+      const idempotency =
+        pending.idempotencyKey && pending.requestHash
+          ? {
+              key: pending.idempotencyKey,
+              scope: `create_session:${actor.id}`,
+              requestHash: pending.requestHash,
+            }
+          : undefined;
+      await this.completeSessionCreation(
+        { tenantId, userId: actor.id, role: actor.role },
+        result.session,
+        workflow,
+        result.effectsExecuted,
+        idempotency,
+      );
+    } else {
+      const timestamp = this.now();
+      await this.publishTransition(
+        result.session,
+        pending.event,
+        session.currentState,
+        actor,
+        result.effectsExecuted,
+        timestamp,
+      );
+      if (pending.idempotencyKey && pending.requestHash) {
+        const prefix = `${actor.id}:`;
+        const rawKey = pending.idempotencyKey.startsWith(prefix)
+          ? pending.idempotencyKey.slice(prefix.length)
+          : pending.idempotencyKey;
+        const responseBody = success({
+          session: result.session,
+          fromState: session.currentState,
+          toState: result.session.currentState,
+          event: pending.event,
+          currentStep: workflow.states[result.session.currentState]?.uiStepSchema ?? null,
+          availableTransitions: getAvailableTransitions(workflow, result.session, actor),
+          effectsExecuted: result.effectsExecuted,
+          replayed: false,
+        });
+        await this.config.storage.saveIdempotencyRecord(tenantId, {
+          key: rawKey,
+          tenantId,
+          scope: `session_event:${session.id}:${actor.id}`,
+          requestHash: pending.requestHash,
+          statusCode: 200,
+          responseBody,
+          createdAt: timestamp,
+        });
+      }
+    }
+    return result.session;
+  }
+
+  /** Continues an interrupted event transition when the caller retries the same event. */
+  private async resumeEvent(
+    auth: KinetikAuthContext,
+    workflow: CheckoutWorkflow,
+    session: CheckoutSession,
+    pending: PendingTransition,
+    request: {
+      event: string;
+      payload: Record<string, unknown>;
+      idempotencyKey?: string;
+      requestHash: string;
+    },
+  ) {
+    if (pending.kind !== 'event' || pending.event !== request.event) {
+      throw new HttpError(
+        409,
+        'TRANSITION_PENDING',
+        `Checkout session "${session.id}" has an unfinished "${pending.event ?? 'create'}" transition; retry it first`,
+        { details: { event: pending.event } },
+      );
+    }
+    if (request.idempotencyKey && request.idempotencyKey === pending.idempotencyKey) {
+      requireSameRequest(pending.requestHash, request.requestHash);
+    }
+
+    // After an unknown outcome the original request must be repeated exactly, because the provider
+    // may already have carried it out. After a certain failure the caller may correct the payload.
+    const isDefinitive = pending.lastFailure === 'definitive';
+    const payload = isDefinitive ? request.payload : pending.payload;
+    const actor: WorkflowActor = isDefinitive
+      ? { id: auth.userId, role: auth.role }
+      : pending.actor;
+    const check = canTransition(workflow, session, {
+      event: request.event,
+      actor: { id: auth.userId, role: auth.role },
+      payload,
+    });
+    if (!check.allowed) {
+      throw new KinetikWorkflowError(check.code, check.reason, {
+        fromState: session.currentState,
+        event: request.event,
+        actorRole: auth.role,
+      });
+    }
+    if (check.transition.target !== pending.outcome.currentState) {
+      throw new HttpError(
+        409,
+        'TRANSITION_PENDING',
+        `The unfinished "${request.event}" transition leads to a different state than this request`,
+        { details: { event: pending.event } },
+      );
+    }
+
+    const keys = pending.outcome.processedIdempotencyKeys;
+    return this.runner.resume(auth.tenantId, session, {
+      ...pending,
+      actor,
+      payload,
+      outcome: {
+        ...pending.outcome,
+        context: isDefinitive
+          ? { ...pending.outcome.context, ...payload }
+          : pending.outcome.context,
+        processedIdempotencyKeys:
+          request.idempotencyKey && !keys.includes(request.idempotencyKey)
+            ? [...keys, request.idempotencyKey]
+            : keys,
+      },
+    });
+  }
+
+  private registerErrorHandling(): void {
+    this.app.onError((err, c) => {
+      const mapped = mapErrorToHttp(err);
+      return c.json(mapped.body, mapped.status as 400);
+    });
+
+    this.app.notFound((c) => {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'NOT_FOUND',
+            message: `Route ${c.req.method} ${c.req.path} not found`,
+          },
+        },
+        404,
+      );
+    });
+  }
+
+  private registerRoutes(): void {
+    // Public health endpoint
+    this.app.get('/v1/health', (c) => {
+      return c.json(
+        success({
+          status: 'ok',
+          timestamp: this.now(),
+        }),
+      );
+    });
+
+    // Authentication & tenant boundary middleware for all remaining /v1/* routes
+    this.app.use('/v1/*', async (c, next) => {
+      if (c.req.path === '/v1/health' || c.req.path === PAYMENT_WEBHOOK_PATH) {
+        await next();
+        return;
+      }
+
+      const authCtx = await this.config.auth.verifyRequest(c.req.raw);
+      if (!authCtx) {
+        throw new HttpError(401, 'UNAUTHORIZED', 'Authentication required');
+      }
+
+      const tenantHeader = c.req.header('X-Kinetik-Tenant');
+      if (tenantHeader && tenantHeader !== authCtx.tenantId) {
+        throw new HttpError(
+          403,
+          'TENANT_MISMATCH',
+          `Header X-Kinetik-Tenant ("${tenantHeader}") does not match authenticated tenant ("${authCtx.tenantId}")`,
+        );
+      }
+
+      c.set('auth', authCtx);
+      await next();
+    });
+
+    // Payment provider webhooks. They finish payments whose customer never came back to confirm.
+    this.app.post(PAYMENT_WEBHOOK_PATH, async (c) => {
+      const { payments, storage } = this.config;
+      if (!payments.parseWebhook) {
+        throw new HttpError(404, 'NOT_FOUND', 'The payment adapter does not support webhooks');
+      }
+      const event = await payments.parseWebhook({
+        body: await c.req.text(),
+        getHeader: (name) => c.req.header(name),
+      });
+      const session = event ? await storage.getSessionById(event.tenantId, event.sessionId) : null;
+      const pending = session?.pendingTransition;
+      const awaitedId = pending?.awaitingPayment?.paymentIntentId;
+
+      if (
+        session &&
+        pending &&
+        pending.lastFailure !== 'definitive' &&
+        (awaitedId === undefined || awaitedId === event?.paymentIntentId)
+      ) {
+        try {
+          await this.finishPending(session, pending);
+        } catch (error) {
+          // A certain outcome, such as a failed payment, is recorded. The provider retries the rest.
+          if (!(error instanceof KinetikError) || error.code === 'PAYMENT_INDETERMINATE') {
+            throw error;
+          }
+        }
+      }
+      return c.json(success({ received: true }));
+    });
+
+    // Admin endpoints
+    this.app.post('/v1/admin/products', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const product = validateProduct({ ...body, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveProduct(auth.tenantId, product);
+      return c.json(success({ product: saved }), 201);
+    });
+
+    this.app.get('/v1/admin/products', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const activeOnly = c.req.query('activeOnly') === 'true';
+      const products = await this.config.storage.listProducts(auth.tenantId, { activeOnly });
+      return c.json(success({ products }));
+    });
+
+    this.app.post('/v1/admin/rulesets', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const ruleSet = validateRuleSet({ ...body, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet);
+      return c.json(success({ ruleSet: saved }), 201);
+    });
+
+    this.app.get('/v1/admin/rulesets', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const ruleSets = await this.config.storage.listRuleSets(auth.tenantId);
+      return c.json(success({ ruleSets }));
+    });
+
+    this.app.post('/v1/admin/workflows', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const workflow = validateWorkflow({ ...body, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow);
+      return c.json(success({ workflow: saved }), 201);
+    });
+
+    this.app.get('/v1/admin/workflows', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const workflows = await this.config.storage.listWorkflows(auth.tenantId);
+      return c.json(success({ workflows }));
+    });
+
+    // Inventory
+    this.app.get('/v1/admin/inventory', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const stock = await this.config.storage.listStockLevels(auth.tenantId, this.now());
+      return c.json(success({ stock }));
+    });
+
+    this.app.get('/v1/admin/inventory/:sku', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, c.req.param('sku')) }));
+    });
+
+    this.app.put('/v1/admin/inventory/:sku', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sku = c.req.param('sku');
+      const onHand = requireStockInteger(await readJsonBody(c), 'onHand', 0);
+      await this.config.storage.setStockOnHand(auth.tenantId, sku, onHand);
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+    });
+
+    this.app.post('/v1/admin/inventory/:sku/adjust', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sku = c.req.param('sku');
+      const delta = requireStockInteger(await readJsonBody(c), 'delta', -MAX_STOCK);
+      if (!(await this.config.storage.adjustStockOnHand(auth.tenantId, sku, delta))) {
+        throw new HttpError(
+          409,
+          'INSUFFICIENT_STOCK',
+          `Stock of "${sku}" is too low to remove ${-delta}`,
+        );
+      }
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+    });
+
+    // Catalog lookup
+    this.app.get('/v1/catalog/products/:slug', async (c) => {
+      const auth = c.get('auth');
+      const slug = c.req.param('slug');
+      const product = await this.config.storage.getProductBySlug(auth.tenantId, slug);
+      if (!product || !product.active) {
+        throw new HttpError(404, 'PRODUCT_NOT_FOUND', `Active product "${slug}" not found`);
+      }
+
+      const workflow = product.defaultWorkflowId
+        ? await this.config.storage.getWorkflowById(auth.tenantId, product.defaultWorkflowId)
+        : null;
+
+      const sku = trackedSku(product);
+      const stock = sku
+        ? await this.config.storage.getStockLevel(auth.tenantId, sku, this.now())
+        : null;
+      const inventory = sku ? { inStock: (stock?.available ?? 0) > 0 } : null;
+
+      return c.json(success({ product, workflow, inventory }));
+    });
+
+    // Pricing quote evaluation
+    this.app.post('/v1/quotes', async (c) => {
+      const auth = c.get('auth');
+      const body = await readJsonBody(c);
+
+      const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
+      const productId = typeof body.productId === 'string' ? body.productId : undefined;
+      if (!productSlug && !productId) {
+        throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
+      }
+
+      const product = productId
+        ? await this.config.storage.getProductById(auth.tenantId, productId)
+        : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
+
+      if (!product || !product.active) {
+        throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
+      }
+
+      const ruleSetId =
+        typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
+      if (!ruleSetId) {
+        throw new HttpError(
+          400,
+          'MISSING_RULESET',
+          `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
+        );
+      }
+
+      if (auth.role === 'customer' && ruleSetId !== product.defaultRuleSetId) {
+        throw new HttpError(
+          403,
+          'RULESET_NOT_ALLOWED',
+          "Customers can only be quoted with the product's default ruleset",
+        );
+      }
+
+      const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
+      if (!ruleSet) {
+        throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
+      }
+
+      const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
+      const inputCheck = validateProductInputs(product, inputs);
+      if (!inputCheck.success) {
+        throw inputCheck.error;
+      }
+
+      const timestamp = this.now();
+      const quoteContext = await resolveQuoteContext({
+        auth,
+        body,
+        product,
+        inputs,
+        timestamp,
+        config: this.config,
+      });
+
+      const cartParsed = CartContextSchema.safeParse({
+        quantity: body.quantity ?? 1,
+        inputs,
+        metrics: quoteContext.metrics,
+        promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
+        customer: quoteContext.customer,
+        metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
+      });
+      if (!cartParsed.success) {
+        throw new KinetikValidationError(
+          'Invalid cart context',
+          cartParsed.error.issues.map((i) => ({
+            path: i.path.join('.'),
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+      const cartContext: CartContext = cartParsed.data;
+
+      const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
+      if (!envParsed.success) {
+        throw new KinetikValidationError(
+          'Invalid environment context',
+          envParsed.error.issues.map((i) => ({
+            path: i.path.join('.'),
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+      const environmentContext: EnvironmentContext = envParsed.data;
+
+      const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
+      if (!result.eligible) {
+        throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
+          details: {
+            rejections: result.rejections,
+            trace: result.trace,
+          },
+        });
+      }
+
+      if (result.totalMinor < 0) {
+        throw new HttpError(
+          422,
+          'INVALID_QUOTE_TOTAL',
+          `Quote total cannot be negative (${result.totalMinor})`,
+        );
+      }
+
+      const requestedTtlSeconds =
+        typeof body.ttlSeconds === 'number' &&
+        Number.isFinite(body.ttlSeconds) &&
+        body.ttlSeconds > 0
+          ? body.ttlSeconds
+          : this.defaultQuoteTtlSeconds;
+      const ttlSeconds =
+        auth.role === 'customer'
+          ? Math.min(requestedTtlSeconds, this.defaultQuoteTtlSeconds)
+          : requestedTtlSeconds;
+      const expiresAt = new Date(Date.parse(timestamp) + ttlSeconds * 1000).toISOString();
+
+      const storedQuote: StoredQuote = {
+        id: this.generateId('qt'),
+        tenantId: auth.tenantId,
+        productId: product.id,
+        productSlug: product.slug,
+        ruleSetId: ruleSet.id,
+        ruleSetVersion: ruleSet.version,
+        cartContext,
+        environmentContext,
+        result,
+        createdAt: timestamp,
+        expiresAt,
+      };
+
+      const saved = await this.config.storage.saveQuote(auth.tenantId, storedQuote);
+      return c.json(success({ quote: saved }), 201);
+    });
+
+    // Checkout session creation
+    this.app.post('/v1/checkout/sessions', async (c) => {
+      const auth = c.get('auth');
+      const { tenantId } = auth;
+      const body = await readJsonBody(c);
+
+      const idempotencyKey = c.req.header('Idempotency-Key');
+      const idempotency = idempotencyKey
+        ? {
+            key: idempotencyKey,
+            scope: `create_session:${auth.userId}`,
+            requestHash: await hashRequest(auth.userId, body),
+          }
+        : undefined;
+      let sessionId: string | undefined;
+
+      if (idempotency) {
+        const existing = await this.config.storage.getIdempotencyRecord(
+          tenantId,
+          idempotency.scope,
+          idempotency.key,
+        );
+        if (existing) {
+          requireSameRequest(existing.requestHash, idempotency.requestHash);
+          if (existing.statusCode !== 0) {
+            c.header('X-Idempotency-Replayed', 'true');
+            return c.json(existing.responseBody, existing.statusCode as 201);
+          }
+
+          // An earlier attempt was interrupted. Continue with the session ID it reserved.
+          sessionId = (existing.responseBody as { sessionId: string }).sessionId;
+          const started = await this.config.storage.getSessionById(tenantId, sessionId);
+          if (started) {
+            this.requireUnlocked(started);
+            const workflow = await this.loadSessionWorkflow(started);
+            const result =
+              started.pendingTransition?.kind === 'create'
+                ? await this.runner.resume(tenantId, started, started.pendingTransition)
+                : { session: withoutPending(started), effectsExecuted: [] };
+            return c.json(
+              await this.completeSessionCreation(
+                auth,
+                result.session,
+                workflow,
+                result.effectsExecuted,
+                idempotency,
+              ),
+              201,
+            );
+          }
+        }
+      }
+
+      const quoteId = typeof body.quoteId === 'string' ? body.quoteId : undefined;
+      const initialContext: Record<string, unknown> = isPlainRecord(body.initialContext)
+        ? { ...body.initialContext }
+        : {};
+      const reservedKeys = findReservedContextKeys(initialContext);
+      if (reservedKeys.length > 0) {
+        throw new HttpError(
+          422,
+          'RESERVED_CONTEXT_KEY',
+          `initialContext contains server-managed fields: ${reservedKeys.join(', ')}`,
+        );
+      }
+
+      const nowIso = this.now();
+      let productId = typeof body.productId === 'string' ? body.productId : undefined;
+      let customerId = typeof body.customerId === 'string' ? body.customerId : undefined;
+
+      if (quoteId) {
+        const quote = await this.config.storage.getQuoteById(tenantId, quoteId);
+        const quotedFor = quote?.cartContext.customer?.id;
+        if (!quote || (auth.role === 'customer' && quotedFor !== auth.userId)) {
+          throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${quoteId}" not found`);
+        }
+        if (Date.parse(quote.expiresAt) <= Date.parse(nowIso)) {
+          throw new HttpError(
+            422,
+            'QUOTE_EXPIRED',
+            `Quote "${quoteId}" expired at ${quote.expiresAt}`,
+          );
+        }
+        productId = quote.productId;
+        customerId ??= typeof quotedFor === 'string' ? quotedFor : undefined;
+        initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
+        initialContext.quotedTotalMinor = quote.result.totalMinor;
+        initialContext.currency = quote.result.currency;
+      }
+      if (auth.role === 'customer') {
+        customerId = auth.userId;
+      }
+
+      if (!productId) {
+        throw new HttpError(400, 'MISSING_PRODUCT', 'Either quoteId or productId is required');
+      }
+
+      const product = await this.config.storage.getProductById(tenantId, productId);
+      if (!product) {
+        throw new HttpError(404, 'PRODUCT_NOT_FOUND', `Product "${productId}" not found`);
+      }
+
+      const workflowId =
+        typeof body.workflowId === 'string' ? body.workflowId : product.defaultWorkflowId;
+      if (!workflowId) {
+        throw new HttpError(
+          400,
+          'MISSING_WORKFLOW',
+          `No workflowId supplied and product "${product.slug}" has no defaultWorkflowId`,
+        );
+      }
+      if (auth.role === 'customer' && workflowId !== product.defaultWorkflowId) {
+        throw new HttpError(
+          403,
+          'WORKFLOW_NOT_ALLOWED',
+          "Customers can only check out with the product's default workflow",
+        );
+      }
+      const workflow = await this.loadWorkflow(tenantId, workflowId);
+
+      if (idempotency && !sessionId) {
+        sessionId = this.generateId('sess');
+        const claimed = await this.config.storage.claimIdempotencyRecord(tenantId, {
+          ...idempotency,
+          tenantId,
+          statusCode: 0,
+          responseBody: { sessionId },
+          createdAt: nowIso,
+        });
+        if (!claimed) {
+          throw new HttpError(
+            409,
+            'REQUEST_IN_PROGRESS',
+            'A request with this Idempotency-Key is already being processed',
+          );
+        }
+      }
+
+      const created = createCheckoutSession(workflow, {
+        id: sessionId ?? this.generateId('sess'),
+        productId: product.id,
+        quoteId,
+        customerId,
+        initialContext,
+        timestamp: nowIso,
+      });
+
+      const result = await this.runner.start(
+        tenantId,
+        created.session,
+        {
+          kind: 'create',
+          payload: {},
+          actor: { id: auth.userId, role: auth.role },
+          idempotencyKey,
+          requestHash: idempotency?.requestHash,
+          startedAt: nowIso,
+          effects: created.effectsToExecute,
+          outcome: toOutcome(created.session),
+        },
+        true,
+      );
+
+      return c.json(
+        await this.completeSessionCreation(
+          auth,
+          result.session,
+          workflow,
+          result.effectsExecuted,
+          idempotency,
+        ),
+        201,
+      );
+    });
+
+    // Session retrieval
+    this.app.get('/v1/checkout/sessions/:sessionId', async (c) => {
+      const auth = c.get('auth');
+      const sessionId = c.req.param('sessionId');
+      const session = await this.loadSession(auth, sessionId, 'read');
+      return c.json(success(await this.describeSession(auth, session)));
+    });
+
+    // Finishes a transition after the customer has authenticated its payment
+    this.app.post('/v1/checkout/sessions/:sessionId/payment/confirm', async (c) => {
+      const auth = c.get('auth');
+      const session = await this.loadSession(auth, c.req.param('sessionId'), 'event');
+      const pending = session.pendingTransition;
+      if (!pending) {
+        // Nothing to do, or a webhook got here first.
+        return c.json(success(await this.describeSession(auth, session)));
+      }
+      if (pending.lastFailure === 'definitive') {
+        throw new HttpError(
+          409,
+          'TRANSITION_PENDING',
+          `The "${pending.event ?? 'create'}" transition failed; send it again with a valid payment`,
+          { details: { event: pending.event } },
+        );
+      }
+      const finished = await this.finishPending(session, pending);
+      return c.json(success(await this.describeSession(auth, finished)));
+    });
+
+    // Session transition event dispatch
+    this.app.post('/v1/checkout/sessions/:sessionId/events', async (c) => {
+      const auth = c.get('auth');
+      const sessionId = c.req.param('sessionId');
+      const idempotencyKey = c.req.header('Idempotency-Key');
+      const scope = `session_event:${sessionId}:${auth.userId}`;
+      const scopedEventKey = idempotencyKey ? `${auth.userId}:${idempotencyKey}` : undefined;
+
+      let session = await this.loadSession(auth, sessionId, 'event');
+      const body = await readJsonBody(c);
+      const requestHash = await hashRequest(auth.userId, body);
+
+      if (idempotencyKey) {
+        const existing = await this.config.storage.getIdempotencyRecord(
+          auth.tenantId,
+          scope,
+          idempotencyKey,
+        );
+        if (existing) {
+          requireSameRequest(existing.requestHash, requestHash);
+          const replayBody =
+            isPlainRecord(existing.responseBody) && isPlainRecord(existing.responseBody.data)
+              ? {
+                  ok: true as const,
+                  data: { ...existing.responseBody.data, replayed: true },
+                }
+              : existing.responseBody;
+          c.header('X-Idempotency-Replayed', 'true');
+          return c.json(replayBody, existing.statusCode as 200);
+        }
+      }
+
+      const workflow = await this.loadSessionWorkflow(session);
+
+      const eventName = typeof body.event === 'string' && body.event.length > 0 ? body.event : null;
+      if (!eventName) {
+        throw new HttpError(
+          400,
+          'MISSING_EVENT',
+          'Request body must include a non-empty event name',
+        );
+      }
+      const payload = isPlainRecord(body.payload) ? body.payload : {};
+
+      const nowIso = this.now();
+      const actor: WorkflowActor = { id: auth.userId, role: auth.role };
+      const fromState = session.currentState;
+
+      this.requireUnlocked(session);
+
+      let finalSession: CheckoutSession;
+      let effectsExecuted: ExecutedEffectRecord[] = [];
+      let replayed = false;
+
+      const waiting = session.pendingTransition;
+      if (waiting?.awaitingPayment && waiting.kind === 'event') {
+        const isRetry =
+          waiting.event === eventName &&
+          (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
+        if (!isRetry) {
+          // The customer changed their mind, e.g. to another card. Check that the new event is
+          // valid before canceling the payment they were asked to authenticate.
+          transitionSession(workflow, session, {
+            event: eventName,
+            actor,
+            payload,
+            timestamp: nowIso,
+          });
+          session = await this.runner.abandon(
+            auth.tenantId,
+            session,
+            waiting,
+            waiting.awaitingPayment.paymentIntentId,
+          );
+        }
+      }
+
+      if (session.pendingTransition) {
+        const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
+          event: eventName,
+          payload,
+          idempotencyKey: scopedEventKey,
+          requestHash,
+        });
+        finalSession = result.session;
+        effectsExecuted = result.effectsExecuted;
+      } else {
+        const transitioned = transitionSession(workflow, session, {
+          event: eventName,
+          actor,
+          payload,
+          idempotencyKey: scopedEventKey,
+          timestamp: nowIso,
+        });
+        replayed = transitioned.replayed;
+        finalSession = transitioned.session;
+
+        if (!replayed) {
+          const result = await this.runner.start(auth.tenantId, session, {
+            kind: 'event',
+            event: eventName,
+            payload,
+            actor,
+            idempotencyKey: scopedEventKey,
+            requestHash,
+            startedAt: nowIso,
+            effects: transitioned.effectsToExecute,
+            outcome: toOutcome(transitioned.session),
+          });
+          finalSession = result.session;
+          effectsExecuted = result.effectsExecuted;
+        }
+      }
+
+      if (!replayed) {
+        await this.publishTransition(
+          finalSession,
+          eventName,
+          fromState,
+          actor,
+          effectsExecuted,
+          nowIso,
+        );
+      }
+
+      if (replayed) {
+        c.header('X-Idempotency-Replayed', 'true');
+      }
+
+      const responseBody = success({
+        session: finalSession,
+        fromState,
+        toState: finalSession.currentState,
+        event: eventName,
+        currentStep: workflow.states[finalSession.currentState]?.uiStepSchema ?? null,
+        availableTransitions: getAvailableTransitions(workflow, finalSession, actor),
+        effectsExecuted,
+        replayed,
+      });
+
+      if (idempotencyKey && !replayed) {
+        await this.config.storage.saveIdempotencyRecord(auth.tenantId, {
+          key: idempotencyKey,
+          tenantId: auth.tenantId,
+          scope,
+          requestHash,
+          statusCode: 200,
+          responseBody,
+          createdAt: nowIso,
+        });
+      }
+
+      return c.json(responseBody, 200);
+    });
+
+    // Live operator/driver telemetry ingest
+    this.app.post('/v1/checkout/sessions/:sessionId/telemetry', async (c) => {
+      const auth = c.get('auth');
+      if (auth.role !== 'operator' && auth.role !== 'system' && auth.role !== 'admin') {
+        throw new HttpError(
+          403,
+          'UNAUTHORIZED_ACTOR',
+          'Only operator, system, or admin actors may publish session telemetry',
+        );
+      }
+
+      const sessionId = c.req.param('sessionId');
+      const session = await this.loadSession(auth, sessionId, 'telemetry');
+
+      const body = await readJsonBody(c);
+      const coordinatesParsed = GeoPointSchema.safeParse(body.coordinates);
+      if (!coordinatesParsed.success) {
+        throw new KinetikValidationError(
+          'Invalid telemetry coordinates',
+          coordinatesParsed.error.issues.map((i) => ({
+            path: `coordinates.${i.path.join('.')}`,
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+
+      const telemetryData: Record<string, unknown> = {
+        coordinates: coordinatesParsed.data,
+        actorId: auth.userId,
+        actorRole: auth.role,
+      };
+      if (typeof body.heading === 'number' && Number.isFinite(body.heading)) {
+        telemetryData.heading = body.heading;
+      }
+      if (typeof body.speedKmh === 'number' && Number.isFinite(body.speedKmh)) {
+        telemetryData.speedKmh = body.speedKmh;
+      }
+      if (typeof body.etaSeconds === 'number' && Number.isFinite(body.etaSeconds)) {
+        telemetryData.etaSeconds = body.etaSeconds;
+      }
+
+      const event = {
+        id: this.generateId('evt'),
+        type: 'session.telemetry' as const,
+        tenantId: auth.tenantId,
+        sessionId: session.id,
+        timestamp: this.now(),
+        data: telemetryData,
+      };
+      await this.config.eventBus.publish(event);
+
+      return c.json(success({ event }), 202);
+    });
+
+    // Real-time Server-Sent Events stream
+    this.app.get('/v1/checkout/sessions/:sessionId/stream', async (c) => {
+      const auth = c.get('auth');
+      const sessionId = c.req.param('sessionId');
+      const session = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
+
+      const encoder = new TextEncoder();
+      let unsubscribe: (() => void) | null = null;
+      let closed = false;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          const cleanup = () => {
+            if (closed) {
+              return;
+            }
+            closed = true;
+            if (unsubscribe) {
+              unsubscribe();
+              unsubscribe = null;
+            }
+          };
+
+          const enqueueEvent = (event: {
+            id: string;
+            type: string;
+            timestamp: string;
+            sessionId: string;
+            tenantId: string;
+            data: Record<string, unknown>;
+          }) => {
+            if (closed) {
+              return;
+            }
+            try {
+              controller.enqueue(encoder.encode(formatSseFrame(event)));
+            } catch {
+              cleanup();
+            }
+          };
+
+          // Subscribe before sending snapshot so no in-flight transition is missed.
+          unsubscribe = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
+            enqueueEvent(event);
+          });
+
+          enqueueEvent({
+            id: this.generateId('evt'),
+            type: 'session.snapshot',
+            tenantId: auth.tenantId,
+            sessionId: session.id,
+            timestamp: this.now(),
+            data: { session },
+          });
+
+          const signal = c.req.raw.signal;
+          if (signal.aborted) {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // stream already closed
+            }
+            return;
+          }
+
+          signal.addEventListener(
+            'abort',
+            () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // stream already closed
+              }
+            },
+            { once: true },
+          );
+        },
+        cancel: () => {
+          closed = true;
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    });
+  }
+}
+
+export function createKinetikServer(config: KinetikServerConfig): Kinetik {
+  return new Kinetik(config);
+}

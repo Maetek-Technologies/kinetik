@@ -32,6 +32,17 @@ body {
   flex-wrap: wrap;
 }
 
+.op-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.brand-logo {
+  display: block;
+  flex-shrink: 0;
+}
+
 .op-header h1 {
   margin: 0;
   font-size: 1.35rem;

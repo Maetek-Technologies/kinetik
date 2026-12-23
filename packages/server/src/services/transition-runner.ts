@@ -1,12 +1,12 @@
 import {
   type CheckoutSession,
-  KinetixError,
+  KinetikError,
   type PaymentIntentStatus,
   type PendingTransition,
   type WorkflowEffect,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import type { ExecutedEffectRecord, KinetixServerConfig } from '../types';
+import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
 import { CustomerActionRequiredError, executeEffects } from './effect-executor';
 import { OutOfStockError, SessionInventory } from './inventory';
 
@@ -41,7 +41,7 @@ export type NewPendingTransition = Pick<
 >;
 
 export interface TransitionRunnerConfig
-  extends Pick<KinetixServerConfig, 'storage' | 'payments' | 'eventBus' | 'customEffectHandlers'> {
+  extends Pick<KinetikServerConfig, 'storage' | 'payments' | 'eventBus' | 'customEffectHandlers'> {
   now: () => string;
   generateId: (prefix: string) => string;
   leaseSeconds: number;
@@ -78,7 +78,7 @@ function hasExternalProgress(pending: PendingTransition): boolean {
 }
 
 function isDefinitiveFailure(error: unknown): boolean {
-  return error instanceof KinetixError && error.code !== 'PAYMENT_INDETERMINATE';
+  return error instanceof KinetikError && error.code !== 'PAYMENT_INDETERMINATE';
 }
 
 /**

@@ -1,4 +1,4 @@
-import { KinetixValidationError, KinetixWorkflowError, type WorkflowErrorCode } from '../errors';
+import { KinetikValidationError, KinetikWorkflowError, type WorkflowErrorCode } from '../errors';
 import { evaluateConditionGroup } from '../pricing/engine';
 import { validateAgainstJsonSchema } from '../primitives/json-schema';
 import {
@@ -47,8 +47,8 @@ export type CanTransitionResult =
 
 function formatWorkflowValidationError(
   issues: { path: (string | number)[]; message: string; code: string }[],
-): KinetixValidationError {
-  return new KinetixValidationError(
+): KinetikValidationError {
+  return new KinetikValidationError(
     'Invalid checkout workflow definition',
     issues.map((issue) => ({
       path: issue.path.join('.'),
@@ -60,7 +60,7 @@ function formatWorkflowValidationError(
 
 export function safeValidateWorkflow(
   input: unknown,
-): { success: true; data: CheckoutWorkflow } | { success: false; error: KinetixValidationError } {
+): { success: true; data: CheckoutWorkflow } | { success: false; error: KinetikValidationError } {
   const parsed = CheckoutWorkflowSchema.safeParse(input);
   if (parsed.success) {
     return { success: true, data: parsed.data };
@@ -86,7 +86,7 @@ export function createCheckoutSession(
   const workflow = validateWorkflow(workflowInput);
   const initialNode = workflow.states[workflow.initialState];
   if (!initialNode) {
-    throw new KinetixWorkflowError(
+    throw new KinetikWorkflowError(
       'INVALID_WORKFLOW',
       `Initial state "${workflow.initialState}" not found in workflow "${workflow.id}"`,
       { fromState: workflow.initialState },
@@ -303,7 +303,7 @@ export function transitionSession(
 
   const check = canTransition(workflow, session, request);
   if (!check.allowed) {
-    throw new KinetixWorkflowError(check.code, check.reason, {
+    throw new KinetikWorkflowError(check.code, check.reason, {
       fromState: session.currentState,
       event: request.event,
       actorRole: request.actor.role,
@@ -315,7 +315,7 @@ export function transitionSession(
   const targetNode = workflow.states[transition.target];
 
   if (!fromNode || !targetNode) {
-    throw new KinetixWorkflowError(
+    throw new KinetikWorkflowError(
       'INVALID_WORKFLOW',
       `Transition target "${transition.target}" does not exist in workflow "${workflow.id}"`,
       { fromState: session.currentState, event: request.event, actorRole: request.actor.role },

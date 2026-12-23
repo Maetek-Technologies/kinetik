@@ -1,11 +1,11 @@
 [package]
-name = "kinetix-studio-app"
+name = "kinetik-studio-app"
 version = "0.1.0"
-description = "Kinetix Studio Tauri v2 Desktop Authoring Workspace (studio.kinetik.build)"
+description = "Kinetik Studio Tauri v2 Desktop Authoring Workspace (studio.kinetik.build)"
 edition = "2021"
 
 [lib]
-name = "kinetix_studio_app_lib"
+name = "kinetik_studio_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

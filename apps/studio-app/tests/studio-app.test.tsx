@@ -1,4 +1,4 @@
-import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
@@ -15,6 +15,7 @@ afterEach(() => {
 describe('@maetek/kinetik-studio-app', () => {
   it('adds custom inputSchema field in Product Builder and updates live form preview', () => {
     render(<App initialTab="product" />);
+    expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
     expect(screen.getByTestId('product-valid-badge')).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText('New field key'), { target: { value: 'promoNote' } });
@@ -52,12 +53,12 @@ describe('@maetek/kinetik-studio-app', () => {
   });
 
   it('launches Mobile Simulator and publishes config bundle to @maetek/kinetik-server', async () => {
-    const { kinetix } = await createMetroRideApp({ now: () => '2026-12-22T18:00:00Z' });
+    const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T18:00:00Z' });
     const inProcessFetch: FetchLike = async (input, init) => {
       const { signal: _signal, ...rest } = init ?? {};
-      return kinetix.fetch(new Request(input, rest));
+      return kinetik.fetch(new Request(input, rest));
     };
-    const adminClient = createKinetixClient({
+    const adminClient = createKinetikClient({
       baseUrl: 'https://api.kinetik.build',
       tenantId: METRORIDE_TENANT_ID,
       getAuthToken: () => DEMO_TOKENS.admin,

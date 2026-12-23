@@ -7,13 +7,13 @@ import type {
   CheckoutWorkflow,
   GeoPoint,
   GeoPolygon,
-  KinetixStreamEvent,
+  KinetikStreamEvent,
   OnDemandService,
   PhysicalGood,
   RuleSet,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
-import { type KinetixAuthContext, createKinetixServer } from '../src/index';
+import { type KinetikAuthContext, createKinetikServer } from '../src/index';
 
 const TENANT_ID = 'tnt_metroride';
 const GEOFENCE: GeoPolygon = [
@@ -286,7 +286,7 @@ function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
   const payments = new MemoryPaymentAdapter({ now: () => currentNow });
   const eventBus = new MemoryEventBusAdapter();
 
-  const users: Record<string, KinetixAuthContext> = {
+  const users: Record<string, KinetikAuthContext> = {
     admin: { userId: 'usr_admin', role: 'admin', tenantId: TENANT_ID },
     customer: { userId: 'usr_cust_1', role: 'customer', tenantId: TENANT_ID },
     operator: { userId: 'usr_drv_1', role: 'operator', tenantId: TENANT_ID },
@@ -294,7 +294,7 @@ function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
   };
 
   let idSeq = 0;
-  const server = createKinetixServer({
+  const server = createKinetikServer({
     storage,
     payments,
     eventBus,
@@ -347,14 +347,14 @@ function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
   };
 }
 
-function parseSseFrames(raw: string): KinetixStreamEvent[] {
-  const frames: KinetixStreamEvent[] = [];
+function parseSseFrames(raw: string): KinetikStreamEvent[] {
+  const frames: KinetikStreamEvent[] = [];
   for (const block of raw.split('\n\n')) {
     const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
     if (!dataLine) {
       continue;
     }
-    frames.push(JSON.parse(dataLine.slice(6)) as KinetixStreamEvent);
+    frames.push(JSON.parse(dataLine.slice(6)) as KinetikStreamEvent);
   }
   return frames;
 }
@@ -376,7 +376,7 @@ describe('@maetek/kinetik-server end-to-end (MetroRide & Retail)', () => {
     // Mismatched tenant header rejected
     const mismatch = await harness.req('/v1/admin/products', {
       token: 'admin',
-      headers: { 'X-Kinetix-Tenant': 'tnt_spoofed' },
+      headers: { 'X-Kinetik-Tenant': 'tnt_spoofed' },
     });
     expect(mismatch.status).toBe(403);
 

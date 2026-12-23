@@ -1,17 +1,17 @@
 {
   "name": "@maetek/kinetik-core",
   "version": "0.2.0",
-  "description": "Zero-IO domain engine for Kinetix: product schemas, deterministic pricing & rules evaluator, and checkout state machine.",
+  "description": "Zero-IO domain engine for Kinetik: product schemas, deterministic pricing & rules evaluator, and checkout state machine.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "url": "https://github.com/Maetek-Technologies/kinetik.git",
     "directory": "packages/core"
   },
   "bugs": {
-    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+    "url": "https://github.com/Maetek-Technologies/kinetik/issues"
   },
   "sideEffects": false,
   "publishConfig": {

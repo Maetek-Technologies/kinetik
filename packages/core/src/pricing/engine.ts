@@ -1,4 +1,4 @@
-import { type EligibilityRejection, KinetixRuleError, KinetixValidationError } from '../errors';
+import { type EligibilityRejection, KinetikRuleError, KinetikValidationError } from '../errors';
 import {
   GeoPointSchema,
   GeoPolygonSchema,
@@ -316,8 +316,8 @@ function buildEvaluationContext(
 function formatZodError(
   label: string,
   issues: { path: (string | number)[]; message: string; code: string }[],
-): KinetixValidationError {
-  return new KinetixValidationError(
+): KinetikValidationError {
+  return new KinetikValidationError(
     `Invalid ${label}`,
     issues.map((issue) => ({
       path: issue.path.join('.'),
@@ -337,7 +337,7 @@ export function validateRuleSet(input: unknown): RuleSet {
 
 export function safeValidateRuleSet(
   input: unknown,
-): { success: true; data: RuleSet } | { success: false; error: KinetixValidationError } {
+): { success: true; data: RuleSet } | { success: false; error: KinetikValidationError } {
   const parsed = RuleSetSchema.safeParse(input);
   if (parsed.success) {
     return { success: true, data: parsed.data };
@@ -380,7 +380,7 @@ function applyPricingAction(
     case 'add_per_unit': {
       const rawUnits = resolveFact(context, action.fact);
       if (typeof rawUnits !== 'number' || !Number.isFinite(rawUnits)) {
-        throw new KinetixRuleError(
+        throw new KinetikRuleError(
           'INVALID_METRIC_FACT',
           `Rule "${rule.id}" expected numeric fact "${action.fact}" for add_per_unit action "${action.code}"`,
           { ruleId: rule.id, fact: action.fact, actual: rawUnits },
@@ -388,7 +388,7 @@ function applyPricingAction(
       }
 
       if (rawUnits < 0) {
-        throw new KinetixRuleError(
+        throw new KinetikRuleError(
           'INVALID_METRIC_FACT',
           `Rule "${rule.id}" received a negative value for fact "${action.fact}" in add_per_unit action "${action.code}"`,
           { ruleId: rule.id, fact: action.fact, actual: rawUnits },
@@ -525,7 +525,7 @@ export function evaluatePricing(
   const ruleSet = ruleSetParsed.data;
 
   if (product.baseCurrency !== ruleSet.currency) {
-    throw new KinetixRuleError(
+    throw new KinetikRuleError(
       'CURRENCY_MISMATCH',
       `Product currency "${product.baseCurrency}" does not match ruleset currency "${ruleSet.currency}"`,
       {

@@ -2,7 +2,7 @@ import {
   type CapturePaymentInput,
   type CreatePaymentHoldInput,
   type CurrencyCode,
-  KinetixError,
+  KinetikError,
   type PaymentAdapter,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
@@ -19,8 +19,8 @@ import type {
   StripeRequestOptionsLike,
 } from './types';
 
-const TENANT_META_KEY = 'kinetix_tenant_id';
-const SESSION_META_KEY = 'kinetix_session_id';
+const TENANT_META_KEY = 'kinetik_tenant_id';
+const SESSION_META_KEY = 'kinetik_session_id';
 
 /** Events after which a payment that waited for the customer can be completed or abandoned. */
 const SETTLED_EVENTS: ReadonlySet<string> = new Set([
@@ -85,8 +85,8 @@ function isIndeterminateStripeError(
   return statusCode >= 500 || statusCode === 409 || statusCode === 429;
 }
 
-function mapStripeError(operation: string, error: unknown): KinetixError {
-  if (error instanceof KinetixError) {
+function mapStripeError(operation: string, error: unknown): KinetikError {
+  if (error instanceof KinetikError) {
     return error;
   }
   const code = getStripeErrorCode(error);
@@ -94,21 +94,21 @@ function mapStripeError(operation: string, error: unknown): KinetixError {
   const message = error instanceof Error ? error.message : `Stripe ${operation} failed`;
 
   if (code === 'resource_missing' || statusCode === 404) {
-    return new KinetixError('PAYMENT_NOT_FOUND', message, {
+    return new KinetikError('PAYMENT_NOT_FOUND', message, {
       operation,
       stripeCode: code,
     });
   }
 
   if (isIndeterminateStripeError(error, code, statusCode)) {
-    return new KinetixError('PAYMENT_INDETERMINATE', message, {
+    return new KinetikError('PAYMENT_INDETERMINATE', message, {
       operation,
       stripeCode: code,
       statusCode,
     });
   }
 
-  return new KinetixError('PAYMENT_FAILED', message, {
+  return new KinetikError('PAYMENT_FAILED', message, {
     operation,
     stripeCode: code,
     statusCode,
@@ -200,7 +200,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
     } else if ('apiKey' in config && config.apiKey) {
       this.client = new Stripe(config.apiKey, config.stripeConfig) as unknown as StripeClientLike;
     } else {
-      throw new KinetixError(
+      throw new KinetikError(
         'INVALID_STRIPE_CONFIG',
         'StripePaymentAdapter requires either "apiKey" or "client"',
       );
@@ -221,7 +221,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
     }
     const current = await this.client.paymentIntents.retrieve(intent.id);
     if (current.status === 'processing') {
-      throw new KinetixError('PAYMENT_INDETERMINATE', 'Stripe is still processing this payment', {
+      throw new KinetikError('PAYMENT_INDETERMINATE', 'Stripe is still processing this payment', {
         operation,
         paymentIntentId: intent.id,
       });
@@ -240,7 +240,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
       return intent;
     }
     if (operation === 'createHold' && intent.status === 'succeeded') {
-      throw new KinetixError(
+      throw new KinetikError(
         'PAYMENT_INDETERMINATE',
         'Stripe hold settled immediately instead of requiring capture; manual reconciliation required',
         { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
@@ -252,7 +252,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
     } catch {
       // Already canceled, or not cancelable: it is reported as failed either way.
     }
-    throw new KinetixError(
+    throw new KinetikError(
       'PAYMENT_FAILED',
       `Stripe payment did not complete (status "${intent.status}")`,
       { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
@@ -291,7 +291,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
           const current = await this.client.paymentIntents.retrieve(input.paymentIntentId);
           const intentTenantId = current.metadata?.[TENANT_META_KEY];
           if (intentTenantId && intentTenantId !== input.tenantId) {
-            throw new KinetixError(
+            throw new KinetikError(
               'PAYMENT_NOT_FOUND',
               `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
             );
@@ -327,7 +327,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
       }
 
       if (!input.paymentMethodId) {
-        throw new KinetixError(
+        throw new KinetikError(
           'PAYMENT_FAILED',
           'Immediate capture requires paymentMethodId when paymentIntentId is not provided',
         );
@@ -422,7 +422,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
 
   parseWebhook(request: PaymentWebhookRequest): PaymentWebhookEvent | null {
     if (!this.webhookSecret) {
-      throw new KinetixError(
+      throw new KinetikError(
         'INVALID_STRIPE_CONFIG',
         'StripePaymentAdapter requires "webhookSecret" to receive webhooks',
       );
@@ -450,7 +450,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
       return this.client.webhooks.constructEvent(payload, signature, webhookSecret);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Invalid Stripe webhook signature';
-      throw new KinetixError('WEBHOOK_SIGNATURE_INVALID', message);
+      throw new KinetikError('WEBHOOK_SIGNATURE_INVALID', message);
     }
   }
 }

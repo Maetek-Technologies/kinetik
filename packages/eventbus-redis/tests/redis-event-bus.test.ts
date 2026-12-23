@@ -1,11 +1,11 @@
 import { MemoryPaymentAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
 import {
-  type KinetixStreamEvent,
+  type KinetikStreamEvent,
   validateProduct,
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { createKinetikServer } from '@maetek/kinetik-server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type NodeRedisSubscriberLike,
@@ -193,7 +193,7 @@ class MockRedisBroker {
   }
 }
 
-function makeEvent(overrides: Partial<KinetixStreamEvent> = {}): KinetixStreamEvent {
+function makeEvent(overrides: Partial<KinetikStreamEvent> = {}): KinetikStreamEvent {
   return {
     id: 'evt_1',
     type: 'session.transitioned',
@@ -330,14 +330,14 @@ describe('@maetek/kinetik-eventbus-redis', () => {
       },
     };
 
-    const serverA = createKinetixServer({
+    const serverA = createKinetikServer({
       storage,
       payments,
       eventBus: busA,
       auth,
       now: () => '2026-12-22T12:00:00Z',
     });
-    const serverB = createKinetixServer({
+    const serverB = createKinetikServer({
       storage,
       payments,
       eventBus: busB,
@@ -431,8 +431,8 @@ describe('@maetek/kinetik-eventbus-redis', () => {
     const chanB = formatRedisEventChannel('kinetik:test', 'tnt', '1:sess_a');
     expect(chanA).not.toBe(chanB);
 
-    const receivedA: KinetixStreamEvent[] = [];
-    const receivedB: KinetixStreamEvent[] = [];
+    const receivedA: KinetikStreamEvent[] = [];
+    const receivedB: KinetikStreamEvent[] = [];
     bus.subscribe('tnt:1', 'sess_a', (event) => receivedA.push(event));
     bus.subscribe('tnt', '1:sess_a', (event) => receivedB.push(event));
     await bus.flushSubscriptions();
@@ -503,7 +503,7 @@ describe('@maetek/kinetik-eventbus-redis', () => {
       onError: (ctx) => errors.push(ctx),
     });
 
-    const received: KinetixStreamEvent[] = [];
+    const received: KinetikStreamEvent[] = [];
     bus.subscribe('tnt_1', 'sess_1', () => {
       throw new Error('listener boom');
     });
@@ -539,7 +539,7 @@ describe('@maetek/kinetik-eventbus-redis', () => {
       closeClientsOnClose: true,
     });
 
-    const received: KinetixStreamEvent[] = [];
+    const received: KinetikStreamEvent[] = [];
     const unsubscribe = bus.subscribe('tnt_nr', 'sess_nr', (event) => received.push(event));
     await bus.flushSubscriptions();
 

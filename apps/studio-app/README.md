@@ -1,6 +1,8 @@
-# `@maetek/kinetik-studio-app` (Kinetix Studio · `studio.kinetik.build`)
+<img src="../../images/kinetik-mark.png" alt="Kinetik Mark" width="56" />
 
-Desktop-first Tauri v2 & web authoring workspace for visually configuring Kinetix commerce schemas:
+# `@maetek/kinetik-studio-app` (Kinetik Studio · `studio.kinetik.build`)
+
+Desktop-first Tauri v2 & web authoring workspace for visually configuring Kinetik commerce schemas:
 
 - **Product Builder:** Edit `Product` metadata and custom `inputSchema` fields with live `<DynamicProductConfigurator />` preview.
 - **Rule Sandbox:** Toggle rules, adjust peak surge factors, test geofences/tiers locally in real time via `@maetek/kinetik-core`'s `evaluatePricing()`, and inspect the full execution trace.

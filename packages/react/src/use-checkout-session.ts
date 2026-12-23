@@ -1,23 +1,23 @@
 import {
   type DispatchEventResponse,
   type GetSessionResponse,
-  KinetixClientError,
+  KinetikClientError,
   type PendingPayment,
   type RequestOptions,
   type StreamConnectionState,
 } from '@maetek/kinetik-client';
 import type {
   CheckoutSession,
-  KinetixStreamEvent,
+  KinetikStreamEvent,
   UiStep,
   WorkflowTransition,
 } from '@maetek/kinetik-core';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useKinetixClient } from './context';
+import { useKinetikClient } from './context';
 
 export interface UseCheckoutSessionOptions {
   stream?: boolean;
-  onEvent?: (event: KinetixStreamEvent) => void;
+  onEvent?: (event: KinetikStreamEvent) => void;
 }
 
 export interface UseCheckoutSessionResult {
@@ -26,8 +26,8 @@ export interface UseCheckoutSessionResult {
   availableTransitions: WorkflowTransition[];
   /** Set while a payment waits for the customer to authenticate. */
   pendingPayment: PendingPayment | null;
-  latestTelemetry: KinetixStreamEvent | null;
-  streamEvents: KinetixStreamEvent[];
+  latestTelemetry: KinetikStreamEvent | null;
+  streamEvents: KinetikStreamEvent[];
   connectionState: StreamConnectionState;
   isLoading: boolean;
   isTransitioning: boolean;
@@ -56,7 +56,7 @@ export function useCheckoutSession(
   options: UseCheckoutSessionOptions = {},
 ): UseCheckoutSessionResult {
   const { stream = true, onEvent } = options;
-  const client = useKinetixClient();
+  const client = useKinetikClient();
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
@@ -64,8 +64,8 @@ export function useCheckoutSession(
   const [currentStep, setCurrentStep] = useState<UiStep | null>(null);
   const [availableTransitions, setAvailableTransitions] = useState<WorkflowTransition[]>([]);
   const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null);
-  const [latestTelemetry, setLatestTelemetry] = useState<KinetixStreamEvent | null>(null);
-  const [streamEvents, setStreamEvents] = useState<KinetixStreamEvent[]>([]);
+  const [latestTelemetry, setLatestTelemetry] = useState<KinetikStreamEvent | null>(null);
+  const [streamEvents, setStreamEvents] = useState<KinetikStreamEvent[]>([]);
   const [connectionState, setConnectionState] = useState<StreamConnectionState>('closed');
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(sessionId));
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
@@ -177,7 +177,7 @@ export function useCheckoutSession(
         const normalized = err instanceof Error ? err : new Error(String(err));
         await loadSession();
         if (
-          !(normalized instanceof KinetixClientError) ||
+          !(normalized instanceof KinetikClientError) ||
           normalized.code !== 'PAYMENT_ACTION_REQUIRED'
         ) {
           setError(normalized);

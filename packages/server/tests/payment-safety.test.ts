@@ -1,4 +1,4 @@
-import { KinetixError, type WorkflowEffect, validateWorkflow } from '@maetek/kinetik-core';
+import { KinetikError, type WorkflowEffect, validateWorkflow } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { PRICE, TENANT, setup } from './harness';
 
@@ -198,7 +198,7 @@ describe('at-most-once payments', () => {
           const intent = await payments.capture(input);
           if (lost) {
             lost = false;
-            throw new KinetixError('PAYMENT_INDETERMINATE', 'timeout');
+            throw new KinetikError('PAYMENT_INDETERMINATE', 'timeout');
           }
           return intent;
         },
@@ -219,7 +219,7 @@ describe('at-most-once payments', () => {
     const t = await setup({
       effects: [{ type: 'CREATE_PAYMENT_HOLD' }, { type: 'CAPTURE_PAYMENT' }],
       fail: (operation) =>
-        operation === 'capture' && declined ? new KinetixError('PAYMENT_FAILED', 'declined') : null,
+        operation === 'capture' && declined ? new KinetikError('PAYMENT_FAILED', 'declined') : null,
     });
     const { id } = await t.session();
     expect((await t.send(id, 'PAY', CARD)).status).toBe(402);
@@ -261,7 +261,7 @@ describe('unsuccessful payments', () => {
   it('keeps the session unpaid after a decline, and allows another card or a cancellation', async () => {
     let declined = true;
     const t = await setup({
-      fail: () => (declined ? new KinetixError('PAYMENT_FAILED', 'declined') : null),
+      fail: () => (declined ? new KinetikError('PAYMENT_FAILED', 'declined') : null),
     });
     const first = await t.session();
     expect((await t.send(first.id, 'PAY', CARD, 'alice', 'k')).status).toBe(402);
@@ -361,7 +361,7 @@ describe('audit regressions', () => {
     const t = await setup({
       fail: (operation) =>
         operation === 'capture' && failCapture
-          ? new KinetixError('PAYMENT_FAILED', 'declined')
+          ? new KinetikError('PAYMENT_FAILED', 'declined')
           : null,
     });
     await t.storage.saveWorkflow(
@@ -620,7 +620,7 @@ describe('customer authentication (3-D Secure)', () => {
     t.payments.completeCustomerAction(TENANT, intentId);
     const lookup = t.payments.getPaymentIntent.bind(t.payments);
     t.payments.getPaymentIntent = async () => {
-      throw new KinetixError('PAYMENT_INDETERMINATE', 'timeout');
+      throw new KinetikError('PAYMENT_INDETERMINATE', 'timeout');
     };
     const event = { tenantId: TENANT, sessionId: id, paymentIntentId: intentId };
     expect((await t.webhook(event)).status).toBe(503);

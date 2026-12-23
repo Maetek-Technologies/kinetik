@@ -6,7 +6,7 @@ import type {
 } from '@maetek/kinetik-client';
 import type {
   CheckoutSession,
-  KinetixStreamEvent,
+  KinetikStreamEvent,
   UiStep,
   UiStepType,
   WorkflowTransition,
@@ -19,7 +19,7 @@ export interface CheckoutStepComponentProps {
   session: CheckoutSession;
   currentStep: UiStep;
   availableTransitions: WorkflowTransition[];
-  latestTelemetry: KinetixStreamEvent | null;
+  latestTelemetry: KinetikStreamEvent | null;
   connectionState: StreamConnectionState;
   isTransitioning: boolean;
   dispatchEvent: (
@@ -39,7 +39,7 @@ export interface CheckoutOrchestratorProps {
   locale?: string;
   stream?: boolean;
   className?: string;
-  onEvent?: (event: KinetixStreamEvent) => void;
+  onEvent?: (event: KinetikStreamEvent) => void;
   /**
    * Shows the payment provider's authentication (3-D Secure), e.g. by calling
    * stripe.handleNextAction({ clientSecret }). Throw if the customer did not succeed.
@@ -86,7 +86,7 @@ function PaymentActionPrompt({
   };
 
   return (
-    <div data-kinetix-payment-action="true">
+    <div data-kinetik-payment-action="true">
       <p>Your bank needs you to verify this payment.</p>
       <button type="button" disabled={disabled || isVerifying} onClick={() => void verify()}>
         Verify payment
@@ -108,11 +108,11 @@ function DefaultPaymentAuthorizationStep({
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
 
   return (
-    <div data-kinetix-step="payment_authorization">
+    <div data-kinetik-step="payment_authorization">
       <h3>{currentStep.title ?? 'Payment Authorization'}</h3>
       {currentStep.description ? <p>{currentStep.description}</p> : null}
       {quotedTotal !== null ? (
-        <p data-kinetix-amount="true">Amount: {formatMinorUnits(quotedTotal, currency)}</p>
+        <p data-kinetik-amount="true">Amount: {formatMinorUnits(quotedTotal, currency)}</p>
       ) : null}
       <label htmlFor={`pm-${session.id}`}>Payment Method ID</label>
       <input
@@ -174,19 +174,19 @@ function DefaultStepView({
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
 
   return (
-    <div data-kinetix-step={currentStep.stepType}>
+    <div data-kinetik-step={currentStep.stepType}>
       <h3>{currentStep.title ?? defaultTitleByType[currentStep.stepType]}</h3>
       {currentStep.description ? <p>{currentStep.description}</p> : null}
       <p>
         State: <strong>{session.currentState}</strong>
       </p>
       {latestTelemetry ? (
-        <p data-kinetix-telemetry="true">
+        <p data-kinetik-telemetry="true">
           Telemetry received: {JSON.stringify(latestTelemetry.data)}
         </p>
       ) : null}
       {finalCharge !== null ? (
-        <p data-kinetix-final-charge="true">
+        <p data-kinetik-final-charge="true">
           Total charged: {formatMinorUnits(finalCharge, currency)}
         </p>
       ) : null}
@@ -225,7 +225,7 @@ export function CheckoutOrchestrator({
     return (
       <section
         className={className}
-        data-kinetix-component="checkout-orchestrator"
+        data-kinetik-component="checkout-orchestrator"
         aria-busy="true"
       >
         <p>Loading checkout session...</p>
@@ -235,7 +235,7 @@ export function CheckoutOrchestrator({
 
   if (state.error && !state.session) {
     return (
-      <section className={className} data-kinetix-component="checkout-orchestrator" role="alert">
+      <section className={className} data-kinetik-component="checkout-orchestrator" role="alert">
         <p>{state.error.message}</p>
       </section>
     );
@@ -243,7 +243,7 @@ export function CheckoutOrchestrator({
 
   if (!state.session || !state.currentStep) {
     return (
-      <section className={className} data-kinetix-component="checkout-orchestrator">
+      <section className={className} data-kinetik-component="checkout-orchestrator">
         <p>No active checkout session.</p>
       </section>
     );
@@ -265,9 +265,9 @@ export function CheckoutOrchestrator({
   return (
     <section
       className={className}
-      data-kinetix-component="checkout-orchestrator"
-      data-kinetix-state={state.session.currentState}
-      data-kinetix-connection={state.connectionState}
+      data-kinetik-component="checkout-orchestrator"
+      data-kinetik-state={state.session.currentState}
+      data-kinetik-connection={state.connectionState}
     >
       {state.error || actionError ? (
         <p role="alert">{state.error?.message ?? actionError}</p>

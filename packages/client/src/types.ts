@@ -3,7 +3,7 @@ import type {
   CheckoutWorkflow,
   EnvironmentContext,
   GeoPoint,
-  KinetixStreamEvent,
+  KinetikStreamEvent,
   PaymentIntentStatus,
   Product,
   RuleSet,
@@ -15,7 +15,7 @@ import type {
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-export interface KinetixClientConfig {
+export interface KinetikClientConfig {
   baseUrl: string;
   tenantId?: string;
   getAuthToken?: () => string | null | undefined | Promise<string | null | undefined>;
@@ -123,13 +123,13 @@ export interface PublishTelemetryRequest {
 }
 
 export interface PublishTelemetryResponse {
-  event: KinetixStreamEvent;
+  event: KinetikStreamEvent;
 }
 
 export type StreamConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 
 export interface StreamSessionOptions {
-  onEvent: (event: KinetixStreamEvent) => void;
+  onEvent: (event: KinetikStreamEvent) => void;
   onError?: (error: unknown) => void;
   onStateChange?: (state: StreamConnectionState) => void;
   initialRetryDelayMs?: number;

@@ -8,20 +8,20 @@ import {
   type CheckoutSession,
   type CheckoutWorkflow,
   type InventoryReservation,
-  KinetixError,
+  KinetikError,
   type Product,
   type RuleSet,
   type StorageAdapter,
   type StoredQuote,
 } from '@maetek/kinetik-core';
-import { createKinetixServer } from '@maetek/kinetik-server';
+import { createKinetikServer } from '@maetek/kinetik-server';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/pglite';
 import { describe, expect, it } from 'vitest';
 import {
   PostgresStorageAdapter,
-  bootstrapKinetixSchema,
-  kinetixSchema,
+  bootstrapKinetikSchema,
+  kinetikSchema,
   pointToWkt,
   polygonToWkt,
   stContainsPointSql,
@@ -232,7 +232,7 @@ function runStorageContractSuite(
             ...sampleProductA,
             id: 'prod_other',
           }),
-        ).rejects.toThrow(KinetixError);
+        ).rejects.toThrow(KinetikError);
 
         // Renaming slug frees old slug
         await adapter.saveProduct('tnt_1', { ...sampleProductA, slug: 'ride-plus' });
@@ -370,26 +370,26 @@ runStorageContractSuite('MemoryStorageAdapter', async () => ({
 
 runStorageContractSuite('PostgresStorageAdapter (PGlite)', async () => {
   const client = new PGlite();
-  const db = drizzle(client, { schema: kinetixSchema });
-  await bootstrapKinetixSchema(db);
+  const db = drizzle(client, { schema: kinetikSchema });
+  await bootstrapKinetikSchema(db);
   return {
     adapter: new PostgresStorageAdapter({ db }),
     cleanup: () => client.close(),
   };
 });
 
-describe('bootstrapKinetixSchema', () => {
+describe('bootstrapKinetikSchema', () => {
   it('keeps workflows that were saved before versions existed', async () => {
     const client = new PGlite();
-    const db = drizzle(client, { schema: kinetixSchema });
+    const db = drizzle(client, { schema: kinetikSchema });
     try {
-      await bootstrapKinetixSchema(db);
+      await bootstrapKinetikSchema(db);
       const old = { ...sampleWorkflow, version: 3 };
       await db
-        .insert(kinetixSchema.kinetixWorkflows)
+        .insert(kinetikSchema.kinetikWorkflows)
         .values({ tenantId: 'tnt_1', id: old.id, definition: old });
-      await bootstrapKinetixSchema(db);
-      await bootstrapKinetixSchema(db);
+      await bootstrapKinetikSchema(db);
+      await bootstrapKinetikSchema(db);
 
       const adapter = new PostgresStorageAdapter({ db });
       expect((await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' })).version).toBe(4);
@@ -403,8 +403,8 @@ describe('bootstrapKinetixSchema', () => {
 describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
   it('persists full quote -> session -> payment capture lifecycle in real PostgreSQL (PGlite)', async () => {
     const client = new PGlite();
-    const db = drizzle(client, { schema: kinetixSchema });
-    await bootstrapKinetixSchema(db);
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
 
     try {
       const storage = new PostgresStorageAdapter({ db });
@@ -415,7 +415,7 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       await storage.saveRuleSet('tnt_1', sampleRuleSet);
       await storage.saveWorkflow('tnt_1', sampleWorkflow);
 
-      const server = createKinetixServer({
+      const server = createKinetikServer({
         storage,
         payments,
         eventBus,
@@ -475,8 +475,8 @@ describe('PostGIS SQL helpers', () => {
     expect(polygonToWkt(polygon)).toBe(
       'POLYGON((-122.52 37.7, -122.36 37.7, -122.36 37.82, -122.52 37.7))',
     );
-    expect(() => pointToWkt({ lat: 99, lng: 0 })).toThrow(KinetixError);
-    expect(() => polygonToWkt([point, center])).toThrow(KinetixError);
+    expect(() => pointToWkt({ lat: 99, lng: 0 })).toThrow(KinetikError);
+    expect(() => polygonToWkt([point, center])).toThrow(KinetikError);
 
     const dialect = new PgDialect();
     const containsQuery = dialect.sqlToQuery(stContainsPointSql(point, polygon));

@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { type Kinetix, type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
+import { type Kinetik, type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
@@ -20,7 +20,7 @@ export interface MetroRideAppOptions {
 }
 
 export interface MetroRideApp {
-  kinetix: Kinetix;
+  kinetik: Kinetik;
   storage: MemoryStorageAdapter;
   payments: MemoryPaymentAdapter;
   eventBus: MemoryEventBusAdapter;
@@ -36,7 +36,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
   await storage.saveRuleSet(METRORIDE_TENANT_ID, metrorideRuleSet);
   await storage.saveWorkflow(METRORIDE_TENANT_ID, metrorideWorkflow);
 
-  const tokenDirectory: Record<string, KinetixAuthContext> = {
+  const tokenDirectory: Record<string, KinetikAuthContext> = {
     [DEMO_TOKENS.admin]: { userId: 'usr_admin', role: 'admin', tenantId: METRORIDE_TENANT_ID },
     [DEMO_TOKENS.rider]: { userId: 'usr_rider_1', role: 'customer', tenantId: METRORIDE_TENANT_ID },
     [DEMO_TOKENS.driver]: {
@@ -46,7 +46,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     },
   };
 
-  const kinetix = createKinetixServer({
+  const kinetik = createKinetikServer({
     storage,
     payments,
     eventBus,
@@ -61,5 +61,5 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     },
   });
 
-  return { kinetix, storage, payments, eventBus };
+  return { kinetik, storage, payments, eventBus };
 }

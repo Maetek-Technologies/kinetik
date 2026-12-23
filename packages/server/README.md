@@ -1,14 +1,14 @@
 # `@maetek/kinetik-server`
 
-Web-Standard Hono HTTP and SSE server for the Kinetix commerce framework. Runs on Node.js, Bun, Deno, and Cloudflare Workers via standard `Request`/`Response` handlers.
+Web-Standard Hono HTTP and SSE server for the Kinetik commerce framework. Runs on Node.js, Bun, Deno, and Cloudflare Workers via standard `Request`/`Response` handlers.
 
 ## Usage
 
 ```ts
 import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
-import { Kinetix } from '@maetek/kinetik-server';
+import { Kinetik } from '@maetek/kinetik-server';
 
-const kinetix = new Kinetix({
+const kinetik = new Kinetik({
   storage: new MemoryStorageAdapter(),
   payments: new MemoryPaymentAdapter(),
   eventBus: new MemoryEventBusAdapter(),
@@ -23,7 +23,7 @@ const kinetix = new Kinetix({
 
 export default {
   port: 4000,
-  fetch: kinetix.fetch,
+  fetch: kinetik.fetch,
 };
 ```
 

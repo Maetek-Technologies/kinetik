@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  KinetixValidationError,
+  KinetikValidationError,
   safeValidateProduct,
   validateAgainstJsonSchema,
   validateProduct,
@@ -51,7 +51,7 @@ describe('product schemas & validators', () => {
     });
     expect(res.success).toBe(false);
     if (!res.success) {
-      expect(res.error).toBeInstanceOf(KinetixValidationError);
+      expect(res.error).toBeInstanceOf(KinetikValidationError);
       expect(res.error.issues.some((i) => i.path === 'slug')).toBe(true);
       expect(res.error.issues.some((i) => i.path === 'baseCurrency')).toBe(true);
     }
@@ -71,7 +71,7 @@ describe('product schemas & validators', () => {
           },
         },
       }),
-    ).toThrow(KinetixValidationError);
+    ).toThrow(KinetikValidationError);
   });
 
   it('catches invalid TimeSlotResource min/max bounds and duplicate OnDemandService tiers', () => {

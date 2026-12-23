@@ -1,9 +1,9 @@
 export {
-  type KinetixContextValue,
-  KinetixProvider,
-  type KinetixProviderProps,
-  useKinetixClient,
-  useKinetixContext,
+  type KinetikContextValue,
+  KinetikProvider,
+  type KinetikProviderProps,
+  useKinetikClient,
+  useKinetikContext,
 } from './context';
 export {
   useCheckoutSession,

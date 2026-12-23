@@ -1,11 +1,19 @@
-# Kinetix (`@maetek/kinetik-*`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/kinetik-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./images/kinetik-logo-light.png" />
+    <img alt="Kinetik Logo" src="./images/kinetik.jpeg" width="220" />
+  </picture>
+</p>
 
-**Kinetix** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
+# Kinetik (`@maetek/kinetik-*`)
+
+**Kinetik** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
 
 **Website & Domain:** [`kinetik.build`](https://kinetik.build) · Docs (`docs.kinetik.build`) · Studio (`studio.kinetik.build`) · Demo API (`api.kinetik.build`)  
 **Documentation:** Read the **[Developer's Guide](./docs/DEVELOPERS_GUIDE.md)** · Track progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
 
-Unlike static SKU + linear cart engines, Kinetix models commerce as:
+Unlike static SKU + linear cart engines, Kinetik models commerce as:
 1. **Configurable Products & Resources** (`physical`, `on_demand_service`, `time_slot_resource`, `digital`) with tenant-defined JSON Schema inputs.
 2. **Deterministic Rules & Pricing Engine** (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing auditable itemized quote traces in integer minor units.
 3. **Stateful Checkout Routines** modeled as declarative directed state graphs supporting both linear retail flows and multi-stage service fulfillment workflows.
@@ -13,13 +21,14 @@ Unlike static SKU + linear cart engines, Kinetix models commerce as:
 ## Workspace Structure
 
 ```text
-kinetix/
+kinetik/
 ├── package.json                 # Root workspace config (pnpm + Turborepo + Biome + Changesets)
 ├── pnpm-workspace.yaml
 ├── turbo.json
 ├── tsconfig.base.json
 ├── biome.json
 ├── .changeset/                  # Changesets config for public @maetek/kinetik-* npm releases
+├── images/                      # Canonical brand logo & transparent marks (kinetik.jpeg, kinetik-mark.png)
 ├── docs/                        # Architecture docs & PROJECT_PLAN.md progress tracker
 ├── packages/
 │   ├── core/                    # @maetek/kinetik-core — Zero-IO domain engine & adapter contracts
@@ -32,7 +41,7 @@ kinetix/
 │   ├── react/                   # @maetek/kinetik-react — Headless React provider & hooks
 │   └── ui/                      # @maetek/kinetik-ui — Schema-driven React components
 ├── crates/
-│   └── tauri-plugin-kinetix/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
+│   └── tauri-plugin-kinetik/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
 ├── apps/
 │   ├── customer-app/            # @maetek/kinetik-customer-app — Tauri v2 Rider app (build.kinetik.customer)
 │   ├── operator-app/            # @maetek/kinetik-operator-app — Tauri v2 Driver app (build.kinetik.operator)
@@ -57,10 +66,10 @@ kinetix/
 | [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
 | [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
 | [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
-| [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetix`), and auto-flush. |
+| [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetik`), and auto-flush. |
 | [`@maetek/kinetik-studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
 | [`@maetek/kinetik-web`](./apps/web) | **Implemented** | Official `kinetik.build` landing page, live `@maetek/kinetik-core` pricing playground, and searchable docs portal. |
-| [`tauri-plugin-kinetix`](./crates/tauri-plugin-kinetix) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
+| [`tauri-plugin-kinetik`](./crates/tauri-plugin-kinetik) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 
 ## Common Commands
 

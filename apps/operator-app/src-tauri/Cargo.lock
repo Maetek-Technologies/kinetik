@@ -1499,14 +1499,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "kinetix-operator-app"
+name = "kinetik-operator-app"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
- "tauri-plugin-kinetix",
+ "tauri-plugin-kinetik",
 ]
 
 [[package]]
@@ -2848,7 +2848,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-plugin-kinetix"
+name = "tauri-plugin-kinetik"
 version = "0.1.0"
 dependencies = [
  "serde",
