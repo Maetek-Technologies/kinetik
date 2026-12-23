@@ -1,0 +1,330 @@
+import { PGlite } from '@electric-sql/pglite';
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@kinetix/adapter-memory';
+import {
+  type CheckoutSession,
+  type CheckoutWorkflow,
+  KinetixError,
+  type Product,
+  type RuleSet,
+  type StorageAdapter,
+  type StoredQuote,
+} from '@kinetix/core';
+import { createKinetixServer } from '@kinetix/server';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { drizzle } from 'drizzle-orm/pglite';
+import { describe, expect, it } from 'vitest';
+import {
+  PostgresStorageAdapter,
+  bootstrapKinetixSchema,
+  kinetixSchema,
+  pointToWkt,
+  polygonToWkt,
+  stContainsPointSql,
+  stWithinRadiusKmSql,
+} from '../src/index';
+
+const sampleProductA: Product = {
+  id: 'prod_a',
+  tenantId: 'tnt_1',
+  slug: 'ride-standard',
+  name: 'Ride Standard',
+  archetype: 'on_demand_service',
+  baseCurrency: 'USD',
+  defaultRuleSetId: 'rs_1',
+  defaultWorkflowId: 'wf_1',
+  active: true,
+  inputSchema: { type: 'object', properties: {} },
+  fulfillmentConfig: {
+    requiresOperatorMatch: true,
+    requiresOriginDestination: false,
+    supportsLiveMetering: true,
+  },
+};
+
+const sampleRuleSet: RuleSet = {
+  id: 'rs_1',
+  tenantId: 'tnt_1',
+  name: 'Standard Pricing',
+  version: 1,
+  currency: 'USD',
+  roundingMode: 'half_even',
+  rules: [
+    {
+      id: 'base',
+      name: 'Base',
+      phase: 'base_rate',
+      priority: 1,
+      enabled: true,
+      conditions: {},
+      actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base fare', amountMinor: 500 }],
+    },
+  ],
+};
+
+const sampleWorkflow: CheckoutWorkflow = {
+  id: 'wf_1',
+  tenantId: 'tnt_1',
+  name: 'Simple Flow',
+  version: 1,
+  initialState: 'Quote',
+  states: {
+    Quote: {
+      id: 'Quote',
+      label: 'Quote',
+      terminal: false,
+      uiStepSchema: { stepType: 'payment_authorization' },
+      transitions: [
+        {
+          event: 'PAY',
+          target: 'Done',
+          allowedActors: ['customer'],
+          effects: [{ type: 'CAPTURE_PAYMENT' }],
+        },
+      ],
+    },
+    Done: {
+      id: 'Done',
+      label: 'Done',
+      terminal: true,
+      uiStepSchema: { stepType: 'receipt' },
+      transitions: [],
+    },
+  },
+};
+
+function runStorageContractSuite(
+  name: string,
+  createAdapter: () => Promise<{ adapter: StorageAdapter; cleanup?: () => Promise<void> }>,
+) {
+  describe(`StorageAdapter contract: ${name}`, () => {
+    it('supports tenant-scoped CRUD, activeOnly, slug rename, and DUPLICATE_SLUG conflicts', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        await adapter.saveProduct('tnt_1', sampleProductA);
+        await adapter.saveProduct('tnt_1', {
+          ...sampleProductA,
+          id: 'prod_inactive',
+          slug: 'ride-legacy',
+          active: false,
+        });
+        await adapter.saveProduct('tnt_2', {
+          ...sampleProductA,
+          tenantId: 'tnt_2',
+        });
+
+        expect((await adapter.getProductBySlug('tnt_1', 'ride-standard'))?.id).toBe('prod_a');
+        expect((await adapter.getProductBySlug('tnt_2', 'ride-standard'))?.tenantId).toBe('tnt_2');
+        expect(await adapter.getProductById('tnt_2', 'prod_inactive')).toBeNull();
+        expect(await adapter.listProducts('tnt_1')).toHaveLength(2);
+        expect(await adapter.listProducts('tnt_1', { activeOnly: true })).toHaveLength(1);
+
+        // Duplicate slug owned by a different product ID in same tenant fails
+        await expect(
+          adapter.saveProduct('tnt_1', {
+            ...sampleProductA,
+            id: 'prod_other',
+          }),
+        ).rejects.toThrow(KinetixError);
+
+        // Renaming slug frees old slug
+        await adapter.saveProduct('tnt_1', { ...sampleProductA, slug: 'ride-plus' });
+        expect(await adapter.getProductBySlug('tnt_1', 'ride-standard')).toBeNull();
+        expect((await adapter.getProductBySlug('tnt_1', 'ride-plus'))?.id).toBe('prod_a');
+
+        // Rulesets & workflows
+        await adapter.saveRuleSet('tnt_1', sampleRuleSet);
+        await adapter.saveWorkflow('tnt_1', sampleWorkflow);
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.name).toBe('Standard Pricing');
+        expect(await adapter.getRuleSetById('tnt_2', 'rs_1')).toBeNull();
+        expect(await adapter.listRuleSets('tnt_1')).toHaveLength(1);
+        expect((await adapter.getWorkflowById('tnt_1', 'wf_1'))?.id).toBe('wf_1');
+        expect(await adapter.listWorkflows('tnt_1')).toHaveLength(1);
+
+        // Quotes
+        const quote: StoredQuote = {
+          id: 'qt_1',
+          tenantId: 'tnt_1',
+          productId: 'prod_a',
+          productSlug: 'ride-plus',
+          ruleSetId: 'rs_1',
+          ruleSetVersion: 1,
+          cartContext: { quantity: 1, inputs: {} },
+          environmentContext: { timestamp: '2026-12-22T12:00:00Z' },
+          result: {
+            eligible: true,
+            currency: 'USD',
+            rejections: [],
+            lineItems: [],
+            subtotalMinor: 500,
+            totalMinor: 500,
+            phaseTotals: { base_rate: 500, modifiers: 0, fees_and_taxes: 0 },
+            trace: [],
+            ruleSetId: 'rs_1',
+            ruleSetVersion: 1,
+            productId: 'prod_a',
+            evaluatedAt: '2026-12-22T12:00:00Z',
+          },
+          createdAt: '2026-12-22T12:00:00Z',
+          expiresAt: '2026-12-22T12:15:00Z',
+        };
+        await adapter.saveQuote('tnt_1', quote);
+        expect((await adapter.getQuoteById('tnt_1', 'qt_1'))?.result.totalMinor).toBe(500);
+        expect(await adapter.getQuoteById('tnt_2', 'qt_1')).toBeNull();
+
+        // Sessions
+        const session: CheckoutSession = {
+          id: 'sess_1',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          quoteId: 'qt_1',
+          currentState: 'Quote',
+          status: 'active',
+          context: { quotedTotalMinor: 500 },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-22T12:00:00Z',
+          updatedAt: '2026-12-22T12:00:00Z',
+        };
+        await adapter.saveSession('tnt_1', session);
+        await adapter.saveSession('tnt_1', {
+          ...session,
+          currentState: 'Done',
+          status: 'completed',
+          updatedAt: '2026-12-22T12:01:00Z',
+        });
+        expect((await adapter.getSessionById('tnt_1', 'sess_1'))?.currentState).toBe('Done');
+        expect(await adapter.getSessionById('tnt_2', 'sess_1')).toBeNull();
+
+        // Idempotency records
+        await adapter.saveIdempotencyRecord('tnt_1', {
+          key: 'idem_1',
+          tenantId: 'tnt_1',
+          scope: 'session_event:sess_1',
+          statusCode: 200,
+          responseBody: { ok: true, data: { toState: 'Done' } },
+          createdAt: '2026-12-22T12:01:00Z',
+        });
+        expect(
+          (await adapter.getIdempotencyRecord('tnt_1', 'session_event:sess_1', 'idem_1'))
+            ?.statusCode,
+        ).toBe(200);
+        expect(
+          await adapter.getIdempotencyRecord('tnt_2', 'session_event:sess_1', 'idem_1'),
+        ).toBeNull();
+      } finally {
+        await cleanup?.();
+      }
+    });
+  });
+}
+
+runStorageContractSuite('MemoryStorageAdapter', async () => ({
+  adapter: new MemoryStorageAdapter(),
+}));
+
+runStorageContractSuite('PostgresStorageAdapter (PGlite)', async () => {
+  const client = new PGlite();
+  const db = drizzle(client, { schema: kinetixSchema });
+  await bootstrapKinetixSchema(db);
+  return {
+    adapter: new PostgresStorageAdapter({ db }),
+    cleanup: () => client.close(),
+  };
+});
+
+describe('PostgresStorageAdapter + @kinetix/server integration', () => {
+  it('persists full quote -> session -> payment capture lifecycle in real PostgreSQL (PGlite)', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetixSchema });
+    await bootstrapKinetixSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T12:00:00Z' });
+      const eventBus = new MemoryEventBusAdapter();
+
+      await storage.saveProduct('tnt_1', sampleProductA);
+      await storage.saveRuleSet('tnt_1', sampleRuleSet);
+      await storage.saveWorkflow('tnt_1', sampleWorkflow);
+
+      const server = createKinetixServer({
+        storage,
+        payments,
+        eventBus,
+        now: () => '2026-12-22T12:00:00Z',
+        auth: {
+          verifyRequest: () => ({ userId: 'usr_1', role: 'customer', tenantId: 'tnt_1' }),
+        },
+      });
+
+      const quoteRes = await server.app.request('/v1/quotes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productSlug: 'ride-standard' }),
+      });
+      expect(quoteRes.status).toBe(201);
+      const quoteId = ((await quoteRes.json()) as { data: { quote: { id: string } } }).data.quote
+        .id;
+
+      const sessRes = await server.app.request('/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quoteId }),
+      });
+      expect(sessRes.status).toBe(201);
+      const sessionId = ((await sessRes.json()) as { data: { session: { id: string } } }).data
+        .session.id;
+
+      const payRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'pg_idem_1' },
+        body: JSON.stringify({ event: 'PAY', payload: { paymentMethodId: 'pm_pg_card' } }),
+      });
+      expect(payRes.status).toBe(200);
+
+      const persisted = await storage.getSessionById('tnt_1', sessionId);
+      expect(persisted?.currentState).toBe('Done');
+      expect(persisted?.status).toBe('completed');
+      expect(persisted?.context.capturedAmountMinor).toBe(500);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe('PostGIS SQL helpers', () => {
+  it('formats validated WKT and generates parameterized Drizzle SQL', () => {
+    const point = { lat: 37.7749, lng: -122.4194 };
+    const center = { lat: 37.7897, lng: -122.4014 };
+    const polygon = [
+      { lat: 37.7, lng: -122.52 },
+      { lat: 37.7, lng: -122.36 },
+      { lat: 37.82, lng: -122.36 },
+    ];
+
+    expect(pointToWkt(point)).toBe('POINT(-122.4194 37.7749)');
+    // Auto-closes ring
+    expect(polygonToWkt(polygon)).toBe(
+      'POLYGON((-122.52 37.7, -122.36 37.7, -122.36 37.82, -122.52 37.7))',
+    );
+    expect(() => pointToWkt({ lat: 99, lng: 0 })).toThrow(KinetixError);
+    expect(() => polygonToWkt([point, center])).toThrow(KinetixError);
+
+    const dialect = new PgDialect();
+    const containsQuery = dialect.sqlToQuery(stContainsPointSql(point, polygon));
+    expect(containsQuery.sql).toContain('ST_Contains');
+    expect(containsQuery.params).toContain(-122.4194);
+    expect(containsQuery.params).toContain(37.7749);
+
+    const radiusQuery = dialect.sqlToQuery(stWithinRadiusKmSql(point, center, 2.5));
+    expect(radiusQuery.sql).toContain('ST_DWithin');
+    expect(radiusQuery.params).toContain(2500);
+    expect(() => stWithinRadiusKmSql(point, center, -5)).toThrow(RangeError);
+  });
+});

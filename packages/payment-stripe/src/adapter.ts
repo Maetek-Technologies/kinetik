@@ -1,0 +1,329 @@
+import {
+  type CapturePaymentInput,
+  type CreatePaymentHoldInput,
+  type CurrencyCode,
+  KinetixError,
+  type PaymentAdapter,
+  type PaymentIntentRecord,
+  type PaymentIntentStatus,
+  type RefundPaymentInput,
+  type ReleasePaymentHoldInput,
+} from '@kinetix/core';
+import Stripe from 'stripe';
+import type {
+  StripeClientLike,
+  StripePaymentAdapterConfig,
+  StripePaymentIntentLike,
+  StripeRequestOptionsLike,
+} from './types';
+
+const TENANT_META_KEY = 'kinetix_tenant_id';
+const SESSION_META_KEY = 'kinetix_session_id';
+
+function serializeMetadata(
+  tenantId: string,
+  sessionId: string,
+  extra?: Record<string, unknown>,
+): Record<string, string> {
+  const result: Record<string, string> = {
+    [TENANT_META_KEY]: tenantId,
+    [SESSION_META_KEY]: sessionId,
+  };
+  if (!extra) {
+    return result;
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined && value !== null) {
+      result[key] = typeof value === 'string' ? value : JSON.stringify(value);
+    }
+  }
+  return result;
+}
+
+function getStripeErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const err = error as { code?: unknown; type?: unknown };
+  return typeof err.code === 'string' ? err.code : undefined;
+}
+
+function getStripeStatusCode(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const err = error as { statusCode?: unknown };
+  return typeof err.statusCode === 'number' ? err.statusCode : undefined;
+}
+
+function mapStripeError(operation: string, error: unknown): KinetixError {
+  if (error instanceof KinetixError) {
+    return error;
+  }
+  const code = getStripeErrorCode(error);
+  const statusCode = getStripeStatusCode(error);
+  const message = error instanceof Error ? error.message : `Stripe ${operation} failed`;
+
+  if (code === 'resource_missing' || statusCode === 404) {
+    return new KinetixError('PAYMENT_NOT_FOUND', message, {
+      operation,
+      stripeCode: code,
+    });
+  }
+
+  return new KinetixError('PAYMENT_FAILED', message, {
+    operation,
+    stripeCode: code,
+    statusCode,
+  });
+}
+
+function extractRefundedAmount(intent: StripePaymentIntentLike, fallback = 0): number {
+  if (
+    intent.latest_charge &&
+    typeof intent.latest_charge === 'object' &&
+    typeof intent.latest_charge.amount_refunded === 'number'
+  ) {
+    return intent.latest_charge.amount_refunded;
+  }
+  return fallback;
+}
+
+function mapStripeStatus(
+  stripeStatus: string,
+  capturedAmountMinor: number,
+  refundedAmountMinor: number,
+): PaymentIntentStatus {
+  if (capturedAmountMinor > 0 && refundedAmountMinor >= capturedAmountMinor) {
+    return 'refunded';
+  }
+  switch (stripeStatus) {
+    case 'requires_capture':
+      return 'authorized';
+    case 'succeeded':
+      return 'captured';
+    case 'canceled':
+      return 'released';
+    default:
+      return 'failed';
+  }
+}
+
+function toPaymentIntentRecord(
+  intent: StripePaymentIntentLike,
+  fallbackTenantId: string,
+  fallbackSessionId: string,
+  updatedAtIso: string,
+  refundedFallback = 0,
+): PaymentIntentRecord {
+  const metadata = intent.metadata ?? {};
+  const capturedAmountMinor = intent.amount_received;
+  const refundedAmountMinor = extractRefundedAmount(intent, refundedFallback);
+  const paymentMethodId =
+    typeof intent.payment_method === 'string'
+      ? intent.payment_method
+      : (intent.payment_method?.id ?? '');
+
+  return {
+    id: intent.id,
+    tenantId: metadata[TENANT_META_KEY] ?? fallbackTenantId,
+    sessionId: metadata[SESSION_META_KEY] ?? fallbackSessionId,
+    status: mapStripeStatus(intent.status, capturedAmountMinor, refundedAmountMinor),
+    currency: intent.currency.toUpperCase() as CurrencyCode,
+    authorizedAmountMinor: intent.amount,
+    capturedAmountMinor,
+    refundedAmountMinor,
+    paymentMethodId,
+    metadata: Object.keys(metadata).length > 0 ? { ...metadata } : undefined,
+    createdAt: new Date(intent.created * 1000).toISOString(),
+    updatedAt: updatedAtIso,
+  };
+}
+
+function buildRequestOptions(idempotencyKey?: string): StripeRequestOptionsLike | undefined {
+  return idempotencyKey ? { idempotencyKey } : undefined;
+}
+
+export class StripePaymentAdapter implements PaymentAdapter {
+  private readonly client: StripeClientLike;
+  private readonly autoIncrementAuthorization: boolean;
+  private readonly now: () => string;
+
+  constructor(config: StripePaymentAdapterConfig) {
+    if ('client' in config && config.client) {
+      this.client = config.client;
+    } else if ('apiKey' in config && config.apiKey) {
+      this.client = new Stripe(config.apiKey, config.stripeConfig) as unknown as StripeClientLike;
+    } else {
+      throw new KinetixError(
+        'INVALID_STRIPE_CONFIG',
+        'StripePaymentAdapter requires either "apiKey" or "client"',
+      );
+    }
+
+    this.autoIncrementAuthorization = config.autoIncrementAuthorization ?? true;
+    this.now = config.now ?? (() => new Date().toISOString());
+  }
+
+  async createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord> {
+    try {
+      const intent = await this.client.paymentIntents.create(
+        {
+          amount: input.amountMinor,
+          currency: input.currency.toLowerCase(),
+          payment_method: input.paymentMethodId,
+          capture_method: 'manual',
+          confirm: true,
+          automatic_payment_methods: {
+            enabled: true,
+            allow_redirects: 'never',
+          },
+          metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata),
+        },
+        buildRequestOptions(input.idempotencyKey),
+      );
+      return toPaymentIntentRecord(intent, input.tenantId, input.sessionId, this.now());
+    } catch (error) {
+      throw mapStripeError('createHold', error);
+    }
+  }
+
+  async capture(input: CapturePaymentInput): Promise<PaymentIntentRecord> {
+    try {
+      if (input.paymentIntentId) {
+        if (this.autoIncrementAuthorization) {
+          const current = await this.client.paymentIntents.retrieve(input.paymentIntentId);
+          if (current.status === 'requires_capture' && input.amountMinor > current.amount) {
+            await this.client.paymentIntents.incrementAuthorization(
+              input.paymentIntentId,
+              {
+                amount: input.amountMinor,
+                metadata: input.metadata
+                  ? serializeMetadata(input.tenantId, input.sessionId, input.metadata)
+                  : undefined,
+              },
+              buildRequestOptions(
+                input.idempotencyKey ? `${input.idempotencyKey}:increment` : undefined,
+              ),
+            );
+          }
+        }
+
+        const captured = await this.client.paymentIntents.capture(
+          input.paymentIntentId,
+          {
+            amount_to_capture: input.amountMinor,
+            ...(input.metadata
+              ? { metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata) }
+              : {}),
+          },
+          buildRequestOptions(input.idempotencyKey),
+        );
+        return toPaymentIntentRecord(captured, input.tenantId, input.sessionId, this.now());
+      }
+
+      if (!input.paymentMethodId) {
+        throw new KinetixError(
+          'PAYMENT_FAILED',
+          'Immediate capture requires paymentMethodId when paymentIntentId is not provided',
+        );
+      }
+
+      const created = await this.client.paymentIntents.create(
+        {
+          amount: input.amountMinor,
+          currency: input.currency.toLowerCase(),
+          payment_method: input.paymentMethodId,
+          capture_method: 'automatic',
+          confirm: true,
+          automatic_payment_methods: {
+            enabled: true,
+            allow_redirects: 'never',
+          },
+          metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata),
+        },
+        buildRequestOptions(input.idempotencyKey),
+      );
+      return toPaymentIntentRecord(created, input.tenantId, input.sessionId, this.now());
+    } catch (error) {
+      throw mapStripeError('capture', error);
+    }
+  }
+
+  async releaseHold(input: ReleasePaymentHoldInput): Promise<PaymentIntentRecord> {
+    try {
+      const canceled = await this.client.paymentIntents.cancel(
+        input.paymentIntentId,
+        {
+          cancellation_reason: 'requested_by_customer',
+        },
+        buildRequestOptions(input.idempotencyKey),
+      );
+      return toPaymentIntentRecord(canceled, input.tenantId, input.sessionId, this.now());
+    } catch (error) {
+      throw mapStripeError('releaseHold', error);
+    }
+  }
+
+  async refund(input: RefundPaymentInput): Promise<PaymentIntentRecord> {
+    try {
+      const refund = await this.client.refunds.create(
+        {
+          payment_intent: input.paymentIntentId,
+          ...(input.amountMinor !== undefined ? { amount: input.amountMinor } : {}),
+          ...(input.reason ? { metadata: { reason: input.reason } } : {}),
+        },
+        buildRequestOptions(input.idempotencyKey),
+      );
+
+      const updated = await this.client.paymentIntents.retrieve(input.paymentIntentId, {
+        expand: ['latest_charge'],
+      });
+      return toPaymentIntentRecord(
+        updated,
+        input.tenantId,
+        input.sessionId,
+        this.now(),
+        refund.amount,
+      );
+    } catch (error) {
+      throw mapStripeError('refund', error);
+    }
+  }
+
+  async getPaymentIntent(
+    tenantId: string,
+    paymentIntentId: string,
+  ): Promise<PaymentIntentRecord | null> {
+    try {
+      const intent = await this.client.paymentIntents.retrieve(paymentIntentId, {
+        expand: ['latest_charge'],
+      });
+      const intentTenantId = intent.metadata?.[TENANT_META_KEY];
+      if (intentTenantId && intentTenantId !== tenantId) {
+        return null;
+      }
+      return toPaymentIntentRecord(intent, tenantId, '', this.now());
+    } catch (error) {
+      const code = getStripeErrorCode(error);
+      const statusCode = getStripeStatusCode(error);
+      if (code === 'resource_missing' || statusCode === 404) {
+        return null;
+      }
+      throw mapStripeError('getPaymentIntent', error);
+    }
+  }
+
+  verifyWebhookEvent(
+    payload: string | Uint8Array,
+    signature: string,
+    webhookSecret: string,
+  ): Stripe.Event {
+    try {
+      return this.client.webhooks.constructEvent(payload, signature, webhookSecret);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Invalid Stripe webhook signature';
+      throw new KinetixError('WEBHOOK_SIGNATURE_INVALID', message);
+    }
+  }
+}

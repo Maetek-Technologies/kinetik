@@ -40,32 +40,44 @@ This document tracks implementation progress across the **Kinetix (`@kinetix/*`)
 - [x] Scaffold `examples/rideshare-reference` (`@kinetix/example-rideshare`) with MetroRide Standard & XL configs, `createMetroRideApp()`, runnable Node server (`@hono/node-server`), and runnable two-sided `demo` script (`riderClient` + `driverClient`).
 - [x] Add integration test verifying both Standard & XL two-sided flows in `examples/rideshare-reference` (1/1 test passing; demo ran end-to-end capturing `$47.78` with 10 SSE events).
 
-### [ ] Milestone 4: Production Adapters
-- [ ] Scaffold `packages/adapter-postgres` (`@kinetix/adapter-postgres`) with Drizzle ORM + PostgreSQL schema migrations, tenant row scoping, PostGIS geofence query helpers, and idempotency table constraints.
-- [ ] Scaffold `packages/payment-stripe` (`@kinetix/payment-stripe`) implementing `PaymentAdapter` over Stripe PaymentIntents (manual-capture pre-auth holds, adjusted final capture, cancellation release, partial/full refunds, webhook signature verification helper).
-- [ ] Add contract test suite reusable across `adapter-memory` and `adapter-postgres`.
+### [x] Milestone 4: Production Adapters
+- [x] Scaffold `packages/adapter-postgres` (`@kinetix/adapter-postgres`) with Drizzle ORM + PostgreSQL schema migrations, tenant row scoping, PostGIS geofence query helpers, and idempotency table constraints.
+- [x] Scaffold `packages/payment-stripe` (`@kinetix/payment-stripe`) implementing `PaymentAdapter` over Stripe PaymentIntents (manual-capture pre-auth holds, adjusted final capture with auto `incrementAuthorization`, cancellation release, partial/full refunds, webhook signature verification helper).
+- [x] Add contract test suite reusable across `adapter-memory` and `adapter-postgres` backed by real in-process PostgreSQL (PGlite) plus `@kinetix/server` integration tests (7/7 new tests passing).
 
 ---
 
 ## Client SDK & Tauri v2 Ecosystem Track
 
-### [ ] Client Milestone 1: `@kinetix/react` & `@kinetix/ui`
-- [ ] Scaffold `packages/react` and `packages/ui` with `tsup`, dual ESM/CJS exports, `peerDependencies` (`react`, `react-dom`), and Vitest + React Testing Library.
-- [ ] Implement `<KinetixProvider />`, `useProduct`, `useQuote` (debounced live breakdowns), and `useCheckoutSession` (SSE auto-reconnect + idempotency key dispatch).
-- [ ] Implement `<DynamicProductConfigurator />`, `<QuoteReceiptCard />`, and `<CheckoutOrchestrator />` with custom step overrides.
+### [x] Client Milestone 1: `@kinetix/react` & `@kinetix/ui`
+- [x] Scaffold `packages/react` and `packages/ui` with `tsup`, dual ESM/CJS exports, `peerDependencies` (`react`, `react-dom`), and Vitest + React Testing Library.
+- [x] Implement `<KinetixProvider />`, `useProduct`, `useQuote` (debounced live breakdowns + rejection extraction), and `useCheckoutSession` (SSE auto-reconnect + idempotency key dispatch + optimistic transition lock) (3/3 tests passing).
+- [x] Implement `<DynamicProductConfigurator />`, `<QuoteReceiptCard />`, and `<CheckoutOrchestrator />` with `customStepComponents` overrides and minor-unit currency formatting (4/4 tests passing).
 
-### [ ] Client Milestone 2: Tauri v2 Customer App (`apps/customer-app`)
-- [ ] Initialize Tauri v2 app targeting macOS/Windows/Linux/iOS/Android.
-- [ ] Scope `src-tauri/capabilities/` cleanly (`default.json`, `mobile.json`, `desktop.json`) and wrap plugins behind `PlatformBridge`.
-- [ ] Build responsive Ride-Share + Retail storefront (mobile bottom-sheet + desktop split-pane) wired to `examples/rideshare-reference`.
+### [x] Client Milestone 2: Tauri v2 Customer App (`apps/customer-app`)
+- [x] Initialize Tauri v2 app (`src-tauri/`, `Cargo.toml`, `build.rs`, `tauri.conf.json`, RGBA icon) targeting macOS/Windows/Linux/iOS/Android (`cargo check` passing cleanly).
+- [x] Scope `src-tauri/capabilities/` cleanly (`default.json`, `mobile.json`, `desktop.json`) and wrap plugins behind `PlatformBridge` (`location`, `vault`, `payments` with web fallbacks).
+- [x] Build responsive Ride-Share storefront (mobile stacked bottom-sheet + desktop split-pane) with `RouteCanvas`, Demo Mode embedded MetroRide server, Driver Simulator bar, and Live Server Mode wired to `@kinetix/react` & `@kinetix/ui` (2/2 tests passing).
 
-### [ ] Client Milestone 3: Tauri v2 Operator App (`apps/operator-app`) & Offline Queue
-- [ ] Scaffold `crates/tauri-plugin-kinetix` (persistent Rust command queue for idempotent offline transitions & telemetry replay).
-- [ ] Scaffold `apps/operator-app` with watch geolocation, dispatch offer alerts, and status transition controls completing the two-sided ride-share loop.
+### [x] Client Milestone 3: Tauri v2 Operator App (`apps/operator-app`) & Offline Queue
+- [x] Scaffold `crates/tauri-plugin-kinetix` (atomic JSON-persisted FIFO Rust command queue for idempotent offline transitions & telemetry replay; `cargo test` passing).
+- [x] Scaffold `apps/operator-app` (React 19 + Vite 6 + Tauri v2 shell linked to `tauri-plugin-kinetix`; `cargo check` passing cleanly) with watch geolocation, dispatch offer alerts, tunnel offline simulation, and auto-flush reconciliation (2/2 tests passing).
 
-### [ ] Client Milestone 4: Kinetix Studio Desktop App (`apps/studio-app`)
-- [ ] Build Tauri v2 desktop studio for visually authoring `ProductDefinition`, `CommerceRule`, and `CheckoutWorkflow` configs.
-- [ ] Integrate real-time local quote sandbox powered by `@kinetix/core` and embedded live `<CheckoutOrchestrator />` preview.
+### [x] Client Milestone 4: Kinetix Studio Desktop App (`apps/studio-app`)
+- [x] Build Tauri v2 desktop & web studio (`build.kinetik.studio`, `cargo check` passing cleanly) allowing tenants to visually author `ProductDefinition`, `CommerceRule`, and `CheckoutWorkflow` JSON configs.
+- [x] Integrate real-time local quote sandbox powered by `@kinetix/core`, live SVG workflow graph validator (`validateWorkflowGraph`), embedded `<CheckoutOrchestrator />` mobile simulator, JSON export, and server publish (`localhost:4000` & `https://api.kinetik.build`) (4/4 tests passing).
+
+---
+
+## Launch, Web Presence & Distribution Track (`kinetik.build`)
+
+### [ ] Phase 5: `kinetik.build` Domain & Public Distribution
+- [ ] **`https://kinetik.build`** — Marketing & architecture landing page with interactive pricing/workflow demo and quick-start install snippet.
+- [ ] **`https://docs.kinetik.build`** — Public documentation site covering `@kinetix/core` schemas, pricing rules pipeline, checkout state machines, REST/SSE API reference, and Tauri v2 integration guides.
+- [ ] **`https://studio.kinetik.build`** — Hosted web deployment of `apps/studio-app` (browser sandbox for local testing + live publish to any `@kinetix/server`).
+- [ ] **`https://api.kinetik.build`** — Hosted reference MetroRide demo server (`examples/rideshare-reference`) backing the interactive docs, landing page, and Studio preview.
+- [ ] **npm Release Pipeline** — Publish all 8 `@kinetix/*` packages (`core`, `adapter-memory`, `adapter-postgres`, `payment-stripe`, `server`, `client`, `react`, `ui`) via `pnpm release` (Changesets).
+- [ ] **GitHub Releases & App IDs** — Standardize Tauri v2 bundle identifiers under reverse-domain `build.kinetik.*` (`build.kinetik.studio`, and optionally align `customer`/`operator`) and ship signed desktop/mobile binaries.
 
 ---
 
@@ -76,4 +88,8 @@ This document tracks implementation progress across the **Kinetix (`@kinetix/*`)
 | Milestone 1 (`@kinetix/core`) | Pass | Pass | Pass | 28/28 | Pass |
 | Milestone 2 (`@kinetix/core`, `@kinetix/adapter-memory`, `@kinetix/server`) | Pass | Pass | Pass | 36/36 | Pass (3/3) |
 | Milestone 3 (`@kinetix/client`, `examples/rideshare-reference`) | Pass (5/5) | Pass (5/5) | Pass | 41/41 | Pass (4/4) |
-| Milestone 4 (`adapter-postgres`, `payment-stripe`) | Planned | Planned | Planned | Planned | Planned |
+| Milestone 4 (`@kinetix/adapter-postgres`, `@kinetix/payment-stripe`) | Pass (7/7) | Pass (7/7) | Pass | 48/48 | Pass (6/6) |
+| Client Milestone 1 (`@kinetix/react`, `@kinetix/ui`) | Pass (9/9) | Pass (9/9) | Pass | 55/55 | Pass (8/8) |
+| Client Milestone 2 (`apps/customer-app` + Tauri v2 Rust) | Pass (10/10 + `cargo check`) | Pass (10/10) | Pass | 57/57 | N/A (app) |
+| Client Milestone 3 (`crates/tauri-plugin-kinetix`, `apps/operator-app`) | Pass (11/11 + `cargo check`) | Pass (11/11) | Pass | 59/59 + Rust tests | N/A (app/crate) |
+| Client Milestone 4 (`apps/studio-app` + Tauri v2 Rust) | Pass (12/12 + `cargo check`) | Pass (12/12) | Pass | 63/63 + Rust tests | N/A (app) |

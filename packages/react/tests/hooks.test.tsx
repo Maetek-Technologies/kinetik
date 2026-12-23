@@ -1,0 +1,285 @@
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@kinetix/adapter-memory';
+import { type FetchLike, createKinetixClient } from '@kinetix/client';
+import type {
+  CheckoutWorkflow,
+  GeoPoint,
+  GeoPolygon,
+  OnDemandService,
+  RuleSet,
+} from '@kinetix/core';
+import { type KinetixAuthContext, createKinetixServer } from '@kinetix/server';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { afterEach, describe, expect, it } from 'vitest';
+import { KinetixProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
+
+afterEach(() => {
+  cleanup();
+});
+
+const TENANT_ID = 'tnt_react_test';
+const GEOFENCE: GeoPolygon = [
+  { lat: 37.7, lng: -122.52 },
+  { lat: 37.7, lng: -122.36 },
+  { lat: 37.82, lng: -122.36 },
+  { lat: 37.82, lng: -122.52 },
+];
+const PICKUP: GeoPoint = { lat: 37.7749, lng: -122.4194 };
+const DROPOFF: GeoPoint = { lat: 37.7897, lng: -122.4014 };
+const OUTSIDE: GeoPoint = { lat: 37.6213, lng: -122.379 };
+
+const product: OnDemandService = {
+  id: 'prod_ride',
+  tenantId: TENANT_ID,
+  slug: 'metroride-standard',
+  name: 'MetroRide Standard',
+  archetype: 'on_demand_service',
+  baseCurrency: 'USD',
+  defaultRuleSetId: 'rs_ride',
+  defaultWorkflowId: 'wf_ride',
+  active: true,
+  inputSchema: {
+    type: 'object',
+    required: ['origin', 'destination', 'vehicleTier'],
+    properties: {
+      origin: { type: 'object', format: 'coordinates', properties: {} },
+      destination: { type: 'object', format: 'coordinates', properties: {} },
+      vehicleTier: { type: 'string', enum: ['standard', 'xl'] },
+    },
+  },
+  fulfillmentConfig: {
+    requiresOperatorMatch: true,
+    requiresOriginDestination: true,
+    supportsLiveMetering: true,
+    serviceTiers: [
+      { code: 'standard', label: 'Standard', capacity: 4 },
+      { code: 'xl', label: 'XL', capacity: 6 },
+    ],
+  },
+};
+
+const ruleSet: RuleSet = {
+  id: 'rs_ride',
+  tenantId: TENANT_ID,
+  name: 'Pricing',
+  version: 1,
+  currency: 'USD',
+  roundingMode: 'half_even',
+  rules: [
+    {
+      id: 'elig_pickup',
+      name: 'Pickup geofence',
+      phase: 'eligibility',
+      priority: 1,
+      enabled: true,
+      conditions: {
+        not: { fact: 'inputs.origin', operator: 'within_polygon', value: 'env.geofences.downtown' },
+      },
+      actions: [{ type: 'reject', code: 'OUT_OF_ZONE', message: 'Pickup outside geofence.' }],
+    },
+    {
+      id: 'base',
+      name: 'Base',
+      phase: 'base_rate',
+      priority: 1,
+      enabled: true,
+      conditions: {},
+      actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base fare', amountMinor: 1500 }],
+    },
+  ],
+};
+
+const workflow: CheckoutWorkflow = {
+  id: 'wf_ride',
+  tenantId: TENANT_ID,
+  name: 'Ride Flow',
+  version: 1,
+  initialState: 'Quote',
+  states: {
+    Quote: {
+      id: 'Quote',
+      label: 'Quote',
+      terminal: false,
+      uiStepSchema: { stepType: 'payment_authorization', title: 'Confirm payment' },
+      transitions: [
+        {
+          event: 'AUTHORIZE',
+          target: 'PreAuthHold',
+          allowedActors: ['customer'],
+          payloadSchema: {
+            type: 'object',
+            required: ['paymentMethodId'],
+            properties: { paymentMethodId: { type: 'string', minLength: 1 } },
+          },
+          effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+        },
+      ],
+    },
+    PreAuthHold: {
+      id: 'PreAuthHold',
+      label: 'Matching',
+      terminal: false,
+      uiStepSchema: { stepType: 'awaiting_assignment', title: 'Finding driver' },
+      transitions: [
+        {
+          event: 'COMPLETE',
+          target: 'Done',
+          allowedActors: ['operator', 'system'],
+          effects: [{ type: 'CAPTURE_PAYMENT' }],
+        },
+      ],
+    },
+    Done: {
+      id: 'Done',
+      label: 'Done',
+      terminal: true,
+      uiStepSchema: { stepType: 'receipt', title: 'Completed' },
+      transitions: [],
+    },
+  },
+};
+
+async function createTestEnv() {
+  const storage = new MemoryStorageAdapter();
+  const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+  const eventBus = new MemoryEventBusAdapter();
+
+  await storage.saveProduct(TENANT_ID, product);
+  await storage.saveRuleSet(TENANT_ID, ruleSet);
+  await storage.saveWorkflow(TENANT_ID, workflow);
+
+  const users: Record<string, KinetixAuthContext> = {
+    cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
+    op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
+  };
+
+  const server = createKinetixServer({
+    storage,
+    payments,
+    eventBus,
+    now: () => '2026-12-22T08:00:00Z',
+    auth: {
+      verifyRequest: (req) => {
+        const tok = req.headers.get('Authorization')?.replace('Bearer ', '');
+        return tok ? (users[tok] ?? null) : null;
+      },
+    },
+  });
+
+  // Bridge cross-realm jsdom AbortSignal vs. Node undici RequestInit.
+  const serverFetch: FetchLike = async (input, init) => {
+    const { signal: _signal, ...rest } = init ?? {};
+    return server.fetch(new Request(input, rest));
+  };
+  const customerClient = createKinetixClient({
+    baseUrl: 'http://kinetix.local',
+    tenantId: TENANT_ID,
+    getAuthToken: () => 'cust',
+    fetch: serverFetch,
+  });
+  const operatorClient = createKinetixClient({
+    baseUrl: 'http://kinetix.local',
+    tenantId: TENANT_ID,
+    getAuthToken: () => 'op',
+    fetch: serverFetch,
+  });
+
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <KinetixProvider client={customerClient} tenantId={TENANT_ID}>
+      {children}
+    </KinetixProvider>
+  );
+
+  return { customerClient, operatorClient, wrapper };
+}
+
+describe('@kinetix/react hooks', () => {
+  it('loads product schema and workflow with useProduct', async () => {
+    const { wrapper } = await createTestEnv();
+    const { result } = renderHook(() => useProduct('metroride-standard'), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(result.current.product?.slug).toBe('metroride-standard');
+    expect(result.current.workflow?.id).toBe('wf_ride');
+  });
+
+  it('fetches debounced live quotes and extracts eligibility rejections with useQuote', async () => {
+    const { wrapper } = await createTestEnv();
+
+    const { result, rerender } = renderHook(
+      ({ origin }: { origin: GeoPoint }) =>
+        useQuote(
+          'metroride-standard',
+          { origin, destination: DROPOFF, vehicleTier: 'standard' },
+          { debounceMs: 10, environment: { geofences: { downtown: GEOFENCE } } },
+        ),
+      { initialProps: { origin: PICKUP }, wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.breakdown?.totalMinor).toBe(1500);
+    });
+    expect(result.current.rejections).toHaveLength(0);
+
+    // Move pickup outside geofence
+    rerender({ origin: OUTSIDE });
+    await waitFor(() => {
+      expect(result.current.rejections).toHaveLength(1);
+    });
+    expect(result.current.rejections[0]?.code).toBe('OUT_OF_ZONE');
+    expect(result.current.quote).toBeNull();
+  });
+
+  it('manages checkout session state, idempotent transitions, and live SSE telemetry', async () => {
+    const { customerClient, operatorClient, wrapper } = await createTestEnv();
+
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.session?.currentState).toBe('Quote');
+      expect(result.current.connectionState).toBe('open');
+    });
+
+    await act(async () => {
+      await result.current.dispatchEvent('AUTHORIZE', { paymentMethodId: 'pm_card' });
+    });
+
+    expect(result.current.session?.currentState).toBe('PreAuthHold');
+    expect(result.current.currentStep?.stepType).toBe('awaiting_assignment');
+
+    // Operator sends telemetry ping over live SSE
+    await act(async () => {
+      await operatorClient.publishTelemetry(session.id, {
+        coordinates: PICKUP,
+        etaSeconds: 120,
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.latestTelemetry?.type).toBe('session.telemetry');
+    });
+
+    // Operator completes session -> SSE triggers reconciliation in customer hook
+    await act(async () => {
+      await operatorClient.dispatchEvent(session.id, { event: 'COMPLETE' });
+    });
+
+    await waitFor(() => {
+      expect(result.current.session?.currentState).toBe('Done');
+      expect(result.current.session?.status).toBe('completed');
+    });
+  });
+});

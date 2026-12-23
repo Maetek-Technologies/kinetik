@@ -2,7 +2,8 @@
 
 **Kinetix** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
 
-Track overall roadmap progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
+**Website & Domain:** [`kinetik.build`](https://kinetik.build) · Docs (`docs.kinetik.build`) · Studio (`studio.kinetik.build`) · Demo API (`api.kinetik.build`)  
+**Roadmap:** Track overall progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
 
 Unlike static SKU + linear cart engines, Kinetix models commerce as:
 1. **Configurable Products & Resources** (`physical`, `on_demand_service`, `time_slot_resource`, `digital`) with tenant-defined JSON Schema inputs.
@@ -23,9 +24,18 @@ kinetix/
 ├── packages/
 │   ├── core/                    # @kinetix/core — Zero-IO domain engine & adapter contracts
 │   ├── adapter-memory/          # @kinetix/adapter-memory — In-memory storage, payment & event bus
+│   ├── adapter-postgres/        # @kinetix/adapter-postgres — Drizzle ORM + Postgres/PostGIS adapter
+│   ├── payment-stripe/          # @kinetix/payment-stripe — Stripe PaymentIntents adapter
 │   ├── server/                  # @kinetix/server — Web-Standard Hono HTTP & SSE server
-│   └── client/                  # @kinetix/client — Isomorphic fetch + SSE SDK for Tauri v2 & web
-├── apps/                        # Planned Tauri v2 clients (customer-app, operator-app, studio-app)
+│   ├── client/                  # @kinetix/client — Isomorphic fetch + SSE SDK for Tauri v2 & web
+│   ├── react/                   # @kinetix/react — Headless React provider & hooks
+│   └── ui/                      # @kinetix/ui — Schema-driven React components
+├── crates/
+│   └── tauri-plugin-kinetix/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
+├── apps/
+│   ├── customer-app/            # @kinetix/customer-app — Tauri v2 Rider / Customer app (implemented)
+│   ├── operator-app/            # @kinetix/operator-app — Tauri v2 Driver / Operator app (implemented)
+│   └── studio-app/              # @kinetix/studio-app — Tauri v2 & web Studio (studio.kinetik.build)
 └── examples/
     └── rideshare-reference/     # Runnable MetroRide two-sided server & demo script
 ```
@@ -39,10 +49,14 @@ kinetix/
 | [`@kinetix/server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, idempotent transitions, declarative side effects, and pluggable adapters. |
 | [`@kinetix/client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
 | [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server and two-sided rider/driver demo walkthrough. |
-| `@kinetix/adapter-postgres` | Planned | Drizzle ORM + PostgreSQL/PostGIS storage adapter. |
-| `@kinetix/payment-stripe` | Planned | Stripe PaymentIntents adapter (manual/auto capture, pre-auth holds, refunds). |
-| `@kinetix/react` | Planned | Headless React hooks (`useProduct`, `useQuote`, `useCheckoutSession`) and provider. |
-| `@kinetix/ui` | Planned | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
+| [`@kinetix/adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
+| [`@kinetix/payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
+| [`@kinetix/react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
+| [`@kinetix/ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
+| [`@kinetix/customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
+| [`@kinetix/operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetix`), and auto-flush. |
+| [`@kinetix/studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
+| [`tauri-plugin-kinetix`](./crates/tauri-plugin-kinetix) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 
 ## Common Commands
 

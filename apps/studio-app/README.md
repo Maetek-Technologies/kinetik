@@ -1,0 +1,18 @@
+# `@kinetix/studio-app` (Kinetix Studio · `studio.kinetik.build`)
+
+Desktop-first Tauri v2 & web authoring workspace for visually configuring Kinetix commerce schemas:
+
+- **Product Builder:** Edit `Product` metadata and custom `inputSchema` fields with live `<DynamicProductConfigurator />` preview.
+- **Rule Sandbox:** Toggle rules, adjust peak surge factors, test geofences/tiers locally in real time via `@kinetix/core`'s `evaluatePricing()`, and inspect the full execution trace.
+- **Workflow Graph Editor:** Visual SVG state graph with live structural diagnostics from `validateWorkflowGraph()`.
+- **Mobile Simulator:** Embedded ephemeral `@kinetix/server` phone preview running `<CheckoutOrchestrator />`.
+- **Export & Publish:** Export the complete JSON bundle or publish directly to `http://localhost:4000` / `https://api.kinetik.build`.
+
+## Commands
+
+```bash
+pnpm --filter @kinetix/studio-app dev         # Start Vite dev server (port 1422)
+pnpm --filter @kinetix/studio-app build       # Build web bundle for studio.kinetik.build
+pnpm --filter @kinetix/studio-app test        # Run Vitest + RTL tests
+pnpm --filter @kinetix/studio-app tauri dev   # Launch Tauri v2 desktop window
+```

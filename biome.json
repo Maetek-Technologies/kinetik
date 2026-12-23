@@ -8,6 +8,8 @@
       ".turbo",
       "coverage",
       "*.tsbuildinfo",
+      "target",
+      "src-tauri/gen",
       "docs/kinetix_backend_npm_framework_context.md",
       "docs/kinetix_tauri_v2_client_ui_sdk_context.md"
     ]

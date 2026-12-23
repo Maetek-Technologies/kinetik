@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "desktop",
+  "description": "Desktop-scoped permissions for macOS, Windows, and Linux builds.",
+  "platforms": ["macOS", "windows", "linux"],
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-set-title"]
+}
