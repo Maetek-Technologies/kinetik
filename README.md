@@ -3,7 +3,7 @@
 **Kinetix** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
 
 **Website & Domain:** [`kinetik.build`](https://kinetik.build) · Docs (`docs.kinetik.build`) · Studio (`studio.kinetik.build`) · Demo API (`api.kinetik.build`)  
-**Roadmap:** Track overall progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
+**Documentation:** Read the **[Developer's Guide](./docs/DEVELOPERS_GUIDE.md)** · Track progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
 
 Unlike static SKU + linear cart engines, Kinetix models commerce as:
 1. **Configurable Products & Resources** (`physical`, `on_demand_service`, `time_slot_resource`, `digital`) with tenant-defined JSON Schema inputs.

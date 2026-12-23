@@ -1,0 +1,623 @@
+# Kinetix Developer's Guide
+
+Welcome to **Kinetix** (`@kinetix/*`) — a modular, schema-driven commerce and fulfillment framework built for **commerce in motion**: ride-sharing, on-demand delivery, time-slotted bookings, rentals, and traditional retail.
+
+- **Website:** [kinetik.build](https://kinetik.build)
+- **Docs Portal:** `docs.kinetik.build` (`apps/web`)
+- **Authoring Studio:** `studio.kinetik.build` (`apps/studio-app`)
+- **Reference Demo API:** `api.kinetik.build` (`examples/rideshare-reference`)
+- **Repository:** [github.com/Maetek-Technologies/kinetix](https://github.com/Maetek-Technologies/kinetix)
+- **Roadmap & Progress:** [PROJECT_PLAN.md](./PROJECT_PLAN.md)
+
+---
+
+## Table of Contents
+
+1. [Overview & Architecture](#1-overview--architecture)
+2. [5-Minute Quickstart](#2-5-minute-quickstart)
+3. [Domain Modeling with `@kinetix/core`](#3-domain-modeling-with-kinetixcore)
+4. [Building a Backend with `@kinetix/server`](#4-building-a-backend-with-kinetixserver)
+5. [Production & Custom Adapters](#5-production--custom-adapters)
+6. [Frontend & Tauri v2 Client Development](#6-frontend--tauri-v2-client-development)
+7. [Local Apps, Studio & Reference Demo](#7-local-apps-studio--reference-demo)
+8. [Contributing, Testing & Releasing](#8-contributing-testing--releasing)
+
+---
+
+## 1. Overview & Architecture
+
+Traditional e-commerce platforms assume static SKUs and linear one-step carts. Kinetix separates commerce into three composable, schema-driven primitives:
+
+1. **Configurable Products (`Product`):** Static physical goods, ephemeral on-demand services, time-slotted resources, or digital entitlements with tenant-defined JSON Schema `inputSchema`s.
+2. **Deterministic Rules & Pricing Engine (`RuleSet`):** A pure, stateless 4-phase pipeline (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing integer minor-unit quotes with an auditable execution trace.
+3. **Stateful Checkout Workflows (`CheckoutWorkflow`):** Declarative directed state graphs supporting both linear retail flows (`Cart → Pay → Receipt`) and multi-stage service fulfillment (`Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip`).
+
+Because `@kinetix/core` has zero Node-only or I/O dependencies (only `zod`), it runs identically inside Node.js, Bun, Cloudflare Workers, browsers, and Tauri v2 WebViews.
+
+```mermaid
+flowchart LR
+  subgraph Clients["Clients (Web & Tauri v2)"]
+    CUST["@kinetix/customer-app\n(build.kinetik.customer)"]
+    OP["@kinetix/operator-app\n(build.kinetik.operator)"]
+    STUDIO["@kinetix/studio-app\n(build.kinetik.studio)"]
+    PLUGIN["tauri-plugin-kinetix\n(Rust Offline Queue)"]
+    OP --> PLUGIN
+  end
+
+  subgraph SDKs["Client SDKs"]
+    UI["@kinetix/ui"]
+    REACT["@kinetix/react"]
+    CLIENT["@kinetix/client\n(fetch + SSE)"]
+    UI --> REACT --> CLIENT
+  end
+
+  subgraph Backend["Backend (@kinetix/server)"]
+    SRV["Kinetix Hono App\n(REST + SSE + Effects)"]
+    CORE["@kinetix/core\n(Schemas, Pricing, State Machine)"]
+    SRV --> CORE
+  end
+
+  subgraph Adapters["Pluggable Adapters"]
+    MEM["@kinetix/adapter-memory"]
+    PG["@kinetix/adapter-postgres\n(Drizzle + PostGIS)"]
+    STRIPE["@kinetix/payment-stripe\n(PaymentIntents)"]
+  end
+
+  Clients --> SDKs
+  CLIENT -- "HTTP / SSE + Idempotency-Key" --> SRV
+  STUDIO -. "Local Preview" .-> CORE
+  SRV --> MEM
+  SRV --> PG
+  SRV --> STRIPE
+```
+
+### Packages, Crates & Apps
+
+| Name | Location | Role |
+| --- | --- | --- |
+| `@kinetix/core` | `packages/core` | Zero-IO domain schemas (Zod), pricing & rules engine, checkout state machine, money/geo primitives, and adapter contracts. |
+| `@kinetix/adapter-memory` | `packages/adapter-memory` | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
+| `@kinetix/adapter-postgres` | `packages/adapter-postgres` | Drizzle ORM + PostgreSQL storage adapter, idempotent schema bootstrap, and PostGIS SQL helpers. |
+| `@kinetix/payment-stripe` | `packages/payment-stripe` | Stripe PaymentIntents adapter (manual holds, auto `incrementAuthorization`, captures, releases, refunds, webhooks). |
+| `@kinetix/server` | `packages/server` | Web-Standard Hono HTTP/SSE server, auth/tenant middleware, idempotency replay, and declarative side-effect executor. |
+| `@kinetix/client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` generation. |
+| `@kinetix/react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
+| `@kinetix/ui` | `packages/ui` | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`, `formatMinorUnits`). |
+| `tauri-plugin-kinetix` | `crates/tauri-plugin-kinetix` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
+| `@kinetix/customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with `PlatformBridge` and Demo Mode. |
+| `@kinetix/operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with watch GPS and tunnel offline sync. |
+| `@kinetix/studio-app` | `apps/studio-app` | Desktop/web authoring Studio (`build.kinetik.studio` / `studio.kinetik.build`) with builders, sandbox, graph validator, and simulator. |
+| `@kinetix/web` | `apps/web` | Official `kinetik.build` landing page, live `@kinetix/core` playground, and searchable docs portal. |
+| `@kinetix/example-rideshare` | `examples/rideshare-reference` | Runnable MetroRide reference server (`@hono/node-server`), Dockerfile, and two-sided demo script. |
+
+---
+
+## 2. 5-Minute Quickstart
+
+### Install Packages
+
+```bash
+pnpm add @kinetix/core @kinetix/server @kinetix/adapter-memory @kinetix/client
+```
+
+### Boot a Kinetix Server
+
+```ts
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@kinetix/adapter-memory';
+import { createKinetixServer } from '@kinetix/server';
+
+const storage = new MemoryStorageAdapter();
+const payments = new MemoryPaymentAdapter();
+const eventBus = new MemoryEventBusAdapter();
+
+const kinetix = createKinetixServer({
+  storage,
+  payments,
+  eventBus,
+  auth: {
+    verifyRequest: async (request) => {
+      const token = request.headers.get('Authorization')?.replace('Bearer ', '');
+      if (!token) return null;
+      if (token === 'admin_token') {
+        return { userId: 'usr_admin', role: 'admin', tenantId: 'tnt_demo' };
+      }
+      if (token === 'customer_token') {
+        return { userId: 'usr_cust_1', role: 'customer', tenantId: 'tnt_demo' };
+      }
+      return null;
+    },
+  },
+});
+
+// Works directly with Bun, Deno, Cloudflare Workers, or @hono/node-server:
+export default {
+  port: 4000,
+  fetch: kinetix.fetch,
+};
+```
+
+### Seed a Product, Quote & Complete Checkout via `@kinetix/client`
+
+```ts
+import { createKinetixClient } from '@kinetix/client';
+
+const admin = createKinetixClient({
+  baseUrl: 'http://localhost:4000',
+  tenantId: 'tnt_demo',
+  getAuthToken: () => 'admin_token',
+});
+
+await admin.admin.upsertProduct({
+  id: 'prod_pass',
+  tenantId: 'tnt_demo',
+  slug: 'day-pass',
+  name: 'Coworking Day Pass',
+  archetype: 'digital',
+  baseCurrency: 'USD',
+  defaultRuleSetId: 'rs_pass',
+  defaultWorkflowId: 'wf_pass',
+  active: true,
+  inputSchema: {
+    type: 'object',
+    required: ['email'],
+    properties: { email: { type: 'string', format: 'email', title: 'Email' } },
+  },
+  fulfillmentConfig: { deliveryMethod: 'api_entitlement' },
+});
+
+await admin.admin.upsertRuleSet({
+  id: 'rs_pass',
+  tenantId: 'tnt_demo',
+  name: 'Day Pass Pricing',
+  version: 1,
+  currency: 'USD',
+  roundingMode: 'half_even',
+  rules: [
+    {
+      id: 'base_pass',
+      name: 'Flat day pass rate',
+      phase: 'base_rate',
+      priority: 1,
+      enabled: true,
+      conditions: {},
+      actions: [{ type: 'add_fixed', code: 'PASS', label: 'Day pass', amountMinor: 2500 }],
+    },
+  ],
+});
+
+await admin.admin.upsertWorkflow({
+  id: 'wf_pass',
+  tenantId: 'tnt_demo',
+  name: 'Direct Checkout',
+  version: 1,
+  initialState: 'Pay',
+  states: {
+    Pay: {
+      id: 'Pay',
+      label: 'Payment',
+      terminal: false,
+      uiStepSchema: { stepType: 'payment_authorization', title: 'Complete Purchase' },
+      transitions: [
+        {
+          event: 'SUBMIT_PAYMENT',
+          target: 'Receipt',
+          allowedActors: ['customer'],
+          payloadSchema: {
+            type: 'object',
+            required: ['paymentMethodId'],
+            properties: { paymentMethodId: { type: 'string', minLength: 1 } },
+          },
+          effects: [{ type: 'CAPTURE_PAYMENT' }],
+        },
+      ],
+    },
+    Receipt: {
+      id: 'Receipt',
+      label: 'Receipt',
+      terminal: true,
+      uiStepSchema: { stepType: 'receipt', title: 'Order Confirmed' },
+      transitions: [],
+    },
+  },
+});
+
+const customer = createKinetixClient({
+  baseUrl: 'http://localhost:4000',
+  tenantId: 'tnt_demo',
+  getAuthToken: () => 'customer_token',
+});
+
+const { quote } = await customer.createQuote({
+  productSlug: 'day-pass',
+  inputs: { email: 'dev@kinetik.build' },
+});
+const { session } = await customer.createSession({ quoteId: quote.id });
+const done = await customer.dispatchEvent(session.id, {
+  event: 'SUBMIT_PAYMENT',
+  payload: { paymentMethodId: 'pm_card_visa' },
+});
+
+console.log(done.toState, done.session.context.capturedAmountMinor); // 'Receipt', 2500
+```
+
+---
+
+## 3. Domain Modeling with `@kinetix/core`
+
+### A. Product Archetypes & Custom JSON Schemas
+
+`ProductSchema` is a Zod discriminated union on `archetype`:
+
+| Archetype | Fulfillment Config Highlights | Runtime Input Checks (`validateProductInputs`) |
+| --- | --- | --- |
+| `'physical'` | `requiresShipping`, `inventoryTracking`, `sku?`, `weightGrams?`, `dimensionsCm?` | Validates against `product.inputSchema` |
+| `'on_demand_service'` | `requiresOperatorMatch`, `requiresOriginDestination`, `supportsLiveMetering`, `serviceTiers?`, `cancellationPolicy?` | Validates `origin`/`destination` `GeoPoint`s when required + valid `vehicleTier`/`serviceTier` |
+| `'time_slot_resource'` | `slotDurationMinutes`, `minBookingSlots`, `maxBookingSlots?`, `capacityPerSlot`, `timezone?` | Validates `slotCount` within `[minBookingSlots, maxBookingSlots]` |
+| `'digital'` | `deliveryMethod` (`download` \| `license_key` \| `api_entitlement` \| `email`), `maxDownloads?` | Validates against `product.inputSchema` |
+
+`inputSchema` supports JSON Schema properties including `type`, `title`, `description`, `default`, `properties`, `required`, `additionalProperties`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`, `items`, `minItems`/`maxItems`, `format` (`date-time`, `date`, `email`, `uri`, `coordinates`), and UI hint `'x-kinetix-widget'` (`map_pin`, `tier_select`, `stepper`, etc.).
+
+```ts
+import { safeValidateProduct, validateProduct, validateProductInputs } from '@kinetix/core';
+
+const parsed = safeValidateProduct(rawDefinition);
+if (!parsed.success) {
+  console.error(parsed.error.issues);
+}
+
+const product = validateProduct(rawDefinition);
+const inputCheck = validateProductInputs(product, {
+  origin: { lat: 37.7749, lng: -122.4194 },
+  destination: { lat: 37.7897, lng: -122.4014 },
+  vehicleTier: 'standard',
+  passengerCount: 2,
+});
+```
+
+### B. Deterministic Pricing & Rules Engine
+
+`evaluatePricing(product, cartContext, environmentContext, ruleSet)` runs rules strictly in phase order, sorting enabled rules by ascending `priority` (with definition order as deterministic tie-breaker):
+
+1. **`eligibility`** — Evaluates every enabled eligibility rule to gather all rejection reasons. Only `'reject'` actions are permitted in this phase. If any rule rejects, phases 2–4 are skipped and `eligible: false` is returned.
+2. **`base_rate`** — Establishes base charges (`add_fixed`, `add_per_unit`).
+3. **`modifiers`** — Applies dynamic adjustments (`multiply_subtotal`, `add_percentage`, `enforce_minimum`, `enforce_maximum`, discounts).
+4. **`fees_and_taxes`** — Applies booking fees and percentage taxes. `add_percentage` with `basis: 'subtotal'` (default) always computes against the pre-fee subtotal (`base_rate + modifiers`), preventing fees from accidentally compounding into taxes.
+
+#### Supported Condition Operators
+`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
+
+#### Supported Actions
+- `reject`: `{ type: 'reject', code, message }` (eligibility phase only)
+- `add_fixed`: `{ type: 'add_fixed', code, label, amountMinor }`
+- `add_per_unit`: `{ type: 'add_per_unit', code, label, fact, rateMinor, minUnits?, maxUnits?, roundingMode? }`
+- `multiply_subtotal`: `{ type: 'multiply_subtotal', code, label, factor, roundingMode? }`
+- `add_percentage`: `{ type: 'add_percentage', code, label, rate, basis?: 'subtotal' | 'base_rate', roundingMode? }`
+- `enforce_minimum`: `{ type: 'enforce_minimum', code, label, minAmountMinor }`
+- `enforce_maximum`: `{ type: 'enforce_maximum', code, label, maxAmountMinor }`
+
+#### Money & Rounding Guarantees
+- All amounts are **integer minor units** (e.g., USD cents: `$23.68` = `2368`) paired with uppercase ISO 4217 currency codes.
+- Rounding policies: `'half_even'` (default banker's rounding), `'half_up'` (half away from zero), `'floor'`, `'ceil'`. IEEE 754 representation dust is normalized before rounding (`roundMinorUnits`).
+- Exact invariants on every eligible `QuoteResult`:
+  - `sum(lineItems.amountMinor) === totalMinor`
+  - `phaseTotals.base_rate + phaseTotals.modifiers === subtotalMinor`
+  - `subtotalMinor + phaseTotals.fees_and_taxes === totalMinor`
+
+### C. Checkout Workflow State Machines
+
+`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **8 structural invariants**:
+1. `initialState` exists in `states`.
+2. Every key in `states` matches its node `id`.
+3. Every transition `target` exists in `states`.
+4. At least one `terminal: true` state exists.
+5. Terminal states have zero outgoing transitions.
+6. Non-terminal states have at least one outgoing transition.
+7. Every state is reachable from `initialState` (forward BFS).
+8. Every non-terminal state can reach at least one terminal state (reverse BFS — prevents inescapable loops).
+
+When transitioning via `transitionSession(workflow, session, request)`:
+- Replayed `idempotencyKey`s return immediately with `replayed: true` and `effectsToExecute: []`.
+- Enforces non-terminal state, legal event name, actor role (`customer` | `operator` | `system` | `admin`), JSON Schema `payloadSchema`, and `ConditionGroup` `guard`.
+- Emits ordered side effects: `fromNode.onExitEffects`, then `transition.effects`, then `targetNode.onEnterEffects`.
+
+### D. Geospatial & Money Helpers
+
+- `roundMinorUnits(value, mode?)`, `multiplyMinorUnits(amountMinor, factor, mode?)`
+- `haversineDistanceKm(a, b)`, `haversineDistanceMiles(a, b)`
+- `isPointInPolygon(point, polygon)` (ray-casting with vertex/edge boundary inclusion)
+- `isPointWithinRadiusKm(point, center, radiusKm)`
+
+---
+
+## 4. Building a Backend with `@kinetix/server`
+
+`createKinetixServer(config)` (or `new Kinetix(config)`) builds a Web-Standard Hono application with zero implicit `process.env` reads.
+
+### Configuration Options
+
+```ts
+export interface KinetixServerConfig {
+  storage: StorageAdapter;
+  payments: PaymentAdapter;
+  eventBus: EventBusAdapter;
+  auth: {
+    verifyRequest: (
+      request: Request,
+    ) => Promise<KinetixAuthContext | null> | KinetixAuthContext | null;
+  };
+  now?: () => string;                     // Injectable ISO clock for tests
+  generateId?: (prefix: string) => string; // Injectable ID generator
+  defaultQuoteTtlSeconds?: number;        // Default: 900 (15 minutes)
+  customEffectHandlers?: Record<string, CustomEffectHandler>;
+}
+```
+
+### REST & SSE Endpoint Reference
+
+All `/v1/*` routes except `GET /v1/health` require authentication. If `X-Kinetix-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
+
+| Method | Path | Role | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/health` | Public | Health check returning `{ status: 'ok', timestamp }` |
+| `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` |
+| `GET` | `/v1/admin/products?activeOnly=true` | `admin` | List tenant products |
+| `POST` | `/v1/admin/rulesets` | `admin` | Create or update a `RuleSet` |
+| `GET` | `/v1/admin/rulesets` | `admin` | List tenant rulesets |
+| `POST` | `/v1/admin/workflows` | `admin` | Create or update a `CheckoutWorkflow` |
+| `GET` | `/v1/admin/workflows` | `admin` | List tenant workflows |
+| `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
+| `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
+| `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
+| `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, and `availableTransitions` |
+| `POST` | `/v1/checkout/sessions/:sessionId/events` | Any auth | Dispatch transition event (supports `Idempotency-Key` with `X-Idempotency-Replayed: true`) |
+| `POST` | `/v1/checkout/sessions/:sessionId/telemetry` | `operator`/`system`/`admin` | Publish live GPS telemetry (`coordinates`, `heading?`, `speedKmh?`, `etaSeconds?`) |
+| `GET` | `/v1/checkout/sessions/:sessionId/stream` | Any auth | SSE stream pushing `session.snapshot`, `session.transitioned`, `session.telemetry`, `dispatch.requested`, `payment.updated`, `notification.sent` |
+
+### Response Envelopes & Error Mapping
+
+- **Success:** `{ ok: true, data: T }`
+- **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
+  - `400` invalid JSON / missing required field
+  - `401` `UNAUTHORIZED`
+  - `402` `PAYMENT_FAILED`
+  - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR`
+  - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND`
+  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE`
+  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD`
+
+### Built-in & Custom Effect Execution
+
+The server automatically runs emitted workflow effects sequentially:
+- `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`, `REFUND_PAYMENT`
+- `RECALCULATE_FINAL_QUOTE` (merges `actualDistanceMiles`, `actualDurationMinutes`, or `actualMetrics`, re-evaluates pricing, adds `tipMinor`)
+- `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
+- `RESERVE_INVENTORY`, `RELEASE_INVENTORY`
+- `CUSTOM`: invokes `customEffectHandlers[effect.params.name]`:
+
+```ts
+const kinetix = createKinetixServer({
+  storage,
+  payments,
+  eventBus,
+  auth,
+  customEffectHandlers: {
+    awardLoyaltyPoints: async (ctx) => {
+      const points = Math.floor(Number(ctx.session.context.finalTotalMinor ?? 0) / 100);
+      return { awardedPoints: points };
+    },
+  },
+});
+```
+
+---
+
+## 5. Production & Custom Adapters
+
+### PostgreSQL + PostGIS (`@kinetix/adapter-postgres`)
+
+Works with any Drizzle `PgDatabase` driver (`node-postgres`, `postgres.js`, Neon, or PGlite for local/CI tests).
+
+```ts
+import {
+  bootstrapKinetixSchema,
+  kinetixSchema,
+  PostgresStorageAdapter,
+  stContainsPointSql,
+  stWithinRadiusKmSql,
+} from '@kinetix/adapter-postgres';
+import { drizzle } from 'drizzle-orm/node-postgres';
+
+const db = drizzle(process.env.DATABASE_URL!, { schema: kinetixSchema });
+await bootstrapKinetixSchema(db); // Idempotent CREATE TABLE/INDEX IF NOT EXISTS
+
+const storage = new PostgresStorageAdapter({ db });
+
+// Optional PostGIS query helpers (require CREATE EXTENSION IF NOT EXISTS postgis;)
+const insideFenceExpr = stContainsPointSql(pickup, polygon);
+const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
+```
+
+All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+
+### Stripe PaymentIntents (`@kinetix/payment-stripe`)
+
+```ts
+import { StripePaymentAdapter } from '@kinetix/payment-stripe';
+
+const payments = new StripePaymentAdapter({
+  apiKey: process.env.STRIPE_SECRET_KEY!,
+  autoIncrementAuthorization: true, // Default: auto-expands manual holds when metered fare + tip exceeds hold
+});
+
+// Verify Stripe webhook signatures cleanly:
+const stripeEvent = payments.verifyWebhookEvent(
+  rawBody,
+  signatureHeader,
+  process.env.STRIPE_WEBHOOK_SECRET!,
+);
+```
+
+### Implementing Custom Adapters
+
+All three adapter contracts are exported as pure TypeScript interfaces from `@kinetix/core`:
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records.
+- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`.
+- `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for Redis Pub/Sub, NATS, or Postgres `LISTEN/NOTIFY` when scaling horizontally).
+
+---
+
+## 6. Frontend & Tauri v2 Client Development
+
+### A. `@kinetix/client`
+
+Isomorphic SDK built purely on Web-Standard `fetch`, `ReadableStream`, and `TextDecoder`.
+
+```ts
+import { createKinetixClient, KinetixClientError } from '@kinetix/client';
+
+const client = createKinetixClient({
+  baseUrl: 'https://api.kinetik.build',
+  tenantId: 'tnt_metroride',
+  getAuthToken: async () => secureVault.get('auth_token'),
+});
+
+// Auto-reconnecting SSE stream with exponential backoff & Last-Event-ID
+const subscription = client.subscribeSession(sessionId, {
+  onEvent: (event) => console.log(event.type, event.data),
+  onStateChange: (state) => console.log('SSE:', state), // connecting | open | reconnecting | closed
+  onError: (err) => console.error(err),
+});
+
+// Clean up when unmounting:
+subscription.close();
+await subscription.done;
+```
+
+`createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
+
+### B. `@kinetix/react` & `@kinetix/ui`
+
+```tsx
+import { KinetixProvider, useProduct, useQuote } from '@kinetix/react';
+import {
+  CheckoutOrchestrator,
+  DynamicProductConfigurator,
+  QuoteReceiptCard,
+} from '@kinetix/ui';
+
+export function BookingFlow({ sessionId }: { sessionId?: string }) {
+  const { product } = useProduct('metroride-standard');
+  const [inputs, setInputs] = useState<Record<string, unknown>>({});
+  const { breakdown, rejections, isLoading } = useQuote('metroride-standard', inputs, {
+    debounceMs: 250,
+    enabled: Boolean(product) && !sessionId,
+  });
+
+  if (sessionId) {
+    return (
+      <CheckoutOrchestrator
+        sessionId={sessionId}
+        customStepComponents={{
+          live_fulfillment: ({ latestTelemetry }) => (
+            <MyCustomMap telemetry={latestTelemetry} />
+          ),
+        }}
+      />
+    );
+  }
+
+  return (
+    <>
+      {product && (
+        <DynamicProductConfigurator product={product} onChange={setInputs} />
+      )}
+      <QuoteReceiptCard
+        breakdown={breakdown}
+        rejections={rejections}
+        isLoading={isLoading}
+      />
+    </>
+  );
+}
+```
+
+### C. Tauri v2 Architecture & Rust Offline Queue
+
+All three reference Tauri v2 apps follow unified desktop + mobile conventions:
+- **Reverse-domain bundle IDs:** `build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`.
+- **Platform-scoped capabilities (`src-tauri/capabilities/`):** `default.json` (base IPC), `mobile.json` (`iOS`/`android`), `desktop.json` (`macOS`/`windows`/`linux`).
+- **`PlatformBridge` (`apps/customer-app/src/platform/bridge.ts`):** Wraps location, secure vault IPC commands, and payment sheet callbacks so the React UI runs seamlessly in both Tauri WebViews and standard browsers (`vite dev`).
+- **Offline Command Queue (`crates/tauri-plugin-kinetix`):** Atomic JSON-persisted FIFO queue registered via `.plugin(tauri_plugin_kinetix::init())` exposing:
+  - `plugin:kinetix|enqueue_command` (deduplicated by `idempotencyKey`)
+  - `plugin:kinetix|list_commands`
+  - `plugin:kinetix|ack_command`
+  - `plugin:kinetix|clear_commands`
+
+  Use `flushOfflineQueue(queue, client)` from `apps/operator-app/src/offline/queue.ts` to replay queued transitions and telemetry strictly in FIFO order when connectivity returns.
+
+---
+
+## 7. Local Apps, Studio & Reference Demo
+
+| App / Example | Command | Port / Output |
+| --- | --- | --- |
+| Reference Demo Script | `pnpm --filter @kinetix/example-rideshare demo` | CLI two-sided XL ride walkthrough |
+| Reference API Server | `pnpm --filter @kinetix/example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_rider`, `metroride_driver`) |
+| Customer App (Web / Tauri) | `pnpm --filter @kinetix/customer-app dev` | `http://localhost:1420` (Demo Mode + Driver Simulator) |
+| Operator App (Web / Tauri) | `pnpm --filter @kinetix/operator-app dev` | `http://localhost:1421` (Tunnel Offline Queue Demo) |
+| Kinetix Studio (Web / Tauri) | `pnpm --filter @kinetix/studio-app dev` | `http://localhost:1422` (Product Builder, Rule Sandbox, Graph Editor, Mobile Simulator) |
+| `kinetik.build` Web/Docs | `pnpm --filter @kinetix/web dev` | `http://localhost:1423` (Landing, Playground, Searchable Docs) |
+
+To launch any Tauri desktop window, run `pnpm --filter @kinetix/<app-name> tauri dev`.
+
+---
+
+## 8. Contributing, Testing & Releasing
+
+### Workspace Verification Gates
+
+```bash
+pnpm install      # Install and link all workspace packages
+pnpm build        # Build all 13 JS/TS projects via Turborepo
+pnpm typecheck    # Strict TypeScript checks across source and test configs
+pnpm lint         # Biome formatting & lint checks
+pnpm test         # Vitest unit, contract, E2E & RTL suites (65+ tests)
+
+# Rust checks
+cargo test --manifest-path crates/tauri-plugin-kinetix/Cargo.toml
+cargo check --manifest-path apps/customer-app/src-tauri/Cargo.toml
+cargo check --manifest-path apps/operator-app/src-tauri/Cargo.toml
+cargo check --manifest-path apps/studio-app/src-tauri/Cargo.toml
+```
+
+### NPM Publishing (Changesets)
+
+All 8 `@kinetix/*` packages are configured with `publishConfig.access: "public"`, dual ESM/CJS `exports`, sourcemaps, and `.d.ts`/`.d.cts` declarations.
+
+```bash
+pnpm changeset         # Record a semver bump & changelog entry
+pnpm version-packages  # Apply version bumps & update CHANGELOG.md files
+pnpm release           # Build all packages & publish to npm
+```
+
+On GitHub, `.github/workflows/ci.yml` verifies every push/PR to `main`, and `.github/workflows/release.yml` automates version PRs and npm publishing when `NPM_TOKEN` is configured.
+
+### `kinetik.build` Deployment Topology
+
+| Hostname | Source Artifact |
+| --- | --- |
+| `kinetik.build` / `docs.kinetik.build` | Static build `apps/web/dist` (includes `CNAME`) |
+| `studio.kinetik.build` | Static build `apps/studio-app/dist` |
+| `api.kinetik.build` | Docker image `examples/rideshare-reference/Dockerfile` (`PORT=4000`) |
+
+---
+
+## Further Reading
+
+- [PROJECT_PLAN.md](./PROJECT_PLAN.md) — Milestone tracker and Phase 5 launch checklist
+- [kinetix_backend_npm_framework_context.md](./kinetix_backend_npm_framework_context.md) — Original backend architecture context
+- [kinetix_tauri_v2_client_ui_sdk_context.md](./kinetix_tauri_v2_client_ui_sdk_context.md) — Original Tauri v2 client architecture context

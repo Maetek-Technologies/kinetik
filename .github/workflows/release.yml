@@ -1,8 +1,10 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  # Re-enable automatic releases after adding the NPM_TOKEN repository secret:
+  # push:
+  #   branches: [main]
+  workflow_dispatch:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
@@ -15,6 +17,14 @@ jobs:
     name: Version & Publish @kinetix/* Packages
     runs-on: ubuntu-latest
     steps:
+      - name: Verify NPM_TOKEN is configured
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error::NPM_TOKEN secret is not configured. Add it in GitHub repository Settings -> Secrets and variables -> Actions before running Release."
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
