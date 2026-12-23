@@ -37,6 +37,7 @@ export const kinetikProducts = pgTable(
   ],
 );
 
+/** The latest version of each ruleset. */
 export const kinetikRuleSets = pgTable(
   'kinetik_rulesets',
   {
@@ -46,6 +47,19 @@ export const kinetikRuleSets = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
+);
+
+/** Every version of each ruleset. Rows are never changed, since quotes use them. */
+export const kinetikRuleSetVersions = pgTable(
+  'kinetik_ruleset_versions',
+  {
+    tenantId: text('tenant_id').notNull(),
+    id: text('id').notNull(),
+    version: bigint('version', { mode: 'number' }).notNull(),
+    definition: jsonb('definition').$type<RuleSet>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.id, table.version] })],
 );
 
 /** The latest version of each workflow. */
@@ -160,6 +174,7 @@ export const kinetikGeofences = pgTable(
 export const kinetikSchema = {
   kinetikProducts,
   kinetikRuleSets,
+  kinetikRuleSetVersions,
   kinetikWorkflows,
   kinetikWorkflowVersions,
   kinetikQuotes,

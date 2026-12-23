@@ -389,15 +389,15 @@ const kinetik = createKinetikServer({
 });
 ```
 
-### Workflow Versions
+### Workflow & Ruleset Versions
 
-A checkout finishes on the workflow version it started with (`session.workflowVersion`). Publishing a change only affects new checkouts.
+A checkout finishes on the workflow version it started with (`session.workflowVersion`). `RECALCULATE_FINAL_QUOTE` uses the ruleset version the customer was quoted under (`quote.ruleSetVersion`). Publishing a change only affects new checkouts and new quotes.
 
 - **Changed content always gets a new version**, even if you publish it with the same `version` number. The response contains the final number. A higher number of your own is kept.
-- **Publishing the same content again changes nothing**, so you can seed workflows every time your server starts.
+- **Publishing the same content again changes nothing**, so you can seed workflows and rulesets every time your server starts.
 - **To undo a change,** publish the old definition again. It becomes the newest version.
 - **A fix does not reach checkouts that have already started.** They follow the old version until they end.
-- **Only workflows are versioned.** `RECALCULATE_FINAL_QUOTE` uses the current ruleset, so a price change also affects running checkouts that use it.
+- **Products are not versioned.** If your pricing rules have conditions on `product` fields, changing the product can still change a final price. Conditions on the time use the time of the recalculation.
 
 ### Transitions Run Payments at Most Once
 
@@ -501,8 +501,8 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/health` | Public | Health check returning `{ status: 'ok', timestamp }` |
 | `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` |
 | `GET` | `/v1/admin/products?activeOnly=true` | `admin` | List tenant products |
-| `POST` | `/v1/admin/rulesets` | `admin` | Create or update a `RuleSet` |
-| `GET` | `/v1/admin/rulesets` | `admin` | List tenant rulesets |
+| `POST` | `/v1/admin/rulesets` | `admin` | Publish a `RuleSet`; changed content gets a new version |
+| `GET` | `/v1/admin/rulesets` | `admin` | List the latest version of each ruleset |
 | `POST` | `/v1/admin/workflows` | `admin` | Publish a `CheckoutWorkflow`; changed content gets a new version |
 | `GET` | `/v1/admin/workflows` | `admin` | List the latest version of each workflow |
 | `GET` | `/v1/admin/inventory` | `admin` | List stock levels |
@@ -536,7 +536,7 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 
 The server automatically runs emitted workflow effects sequentially:
 - `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`, `REFUND_PAYMENT`
-- `RECALCULATE_FINAL_QUOTE` (merges `actualDistanceMiles`, `actualDurationMinutes`, or `actualMetrics`, re-evaluates pricing, adds `tipMinor`)
+- `RECALCULATE_FINAL_QUOTE` (merges `actualDistanceMiles`, `actualDurationMinutes`, or `actualMetrics`, re-evaluates pricing with the quoted ruleset version, adds `tipMinor`)
 - `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
 - `RESERVE_INVENTORY`, `COMMIT_INVENTORY`, `RELEASE_INVENTORY` (see [Inventory](#inventory))
 - `CUSTOM`: invokes `customEffectHandlers[effect.params.name]`:
@@ -584,7 +584,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_ruleset_versions`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -607,7 +607,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` should use `planWorkflowVersion()` and keep every earlier version for `getWorkflowVersion`.
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` and `saveRuleSet` should use `planWorkflowVersion()` and `planRuleSetVersion()`, and keep every earlier version for `getWorkflowVersion` and `getRuleSetVersion`.
 - `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetikError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 

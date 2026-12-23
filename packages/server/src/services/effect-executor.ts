@@ -310,7 +310,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
 
         const product = await storage.getProductById(tenantId, storedQuote.productId);
-        const ruleSet = await storage.getRuleSetById(tenantId, storedQuote.ruleSetId);
+        const { ruleSetId, ruleSetVersion } = storedQuote;
+        const ruleSet =
+          (await storage.getRuleSetVersion(tenantId, ruleSetId, ruleSetVersion)) ??
+          // Quotes from before versions were kept can only use the current rules.
+          (await storage.getRuleSetById(tenantId, ruleSetId));
         if (!product || !ruleSet) {
           throw new KinetikError(
             'NOT_FOUND',

@@ -11,6 +11,7 @@ export interface StoredQuote {
   productId: string;
   productSlug: string;
   ruleSetId: string;
+  /** The version the customer was quoted under. A final quote is calculated with it too. */
   ruleSetVersion: number;
   cartContext: CartContext;
   environmentContext: EnvironmentContext;
@@ -41,8 +42,15 @@ export interface StorageAdapter {
   getProductBySlug(tenantId: string, slug: string): Promise<Product | null>;
   listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]>;
 
+  /**
+   * Stores the ruleset as decided by planRuleSetVersion() and returns it with its final version.
+   * Stored versions must never be changed or deleted: quotes depend on them.
+   */
   saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet>;
+  /** The latest version. */
   getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
+  getRuleSetVersion(tenantId: string, ruleSetId: string, version: number): Promise<RuleSet | null>;
+  /** The latest version of each ruleset. */
   listRuleSets(tenantId: string): Promise<RuleSet[]>;
 
   /**
