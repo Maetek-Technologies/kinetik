@@ -1,0 +1,359 @@
+import { KINETIK_TARGET_PRESETS } from '@maetek/kinetik-tokens';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  Kinetik,
+  type KinetikDataGridColumn,
+  KinetikTargetProvider,
+  detectKinetikTarget,
+  useKinetikTarget,
+} from '../src';
+
+interface RecordRow {
+  id: string;
+  tier: string;
+  fare: number;
+  driver: string;
+}
+
+const SAMPLE_ROWS: RecordRow[] = [
+  { id: 'r1', tier: 'Standard', fare: 2400, driver: 'Zoe' },
+  { id: 'r2', tier: 'XL', fare: 4200, driver: 'Alex' },
+  { id: 'r3', tier: 'Standard', fare: 1800, driver: 'Maya' },
+];
+
+const COLUMNS: KinetikDataGridColumn<RecordRow>[] = [
+  { key: 'tier', header: 'Tier', sortable: true },
+  { key: 'fare', header: 'Fare', sortable: true },
+  { key: 'driver', header: 'Driver', sortable: true },
+];
+
+afterEach(() => {
+  cleanup();
+});
+
+function TargetReadout() {
+  const ctx = useKinetikTarget();
+  return (
+    <span data-testid="target-readout">
+      {ctx.target}:{ctx.theme}:{ctx.accentHex}
+    </span>
+  );
+}
+
+describe('KinetikTargetProvider & detectKinetikTarget', () => {
+  it('injects target attributes, dark theme, and CSS custom properties', () => {
+    const { container } = render(
+      <KinetikTargetProvider target="desktop" theme="dark">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.getAttribute('data-kinetik-target')).toBe('desktop');
+    expect(wrapper.getAttribute('data-kinetik-theme')).toBe('dark');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe(
+      KINETIK_TARGET_PRESETS.desktop.accentHex,
+    );
+    expect(wrapper.style.getPropertyValue('--kinetik-control-min-height')).toBe('32px');
+    expect(screen.getByTestId('target-readout').textContent).toBe(
+      `desktop:dark:${KINETIK_TARGET_PRESETS.desktop.accentHex}`,
+    );
+  });
+
+  it('falls back to web in jsdom when no Tauri globals or coarse pointer are present', () => {
+    expect(detectKinetikTarget()).toBe('web');
+
+    render(<TargetReadout />);
+    expect(screen.getByTestId('target-readout').textContent).toBe(
+      `web:light:${KINETIK_TARGET_PRESETS.web.accentHex}`,
+    );
+  });
+});
+
+describe('Kinetik.Page', () => {
+  it('renders collapsible sidebar toggle on desktop', () => {
+    render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.Page title="Studio" sidebar={<nav>Filters</nav>}>
+          <p>Workbench</p>
+        </Kinetik.Page>
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-layout="desktop-split"]')).not.toBeNull();
+    expect(document.querySelector('[data-kinetik-slot="sidebar"]')).not.toBeNull();
+
+    const toggle = screen.getByRole('button', { name: 'Hide Sidebar' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
+    fireEvent.click(toggle);
+    expect(document.querySelector('[data-kinetik-slot="sidebar"]')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show Sidebar' }).getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+  });
+
+  it('omits desktop sidebar and renders bottomSheet slot on mobile', () => {
+    render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Page
+          title="Rides"
+          sidebar={<nav>Should Not Render</nav>}
+          bottomSheet={<div>Active Trip Drawer</div>}
+        >
+          <p>Map</p>
+        </Kinetik.Page>
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-layout="mobile-stack"]')).not.toBeNull();
+    expect(document.querySelector('[data-kinetik-slot="sidebar"]')).toBeNull();
+    expect(screen.queryByText('Should Not Render')).toBeNull();
+    expect(document.querySelector('[data-kinetik-slot="bottom-sheet"]')?.textContent).toContain(
+      'Active Trip Drawer',
+    );
+  });
+
+  it('renders responsive layout on web', () => {
+    render(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.Page title="Storefront">
+          <p>Catalog</p>
+        </Kinetik.Page>
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-layout="web-responsive"]')).not.toBeNull();
+  });
+});
+
+describe('Kinetik.DataGrid', () => {
+  it('supports multi-column sort, keyboard navigation, and export on desktop', () => {
+    const onRowSelect = vi.fn();
+    const onExport = vi.fn();
+
+    render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.DataGrid
+          data={SAMPLE_ROWS}
+          columns={COLUMNS}
+          getRowKey={(row) => row.id}
+          onRowSelect={onRowSelect}
+          onExport={onExport}
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-datagrid-mode="table"]')).not.toBeNull();
+
+    // Multi-sort: primary by Tier asc, secondary by Fare asc (Shift+click)
+    fireEvent.click(screen.getByRole('button', { name: /Tier/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Fare/ }), { shiftKey: true });
+
+    const rows = Array.from(document.querySelectorAll('tbody tr'));
+    expect(rows.map((el) => el.getAttribute('data-kinetik-row-key'))).toEqual(['r3', 'r1', 'r2']);
+
+    // Keyboard navigation: ArrowDown from row 0 to row 1, then Enter
+    fireEvent.keyDown(rows[0] as HTMLElement, { key: 'ArrowDown' });
+    const updatedRows = Array.from(document.querySelectorAll('tbody tr'));
+    expect(updatedRows[1]?.getAttribute('data-kinetik-focused')).toBe('true');
+
+    fireEvent.keyDown(updatedRows[1] as HTMLElement, { key: 'Enter' });
+    expect(onRowSelect).toHaveBeenCalledWith(SAMPLE_ROWS[0]);
+
+    // Export callback receives currently sorted rows
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(onExport).toHaveBeenCalledWith([SAMPLE_ROWS[2], SAMPLE_ROWS[0], SAMPLE_ROWS[1]]);
+  });
+
+  it('renders thumb-accessible list with >= 48px targets and swipe actions on mobile', () => {
+    const onSwipeEdit = vi.fn();
+    const onRowSelect = vi.fn();
+
+    render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.DataGrid
+          data={SAMPLE_ROWS}
+          columns={COLUMNS}
+          getRowKey={(row) => row.id}
+          onRowSelect={onRowSelect}
+          swipeActions={[{ id: 'edit', label: 'Edit', onSelect: onSwipeEdit }]}
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-datagrid-mode="mobile-list"]')).not.toBeNull();
+    expect(document.querySelector('ul')).not.toBeNull();
+
+    const rowButtons = Array.from(document.querySelectorAll('[data-kinetik-row-select="true"]'));
+    expect(rowButtons).toHaveLength(3);
+    expect((rowButtons[0] as HTMLElement).style.minHeight).toBe('48px');
+
+    fireEvent.click(rowButtons[1] as HTMLElement);
+    expect(onRowSelect).toHaveBeenCalledWith(SAMPLE_ROWS[1]);
+
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+    expect((editButtons[0] as HTMLElement).style.minHeight).toBe('48px');
+    fireEvent.click(editButtons[0] as HTMLElement);
+    expect(onSwipeEdit).toHaveBeenCalledWith(SAMPLE_ROWS[0]);
+  });
+
+  it('renders responsive grid and empty message on web', () => {
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.DataGrid data={SAMPLE_ROWS} columns={COLUMNS} getRowKey={(row) => row.id} />
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(document.querySelector('[data-kinetik-datagrid-mode="responsive-grid"]')).not.toBeNull();
+
+    rerender(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.DataGrid
+          data={[]}
+          columns={COLUMNS}
+          getRowKey={(row) => row.id}
+          emptyMessage="Nothing queued."
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(screen.getByText('Nothing queued.')).toBeTruthy();
+  });
+});
+
+describe('Kinetik.Action', () => {
+  it('adapts height, mode, and shortcut hint across targets', () => {
+    const onClick = vi.fn();
+
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.Action label="New Rule" shortcut="⌘K" onClick={onClick} />
+      </Kinetik.TargetProvider>,
+    );
+
+    let button = screen.getByRole('button', { name: /New Rule/ });
+    expect(button.getAttribute('data-kinetik-action-mode')).toBe('toolbar-button');
+    expect(button.style.minHeight).toBe('32px');
+    expect(document.querySelector('kbd[data-kinetik-shortcut="true"]')?.textContent).toBe('⌘K');
+
+    rerender(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Action label="New Ride" fab shortcut="⌘K" onClick={onClick} />
+      </Kinetik.TargetProvider>,
+    );
+
+    button = screen.getByRole('button', { name: 'New Ride' });
+    expect(button.getAttribute('data-kinetik-action-mode')).toBe('fab');
+    expect(button.style.minHeight).toBe('48px');
+    expect(button.style.minWidth).toBe('48px');
+    expect(document.querySelector('kbd')).toBeNull();
+
+    rerender(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.Action label="Continue" onClick={onClick} />
+      </Kinetik.TargetProvider>,
+    );
+
+    button = screen.getByRole('button', { name: 'Continue' });
+    expect(button.getAttribute('data-kinetik-action-mode')).toBe('button');
+    expect(button.style.minHeight).toBe('40px');
+  });
+});
+
+describe('Kinetik.Sheet', () => {
+  it('returns null when closed and closes on Escape or button click', () => {
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Sheet open={false} onClose={onClose} title="Trip Details">
+          <p>Hidden</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    rerender(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Trip Details">
+          <p>Visible</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Trip Details' });
+    expect(dialog.getAttribute('data-kinetik-sheet-mode')).toBe('bottom-sheet');
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    expect(closeBtn.style.minHeight).toBe('48px');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Inspector">
+          <p>Props</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+    expect(screen.getByRole('dialog').getAttribute('data-kinetik-sheet-mode')).toBe(
+      'docked-inspector',
+    );
+
+    rerender(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Modal">
+          <p>Body</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+    expect(screen.getByRole('dialog').getAttribute('data-kinetik-sheet-mode')).toBe('modal');
+  });
+});
+
+describe('Kinetik.StatusBanner', () => {
+  it('renders offline alert with queued command count on mobile and adapts across targets', () => {
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.StatusBanner
+          status="offline"
+          message="No network connection"
+          pendingQueueCount={3}
+          actionLabel="Retry Sync"
+          onAction={onRetry}
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    const banner = screen.getByRole('alert');
+    expect(banner.getAttribute('data-kinetik-banner-mode')).toBe('offline-banner');
+    expect(document.querySelector('[data-kinetik-queue-count="3"]')?.textContent).toBe('3 queued');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Sync' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.StatusBanner status="success" message="Saved locally" />
+      </Kinetik.TargetProvider>,
+    );
+    expect(screen.getByRole('status').getAttribute('data-kinetik-banner-mode')).toBe(
+      'footer-strip',
+    );
+
+    rerender(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.StatusBanner status="info" message="New pricing rules active" />
+      </Kinetik.TargetProvider>,
+    );
+    expect(screen.getByRole('status').getAttribute('data-kinetik-banner-mode')).toBe('toast');
+  });
+});

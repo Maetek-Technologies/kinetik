@@ -541,6 +541,8 @@ importers:
         specifier: workspace:*
         version: link:../adapter-memory
 
+  packages/tokens: {}
+
   packages/ui:
     dependencies:
       '@maetek/kinetik-client':
@@ -552,6 +554,12 @@ importers:
       '@maetek/kinetik-react':
         specifier: workspace:*
         version: link:../react
+      '@maetek/kinetik-tokens':
+        specifier: workspace:*
+        version: link:../tokens
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
     devDependencies:
       '@maetek/kinetik-adapter-memory':
         specifier: workspace:*

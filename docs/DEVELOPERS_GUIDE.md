@@ -713,6 +713,49 @@ export function BookingFlow({ sessionId }: { sessionId?: string }) {
 }
 ```
 
+#### Target-Adaptive Primitives & Layout Archetypes (`@maetek/kinetik-ui`)
+
+Use `<KinetikTargetProvider>` and the `Kinetik.*` namespace to render one component tree that adapts across `web`, `desktop`, and `mobile` targets using `@maetek/kinetik-tokens`:
+
+```tsx
+import { Kinetik } from '@maetek/kinetik-ui';
+
+export function DispatchScreen({ rows }: { rows: { id: string; status: string }[] }) {
+  return (
+    <Kinetik.TargetProvider target="mobile" theme="light">
+      <Kinetik.Page title="Dispatch Queue" sidebar={<nav>Filters</nav>}>
+        <Kinetik.StatusBanner
+          status="offline"
+          message="Working offline"
+          pendingQueueCount={3}
+        />
+        <Kinetik.DataGrid
+          data={rows}
+          columns={[{ key: 'status', header: 'Status', sortable: true }]}
+          getRowKey={(row) => row.id}
+          swipeActions={[{ id: 'accept', label: 'Accept', onSelect: () => {} }]}
+        />
+        <Kinetik.Action label="Go Online" fab onClick={() => {}} />
+      </Kinetik.Page>
+    </Kinetik.TargetProvider>
+  );
+}
+```
+
+For CLIs and build checks that run without React, import the zero-React Zod archetype validator from `@maetek/kinetik-ui/archetypes`:
+
+```ts
+import {
+  REFERENCE_SCREEN_ARCHETYPES,
+  safeValidateScreenArchetype,
+} from '@maetek/kinetik-ui/archetypes';
+
+const result = safeValidateScreenArchetype(REFERENCE_SCREEN_ARCHETYPES.operatorMobile);
+if (!result.valid) {
+  console.error(result.issues);
+}
+```
+
 ### C. Tauri v2 Architecture & Rust Offline Queue
 
 All three reference Tauri v2 apps follow unified desktop + mobile conventions:
