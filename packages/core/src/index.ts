@@ -195,4 +195,4 @@ export {
   planReservation,
 } from './inventory/reservations';
 export { canonicalJson } from './primitives/canonical-json';
-export { planWorkflowVersion } from './workflow/versioning';
+export { planRuleSetVersion, planWorkflowVersion } from './primitives/versioning';

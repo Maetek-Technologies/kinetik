@@ -12,6 +12,7 @@ import {
   type StoredQuote,
   isReservationActive,
   planReservation,
+  planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
@@ -31,7 +32,8 @@ function getOrCreateBucket<T>(
 export class MemoryStorageAdapter implements StorageAdapter {
   private readonly products = new Map<string, Map<string, Product>>();
   private readonly productSlugs = new Map<string, Map<string, string>>();
-  private readonly ruleSets = new Map<string, Map<string, RuleSet>>();
+  /** All versions of each ruleset, oldest first. */
+  private readonly ruleSets = new Map<string, Map<string, RuleSet[]>>();
   /** All versions of each workflow, oldest first. */
   private readonly workflows = new Map<string, Map<string, CheckoutWorkflow[]>>();
   private readonly quotes = new Map<string, Map<string, StoredQuote>>();
@@ -88,23 +90,35 @@ export class MemoryStorageAdapter implements StorageAdapter {
   }
 
   async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
-    const bucket = getOrCreateBucket(this.ruleSets, tenantId);
-    const cloned = deepClone(ruleSet);
-    bucket.set(cloned.id, cloned);
-    return deepClone(cloned);
+    const versions = getOrCreateBucket(this.ruleSets, tenantId);
+    const existing = versions.get(ruleSet.id) ?? [];
+    const latest = existing.at(-1) ?? null;
+    const saved = planRuleSetVersion(latest, ruleSet);
+    if (saved !== latest) {
+      versions.set(ruleSet.id, [...existing, deepClone(saved)]);
+    }
+    return deepClone(saved);
   }
 
   async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
-    const found = this.ruleSets.get(tenantId)?.get(ruleSetId);
+    const latest = this.ruleSets.get(tenantId)?.get(ruleSetId)?.at(-1);
+    return latest ? deepClone(latest) : null;
+  }
+
+  async getRuleSetVersion(
+    tenantId: string,
+    ruleSetId: string,
+    version: number,
+  ): Promise<RuleSet | null> {
+    const versions = this.ruleSets.get(tenantId)?.get(ruleSetId);
+    const found = versions?.find((item) => item.version === version);
     return found ? deepClone(found) : null;
   }
 
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
-    const bucket = this.ruleSets.get(tenantId);
-    if (!bucket) {
-      return [];
-    }
-    return Array.from(bucket.values()).map((item) => deepClone(item));
+    return Array.from(this.ruleSets.get(tenantId)?.values() ?? []).flatMap((versions) =>
+      versions.slice(-1).map((item) => deepClone(item)),
+    );
   }
 
   async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {

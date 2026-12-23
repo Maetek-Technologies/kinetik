@@ -205,6 +205,34 @@ function runStorageContractSuite(
       }
     });
 
+    it('keeps every published ruleset version unchanged', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      const named = (name: string, version = 1) => ({ ...sampleRuleSet, name, version });
+      const publish = async (name: string, version?: number) =>
+        (await adapter.saveRuleSet('tnt_1', named(name, version))).version;
+      try {
+        expect(await publish('one')).toBe(1);
+        expect(await publish('one')).toBe(1);
+        expect(await publish('two')).toBe(2);
+        expect(await publish('two')).toBe(2);
+        expect(await publish('two', 5)).toBe(5);
+        expect(await publish('one')).toBe(6);
+
+        expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 1)).toEqual(named('one'));
+        expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 2)).toEqual(named('two', 2));
+        expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 3)).toBeNull();
+        expect(await adapter.getRuleSetVersion('tnt_2', 'rs_1', 1)).toBeNull();
+        expect(await adapter.getRuleSetById('tnt_1', 'rs_1')).toEqual(named('one', 6));
+        expect(await adapter.listRuleSets('tnt_1')).toEqual([named('one', 6)]);
+
+        const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
+        expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.version).toBe(10);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports tenant-scoped CRUD, activeOnly, slug rename, and DUPLICATE_SLUG conflicts', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {
@@ -379,7 +407,7 @@ runStorageContractSuite('PostgresStorageAdapter (PGlite)', async () => {
 });
 
 describe('bootstrapKinetikSchema', () => {
-  it('keeps workflows that were saved before versions existed', async () => {
+  it('keeps workflows and rulesets that were saved before versions existed', async () => {
     const client = new PGlite();
     const db = drizzle(client, { schema: kinetikSchema });
     try {
@@ -388,12 +416,18 @@ describe('bootstrapKinetikSchema', () => {
       await db
         .insert(kinetikSchema.kinetikWorkflows)
         .values({ tenantId: 'tnt_1', id: old.id, definition: old });
+      const oldRules = { ...sampleRuleSet, version: 5 };
+      await db
+        .insert(kinetikSchema.kinetikRuleSets)
+        .values({ tenantId: 'tnt_1', id: oldRules.id, definition: oldRules });
       await bootstrapKinetikSchema(db);
       await bootstrapKinetikSchema(db);
 
       const adapter = new PostgresStorageAdapter({ db });
       expect((await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' })).version).toBe(4);
       expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual(old);
+      expect((await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' })).version).toBe(6);
+      expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual(oldRules);
     } finally {
       await client.close();
     }
