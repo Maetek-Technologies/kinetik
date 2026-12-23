@@ -406,4 +406,21 @@ describe('@maetek/kinetik-client', () => {
       expect((err as KinetixClientError).code).toBe('UNAUTHORIZED');
     }
   });
+
+  it('retries confirmPayment while a webhook is finishing the same payment', async () => {
+    const codes = ['TRANSITION_IN_PROGRESS', 'SESSION_CONFLICT'];
+    let calls = 0;
+    const client = createKinetixClient({
+      baseUrl: 'https://kinetix.test',
+      fetch: async () => {
+        const code = codes[calls];
+        calls += 1;
+        return code
+          ? Response.json({ ok: false, error: { code, message: code } }, { status: 409 })
+          : Response.json({ ok: true, data: { pendingPayment: null } });
+      },
+    });
+    expect((await client.confirmPayment('sess_1')).pendingPayment).toBeNull();
+    expect(calls).toBe(3);
+  });
 });

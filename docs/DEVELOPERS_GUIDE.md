@@ -387,13 +387,61 @@ Before running effects, the server claims the session with a compare-and-swap wr
 - **Certain failure** (for example a declined card) with nothing else done: the session returns to its previous state and accepts any event.
 - **Unknown outcome** (timeout, provider error, crash) or a failure after an earlier payment effect succeeded: the session only accepts a retry of the same event, which continues from the unfinished effect. Other events return `409 TRANSITION_PENDING`. After a crash, the retry is possible once `transitionLeaseSeconds` has passed.
 
-Nothing retries in the background, so clients must resend the event. Provider idempotency keys expire (Stripe keeps them for at least 24 hours), so reconcile older unfinished transitions by hand.
+Nothing retries in the background, so clients must resend the event. Payment webhooks also resume unfinished transitions. Provider idempotency keys expire (Stripe keeps them for at least 24 hours), so reconcile older unfinished transitions by hand.
 
 Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetixError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 
+### Customer Authentication (3-D Secure)
+
+When a card needs authentication, the event (or session creation) returns `402 PAYMENT_ACTION_REQUIRED`. The session stays in its previous state and `GET /v1/checkout/sessions/:sessionId` returns a `pendingPayment`. Only the customer who owns the session gets its `clientSecret`. Never log or store it.
+
+```ts
+import { KinetixClientError } from '@maetek/kinetik-client';
+
+try {
+  await client.dispatchEvent(sessionId, { event: 'PAY', payload: { paymentMethodId } });
+} catch (error) {
+  if (!(error instanceof KinetixClientError) || error.code !== 'PAYMENT_ACTION_REQUIRED') throw error;
+
+  const { pendingPayment } = await client.getSession(sessionId);
+  if (pendingPayment?.clientSecret) {
+    const result = await stripe.handleNextAction({ clientSecret: pendingPayment.clientSecret });
+    // Confirm after a failure too, so that the customer can pay another way.
+    const { session } = await client.confirmPayment(sessionId);
+    if (result.error) showError(result.error.message);
+  }
+}
+```
+
+In React, `useCheckoutSession` returns `pendingPayment` and `confirmPayment()`. `<CheckoutOrchestrator>` shows a "Verify payment" button that calls its `onPaymentAction` prop:
+
+```tsx
+<CheckoutOrchestrator
+  sessionId={sessionId}
+  onPaymentAction={async ({ clientSecret }) => {
+    const { error } = await stripe.handleNextAction({ clientSecret });
+    if (error) throw new Error(error.message);
+  }}
+/>
+```
+
+- **Failed authentication** returns `402 PAYMENT_FAILED` from `confirmPayment`, and the session accepts a new payment. If the webhook arrived first, `confirmPayment` succeeds with the session still in its previous state, so check `session.currentState`.
+- **Another event, or another card,** cancels the waiting payment first. If that payment has already gone through, the server returns `409 TRANSITION_PENDING`; call `confirmPayment`.
+- **Payments started by an operator** can need authentication too. The customer's app sees a `payment.updated` event with status `requires_action`.
+- **Waiting payments do not expire.** The session keeps its price and stays open until the customer finishes, cancels, or the provider cancels the payment.
+
+#### Webhooks
+
+Set these up in production. Without them, a customer who authenticates and then closes the app has paid, but the session does not advance until someone calls `confirmPayment`.
+
+1. In Stripe, add the endpoint `https://<your-server>/v1/webhooks/payments` with the events `payment_intent.amount_capturable_updated`, `payment_intent.succeeded`, `payment_intent.payment_failed` and `payment_intent.canceled`.
+2. Pass its signing secret to the adapter: `new StripePaymentAdapter({ apiKey, webhookSecret })`.
+
+The route is authenticated by its signature, not by `auth.verifyRequest`, and needs the unmodified request body. The server uses a webhook only as a prompt to read the payment back from the provider. Refund and dispute events are ignored. The signature check needs Node.js crypto.
+
 ### REST & SSE Endpoint Reference
 
-All `/v1/*` routes except `GET /v1/health` require authentication. If `X-Kinetix-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
+All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` require authentication. If `X-Kinetix-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
 
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
@@ -407,7 +455,9 @@ All `/v1/*` routes except `GET /v1/health` require authentication. If `X-Kinetix
 | `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
-| `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, and `availableTransitions` |
+| `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, `availableTransitions`, and `pendingPayment` |
+| `POST` | `/v1/checkout/sessions/:sessionId/payment/confirm` | Any auth | Finish a payment after the customer authenticated it |
+| `POST` | `/v1/webhooks/payments` | Provider signature | Payment provider webhooks |
 | `POST` | `/v1/checkout/sessions/:sessionId/events` | Any auth | Dispatch transition event (supports `Idempotency-Key` with `X-Idempotency-Replayed: true`) |
 | `POST` | `/v1/checkout/sessions/:sessionId/telemetry` | `operator`/`system`/`admin` | Publish live GPS telemetry (`coordinates`, `heading?`, `speedKmh?`, `etaSeconds?`) |
 | `GET` | `/v1/checkout/sessions/:sessionId/stream` | Any auth | SSE stream pushing `session.snapshot`, `session.transitioned`, `session.telemetry`, `dispatch.requested`, `payment.updated`, `notification.sent` |
@@ -501,7 +551,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
 - `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them.
-- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
+- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 
 ### D. `@maetek/kinetik-eventbus-redis` (Horizontal SSE Scaling)

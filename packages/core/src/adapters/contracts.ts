@@ -76,7 +76,16 @@ export interface StorageAdapter {
   saveIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<IdempotencyRecord>;
 }
 
-export type PaymentIntentStatus = 'authorized' | 'captured' | 'released' | 'refunded' | 'failed';
+export type PaymentIntentStatus =
+  /** Waiting for the customer to authenticate, e.g. with 3-D Secure. */
+  | 'requires_action'
+  /** The provider has not decided yet. */
+  | 'processing'
+  | 'authorized'
+  | 'captured'
+  | 'released'
+  | 'refunded'
+  | 'failed';
 
 export interface PaymentIntentRecord {
   id: string;
@@ -88,9 +97,27 @@ export interface PaymentIntentRecord {
   capturedAmountMinor: number;
   refundedAmountMinor: number;
   paymentMethodId: string;
+  /**
+   * Lets the customer's device complete a "requires_action" payment. Never store or log it, or show
+   * it to anyone but the customer.
+   */
+  clientSecret?: string;
   metadata?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PaymentWebhookRequest {
+  /** The exact request body, which the signature covers. */
+  body: string;
+  getHeader(name: string): string | undefined;
+}
+
+/** Identifies the payment that changed. Its status is always read back from the provider. */
+export interface PaymentWebhookEvent {
+  tenantId: string;
+  sessionId: string;
+  paymentIntentId: string;
 }
 
 export interface CreatePaymentHoldInput {
@@ -136,6 +163,11 @@ export interface RefundPaymentInput {
  * - KinetixError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
  *   The server retries these with the same key. Errors that are not a KinetixError count as this.
  * - any other KinetixError only when the operation certainly did not take effect.
+ *
+ * createHold and capture may return status "requires_action". The server then waits for the customer
+ * and reads the result with getPaymentIntent, which must return a clientSecret while the status is
+ * "requires_action". releaseHold must also cancel "requires_action" and "failed" payments, so that
+ * they cannot complete later.
  */
 export interface PaymentAdapter {
   createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord>;
@@ -143,6 +175,13 @@ export interface PaymentAdapter {
   releaseHold(input: ReleasePaymentHoldInput): Promise<PaymentIntentRecord>;
   refund(input: RefundPaymentInput): Promise<PaymentIntentRecord>;
   getPaymentIntent(tenantId: string, paymentIntentId: string): Promise<PaymentIntentRecord | null>;
+  /**
+   * Verifies a webhook and returns the payment it is about, or null for irrelevant events. Must
+   * throw a KinetixError when the signature is invalid.
+   */
+  parseWebhook?(
+    request: PaymentWebhookRequest,
+  ): Promise<PaymentWebhookEvent | null> | PaymentWebhookEvent | null;
 }
 
 export type KinetixStreamEventType =

@@ -2,6 +2,7 @@ import type {
   CheckoutSession,
   EventBusAdapter,
   PaymentAdapter,
+  PaymentIntentStatus,
   Product,
   StorageAdapter,
   ValidationIssue,
@@ -21,6 +22,16 @@ export interface KinetixAuthConfig {
   verifyRequest: (
     request: Request,
   ) => Promise<KinetixAuthContext | null> | KinetixAuthContext | null;
+}
+
+/** A payment that waits for the customer to authenticate, e.g. with 3-D Secure. */
+export interface PendingPayment {
+  /** The event that continues once the payment succeeds. Absent while the session is created. */
+  event?: string;
+  paymentIntentId: string;
+  status: PaymentIntentStatus;
+  /** Only for the customer who owns the session, while status is "requires_action". */
+  clientSecret?: string;
 }
 
 export interface ExecutedEffectRecord {

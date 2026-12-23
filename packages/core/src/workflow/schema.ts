@@ -327,6 +327,8 @@ export const PendingTransitionSchema = z.object({
   attempt: z.number().int().positive(),
   /** Whether the last attempt certainly failed, or may have taken effect at the provider. */
   lastFailure: z.enum(['definitive', 'indeterminate']).optional(),
+  /** Set while the payment of the next effect waits for the customer to authenticate. */
+  awaitingPayment: z.object({ paymentIntentId: z.string().min(1) }).optional(),
   effectsExecuted: z.array(
     z.object({
       type: WorkflowEffectTypeSchema,

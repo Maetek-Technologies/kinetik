@@ -15,6 +15,7 @@ export type {
   KinetixAuthConfig,
   KinetixAuthContext,
   KinetixServerConfig,
+  PendingPayment,
   PricingContextRequest,
   PricingContextResolver,
   ResolvedPricingContext,

@@ -180,6 +180,8 @@ export type {
   PaymentAdapter,
   PaymentIntentRecord,
   PaymentIntentStatus,
+  PaymentWebhookEvent,
+  PaymentWebhookRequest,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
   StorageAdapter,

@@ -14,6 +14,8 @@ export type MemoryPaymentOperation = 'createHold' | 'capture' | 'releaseHold' | 
 export interface MemoryPaymentAdapterOptions {
   now?: () => string;
   shouldFail?: (operation: MemoryPaymentOperation, input: unknown) => string | null;
+  /** Simulates cards that need 3-D Secure. Finish the payment with completeCustomerAction(). */
+  requiresAction?: (input: CreatePaymentHoldInput | CapturePaymentInput) => boolean;
 }
 
 export class MemoryPaymentAdapter implements PaymentAdapter {
@@ -24,11 +26,15 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
   ) => string | null;
   private readonly intents = new Map<string, Map<string, PaymentIntentRecord>>();
   private readonly idempotencyCache = new Map<string, PaymentIntentRecord>();
+  private readonly requiresAction: NonNullable<MemoryPaymentAdapterOptions['requiresAction']>;
+  /** What each payment waiting for the customer becomes once they authenticate. */
+  private readonly awaitingAction = new Map<string, Partial<PaymentIntentRecord>>();
   private counter = 0;
 
   constructor(options: MemoryPaymentAdapterOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.shouldFail = options.shouldFail;
+    this.requiresAction = options.requiresAction ?? (() => false);
   }
 
   private nextIntentId(): string {
@@ -43,6 +49,49 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       this.intents.set(tenantId, bucket);
     }
     return bucket;
+  }
+
+  private withCustomerAction(
+    record: PaymentIntentRecord,
+    input: CreatePaymentHoldInput | CapturePaymentInput,
+  ): PaymentIntentRecord {
+    if (!this.requiresAction(input)) {
+      return record;
+    }
+    this.awaitingAction.set(record.id, {
+      status: record.status,
+      capturedAmountMinor: record.capturedAmountMinor,
+    });
+    return {
+      ...record,
+      status: 'requires_action',
+      capturedAmountMinor: 0,
+      clientSecret: `${record.id}_secret`,
+    };
+  }
+
+  /** Simulates the customer passing or failing authentication. */
+  completeCustomerAction(
+    tenantId: string,
+    paymentIntentId: string,
+    result: 'succeeded' | 'failed' = 'succeeded',
+  ): void {
+    const bucket = this.getTenantBucket(tenantId);
+    const existing = bucket.get(paymentIntentId);
+    const success = this.awaitingAction.get(paymentIntentId);
+    if (existing?.status !== 'requires_action' || !success) {
+      throw new KinetixError(
+        'PAYMENT_NOT_FOUND',
+        `Payment intent "${paymentIntentId}" is not waiting for the customer`,
+      );
+    }
+    const { clientSecret: _clientSecret, ...rest } = existing;
+    bucket.set(paymentIntentId, {
+      ...rest,
+      ...(result === 'succeeded' ? success : { status: 'failed' as const }),
+      updatedAt: this.now(),
+    });
+    this.awaitingAction.delete(paymentIntentId);
   }
 
   private checkFailure(operation: MemoryPaymentOperation, input: unknown): void {
@@ -73,7 +122,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     }
 
     const timestamp = this.now();
-    const record: PaymentIntentRecord = {
+    const authorized: PaymentIntentRecord = {
       id: this.nextIntentId(),
       tenantId: input.tenantId,
       sessionId: input.sessionId,
@@ -88,6 +137,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       updatedAt: timestamp,
     };
 
+    const record = this.withCustomerAction(authorized, input);
     this.getTenantBucket(input.tenantId).set(record.id, record);
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(record));
@@ -157,7 +207,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       );
     }
 
-    const record: PaymentIntentRecord = {
+    const captured: PaymentIntentRecord = {
       id: this.nextIntentId(),
       tenantId: input.tenantId,
       sessionId: input.sessionId,
@@ -172,6 +222,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       updatedAt: timestamp,
     };
 
+    const record = this.withCustomerAction(captured, input);
     bucket.set(record.id, record);
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(record));
@@ -200,7 +251,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
         `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
       );
     }
-    if (existing.status !== 'authorized') {
+    if (!['authorized', 'requires_action', 'failed'].includes(existing.status)) {
       throw new KinetixError(
         'PAYMENT_FAILED',
         `Cannot release payment intent "${existing.id}" in status "${existing.status}"`,
@@ -211,6 +262,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     const updated: PaymentIntentRecord = {
       ...existing,
       status: 'released',
+      clientSecret: undefined,
       metadata: input.reason
         ? { ...(existing.metadata ?? {}), releaseReason: input.reason }
         : existing.metadata,
@@ -298,6 +350,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
 
   clear(): void {
     this.intents.clear();
+    this.awaitingAction.clear();
     this.idempotencyCache.clear();
     this.counter = 0;
   }

@@ -1,5 +1,6 @@
 import type {
   DispatchEventResponse,
+  PendingPayment,
   RequestOptions,
   StreamConnectionState,
 } from '@maetek/kinetik-client';
@@ -39,6 +40,59 @@ export interface CheckoutOrchestratorProps {
   stream?: boolean;
   className?: string;
   onEvent?: (event: KinetixStreamEvent) => void;
+  /**
+   * Shows the payment provider's authentication (3-D Secure), e.g. by calling
+   * stripe.handleNextAction({ clientSecret }). Throw if the customer did not succeed.
+   */
+  onPaymentAction?: (payment: PendingPayment & { clientSecret: string }) => Promise<void>;
+}
+
+function PaymentActionPrompt({
+  payment,
+  disabled,
+  onPaymentAction,
+  confirmPayment,
+  onError,
+}: {
+  payment: PendingPayment;
+  disabled: boolean;
+  onPaymentAction: CheckoutOrchestratorProps['onPaymentAction'];
+  confirmPayment: () => Promise<unknown>;
+  onError: (message: string | null) => void;
+}) {
+  const [isVerifying, setIsVerifying] = useState(false);
+  const { clientSecret } = payment;
+
+  const verify = async () => {
+    setIsVerifying(true);
+    onError(null);
+    let failure: string | null = null;
+    try {
+      if (clientSecret && onPaymentAction) {
+        await onPaymentAction({ ...payment, clientSecret });
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    try {
+      // Also needed after a failure, so that the customer can pay another way.
+      await confirmPayment();
+      onError(failure);
+    } catch {
+      // Already reported by useCheckoutSession.
+    } finally {
+      setIsVerifying(false);
+    }
+  };
+
+  return (
+    <div data-kinetix-payment-action="true">
+      <p>Your bank needs you to verify this payment.</p>
+      <button type="button" disabled={disabled || isVerifying} onClick={() => void verify()}>
+        Verify payment
+      </button>
+    </div>
+  );
 }
 
 function DefaultPaymentAuthorizationStep({
@@ -77,7 +131,10 @@ function DefaultPaymentAuthorizationStep({
               type="button"
               disabled={isTransitioning}
               onClick={() => {
-                void dispatchEvent(transition.event, isCancel ? undefined : { paymentMethodId });
+                // Failures are shown by the orchestrator.
+                dispatchEvent(transition.event, isCancel ? undefined : { paymentMethodId }).catch(
+                  () => {},
+                );
               }}
             >
               {transition.event}
@@ -141,7 +198,7 @@ function DefaultStepView({
               type="button"
               disabled={isTransitioning}
               onClick={() => {
-                void dispatchEvent(transition.event);
+                dispatchEvent(transition.event).catch(() => {});
               }}
             >
               {transition.event}
@@ -159,8 +216,10 @@ export function CheckoutOrchestrator({
   stream = true,
   className,
   onEvent,
+  onPaymentAction,
 }: CheckoutOrchestratorProps) {
   const state = useCheckoutSession(sessionId, { stream, onEvent });
+  const [actionError, setActionError] = useState<string | null>(null);
 
   if (state.isLoading && !state.session) {
     return (
@@ -210,7 +269,18 @@ export function CheckoutOrchestrator({
       data-kinetix-state={state.session.currentState}
       data-kinetix-connection={state.connectionState}
     >
-      {state.error ? <p role="alert">{state.error.message}</p> : null}
+      {state.error || actionError ? (
+        <p role="alert">{state.error?.message ?? actionError}</p>
+      ) : null}
+      {state.pendingPayment ? (
+        <PaymentActionPrompt
+          payment={state.pendingPayment}
+          disabled={state.isTransitioning}
+          onPaymentAction={onPaymentAction}
+          confirmPayment={state.confirmPayment}
+          onError={setActionError}
+        />
+      ) : null}
       {CustomComponent ? (
         <CustomComponent {...stepProps} />
       ) : stepType === 'payment_authorization' ? (

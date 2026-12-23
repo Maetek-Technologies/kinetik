@@ -1,6 +1,7 @@
 import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
+  type MemoryPaymentAdapterOptions,
   type MemoryPaymentOperation,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
@@ -8,13 +9,19 @@ import {
   type CheckoutSession,
   KinetixError,
   type PaymentAdapter,
+  type PaymentWebhookEvent,
   type WorkflowEffect,
   validateProduct,
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
-import { type KinetixAuthContext, type KinetixServerConfig, createKinetixServer } from '../src';
+import {
+  type KinetixAuthContext,
+  type KinetixServerConfig,
+  type PendingPayment,
+  createKinetixServer,
+} from '../src';
 
 const TENANT = 'tnt_1';
 const PRICE = 12000;
@@ -33,8 +40,9 @@ interface Reply {
       session: CheckoutSession;
       quote: { id: string; expiresAt: string; result: { totalMinor: number } };
       replayed: boolean;
+      pendingPayment: PendingPayment | null;
     };
-    error: { code: string };
+    error: { code: string; details?: Record<string, unknown> };
   };
 }
 
@@ -77,6 +85,7 @@ async function setup(
     effects?: WorkflowEffect[];
     initialEffects?: WorkflowEffect[];
     fail?: (operation: MemoryPaymentOperation) => KinetixError | Error | null;
+    requiresAction?: MemoryPaymentAdapterOptions['requiresAction'];
     wrapPayments?: (payments: MemoryPaymentAdapter) => PaymentAdapter;
     config?: Partial<KinetixServerConfig>;
   } = {},
@@ -84,6 +93,7 @@ async function setup(
   let now = Date.parse('2026-12-22T08:00:00Z');
   const storage = new MemoryStorageAdapter();
   const payments = new MemoryPaymentAdapter({
+    requiresAction: options.requiresAction,
     shouldFail: (operation) => {
       const error = options.fail?.(operation);
       if (error) {
@@ -195,6 +205,11 @@ async function setup(
     user = 'alice',
     key?: string,
   ) => call(user, 'POST', `/v1/checkout/sessions/${id}/events`, { event, payload }, key);
+  const get = (id: string, user = 'alice') => call(user, 'GET', `/v1/checkout/sessions/${id}`);
+  const confirm = (id: string, user = 'alice') =>
+    call(user, 'POST', `/v1/checkout/sessions/${id}/payment/confirm`);
+  const webhook = (event: Partial<PaymentWebhookEvent>) =>
+    call('', 'POST', '/v1/webhooks/payments', event);
   const session = async () => {
     const quoted = await quote();
     return (await create({ quoteId: quoted.body.data.quote.id })).body.data.session;
@@ -208,6 +223,9 @@ async function setup(
     create,
     send,
     session,
+    get,
+    confirm,
+    webhook,
     advance: (seconds: number) => {
       now += seconds * 1000;
     },
@@ -675,5 +693,193 @@ describe('audit regressions', () => {
     expect(second.status).toBe(200);
     expect(second.replayed).toBe(false);
     expect(second.body.data.session.currentState).toBe('Accepted');
+  });
+});
+
+describe('customer authentication (3-D Secure)', () => {
+  const HOLD_AND_CAPTURE: WorkflowEffect[] = [
+    { type: 'CREATE_PAYMENT_HOLD' },
+    { type: 'CAPTURE_PAYMENT' },
+  ];
+
+  /** Cards named "3ds" need authentication. Webhook bodies are parsed without a signature. */
+  async function setup3ds(options: Parameters<typeof setup>[0] = {}) {
+    const t = await setup({
+      requiresAction: (input) => input.paymentMethodId === 'pm_3ds',
+      wrapPayments: (payments) =>
+        Object.assign(payments, {
+          parseWebhook: (request: { body: string }) => JSON.parse(request.body),
+        }),
+      ...options,
+    });
+    const start = async () => {
+      const { id } = await t.session();
+      const paid = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' });
+      expect(paid.status).toBe(402);
+      expect(paid.body.error.code).toBe('PAYMENT_ACTION_REQUIRED');
+      return { id, intentId: paid.body.error.details?.paymentIntentId as string };
+    };
+    return { ...t, start };
+  }
+
+  it('gives the client secret to the owner only, and never in the error or an event', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+
+    const mine = await t.get(id);
+    expect(mine.body.data.session.currentState).toBe('Cart');
+    expect(mine.body.data.pendingPayment).toEqual({
+      event: 'PAY',
+      paymentIntentId: intentId,
+      status: 'requires_action',
+      clientSecret: `${intentId}_secret`,
+    });
+    expect(JSON.stringify(mine.body.data.session)).not.toContain('_secret');
+
+    expect((await t.get(id, 'bob')).status).toBe(404);
+    expect((await t.confirm(id, 'bob')).status).toBe(404);
+    expect((await t.get(id, 'driver')).body.data.pendingPayment).not.toHaveProperty('clientSecret');
+    expect(JSON.stringify(await t.storage.getSessionById(TENANT, id))).not.toContain('_secret');
+    const again = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' });
+    expect(JSON.stringify(again.body)).not.toContain('_secret');
+  });
+
+  it.each([
+    ['an immediate charge', [{ type: 'CAPTURE_PAYMENT' }] as WorkflowEffect[]],
+    ['a hold followed by a capture', HOLD_AND_CAPTURE],
+  ])('completes %s with one payment', async (_name, effects) => {
+    const t = await setup3ds({ effects });
+    const { id, intentId } = await t.start();
+    const early = await t.confirm(id);
+    expect(early.body.error.code).toBe('PAYMENT_ACTION_REQUIRED');
+
+    t.payments.completeCustomerAction(TENANT, intentId);
+    const done = await t.confirm(id);
+    expect(done.status).toBe(200);
+    expect(done.body.data.session.currentState).toBe('Paid');
+    expect(done.body.data.session.context.capturedAmountMinor).toBe(PRICE);
+    expect(done.body.data.pendingPayment).toBeNull();
+    expect((await t.confirm(id)).body.data.session.currentState).toBe('Paid');
+    expect(t.payments.listIntents(TENANT)).toHaveLength(1);
+  });
+
+  it('completes when the client repeats the event instead of confirming', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId);
+    const paid = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' });
+    expect(paid.body.data.session.currentState).toBe('Paid');
+    expect(t.payments.listIntents(TENANT)).toHaveLength(1);
+  });
+
+  it('completes from the webhook when the customer never returns', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+    const event = { tenantId: TENANT, sessionId: id, paymentIntentId: intentId };
+
+    // The webhook only prompts a check, so a premature one completes nothing.
+    expect((await t.webhook(event)).status).toBe(200);
+    expect((await t.get(id)).body.data.session.currentState).toBe('Cart');
+
+    t.payments.completeCustomerAction(TENANT, intentId);
+    expect((await t.webhook({ ...event, paymentIntentId: 'pi_other' })).status).toBe(200);
+    expect((await t.get(id)).body.data.session.currentState).toBe('Cart');
+
+    expect((await t.webhook(event)).status).toBe(200);
+    expect((await t.webhook(event)).status).toBe(200);
+    expect((await t.get(id)).body.data.session.currentState).toBe('Paid');
+    expect((await t.webhook({ ...event, sessionId: 'unknown' })).status).toBe(200);
+  });
+
+  it('charges once when the webhook and the client confirm at the same time', async () => {
+    const t = await setup3ds({ effects: HOLD_AND_CAPTURE });
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId);
+    const event = { tenantId: TENANT, sessionId: id, paymentIntentId: intentId };
+    const replies = await Promise.all([t.webhook(event), t.confirm(id), t.webhook(event)]);
+    expect(replies.some((r) => r.status === 200)).toBe(true);
+    expect(replies.every((r) => [200, 409].includes(r.status))).toBe(true);
+    expect((await t.confirm(id)).body.data.session.currentState).toBe('Paid');
+    expect(t.captured()).toBe(1);
+  });
+
+  it('returns to an unpaid session when authentication fails', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId, 'failed');
+    const failed = await t.confirm(id);
+    expect(failed.status).toBe(402);
+    expect(failed.body.error.code).toBe('PAYMENT_FAILED');
+    expect((await t.payments.getPaymentIntent(TENANT, intentId))?.status).toBe('released');
+    expect((await t.get(id)).body.data.pendingPayment).toBeNull();
+
+    expect((await t.send(id, 'PAY', CARD)).body.data.session.currentState).toBe('Paid');
+    expect(t.captured()).toBe(1);
+  });
+
+  it('cancels the waiting payment when the customer uses another card or cancels', async () => {
+    const t = await setup3ds();
+    const first = await t.start();
+    expect((await t.send(first.id, 'NOPE')).status).toBe(409);
+    expect((await t.payments.getPaymentIntent(TENANT, first.intentId))?.status).toBe(
+      'requires_action',
+    );
+    const paid = await t.send(first.id, 'PAY', CARD);
+    expect(paid.body.data.session.currentState).toBe('Paid');
+    expect(paid.body.data.session.context.paymentMethodId).toBe('pm_1');
+    expect((await t.payments.getPaymentIntent(TENANT, first.intentId))?.status).toBe('released');
+
+    const second = await t.start();
+    const cancelled = await t.send(second.id, 'CANCEL');
+    expect(cancelled.body.data.session.currentState).toBe('Cancelled');
+    expect((await t.payments.getPaymentIntent(TENANT, second.intentId))?.status).toBe('released');
+    expect(t.captured()).toBe(1);
+  });
+
+  it('does not take a second payment once the first one has gone through', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId);
+    expect((await t.send(id, 'PAY', CARD)).body.error.code).toBe('TRANSITION_PENDING');
+    expect((await t.send(id, 'CANCEL')).body.error.code).toBe('TRANSITION_PENDING');
+    expect((await t.confirm(id)).body.data.session.currentState).toBe('Paid');
+    expect(t.payments.listIntents(TENANT)).toHaveLength(1);
+  });
+
+  it('keeps waiting while the payment provider is unavailable', async () => {
+    const t = await setup3ds();
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId);
+    const lookup = t.payments.getPaymentIntent.bind(t.payments);
+    t.payments.getPaymentIntent = async () => {
+      throw new KinetixError('PAYMENT_INDETERMINATE', 'timeout');
+    };
+    const event = { tenantId: TENANT, sessionId: id, paymentIntentId: intentId };
+    expect((await t.webhook(event)).status).toBe(503);
+    expect((await t.get(id)).status).toBe(200);
+    t.payments.getPaymentIntent = lookup;
+    expect((await t.webhook(event)).status).toBe(200);
+    expect((await t.get(id)).body.data.session.currentState).toBe('Paid');
+  });
+
+  it('finishes creating a session whose first payment needs authentication', async () => {
+    const t = await setup3ds({ initialEffects: [{ type: 'CREATE_PAYMENT_HOLD' }] });
+    const quoteId = (await t.quote()).body.data.quote.id;
+    const body = { quoteId, initialContext: { paymentMethodId: 'pm_3ds' } };
+    const created = await t.create(body, 'alice', 'k');
+    expect(created.body.error.code).toBe('PAYMENT_ACTION_REQUIRED');
+    const { sessionId, paymentIntentId } = created.body.error.details as Record<string, string>;
+    t.payments.completeCustomerAction(TENANT, paymentIntentId as string);
+    expect((await t.confirm(sessionId as string)).status).toBe(200);
+
+    const replay = await t.create(body, 'alice', 'k');
+    expect(replay.status).toBe(201);
+    expect(replay.replayed).toBe(true);
+    expect(replay.body.data.session.context.paymentStatus).toBe('authorized');
+  });
+
+  it('answers 404 to webhooks when the payment adapter has none', async () => {
+    const t = await setup();
+    expect((await t.webhook({})).status).toBe(404);
   });
 });

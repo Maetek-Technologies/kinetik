@@ -20,6 +20,9 @@ import type {
   StreamSessionOptions,
 } from './types';
 
+const CONFIRM_ATTEMPTS = 6;
+const CONFIRM_RETRY_MS = 500;
+
 function defaultGenerateIdempotencyKey(): string {
   const globalCrypto = globalThis.crypto;
   if (globalCrypto && typeof globalCrypto.randomUUID === 'function') {
@@ -259,6 +262,31 @@ export class KinetixClient {
         options: { ...options, idempotencyKey },
       },
     );
+  }
+
+  /**
+   * Finishes the transition that waited for the customer to authenticate a payment. Call it when
+   * the payment provider's SDK returns, whether or not the customer succeeded.
+   */
+  async confirmPayment(sessionId: string, options?: RequestOptions): Promise<GetSessionResponse> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.request<GetSessionResponse>(
+          'POST',
+          `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/payment/confirm`,
+          { options },
+        );
+      } catch (error) {
+        // The provider's webhook usually arrives at the same moment and may be finishing it.
+        const busy =
+          error instanceof KinetixClientError &&
+          (error.code === 'TRANSITION_IN_PROGRESS' || error.code === 'SESSION_CONFLICT');
+        if (!busy || attempt === CONFIRM_ATTEMPTS || options?.signal?.aborted) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, CONFIRM_RETRY_MS));
+      }
+    }
   }
 
   async publishTelemetry(

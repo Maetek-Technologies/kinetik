@@ -6,6 +6,8 @@ import {
   type PaymentAdapter,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
+  type PaymentWebhookEvent,
+  type PaymentWebhookRequest,
   type RefundPaymentInput,
   type ReleasePaymentHoldInput,
 } from '@maetek/kinetik-core';
@@ -19,6 +21,14 @@ import type {
 
 const TENANT_META_KEY = 'kinetix_tenant_id';
 const SESSION_META_KEY = 'kinetix_session_id';
+
+/** Events after which a payment that waited for the customer can be completed or abandoned. */
+const SETTLED_EVENTS: ReadonlySet<string> = new Set([
+  'payment_intent.amount_capturable_updated',
+  'payment_intent.succeeded',
+  'payment_intent.payment_failed',
+  'payment_intent.canceled',
+]);
 
 function serializeMetadata(
   tenantId: string,
@@ -131,6 +141,10 @@ function mapStripeStatus(
       return 'captured';
     case 'canceled':
       return 'released';
+    case 'requires_action':
+      return 'requires_action';
+    case 'processing':
+      return 'processing';
     default:
       return 'failed';
   }
@@ -161,6 +175,9 @@ function toPaymentIntentRecord(
     capturedAmountMinor,
     refundedAmountMinor,
     paymentMethodId,
+    ...(intent.status === 'requires_action' && intent.client_secret
+      ? { clientSecret: intent.client_secret }
+      : {}),
     metadata: Object.keys(metadata).length > 0 ? { ...metadata } : undefined,
     createdAt: new Date(intent.created * 1000).toISOString(),
     updatedAt: updatedAtIso,
@@ -174,6 +191,7 @@ function buildRequestOptions(idempotencyKey?: string): StripeRequestOptionsLike 
 export class StripePaymentAdapter implements PaymentAdapter {
   private readonly client: StripeClientLike;
   private readonly autoIncrementAuthorization: boolean;
+  private readonly webhookSecret?: string;
   private readonly now: () => string;
 
   constructor(config: StripePaymentAdapterConfig) {
@@ -189,6 +207,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
     }
 
     this.autoIncrementAuthorization = config.autoIncrementAuthorization ?? true;
+    this.webhookSecret = config.webhookSecret;
     this.now = config.now ?? (() => new Date().toISOString());
   }
 
@@ -210,14 +229,14 @@ export class StripePaymentAdapter implements PaymentAdapter {
     return current;
   }
 
-  /** Rejects a newly created intent that did not reach the status the operation needs. */
+  /** Rejects a newly created intent that neither succeeded nor waits for the customer. */
   private async requireCreated(
     operation: string,
     created: StripePaymentIntentLike,
     requiredStatus: 'requires_capture' | 'succeeded',
   ): Promise<StripePaymentIntentLike> {
     const intent = await this.settle(operation, created);
-    if (intent.status === requiredStatus) {
+    if (intent.status === requiredStatus || intent.status === 'requires_action') {
       return intent;
     }
     if (operation === 'createHold' && intent.status === 'succeeded') {
@@ -233,12 +252,9 @@ export class StripePaymentAdapter implements PaymentAdapter {
     } catch {
       // Already canceled, or not cancelable: it is reported as failed either way.
     }
-    const needsAction = intent.status === 'requires_action';
     throw new KinetixError(
-      needsAction ? 'PAYMENT_ACTION_REQUIRED' : 'PAYMENT_FAILED',
-      needsAction
-        ? 'This payment method requires customer authentication, which is not supported yet'
-        : `Stripe payment did not complete (status "${intent.status}")`,
+      'PAYMENT_FAILED',
+      `Stripe payment did not complete (status "${intent.status}")`,
       { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
     );
   }
@@ -252,6 +268,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
           payment_method: input.paymentMethodId,
           capture_method: 'manual',
           confirm: true,
+          use_stripe_sdk: true,
           automatic_payment_methods: {
             enabled: true,
             allow_redirects: 'never',
@@ -323,6 +340,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
           payment_method: input.paymentMethodId,
           capture_method: 'automatic',
           confirm: true,
+          use_stripe_sdk: true,
           automatic_payment_methods: {
             enabled: true,
             allow_redirects: 'never',
@@ -400,6 +418,27 @@ export class StripePaymentAdapter implements PaymentAdapter {
       }
       throw mapStripeError('getPaymentIntent', error);
     }
+  }
+
+  parseWebhook(request: PaymentWebhookRequest): PaymentWebhookEvent | null {
+    if (!this.webhookSecret) {
+      throw new KinetixError(
+        'INVALID_STRIPE_CONFIG',
+        'StripePaymentAdapter requires "webhookSecret" to receive webhooks',
+      );
+    }
+    const event = this.verifyWebhookEvent(
+      request.body,
+      request.getHeader('stripe-signature') ?? '',
+      this.webhookSecret,
+    );
+    if (!SETTLED_EVENTS.has(event.type)) {
+      return null;
+    }
+    const intent = event.data.object as Stripe.PaymentIntent;
+    const tenantId = intent.metadata?.[TENANT_META_KEY];
+    const sessionId = intent.metadata?.[SESSION_META_KEY];
+    return tenantId && sessionId ? { tenantId, sessionId, paymentIntentId: intent.id } : null;
   }
 
   verifyWebhookEvent(

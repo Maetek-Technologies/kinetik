@@ -6,7 +6,7 @@ import {
   type RuleSet,
 } from '@maetek/kinetik-core';
 import { createKinetixServer } from '@maetek/kinetik-server';
-import type Stripe from 'stripe';
+import Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type StripeClientLike,
@@ -426,19 +426,43 @@ describe('StripePaymentAdapter unsuccessful outcomes', () => {
   }
 
   it.each(['createHold', 'capture'] as const)(
-    '%s rejects and cancels a payment that needs customer authentication',
+    '%s returns the client secret when the customer must authenticate',
     async (operation) => {
       const { client } = createMockStripeClient();
-      client.paymentIntents.create = async () => intent('requires_action');
+      const create = vi.fn(async (_params: Stripe.PaymentIntentCreateParams) => ({
+        ...intent('requires_action'),
+        client_secret: 'pi_1_secret',
+      }));
+      client.paymentIntents.create = create;
       const cancel = vi.fn(async () => intent('canceled'));
       client.paymentIntents.cancel = cancel;
       const adapter = new StripePaymentAdapter({ client });
-      await expect(adapter[operation](input)).rejects.toMatchObject({
-        code: 'PAYMENT_ACTION_REQUIRED',
+      expect(await adapter[operation](input)).toMatchObject({
+        status: 'requires_action',
+        clientSecret: 'pi_1_secret',
+        capturedAmountMinor: 0,
       });
-      expect(cancel).toHaveBeenCalledWith('pi_1');
+      expect(create.mock.calls[0]?.[0]).toMatchObject({ confirm: true, use_stripe_sdk: true });
+      expect(cancel).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ['requires_capture', 'authorized'],
+    ['succeeded', 'captured'],
+    ['requires_payment_method', 'failed'],
+    ['processing', 'processing'],
+    ['canceled', 'released'],
+  ])('reads %s back as %s, without a client secret', async (stripeStatus, status) => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.retrieve = async () => ({
+      ...intent(stripeStatus),
+      client_secret: 'pi_1_secret',
+    });
+    const record = await new StripePaymentAdapter({ client }).getPaymentIntent('tnt_1', 'pi_1');
+    expect(record?.status).toBe(status);
+    expect(record).not.toHaveProperty('clientSecret');
+  });
 
   it('reports a payment that is still processing as indeterminate until it settles', async () => {
     const { client } = createMockStripeClient();
@@ -475,5 +499,65 @@ describe('StripePaymentAdapter unsuccessful outcomes', () => {
       code: 'PAYMENT_INDETERMINATE',
     });
     expect(cancel).not.toHaveBeenCalled();
+  });
+});
+
+describe('StripePaymentAdapter.parseWebhook', () => {
+  // The real SDK, so that the signature check is not mocked. It makes no network requests.
+  const stripe = new Stripe('sk_test_unused');
+  const secret = 'whsec_test_secret';
+  const adapter = new StripePaymentAdapter({ apiKey: 'sk_test_unused', webhookSecret: secret });
+
+  function request(type: string, metadata: Record<string, string>, signingSecret = secret) {
+    const body = JSON.stringify({
+      id: 'evt_1',
+      object: 'event',
+      type,
+      data: { object: { id: 'pi_1', object: 'payment_intent', metadata } },
+    });
+    const signature = stripe.webhooks.generateTestHeaderString({
+      payload: body,
+      secret: signingSecret,
+    });
+    return {
+      body,
+      getHeader: (name: string) => (name === 'stripe-signature' ? signature : undefined),
+    };
+  }
+  const metadata = { kinetix_tenant_id: 'tnt_1', kinetix_session_id: 'sess_1' };
+
+  it('identifies the payment of a signed event', () => {
+    for (const type of [
+      'payment_intent.succeeded',
+      'payment_intent.amount_capturable_updated',
+      'payment_intent.payment_failed',
+      'payment_intent.canceled',
+    ]) {
+      expect(adapter.parseWebhook(request(type, metadata))).toEqual({
+        tenantId: 'tnt_1',
+        sessionId: 'sess_1',
+        paymentIntentId: 'pi_1',
+      });
+    }
+  });
+
+  it('ignores other events and payments it did not create', () => {
+    expect(adapter.parseWebhook(request('payment_intent.created', metadata))).toBeNull();
+    expect(adapter.parseWebhook(request('payment_intent.succeeded', {}))).toBeNull();
+  });
+
+  it('rejects forged, altered, and unsigned events', () => {
+    const valid = request('payment_intent.succeeded', metadata);
+    for (const forged of [
+      request('payment_intent.succeeded', metadata, 'whsec_wrong'),
+      { ...valid, body: valid.body.replace('sess_1', 'sess_2') },
+      { ...valid, getHeader: () => undefined },
+    ]) {
+      expect(() => adapter.parseWebhook(forged)).toThrow(
+        expect.objectContaining({ code: 'WEBHOOK_SIGNATURE_INVALID' }),
+      );
+    }
+    const unconfigured = new StripePaymentAdapter({ apiKey: 'sk_test_unused' });
+    expect(() => unconfigured.parseWebhook(valid)).toThrow(/webhookSecret/);
   });
 });

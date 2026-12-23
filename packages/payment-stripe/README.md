@@ -8,7 +8,9 @@ Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdap
 - Hold cancellation/release (`releaseHold`).
 - Partial and full refunds (`refund`).
 - Tenant-scoped payment intent lookup (`getPaymentIntent`).
-- Webhook signature verification helper (`verifyWebhookEvent`).
+- 3-D Secure: payments that need authentication return status `requires_action` with a `clientSecret` for `stripe.handleNextAction`.
+- Webhooks for the server's `/v1/webhooks/payments` route (`parseWebhook`; requires the `webhookSecret` option).
+- Webhook signature verification helper (`verifyWebhookEvent`) for your own routes.
 
 ## License
 

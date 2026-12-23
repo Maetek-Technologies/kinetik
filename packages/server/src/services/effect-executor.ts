@@ -22,6 +22,8 @@ export interface ExecuteEffectsInput {
   actor?: WorkflowActor;
   /** Position of effects[0] in the whole transition, so idempotency keys are stable on resume. */
   firstEffectIndex?: number;
+  /** Payment created by an earlier run of effects[0], which waited for the customer. */
+  awaitedPaymentIntentId?: string;
   allowClientPricingContext?: boolean;
   idempotencyKey?: string;
   timestamp: string;
@@ -65,6 +67,20 @@ function requireAmount(...candidates: unknown[]): number {
   );
 }
 
+/** The payment exists, but the customer has to authenticate before the transition can continue. */
+export class CustomerActionRequiredError extends KinetixError {
+  constructor(
+    sessionId: string,
+    public readonly paymentIntentId: string,
+  ) {
+    super(
+      'PAYMENT_ACTION_REQUIRED',
+      'The customer must authenticate this payment; load the session to get pendingPayment',
+      { sessionId, paymentIntentId },
+    );
+  }
+}
+
 function requireStatus(
   operation: string,
   intent: PaymentIntentRecord,
@@ -72,11 +88,79 @@ function requireStatus(
 ): void {
   if (!allowed.includes(intent.status)) {
     throw new KinetixError(
-      'PAYMENT_FAILED',
+      intent.status === 'processing' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
       `Payment ${operation} did not succeed (status "${intent.status}")`,
       { operation, paymentIntentId: intent.id, status: intent.status },
     );
   }
+}
+
+/** Creates a payment, or reads back the one the customer was asked to authenticate. */
+async function obtainPayment(
+  input: ExecuteEffectsInput,
+  operation: 'hold' | 'capture',
+  required: 'authorized' | 'captured',
+  awaitedPaymentIntentId: string | undefined,
+  create: () => Promise<PaymentIntentRecord>,
+): Promise<PaymentIntentRecord> {
+  const { tenantId, session, payments, eventBus, timestamp } = input;
+  const publishStatus = (intent: PaymentIntentRecord, status: PaymentIntentStatus) =>
+    eventBus.publish({
+      id: input.generateId('evt'),
+      type: 'payment.updated',
+      tenantId,
+      sessionId: session.id,
+      timestamp,
+      data: { paymentIntentId: intent.id, status, currency: intent.currency },
+    });
+
+  if (!awaitedPaymentIntentId) {
+    const intent = await create();
+    if (intent.status === 'requires_action') {
+      await publishStatus(intent, intent.status);
+      throw new CustomerActionRequiredError(session.id, intent.id);
+    }
+    requireStatus(operation, intent, [required]);
+    return intent;
+  }
+
+  // Repeating the create call would only replay its "requires_action" response.
+  const intent = await payments.getPaymentIntent(tenantId, awaitedPaymentIntentId);
+  if (intent?.status === required) {
+    return intent;
+  }
+  if (intent?.status === 'requires_action') {
+    throw new CustomerActionRequiredError(session.id, intent.id);
+  }
+  if (intent?.status !== 'failed' && intent?.status !== 'released') {
+    throw new KinetixError(
+      'PAYMENT_INDETERMINATE',
+      `Payment ${operation} has no usable result yet (status "${intent?.status ?? 'unknown'}")`,
+      { operation, paymentIntentId: awaitedPaymentIntentId, status: intent?.status },
+    );
+  }
+  if (intent.status === 'failed') {
+    try {
+      // The provider would accept another attempt on this payment. The customer starts a new one.
+      await payments.releaseHold({
+        tenantId,
+        sessionId: session.id,
+        paymentIntentId: intent.id,
+        idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:abandon` : undefined,
+      });
+    } catch (error) {
+      throw new KinetixError(
+        'PAYMENT_INDETERMINATE',
+        `Could not cancel the failed payment: ${error instanceof Error ? error.message : error}`,
+        { operation, paymentIntentId: intent.id },
+      );
+    }
+  }
+  await publishStatus(intent, 'failed');
+  throw new KinetixError('PAYMENT_FAILED', 'The customer did not complete the payment', {
+    operation,
+    paymentIntentId: intent.id,
+  });
 }
 
 export async function executeEffects(input: ExecuteEffectsInput): Promise<ExecuteEffectsResult> {
@@ -107,6 +191,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       continue;
     }
 
+    const awaitedPaymentIntentId = offset === 0 ? input.awaitedPaymentIntentId : undefined;
     const effectIdempotencyKey = idempotencyKey
       ? `${idempotencyKey}:${effect.type}:${i}`
       : undefined;
@@ -125,19 +210,26 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        const intent = await payments.createHold({
-          tenantId,
-          sessionId: input.session.id,
-          amountMinor,
-          currency,
-          paymentMethodId,
-          idempotencyKey: effectIdempotencyKey,
-          metadata: {
-            quoteId: input.session.quoteId,
-            effectIndex: i,
-          },
-        });
-        requireStatus('hold', intent, ['authorized']);
+        const createHold = () =>
+          payments.createHold({
+            tenantId,
+            sessionId: input.session.id,
+            amountMinor,
+            currency,
+            paymentMethodId,
+            idempotencyKey: effectIdempotencyKey,
+            metadata: {
+              quoteId: input.session.quoteId,
+              effectIndex: i,
+            },
+          });
+        const intent = await obtainPayment(
+          input,
+          'hold',
+          'authorized',
+          awaitedPaymentIntentId,
+          createHold,
+        );
 
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
@@ -286,20 +378,27 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
-        const intent = await payments.capture({
-          tenantId,
-          sessionId: input.session.id,
-          paymentIntentId,
-          paymentMethodId,
-          amountMinor,
-          currency,
-          idempotencyKey: effectIdempotencyKey,
-          metadata: {
-            quoteId: input.session.quoteId,
-            effectIndex: i,
-          },
-        });
-        requireStatus('capture', intent, ['captured']);
+        const capture = () =>
+          payments.capture({
+            tenantId,
+            sessionId: input.session.id,
+            paymentIntentId,
+            paymentMethodId,
+            amountMinor,
+            currency,
+            idempotencyKey: effectIdempotencyKey,
+            metadata: {
+              quoteId: input.session.quoteId,
+              effectIndex: i,
+            },
+          });
+        const intent = await obtainPayment(
+          input,
+          'capture',
+          'captured',
+          awaitedPaymentIntentId,
+          capture,
+        );
 
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
