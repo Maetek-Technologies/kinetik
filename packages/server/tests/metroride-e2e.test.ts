@@ -301,6 +301,7 @@ function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
     now: () => currentNow,
     generateId: (prefix) => `${prefix}_${++idSeq}`,
     defaultQuoteTtlSeconds: 600,
+    allowClientPricingContext: true,
     auth: {
       verifyRequest: (req) => {
         const token = req.headers.get('Authorization')?.replace('Bearer ', '');

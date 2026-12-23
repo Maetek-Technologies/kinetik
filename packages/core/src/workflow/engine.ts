@@ -9,12 +9,14 @@ import {
   type WorkflowActor,
   type WorkflowEffect,
   type WorkflowTransition,
+  findReservedContextKeys,
 } from './schema';
 
 export interface CreateCheckoutSessionParams {
   id: string;
   productId: string;
   quoteId?: string;
+  customerId?: string;
   initialContext?: Record<string, unknown>;
   timestamp: string;
 }
@@ -102,6 +104,7 @@ export function createCheckoutSession(
     workflowVersion: workflow.version,
     productId: params.productId,
     quoteId: params.quoteId,
+    customerId: params.customerId,
     currentState: workflow.initialState,
     status: initialNode.terminal ? 'completed' : 'active',
     context: params.initialContext ? { ...params.initialContext } : {},
@@ -165,6 +168,14 @@ export function canTransition(
   }
 
   const payload = request.payload ?? {};
+  const reservedKeys = findReservedContextKeys(payload);
+  if (reservedKeys.length > 0) {
+    return {
+      allowed: false,
+      code: 'INVALID_TRANSITION_PAYLOAD',
+      reason: `Payload for event "${request.event}" contains server-managed fields: ${reservedKeys.join(', ')}`,
+    };
+  }
   const guardContext = buildGuardContext(session, request.actor, payload);
 
   let firstFailure: { code: WorkflowErrorCode; reason: string } | null = null;

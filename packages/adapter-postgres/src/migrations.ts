@@ -54,10 +54,12 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     scope text NOT NULL,
     key text NOT NULL,
     status_code integer NOT NULL,
+    request_hash text,
     response_body jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, scope, key)
   );`,
+  'ALTER TABLE kinetix_idempotency_keys ADD COLUMN IF NOT EXISTS request_hash text;',
   `CREATE TABLE IF NOT EXISTS kinetix_geofences (
     tenant_id text NOT NULL,
     code text NOT NULL,

@@ -40,6 +40,8 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         payments,
         eventBus,
         now: () => '2026-12-22T18:00:00Z',
+        // In-browser sandbox: the author plays the customer and sets the trip facts.
+        allowClientPricingContext: true,
         auth: {
           verifyRequest: () => ({
             userId: 'sim_user',

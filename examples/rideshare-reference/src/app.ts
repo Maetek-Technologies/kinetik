@@ -12,6 +12,7 @@ import {
   metrorideWorkflow,
   metrorideXlProduct,
 } from './metroride-config';
+import { resolveMetroRidePricing } from './metroride-pricing';
 
 export interface MetroRideAppOptions {
   now?: () => string;
@@ -51,6 +52,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     eventBus,
     now: options.now,
     generateId: options.generateId,
+    resolvePricingContext: resolveMetroRidePricing,
     auth: {
       verifyRequest: (request) => {
         const token = request.headers.get('Authorization')?.replace('Bearer ', '');

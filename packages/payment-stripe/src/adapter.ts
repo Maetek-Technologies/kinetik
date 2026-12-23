@@ -56,6 +56,25 @@ function getStripeStatusCode(error: unknown): number | undefined {
   return typeof err.statusCode === 'number' ? err.statusCode : undefined;
 }
 
+/**
+ * True when Stripe may have carried out the request even though we got an error: connection
+ * failures, 5xx, concurrent use of an idempotency key, and errors we cannot identify.
+ */
+function isIndeterminateStripeError(
+  error: unknown,
+  code: string | undefined,
+  statusCode: number | undefined,
+): boolean {
+  const type = (error as { type?: unknown } | null)?.type;
+  if (type === 'StripeConnectionError' || type === 'StripeAPIError') {
+    return true;
+  }
+  if (statusCode === undefined) {
+    return code === undefined;
+  }
+  return statusCode >= 500 || statusCode === 409 || statusCode === 429;
+}
+
 function mapStripeError(operation: string, error: unknown): KinetixError {
   if (error instanceof KinetixError) {
     return error;
@@ -68,6 +87,14 @@ function mapStripeError(operation: string, error: unknown): KinetixError {
     return new KinetixError('PAYMENT_NOT_FOUND', message, {
       operation,
       stripeCode: code,
+    });
+  }
+
+  if (isIndeterminateStripeError(error, code, statusCode)) {
+    return new KinetixError('PAYMENT_INDETERMINATE', message, {
+      operation,
+      stripeCode: code,
+      statusCode,
     });
   }
 
@@ -165,6 +192,50 @@ export class StripePaymentAdapter implements PaymentAdapter {
     this.now = config.now ?? (() => new Date().toISOString());
   }
 
+  /** Resolves an intent that is still processing; its outcome is unknown until Stripe settles it. */
+  private async settle(
+    operation: string,
+    intent: StripePaymentIntentLike,
+  ): Promise<StripePaymentIntentLike> {
+    if (intent.status !== 'processing') {
+      return intent;
+    }
+    const current = await this.client.paymentIntents.retrieve(intent.id);
+    if (current.status === 'processing') {
+      throw new KinetixError('PAYMENT_INDETERMINATE', 'Stripe is still processing this payment', {
+        operation,
+        paymentIntentId: intent.id,
+      });
+    }
+    return current;
+  }
+
+  /** Rejects a newly created intent that did not reach the status the operation needs. */
+  private async requireCreated(
+    operation: string,
+    created: StripePaymentIntentLike,
+    requiredStatus: 'requires_capture' | 'succeeded',
+  ): Promise<StripePaymentIntentLike> {
+    const intent = await this.settle(operation, created);
+    if (intent.status === requiredStatus) {
+      return intent;
+    }
+    try {
+      // Abandon it so that it cannot be completed later, after the customer has paid another way.
+      await this.client.paymentIntents.cancel(intent.id);
+    } catch {
+      // Already canceled, or not cancelable: it is reported as failed either way.
+    }
+    const needsAction = intent.status === 'requires_action';
+    throw new KinetixError(
+      needsAction ? 'PAYMENT_ACTION_REQUIRED' : 'PAYMENT_FAILED',
+      needsAction
+        ? 'This payment method requires customer authentication, which is not supported yet'
+        : `Stripe payment did not complete (status "${intent.status}")`,
+      { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
+    );
+  }
+
   async createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord> {
     try {
       const intent = await this.client.paymentIntents.create(
@@ -182,7 +253,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
         },
         buildRequestOptions(input.idempotencyKey),
       );
-      return toPaymentIntentRecord(intent, input.tenantId, input.sessionId, this.now());
+      const held = await this.requireCreated('createHold', intent, 'requires_capture');
+      return toPaymentIntentRecord(held, input.tenantId, input.sessionId, this.now());
     } catch (error) {
       throw mapStripeError('createHold', error);
     }
@@ -219,7 +291,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
           },
           buildRequestOptions(input.idempotencyKey),
         );
-        return toPaymentIntentRecord(captured, input.tenantId, input.sessionId, this.now());
+        const settled = await this.settle('capture', captured);
+        return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
       }
 
       if (!input.paymentMethodId) {
@@ -244,7 +317,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
         },
         buildRequestOptions(input.idempotencyKey),
       );
-      return toPaymentIntentRecord(created, input.tenantId, input.sessionId, this.now());
+      const charged = await this.requireCreated('capture', created, 'succeeded');
+      return toPaymentIntentRecord(charged, input.tenantId, input.sessionId, this.now());
     } catch (error) {
       throw mapStripeError('capture', error);
     }

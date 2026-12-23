@@ -74,8 +74,6 @@ function BookingWorkspace({
   const quoteState = useQuote(slug, inputs, {
     enabled: Boolean(product) && !sessionId,
     debounceMs: 60,
-    metrics: { distanceMiles: 4, durationMinutes: 12 },
-    environment: { hourOfDay: 8, geofences: { downtown: METRORIDE_GEOFENCE } },
   });
 
   const handleLocatePickup = async () => {

@@ -4,7 +4,6 @@ import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
-  METRORIDE_GEOFENCE,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@kinetix/example-rideshare';
@@ -67,8 +66,6 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
           vehicleTier: 'standard',
           passengerCount: 2,
         },
-        metrics: { distanceMiles: 4, durationMinutes: 12 },
-        environment: { hourOfDay: 8, geofences: { downtown: METRORIDE_GEOFENCE } },
       });
       const created = await runtime.riderClient.createSession({ quoteId: quote.id });
       const authorized = await runtime.riderClient.dispatchEvent(created.session.id, {

@@ -4,15 +4,15 @@ import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
-  METRORIDE_GEOFENCE,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '../src/index';
 
 describe('MetroRide reference app', () => {
   it('completes both Standard off-peak and XL peak-hour two-sided flows via @kinetix/client', async () => {
+    let now = '2026-12-22T18:00:00Z';
     const { kinetix, payments } = await createMetroRideApp({
-      now: () => '2026-12-22T18:00:00Z',
+      now: () => now,
     });
 
     const inProcessFetch: FetchLike = async (input, init) =>
@@ -41,8 +41,6 @@ describe('MetroRide reference app', () => {
         vehicleTier: 'xl',
         passengerCount: 5,
       },
-      metrics: { distanceMiles: 4, durationMinutes: 12 },
-      environment: { hourOfDay: 18, geofences: { downtown: METRORIDE_GEOFENCE } },
     });
     expect(xlQuote.quote.result.totalMinor).toBe(3417);
 
@@ -72,6 +70,7 @@ describe('MetroRide reference app', () => {
 
     // Standard off-peak quote: base 350 + 4*175 (700) + 12*35 (420) = 1470
     // fees: 225 + round(1470*0.08=117.6->118) = 343; total = 1813
+    now = '2026-12-22T14:00:00Z';
     const stdQuote = await rider.createQuote({
       productSlug: 'metroride-standard',
       inputs: {
@@ -80,8 +79,6 @@ describe('MetroRide reference app', () => {
         vehicleTier: 'standard',
         passengerCount: 2,
       },
-      metrics: { distanceMiles: 4, durationMinutes: 12 },
-      environment: { hourOfDay: 14, geofences: { downtown: METRORIDE_GEOFENCE } },
     });
     expect(stdQuote.quote.result.totalMinor).toBe(1813);
 

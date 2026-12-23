@@ -356,6 +356,7 @@ describe('StripePaymentAdapter', () => {
       payments,
       eventBus,
       now: () => '2026-12-22T08:00:00Z',
+      allowClientPricingContext: true,
       auth: {
         verifyRequest: () => ({ userId: 'u_1', role, tenantId: 'tnt_metroride' }),
       },
@@ -400,5 +401,67 @@ describe('StripePaymentAdapter', () => {
     expect(doneJson.data.session.context.paymentStatus).toBe('captured');
     expect(doneJson.data.session.context.capturedAmountMinor).toBe(1850);
     expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('StripePaymentAdapter unsuccessful outcomes', () => {
+  const input = {
+    tenantId: 'tnt_1',
+    sessionId: 'sess_1',
+    amountMinor: 1000,
+    currency: 'USD',
+    paymentMethodId: 'pm_1',
+  };
+
+  function intent(status: string): StripePaymentIntentLike {
+    return {
+      id: 'pi_1',
+      amount: 1000,
+      amount_received: status === 'succeeded' ? 1000 : 0,
+      currency: 'usd',
+      status,
+      payment_method: 'pm_1',
+      created: 1766390400,
+    };
+  }
+
+  it.each(['createHold', 'capture'] as const)(
+    '%s rejects and cancels a payment that needs customer authentication',
+    async (operation) => {
+      const { client } = createMockStripeClient();
+      client.paymentIntents.create = async () => intent('requires_action');
+      const cancel = vi.fn(async () => intent('canceled'));
+      client.paymentIntents.cancel = cancel;
+      const adapter = new StripePaymentAdapter({ client });
+      await expect(adapter[operation](input)).rejects.toMatchObject({
+        code: 'PAYMENT_ACTION_REQUIRED',
+      });
+      expect(cancel).toHaveBeenCalledWith('pi_1');
+    },
+  );
+
+  it('reports a payment that is still processing as indeterminate until it settles', async () => {
+    const { client } = createMockStripeClient();
+    let settled = 'processing';
+    client.paymentIntents.create = async () => intent('processing');
+    client.paymentIntents.retrieve = async () => intent(settled);
+    const adapter = new StripePaymentAdapter({ client });
+    await expect(adapter.capture(input)).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    settled = 'succeeded';
+    expect((await adapter.capture(input)).status).toBe('captured');
+  });
+
+  it.each([
+    [{ type: 'StripeConnectionError' }, 'PAYMENT_INDETERMINATE'],
+    [{ type: 'StripeAPIError', statusCode: 500 }, 'PAYMENT_INDETERMINATE'],
+    [{ code: 'idempotency_key_in_use', statusCode: 409 }, 'PAYMENT_INDETERMINATE'],
+    [{ type: 'StripeCardError', code: 'card_declined', statusCode: 402 }, 'PAYMENT_FAILED'],
+  ])('maps %j to %s', async (fields, code) => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.create = async () => {
+      throw Object.assign(new Error('stripe error'), fields);
+    };
+    const adapter = new StripePaymentAdapter({ client });
+    await expect(adapter.createHold(input)).rejects.toMatchObject({ code });
   });
 });

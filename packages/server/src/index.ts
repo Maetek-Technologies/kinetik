@@ -15,4 +15,9 @@ export type {
   KinetixAuthConfig,
   KinetixAuthContext,
   KinetixServerConfig,
+  PricingContextRequest,
+  PricingContextResolver,
+  ResolvedPricingContext,
+  SessionAction,
+  SessionAuthorizationRequest,
 } from './types';

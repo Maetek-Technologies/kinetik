@@ -1,0 +1,65 @@
+import type { CartContext, Product } from '@kinetix/core';
+import { HttpError } from '../errors';
+import type { KinetixAuthContext, KinetixServerConfig, ResolvedPricingContext } from '../types';
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export interface QuoteContextInput {
+  auth: KinetixAuthContext;
+  body: Record<string, unknown>;
+  product: Product;
+  inputs: Record<string, unknown>;
+  timestamp: string;
+  config: Pick<KinetixServerConfig, 'resolvePricingContext' | 'allowClientPricingContext'>;
+}
+
+export interface QuoteContext {
+  metrics: CartContext['metrics'];
+  customer: Record<string, unknown>;
+  environment: Record<string, unknown>;
+}
+
+/**
+ * Decides which facts the pricing rules see. Metrics, environment and customer attributes change
+ * the price, so for customers they come from the server's resolver, never from the request.
+ */
+export async function resolveQuoteContext(input: QuoteContextInput): Promise<QuoteContext> {
+  const { auth, body, product, inputs, timestamp, config } = input;
+  const requested: ResolvedPricingContext = {
+    metrics: asRecord(body.metrics),
+    environment: asRecord(body.environment),
+    customer: asRecord(body.customer),
+  };
+  const trusted = auth.role !== 'customer' || config.allowClientPricingContext === true;
+
+  if (!trusted && !config.resolvePricingContext) {
+    const supplied = [
+      requested.metrics && 'metrics',
+      requested.environment && 'environment',
+      Object.keys(requested.customer ?? {}).some((key) => key !== 'id') && 'customer',
+    ].filter(Boolean);
+    if (supplied.length > 0) {
+      throw new HttpError(
+        403,
+        'UNTRUSTED_PRICING_INPUT',
+        `Customers cannot supply pricing facts (${supplied.join(', ')}). Configure resolvePricingContext on the server to compute them.`,
+      );
+    }
+  }
+
+  const resolved =
+    (await config.resolvePricingContext?.({ auth, product, inputs, requested, timestamp })) ?? {};
+  const overrides = trusted ? requested : {};
+  const metrics = { ...resolved.metrics, ...overrides.metrics };
+  const customer = { id: auth.userId, ...resolved.customer, ...overrides.customer };
+
+  return {
+    metrics: Object.keys(metrics).length > 0 ? metrics : undefined,
+    customer: auth.role === 'customer' ? { ...customer, id: auth.userId } : customer,
+    environment: { timestamp, ...resolved.environment, ...overrides.environment },
+  };
+}

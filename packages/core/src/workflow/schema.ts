@@ -283,6 +283,70 @@ export const TransitionHistoryEntrySchema = z.object({
 
 export type TransitionHistoryEntry = z.infer<typeof TransitionHistoryEntrySchema>;
 
+/**
+ * Context keys that only the server may write. They decide how much is charged and which payment
+ * intent is acted on, so they are never accepted from an event payload or a client's initialContext.
+ */
+export const RESERVED_CONTEXT_KEYS = [
+  'paymentIntentId',
+  'paymentStatus',
+  'authorizedAmountMinor',
+  'capturedAmountMinor',
+  'refundedAmountMinor',
+  'currency',
+  'quotedSubtotalMinor',
+  'quotedTotalMinor',
+  'finalQuote',
+  'finalSubtotalMinor',
+  'finalTotalMinor',
+  'finalChargeMinor',
+  'inventoryReserved',
+] as const;
+
+export function findReservedContextKeys(input: Record<string, unknown>): string[] {
+  return RESERVED_CONTEXT_KEYS.filter((key) => Object.hasOwn(input, key));
+}
+
+/**
+ * Journal of a transition whose side effects have started but whose outcome is not committed yet.
+ * It is persisted before any effect runs, so a crash or timeout can be resumed with the same
+ * payment idempotency keys instead of charging again.
+ */
+export const PendingTransitionSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['create', 'event']),
+  event: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()),
+  actor: WorkflowActorSchema,
+  idempotencyKey: z.string().optional(),
+  requestHash: z.string().optional(),
+  startedAt: z.string().min(1),
+  leaseExpiresAt: z.string().min(1),
+  effects: z.array(WorkflowEffectSchema),
+  nextEffectIndex: z.number().int().min(0),
+  attempt: z.number().int().positive(),
+  /** Whether the last attempt certainly failed, or may have taken effect at the provider. */
+  lastFailure: z.enum(['definitive', 'indeterminate']).optional(),
+  effectsExecuted: z.array(
+    z.object({
+      type: WorkflowEffectTypeSchema,
+      status: z.enum(['executed', 'skipped']),
+      details: z.record(z.string(), z.unknown()).optional(),
+    }),
+  ),
+  /** Session fields to apply once every effect has completed. */
+  outcome: z.object({
+    currentState: z.string().min(1),
+    status: z.enum(['active', 'completed']),
+    context: z.record(z.string(), z.unknown()),
+    history: z.array(TransitionHistoryEntrySchema),
+    processedIdempotencyKeys: z.array(z.string()),
+    updatedAt: z.string().min(1),
+  }),
+});
+
+export type PendingTransition = z.infer<typeof PendingTransitionSchema>;
+
 export const CheckoutSessionSchema = z.object({
   id: z.string().min(1),
   tenantId: z.string().min(1),
@@ -290,6 +354,11 @@ export const CheckoutSessionSchema = z.object({
   workflowVersion: z.number().int().positive(),
   productId: z.string().min(1),
   quoteId: z.string().min(1).optional(),
+  /** User who owns this session. Customers can only access sessions they own. */
+  customerId: z.string().min(1).optional(),
+  /** Incremented on every write; used for compare-and-swap. Absent means 0. */
+  revision: z.number().int().min(0).optional(),
+  pendingTransition: PendingTransitionSchema.optional(),
   currentState: z.string().min(1),
   status: z.enum(['active', 'completed']),
   context: z.record(z.string(), z.unknown()),

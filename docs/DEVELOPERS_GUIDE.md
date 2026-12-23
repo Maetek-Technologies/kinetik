@@ -353,8 +353,42 @@ export interface KinetixServerConfig {
   generateId?: (prefix: string) => string; // Injectable ID generator
   defaultQuoteTtlSeconds?: number;        // Default: 900 (15 minutes)
   customEffectHandlers?: Record<string, CustomEffectHandler>;
+  resolvePricingContext?: PricingContextResolver; // Computes metrics, environment & customer facts
+  allowClientPricingContext?: boolean;    // Simulators and tests only. Default: false
+  authorizeSession?: (request) => boolean | Promise<boolean>; // Narrows session access further
+  transitionLeaseSeconds?: number;        // Default: 120
 }
 ```
+
+### Trust Model
+
+- **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. Operators can access every session in the tenant unless `authorizeSession` narrows that, for example to the assigned driver.
+- **Customers cannot set prices.** They are limited to the product's default ruleset and workflow, and cannot extend the quote TTL. `metrics`, `environment` and `customer` facts come from `resolvePricingContext`. Without a resolver, sending them returns `403 UNTRUSTED_PRICING_INPUT`. Product `inputs` and `metadata` are still customer-controlled, so do not base a discount on them alone.
+- **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@kinetix/core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
+
+```ts
+const kinetix = createKinetixServer({
+  storage,
+  payments,
+  eventBus,
+  auth,
+  resolvePricingContext: async ({ inputs, timestamp }) => ({
+    metrics: await routing.estimate(inputs.origin, inputs.destination),
+    environment: { hourOfDay: cityHour(timestamp), geofences },
+  }),
+});
+```
+
+### Transitions Run Payments at Most Once
+
+Before running effects, the server claims the session with a compare-and-swap write and journals the transition. Concurrent requests get `409`. If a transition is interrupted:
+
+- **Certain failure** (for example a declined card) with nothing else done: the session returns to its previous state and accepts any event.
+- **Unknown outcome** (timeout, provider error, crash) or a failure after an earlier payment effect succeeded: the session only accepts a retry of the same event, which continues from the unfinished effect. Other events return `409 TRANSITION_PENDING`. After a crash, the retry is possible once `transitionLeaseSeconds` has passed.
+
+Nothing retries in the background, so clients must resend the event. Provider idempotency keys expire (Stripe keeps them for at least 24 hours), so reconcile older unfinished transitions by hand.
+
+Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetixError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 
 ### REST & SSE Endpoint Reference
 
@@ -383,11 +417,12 @@ All `/v1/*` routes except `GET /v1/health` require authentication. If `X-Kinetix
 - **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
   - `400` invalid JSON / missing required field
   - `401` `UNAUTHORIZED`
-  - `402` `PAYMENT_FAILED`
-  - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR`
+  - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED`
+  - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED`
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND`
-  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE`
-  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD`
+  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS`
+  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL`
+  - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
 ### Built-in & Custom Effect Execution
 
@@ -464,8 +499,8 @@ const stripeEvent = payments.verifyWebhookEvent(
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@kinetix/core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records.
-- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`.
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them.
+- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for Redis Pub/Sub, NATS, or Postgres `LISTEN/NOTIFY` when scaling horizontally).
 
 ---

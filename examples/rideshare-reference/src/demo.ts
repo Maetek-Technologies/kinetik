@@ -4,7 +4,6 @@ import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
-  METRORIDE_GEOFENCE,
   METRORIDE_TENANT_ID,
 } from './metroride-config';
 
@@ -46,8 +45,6 @@ async function runDemo() {
       vehicleTier: 'xl',
       passengerCount: 5,
     },
-    metrics: { distanceMiles: 4, durationMinutes: 12 },
-    environment: { hourOfDay: 18, geofences: { downtown: METRORIDE_GEOFENCE } },
   });
 
   console.log(`Quote ${quote.id} itemized breakdown:`);

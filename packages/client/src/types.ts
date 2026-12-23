@@ -67,6 +67,8 @@ export interface CreateSessionRequest {
   quoteId?: string;
   productId?: string;
   workflowId?: string;
+  /** Owner of the session. Ignored for customers, who always own the sessions they create. */
+  customerId?: string;
   initialContext?: Record<string, unknown>;
 }
 

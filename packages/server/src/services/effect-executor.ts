@@ -4,7 +4,10 @@ import {
   type EventBusAdapter,
   KinetixError,
   type PaymentAdapter,
+  type PaymentIntentRecord,
+  type PaymentIntentStatus,
   type StorageAdapter,
+  type WorkflowActor,
   type WorkflowEffect,
   evaluatePricing,
 } from '@kinetix/core';
@@ -15,6 +18,11 @@ export interface ExecuteEffectsInput {
   session: CheckoutSession;
   effects: WorkflowEffect[];
   payload: Record<string, unknown>;
+  /** Who triggered the effects. Amounts and metrics in a customer's payload are not trusted. */
+  actor?: WorkflowActor;
+  /** Position of effects[0] in the whole transition, so idempotency keys are stable on resume. */
+  firstEffectIndex?: number;
+  allowClientPricingContext?: boolean;
   idempotencyKey?: string;
   timestamp: string;
   storage: StorageAdapter;
@@ -44,6 +52,33 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function requireAmount(...candidates: unknown[]): number {
+  for (const candidate of candidates) {
+    const amount = asNonNegativeInt(candidate);
+    if (amount !== undefined) {
+      return amount;
+    }
+  }
+  throw new KinetixError(
+    'MISSING_PAYMENT_AMOUNT',
+    'No trusted payment amount is available; create the session from a quote',
+  );
+}
+
+function requireStatus(
+  operation: string,
+  intent: PaymentIntentRecord,
+  allowed: readonly PaymentIntentStatus[],
+): void {
+  if (!allowed.includes(intent.status)) {
+    throw new KinetixError(
+      'PAYMENT_FAILED',
+      `Payment ${operation} did not succeed (status "${intent.status}")`,
+      { operation, paymentIntentId: intent.id, status: intent.status },
+    );
+  }
+}
+
 export async function executeEffects(input: ExecuteEffectsInput): Promise<ExecuteEffectsResult> {
   const {
     tenantId,
@@ -58,11 +93,16 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     customEffectHandlers,
   } = input;
 
+  const firstEffectIndex = input.firstEffectIndex ?? 0;
+  const trustedActor = input.actor !== undefined && input.actor.role !== 'customer';
+  const payloadAmount = trustedActor ? payload.amountMinor : undefined;
+
   const context: Record<string, unknown> = { ...input.session.context };
   const effectsExecuted: ExecutedEffectRecord[] = [];
 
-  for (let i = 0; i < effects.length; i += 1) {
-    const effect = effects[i];
+  for (let offset = 0; offset < effects.length; offset += 1) {
+    const effect = effects[offset];
+    const i = firstEffectIndex + offset;
     if (!effect) {
       continue;
     }
@@ -75,8 +115,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       case 'CREATE_PAYMENT_HOLD': {
         const paymentMethodId =
           asString(context.paymentMethodId) ?? asString(payload.paymentMethodId);
-        const amountMinor =
-          asNonNegativeInt(context.quotedTotalMinor) ?? asNonNegativeInt(payload.amountMinor) ?? 0;
+        const amountMinor = requireAmount(context.quotedTotalMinor, payloadAmount);
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
         if (!paymentMethodId) {
@@ -98,6 +137,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             effectIndex: i,
           },
         });
+        requireStatus('hold', intent, ['authorized']);
 
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
@@ -136,6 +176,17 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             details: { reason: 'Session has no quoteId to recalculate from' },
           });
           break;
+        }
+
+        const hasMeteredPayload =
+          payload.actualDistanceMiles !== undefined ||
+          payload.actualDurationMinutes !== undefined ||
+          payload.actualMetrics !== undefined;
+        if (hasMeteredPayload && !trustedActor && !input.allowClientPricingContext) {
+          throw new KinetixError(
+            'UNTRUSTED_PRICING_INPUT',
+            'Customers cannot supply the metered usage that determines their final price',
+          );
         }
 
         const storedQuote = await storage.getQuoteById(tenantId, input.session.quoteId);
@@ -192,6 +243,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const tipMinor =
           asNonNegativeInt(payload.tipMinor) ?? asNonNegativeInt(context.tipMinor) ?? 0;
         const finalChargeMinor = recalculated.totalMinor + tipMinor;
+        if (recalculated.totalMinor < 0) {
+          throw new KinetixError(
+            'INVALID_QUOTE_TOTAL',
+            `Final quote total cannot be negative (${recalculated.totalMinor})`,
+          );
+        }
 
         context.finalQuote = recalculated;
         context.finalSubtotalMinor = recalculated.subtotalMinor;
@@ -216,11 +273,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const paymentIntentId = asString(context.paymentIntentId);
         const paymentMethodId =
           asString(context.paymentMethodId) ?? asString(payload.paymentMethodId);
-        const amountMinor =
-          asNonNegativeInt(context.finalChargeMinor) ??
-          asNonNegativeInt(context.quotedTotalMinor) ??
-          asNonNegativeInt(payload.amountMinor) ??
-          0;
+        const amountMinor = requireAmount(
+          context.finalChargeMinor,
+          context.quotedTotalMinor,
+          payloadAmount,
+        );
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
         const intent = await payments.capture({
@@ -236,6 +293,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             effectIndex: i,
           },
         });
+        requireStatus('capture', intent, ['captured']);
 
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
@@ -281,6 +339,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           idempotencyKey: effectIdempotencyKey,
           reason: asString(payload.reason) ?? asString(effect.params?.reason),
         });
+        requireStatus('release', intent, ['released']);
 
         context.paymentStatus = intent.status;
 
@@ -326,6 +385,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           idempotencyKey: effectIdempotencyKey,
           reason: asString(payload.reason) ?? asString(effect.params?.reason),
         });
+        // A partially refunded payment stays "captured".
+        requireStatus('refund', intent, ['refunded', 'captured']);
 
         context.paymentStatus = intent.status;
         context.refundedAmountMinor = intent.refundedAmountMinor;

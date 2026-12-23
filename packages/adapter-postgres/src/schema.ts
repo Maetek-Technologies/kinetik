@@ -90,6 +90,7 @@ export const kinetixIdempotencyKeys = pgTable(
     scope: text('scope').notNull(),
     key: text('key').notNull(),
     statusCode: integer('status_code').notNull(),
+    requestHash: text('request_hash'),
     responseBody: jsonb('response_body').$type<unknown>().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },

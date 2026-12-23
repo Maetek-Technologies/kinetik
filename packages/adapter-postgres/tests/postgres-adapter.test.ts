@@ -201,6 +201,42 @@ function runStorageContractSuite(
         expect((await adapter.getSessionById('tnt_1', 'sess_1'))?.currentState).toBe('Done');
         expect(await adapter.getSessionById('tnt_2', 'sess_1')).toBeNull();
 
+        // Compare-and-swap: a session without a revision counts as 0
+        expect(await adapter.compareAndSaveSession('tnt_1', { ...session, revision: 1 }, 5)).toBe(
+          false,
+        );
+        const races = await Promise.all(
+          ['A', 'B', 'C'].map((currentState) =>
+            adapter.compareAndSaveSession('tnt_1', { ...session, currentState, revision: 1 }, 0),
+          ),
+        );
+        expect(races.filter(Boolean)).toHaveLength(1);
+        expect((await adapter.getSessionById('tnt_1', 'sess_1'))?.revision).toBe(1);
+        expect(await adapter.compareAndSaveSession('tnt_1', session, null)).toBe(false);
+        expect(await adapter.compareAndSaveSession('tnt_1', { ...session, id: 's2' }, 0)).toBe(
+          false,
+        );
+        expect(await adapter.compareAndSaveSession('tnt_1', { ...session, id: 's2' }, null)).toBe(
+          true,
+        );
+
+        // Idempotency claims
+        const claim = {
+          key: 'claim_1',
+          tenantId: 'tnt_1',
+          scope: 'create_session:u1',
+          statusCode: 0,
+          requestHash: 'hash_1',
+          responseBody: { sessionId: 'sess_9' },
+          createdAt: '2026-12-22T12:01:00Z',
+        };
+        expect(await adapter.claimIdempotencyRecord('tnt_1', claim)).toBe(true);
+        expect(await adapter.claimIdempotencyRecord('tnt_1', claim)).toBe(false);
+        await adapter.saveIdempotencyRecord('tnt_1', { ...claim, statusCode: 201 });
+        expect(
+          await adapter.getIdempotencyRecord('tnt_1', 'create_session:u1', 'claim_1'),
+        ).toMatchObject({ statusCode: 201, requestHash: 'hash_1' });
+
         // Idempotency records
         await adapter.saveIdempotencyRecord('tnt_1', {
           key: 'idem_1',

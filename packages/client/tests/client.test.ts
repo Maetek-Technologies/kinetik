@@ -170,6 +170,7 @@ function createHarness() {
     eventBus,
     now: () => '2026-12-22T08:00:00Z',
     generateId: (prefix) => `${prefix}_${++seq}`,
+    allowClientPricingContext: true,
     auth: {
       verifyRequest: (req) => {
         const token = req.headers.get('Authorization')?.replace('Bearer ', '');
