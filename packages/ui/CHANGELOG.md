@@ -1,5 +1,11 @@
 # @maetek/kinetik-ui
 
+## 0.3.0
+
+### Minor Changes
+
+- Add `<KinetikTargetProvider>`, target-adaptive `Kinetik.*` primitives (`Page`, `DataGrid`, `Action`, `Sheet`, `StatusBanner`), and zero-React Zod layout archetype contracts (`@maetek/kinetik-ui/archetypes`).
+
 ## 0.2.1
 
 ### Patch Changes
