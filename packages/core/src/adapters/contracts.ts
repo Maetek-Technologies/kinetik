@@ -1,3 +1,4 @@
+import type { Customer, CustomerIdentity, CustomerStatus } from '../customers/schema';
 import type { InventoryReservation, StockLevel } from '../inventory/reservations';
 import type { QuoteResult } from '../pricing/engine';
 import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema';
@@ -41,6 +42,13 @@ export interface ListSessionsOptions {
   status?: 'active' | 'completed';
   customerId?: string;
   operatorId?: string;
+  limit?: number;
+}
+
+export interface ListCustomersOptions {
+  status?: CustomerStatus;
+  email?: string;
+  provider?: string;
   limit?: number;
 }
 
@@ -126,6 +134,26 @@ export interface StorageAdapter {
     now: string,
     limit: number,
   ): Promise<InventoryReservation[]>;
+
+  saveCustomer(tenantId: string, customer: Customer): Promise<Customer>;
+  getCustomerById(tenantId: string, customerId: string): Promise<Customer | null>;
+  getCustomerByIdentity(
+    tenantId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer | null>;
+  listCustomers(tenantId: string, options?: ListCustomersOptions): Promise<Customer[]>;
+  linkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    identity: CustomerIdentity,
+  ): Promise<Customer>;
+  unlinkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer>;
 }
 
 export type PaymentIntentStatus =
@@ -178,6 +206,7 @@ export interface CreatePaymentHoldInput {
   amountMinor: number;
   currency: CurrencyCode;
   paymentMethodId: string;
+  paymentCustomerId?: string;
   idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
@@ -187,6 +216,7 @@ export interface CapturePaymentInput {
   sessionId: string;
   paymentIntentId?: string;
   paymentMethodId?: string;
+  paymentCustomerId?: string;
   amountMinor: number;
   currency: CurrencyCode;
   idempotencyKey?: string;

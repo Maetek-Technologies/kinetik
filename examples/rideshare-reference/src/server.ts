@@ -5,6 +5,7 @@ import {
   kinetikSchema,
 } from '@maetek/kinetik-adapter-postgres';
 import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
+import { createOidcJwksVerifier } from '@maetek/kinetik-server';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { type MetroRideTokenSet, createMetroRideApp } from './app';
@@ -71,10 +72,29 @@ async function main() {
       })
     : undefined;
 
+  const oidcIssuer = process.env.OIDC_ISSUER?.trim();
+  const oidcJwksUri = process.env.OIDC_JWKS_URI?.trim();
+  const oidcAudience = process.env.OIDC_AUDIENCE?.trim() || undefined;
+  const oidcProvider = process.env.OIDC_PROVIDER?.trim() || 'oidc';
+  const extraAuthProviders =
+    oidcIssuer && oidcJwksUri
+      ? [
+          createOidcJwksVerifier({
+            provider: oidcProvider,
+            issuer: oidcIssuer,
+            jwksUri: oidcJwksUri,
+            audience: oidcAudience,
+            defaultTenantId: METRORIDE_TENANT_ID,
+            defaultRole: 'customer',
+          }),
+        ]
+      : undefined;
+
   const { fetch } = await createMetroRideApp({
     storage,
     payments,
     tokens,
+    extraAuthProviders,
     corsOrigins,
   });
 

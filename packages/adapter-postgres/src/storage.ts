@@ -1,9 +1,12 @@
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type Customer,
+  type CustomerIdentity,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
+  type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
   type Product,
@@ -18,6 +21,8 @@ import {
 import { and, asc, desc, eq, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
+  kinetikCustomerIdentities,
+  kinetikCustomers,
   kinetikIdempotencyKeys,
   kinetikProducts,
   kinetikQuotes,
@@ -713,5 +718,241 @@ export class PostgresStorageAdapter implements StorageAdapter {
       .orderBy(asc(kinetikReservations.expiresAt))
       .limit(limit);
     return rows.map(toReservation);
+  }
+
+  async saveCustomer(tenantId: string, customer: Customer): Promise<Customer> {
+    try {
+      await this.db.transaction(async (tx) => {
+        await tx
+          .delete(kinetikCustomerIdentities)
+          .where(
+            and(
+              eq(kinetikCustomerIdentities.tenantId, tenantId),
+              eq(kinetikCustomerIdentities.customerId, customer.id),
+            ),
+          );
+
+        const values = {
+          status: customer.status,
+          email: customer.profile.email ?? null,
+          payload: customer,
+          createdAt: new Date(customer.createdAt),
+          updatedAt: new Date(customer.updatedAt),
+        };
+        await tx
+          .insert(kinetikCustomers)
+          .values({ tenantId, id: customer.id, ...values })
+          .onConflictDoUpdate({
+            target: [kinetikCustomers.tenantId, kinetikCustomers.id],
+            set: {
+              status: values.status,
+              email: values.email,
+              payload: values.payload,
+              updatedAt: values.updatedAt,
+            },
+          });
+
+        for (const identity of customer.identities) {
+          await tx.insert(kinetikCustomerIdentities).values({
+            tenantId,
+            provider: identity.provider,
+            subject: identity.subject,
+            customerId: customer.id,
+            linkedAt: new Date(identity.linkedAt),
+          });
+        }
+      });
+      return customer;
+    } catch (error) {
+      if (getPgErrorCode(error) === '23505') {
+        throw new KinetikError(
+          'IDENTITY_CONFLICT',
+          'One or more identities are already linked to another customer',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async getCustomerById(tenantId: string, customerId: string): Promise<Customer | null> {
+    const rows = await this.db
+      .select({ payload: kinetikCustomers.payload })
+      .from(kinetikCustomers)
+      .where(and(eq(kinetikCustomers.tenantId, tenantId), eq(kinetikCustomers.id, customerId)))
+      .limit(1);
+    return rows[0]?.payload ?? null;
+  }
+
+  async getCustomerByIdentity(
+    tenantId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer | null> {
+    const rows = await this.db
+      .select({ payload: kinetikCustomers.payload })
+      .from(kinetikCustomerIdentities)
+      .innerJoin(
+        kinetikCustomers,
+        and(
+          eq(kinetikCustomers.tenantId, kinetikCustomerIdentities.tenantId),
+          eq(kinetikCustomers.id, kinetikCustomerIdentities.customerId),
+        ),
+      )
+      .where(
+        and(
+          eq(kinetikCustomerIdentities.tenantId, tenantId),
+          eq(kinetikCustomerIdentities.provider, provider),
+          eq(kinetikCustomerIdentities.subject, subject),
+        ),
+      )
+      .limit(1);
+    return rows[0]?.payload ?? null;
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const conditions = [eq(kinetikCustomers.tenantId, tenantId)];
+
+    if (options.status !== undefined) {
+      conditions.push(eq(kinetikCustomers.status, options.status));
+    }
+    if (options.email !== undefined) {
+      conditions.push(sql`lower(${kinetikCustomers.email}) = lower(${options.email})`);
+    }
+    if (options.provider !== undefined) {
+      conditions.push(
+        sql`EXISTS (
+          SELECT 1 FROM kinetik_customer_identities i
+          WHERE i.tenant_id = ${kinetikCustomers.tenantId}
+            AND i.customer_id = ${kinetikCustomers.id}
+            AND i.provider = ${options.provider}
+        )`,
+      );
+    }
+
+    const rows = await this.db
+      .select({ payload: kinetikCustomers.payload })
+      .from(kinetikCustomers)
+      .where(and(...conditions))
+      .orderBy(desc(kinetikCustomers.updatedAt), desc(kinetikCustomers.id))
+      .limit(limit);
+    return rows.map((row) => row.payload);
+  }
+
+  async linkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    identity: CustomerIdentity,
+  ): Promise<Customer> {
+    return this.db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select({ payload: kinetikCustomers.payload })
+        .from(kinetikCustomers)
+        .where(and(eq(kinetikCustomers.tenantId, tenantId), eq(kinetikCustomers.id, customerId)))
+        .limit(1);
+      const existing = existingRows[0]?.payload;
+      if (!existing) {
+        throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+
+      const ownerRows = await tx
+        .select({ customerId: kinetikCustomerIdentities.customerId })
+        .from(kinetikCustomerIdentities)
+        .where(
+          and(
+            eq(kinetikCustomerIdentities.tenantId, tenantId),
+            eq(kinetikCustomerIdentities.provider, identity.provider),
+            eq(kinetikCustomerIdentities.subject, identity.subject),
+          ),
+        )
+        .limit(1);
+      const ownerId = ownerRows[0]?.customerId;
+      if (ownerId && ownerId !== customerId) {
+        throw new KinetikError(
+          'IDENTITY_CONFLICT',
+          `Identity "${identity.provider}:${identity.subject}" is already linked to another customer`,
+        );
+      }
+
+      await tx
+        .insert(kinetikCustomerIdentities)
+        .values({
+          tenantId,
+          provider: identity.provider,
+          subject: identity.subject,
+          customerId,
+          linkedAt: new Date(identity.linkedAt),
+        })
+        .onConflictDoUpdate({
+          target: [
+            kinetikCustomerIdentities.tenantId,
+            kinetikCustomerIdentities.provider,
+            kinetikCustomerIdentities.subject,
+          ],
+          set: { linkedAt: new Date(identity.linkedAt) },
+        });
+
+      const nextIdentities = existing.identities.filter(
+        (item) => !(item.provider === identity.provider && item.subject === identity.subject),
+      );
+      nextIdentities.push(identity);
+
+      const updated: Customer = {
+        ...existing,
+        identities: nextIdentities,
+        updatedAt:
+          identity.linkedAt > existing.updatedAt ? identity.linkedAt : new Date().toISOString(),
+      };
+      await tx
+        .update(kinetikCustomers)
+        .set({ payload: updated, updatedAt: new Date(updated.updatedAt) })
+        .where(and(eq(kinetikCustomers.tenantId, tenantId), eq(kinetikCustomers.id, customerId)));
+
+      return updated;
+    });
+  }
+
+  async unlinkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer> {
+    return this.db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select({ payload: kinetikCustomers.payload })
+        .from(kinetikCustomers)
+        .where(and(eq(kinetikCustomers.tenantId, tenantId), eq(kinetikCustomers.id, customerId)))
+        .limit(1);
+      const existing = existingRows[0]?.payload;
+      if (!existing) {
+        throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+
+      await tx
+        .delete(kinetikCustomerIdentities)
+        .where(
+          and(
+            eq(kinetikCustomerIdentities.tenantId, tenantId),
+            eq(kinetikCustomerIdentities.provider, provider),
+            eq(kinetikCustomerIdentities.subject, subject),
+            eq(kinetikCustomerIdentities.customerId, customerId),
+          ),
+        );
+
+      const updated: Customer = {
+        ...existing,
+        identities: existing.identities.filter(
+          (item) => !(item.provider === provider && item.subject === subject),
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      await tx
+        .update(kinetikCustomers)
+        .set({ payload: updated, updatedAt: new Date(updated.updatedAt) })
+        .where(and(eq(kinetikCustomers.tenantId, tenantId), eq(kinetikCustomers.id, customerId)));
+
+      return updated;
+    });
   }
 }

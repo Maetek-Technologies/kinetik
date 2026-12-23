@@ -1,4 +1,4 @@
-import type { CartContext, Product } from '@maetek/kinetik-core';
+import type { CartContext, Customer, Product } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
 import type { KinetikAuthContext, KinetikServerConfig, ResolvedPricingContext } from '../types';
 
@@ -15,6 +15,7 @@ export interface QuoteContextInput {
   inputs: Record<string, unknown>;
   timestamp: string;
   config: Pick<KinetikServerConfig, 'resolvePricingContext' | 'allowClientPricingContext'>;
+  storedCustomer?: Customer | null;
 }
 
 export interface QuoteContext {
@@ -25,10 +26,11 @@ export interface QuoteContext {
 
 /**
  * Decides which facts the pricing rules see. Metrics, environment and customer attributes change
- * the price, so for customers they come from the server's resolver, never from the request.
+ * the price, so for customers they come from the server's resolver or stored customer record,
+ * never from the request.
  */
 export async function resolveQuoteContext(input: QuoteContextInput): Promise<QuoteContext> {
-  const { auth, body, product, inputs, timestamp, config } = input;
+  const { auth, body, product, inputs, timestamp, config, storedCustomer } = input;
   const requested: ResolvedPricingContext = {
     metrics: asRecord(body.metrics),
     environment: asRecord(body.environment),
@@ -55,7 +57,21 @@ export async function resolveQuoteContext(input: QuoteContextInput): Promise<Quo
     (await config.resolvePricingContext?.({ auth, product, inputs, requested, timestamp })) ?? {};
   const overrides = trusted ? requested : {};
   const metrics = { ...resolved.metrics, ...overrides.metrics };
-  const customer = { id: auth.userId, ...resolved.customer, ...overrides.customer };
+  const storedCustomerFacts: Record<string, unknown> = storedCustomer
+    ? {
+        id: storedCustomer.id,
+        status: storedCustomer.status,
+        ...storedCustomer.attributes,
+        attributes: storedCustomer.attributes,
+        profile: storedCustomer.profile,
+      }
+    : {};
+  const customer = {
+    id: auth.userId,
+    ...storedCustomerFacts,
+    ...resolved.customer,
+    ...overrides.customer,
+  };
 
   return {
     metrics: Object.keys(metrics).length > 0 ? metrics : undefined,

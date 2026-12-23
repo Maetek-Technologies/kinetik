@@ -111,6 +111,28 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, code)
   );`,
+  `CREATE TABLE IF NOT EXISTS kinetik_customers (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    status text NOT NULL DEFAULT 'active',
+    email text,
+    payload jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+  );`,
+  `CREATE INDEX IF NOT EXISTS kinetik_customers_tenant_email_idx
+    ON kinetik_customers (tenant_id, lower(email));`,
+  `CREATE TABLE IF NOT EXISTS kinetik_customer_identities (
+    tenant_id text NOT NULL,
+    provider text NOT NULL,
+    subject text NOT NULL,
+    customer_id text NOT NULL,
+    linked_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, provider, subject)
+  );`,
+  `CREATE INDEX IF NOT EXISTS kinetik_customer_identities_customer_idx
+    ON kinetik_customer_identities (tenant_id, customer_id);`,
 ] as const;
 
 export async function bootstrapKinetikSchema(db: KinetikPostgresDb): Promise<void> {

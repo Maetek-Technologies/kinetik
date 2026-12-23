@@ -460,6 +460,44 @@ Set these up in production. Without them, a customer who authenticates and then 
 
 The route is authenticated by its signature, not by `auth.verifyRequest`, and needs the unmodified request body. The server uses a webhook only as a prompt to read the payment back from the provider. Refund and dispute events are ignored. The signature check needs Node.js crypto.
 
+### Customer Profiles & Multi-IdP Identity Linking
+
+Kinetik models customers independently from any single Identity Provider so accounts, order history, loyalty attributes, saved addresses, and PSP customer IDs (`cus_...`) stay intact when users link or migrate providers (Clerk, Auth0, Entra ID, Cognito, Supabase, Okta, or static tokens):
+
+- **Canonical records (`@maetek/kinetik-core`):** `CustomerSchema` (`profile`, `status`, `attributes`, `paymentCustomers`, `savedAddresses`, `identities`) backed by `kinetik_customers` and `kinetik_customer_identities` (`PRIMARY KEY (tenant_id, provider, subject)`).
+- **Web Crypto OIDC/JWKS (`@maetek/kinetik-server`):** `createOidcJwksVerifier()` verifies `RS256`/`ES256` JWTs via `globalThis.crypto.subtle` with zero external dependencies and JWKS caching + key-rotation refresh. Compose multiple providers with `createMultiIdpAuth({ storage, providers })` to JIT-provision and resolve `(provider, subject) → customerId`.
+- **Automatic hydration & PSP forwarding:** Stored `customer.attributes` hydrate `customer.*` facts inside `POST /v1/quotes` without trusting client inputs, and `paymentCustomers.stripe` is forwarded as `paymentCustomerId` to `PaymentAdapter.createHold()` / `capture()`.
+- **HTTP & SDK APIs:** Self-service `GET/PATCH /v1/customers/me` (`profile` & `savedAddresses` only; blocks `attributes`, `status`, `paymentCustomers`, `identities` with `403 FORBIDDEN_FIELD`), admin `GET/POST/PATCH /v1/admin/customers` and `POST/DELETE /v1/admin/customers/:id/identities`, `client.getMe()` / `client.updateMe()`, and React `useCustomer()`.
+
+```ts
+import {
+  createKinetikServer,
+  createMultiIdpAuth,
+  createOidcJwksVerifier,
+  createStaticTokenVerifier,
+} from '@maetek/kinetik-server';
+
+const server = createKinetikServer({
+  storage,
+  payments,
+  eventBus,
+  auth: createMultiIdpAuth({
+    storage,
+    providers: [
+      createOidcJwksVerifier({
+        provider: 'clerk',
+        issuer: 'https://your-app.clerk.accounts.dev',
+        jwksUri: 'https://your-app.clerk.accounts.dev/.well-known/jwks.json',
+        defaultTenantId: 'tnt_demo',
+      }),
+      createStaticTokenVerifier({
+        tokens: { admin_secret: { tenantId: 'tnt_demo', role: 'admin', subject: 'usr_admin' } },
+      }),
+    ],
+  }),
+});
+```
+
 ### Inventory
 
 Stock is tracked for `physical` products with `inventoryTracking: true`, per `fulfillmentConfig.sku` (or the product ID without one). Products with the same SKU share stock. Set the stock first: without it, nothing can be reserved.

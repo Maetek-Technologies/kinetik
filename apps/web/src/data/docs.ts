@@ -252,6 +252,32 @@ npx @maetek/kinetik-cli generate screen trip-history --targets web,desktop,mobil
 npx @maetek/kinetik-cli mcp`,
   },
   {
+    id: 'customers-multi-idp',
+    title: 'Customer Profiles & Multi-IdP Auth',
+    category: 'Backend',
+    summary:
+      'Link multiple OIDC Identity Providers (Clerk, Auth0, Entra ID, Cognito, Supabase) to one canonical Kinetik customer with automatic pricing hydration and PSP customer ID forwarding.',
+    bullets: [
+      'createOidcJwksVerifier() verifies RS256/ES256 JWTs with zero external dependencies using Web Crypto.',
+      'createMultiIdpAuth() JIT-provisions and resolves (tenantId, provider, subject) -> customerId across providers.',
+      'GET/PATCH /v1/customers/me lets customers manage profile and savedAddresses while locking attributes, status, and paymentCustomers.',
+      'useCustomer() in @maetek/kinetik-react exposes profile loading and updates for Web/Tauri apps.',
+    ],
+    code: `import { createMultiIdpAuth, createOidcJwksVerifier } from '@maetek/kinetik-server';
+
+const auth = createMultiIdpAuth({
+  storage,
+  providers: [
+    createOidcJwksVerifier({
+      provider: 'clerk',
+      issuer: 'https://your-app.clerk.accounts.dev',
+      jwksUri: 'https://your-app.clerk.accounts.dev/.well-known/jwks.json',
+      defaultTenantId: 'tnt_demo',
+    }),
+  ],
+});`,
+  },
+  {
     id: 'eventbus-redis',
     title: 'Distributed Redis Event Bus (@maetek/kinetik-eventbus-redis)',
     category: 'Production',

@@ -1,12 +1,16 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
+  Customer,
+  CustomerProfile,
+  CustomerStatus,
   EnvironmentContext,
   GeoPoint,
   KinetikStreamEvent,
   PaymentIntentStatus,
   Product,
   RuleSet,
+  SavedAddress,
   StoredQuote,
   UiStep,
   WorkflowEffectType,
@@ -91,6 +95,36 @@ export interface GetSessionResponse {
 
 export interface ListSessionsResponse {
   sessions: CheckoutSession[];
+}
+
+export interface GetCustomerResponse {
+  customer: Customer;
+}
+
+export interface ListCustomersResponse {
+  customers: Customer[];
+}
+
+export interface UpdateCustomerMeRequest {
+  profile?: CustomerProfile;
+  savedAddresses?: SavedAddress[];
+}
+
+export interface AdminUpdateCustomerRequest {
+  status?: CustomerStatus;
+  profile?: CustomerProfile;
+  attributes?: Record<string, unknown>;
+  paymentCustomers?: Record<string, string>;
+  savedAddresses?: SavedAddress[];
+}
+
+export interface LinkCustomerIdentityRequest {
+  provider: string;
+  subject: string;
+  email?: string;
+  emailVerified?: boolean;
+  linkedAt?: string;
+  metadata?: Record<string, unknown>;
 }
 
 /** A payment that waits for the customer to authenticate, e.g. with 3-D Secure. */

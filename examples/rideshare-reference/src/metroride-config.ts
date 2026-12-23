@@ -1,5 +1,6 @@
 import type {
   CheckoutWorkflow,
+  Customer,
   GeoPoint,
   GeoPolygon,
   OnDemandService,
@@ -23,6 +24,50 @@ export const METRORIDE_GEOFENCE: GeoPolygon = [
 
 export const DOWNTOWN_PICKUP: GeoPoint = { lat: 37.7749, lng: -122.4194 };
 export const DOWNTOWN_DROPOFF: GeoPoint = { lat: 37.7897, lng: -122.4014 };
+
+export const metrorideDemoCustomer: Customer = {
+  id: 'usr_rider_1',
+  tenantId: METRORIDE_TENANT_ID,
+  status: 'active',
+  profile: {
+    displayName: 'Alex Rivera',
+    email: 'alex@metroride.example',
+    phone: '+14155550142',
+    locale: 'en-US',
+  },
+  identities: [
+    {
+      provider: 'demo',
+      subject: 'usr_rider_1',
+      email: 'alex@metroride.example',
+      emailVerified: true,
+      linkedAt: '2026-12-22T08:00:00Z',
+    },
+  ],
+  attributes: {
+    loyaltyTier: 'gold',
+  },
+  paymentCustomers: {
+    stripe: 'cus_metroride_demo_rider',
+  },
+  savedAddresses: [
+    {
+      id: 'addr_home',
+      label: 'Home (Mission)',
+      formattedAddress: 'Valencia St, Mission District, SF',
+      coordinates: { lat: 37.7599, lng: -122.4148 },
+      isDefault: true,
+    },
+    {
+      id: 'addr_work',
+      label: 'Work (Financial District)',
+      formattedAddress: 'Market St, Financial District, SF',
+      coordinates: DOWNTOWN_DROPOFF,
+    },
+  ],
+  createdAt: '2026-12-22T08:00:00Z',
+  updatedAt: '2026-12-22T08:00:00Z',
+};
 
 const rideInputSchema = {
   type: 'object' as const,
@@ -269,6 +314,24 @@ export const metrorideRuleSet: RuleSet = {
           code: 'PEAK_SURGE',
           label: 'Peak-hour surge (1.35x)',
           factor: 1.35,
+        },
+      ],
+    },
+    {
+      id: 'mod_platinum_discount',
+      name: 'Platinum loyalty discount (10% off)',
+      phase: 'modifiers',
+      priority: 20,
+      enabled: true,
+      conditions: {
+        all: [{ fact: 'customer.loyaltyTier', operator: 'eq', value: 'platinum' }],
+      },
+      actions: [
+        {
+          type: 'multiply_subtotal',
+          code: 'PLATINUM_DISCOUNT',
+          label: 'Platinum member discount (10% off)',
+          factor: 0.9,
         },
       ],
     },

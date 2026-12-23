@@ -440,4 +440,34 @@ describe('@maetek/kinetik-client', () => {
     await expect(admin.setStock('A/1', -1)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     expect((await admin.listStock()).map((stock) => stock.sku)).toEqual(['A/1']);
   });
+
+  it('supports customer self-service and admin multi-IdP identity linking', async () => {
+    const harness = createHarness();
+    const customerClient = harness.makeClient('tok_cust');
+    const adminClient = harness.makeClient('tok_admin');
+
+    const me = await customerClient.getMe();
+    expect(me.customer.id).toBe('u_cust');
+
+    const updated = await customerClient.updateMe({
+      profile: { displayName: 'Alex Rivera', email: 'alex@example.com' },
+      savedAddresses: [
+        { id: 'home', label: 'Home', coordinates: { lat: 37.7599, lng: -122.4148 } },
+      ],
+    });
+    expect(updated.customer.profile.displayName).toBe('Alex Rivera');
+    expect(updated.customer.savedAddresses).toHaveLength(1);
+
+    const linked = await adminClient.admin.linkCustomerIdentity('u_cust', {
+      provider: 'clerk',
+      subject: 'clerk_123',
+    });
+    expect(linked.identities.some((id) => id.provider === 'clerk')).toBe(true);
+
+    const listed = await adminClient.admin.listCustomers({ provider: 'clerk' });
+    expect(listed.map((c) => c.id)).toEqual(['u_cust']);
+
+    const unlinked = await adminClient.admin.unlinkCustomerIdentity('u_cust', 'clerk', 'clerk_123');
+    expect(unlinked.identities.some((id) => id.provider === 'clerk')).toBe(false);
+  });
 });

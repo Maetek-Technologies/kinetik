@@ -1,5 +1,7 @@
 import type {
   CheckoutWorkflow,
+  Customer,
+  ListCustomersOptions,
   ListSessionsOptions,
   Product,
   RuleSet,
@@ -9,6 +11,7 @@ import type {
 import { KinetikClientError } from './errors';
 import { subscribeToSessionStream } from './sse';
 import type {
+  AdminUpdateCustomerRequest,
   CatalogProductResponse,
   CreateQuoteRequest,
   CreateQuoteResponse,
@@ -17,15 +20,19 @@ import type {
   DispatchEventRequest,
   DispatchEventResponse,
   FetchLike,
+  GetCustomerResponse,
   GetSessionResponse,
   HealthResponse,
   KinetikClientConfig,
+  LinkCustomerIdentityRequest,
+  ListCustomersResponse,
   ListSessionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   RequestOptions,
   SessionSubscription,
   StreamSessionOptions,
+  UpdateCustomerMeRequest,
 } from './types';
 
 const CONFIRM_ATTEMPTS = 6;
@@ -73,6 +80,28 @@ export interface KinetikAdminClient {
   setStock(sku: string, onHand: number, options?: RequestOptions): Promise<StockLevel>;
   /** Adds or removes units. Not idempotent: after a timeout, check getStock before retrying. */
   adjustStock(sku: string, delta: number, options?: RequestOptions): Promise<StockLevel>;
+  listCustomers(options?: ListCustomersOptions & RequestOptions): Promise<Customer[]>;
+  getCustomer(customerId: string, options?: RequestOptions): Promise<Customer>;
+  upsertCustomer(
+    customer: Partial<Customer> & { id?: string },
+    options?: RequestOptions,
+  ): Promise<Customer>;
+  updateCustomer(
+    customerId: string,
+    input: AdminUpdateCustomerRequest,
+    options?: RequestOptions,
+  ): Promise<Customer>;
+  linkCustomerIdentity(
+    customerId: string,
+    input: LinkCustomerIdentityRequest,
+    options?: RequestOptions,
+  ): Promise<Customer>;
+  unlinkCustomerIdentity(
+    customerId: string,
+    provider: string,
+    subject: string,
+    options?: RequestOptions,
+  ): Promise<Customer>;
 }
 
 export class KinetikClient {
@@ -149,6 +178,59 @@ export class KinetikClient {
       setStock: (sku, onHand, options) => this.requestStock('PUT', sku, '', { onHand }, options),
       adjustStock: (sku, delta, options) =>
         this.requestStock('POST', sku, '/adjust', { delta }, options),
+      listCustomers: async (options) => {
+        const query = new URLSearchParams();
+        if (options?.status !== undefined) query.set('status', options.status);
+        if (options?.email !== undefined) query.set('email', options.email);
+        if (options?.provider !== undefined) query.set('provider', options.provider);
+        if (options?.limit !== undefined) query.set('limit', String(options.limit));
+        const qs = query.toString();
+        const res = await this.request<ListCustomersResponse>(
+          'GET',
+          `/v1/admin/customers${qs ? `?${qs}` : ''}`,
+          { options },
+        );
+        return res.customers;
+      },
+      getCustomer: async (customerId, options) => {
+        const res = await this.request<GetCustomerResponse>(
+          'GET',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}`,
+          { options },
+        );
+        return res.customer;
+      },
+      upsertCustomer: async (customer, options) => {
+        const res = await this.request<GetCustomerResponse>('POST', '/v1/admin/customers', {
+          body: customer,
+          options,
+        });
+        return res.customer;
+      },
+      updateCustomer: async (customerId, input, options) => {
+        const res = await this.request<GetCustomerResponse>(
+          'PATCH',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}`,
+          { body: input, options },
+        );
+        return res.customer;
+      },
+      linkCustomerIdentity: async (customerId, input, options) => {
+        const res = await this.request<GetCustomerResponse>(
+          'POST',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}/identities`,
+          { body: input, options },
+        );
+        return res.customer;
+      },
+      unlinkCustomerIdentity: async (customerId, provider, subject, options) => {
+        const res = await this.request<GetCustomerResponse>(
+          'DELETE',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}/identities/${encodeURIComponent(provider)}/${encodeURIComponent(subject)}`,
+          { options },
+        );
+        return res.customer;
+      },
     };
   }
 
@@ -364,6 +446,20 @@ export class KinetikClient {
         options,
       },
     );
+  }
+
+  async getMe(options?: RequestOptions): Promise<GetCustomerResponse> {
+    return this.request<GetCustomerResponse>('GET', '/v1/customers/me', { options });
+  }
+
+  async updateMe(
+    input: UpdateCustomerMeRequest,
+    options?: RequestOptions,
+  ): Promise<GetCustomerResponse> {
+    return this.request<GetCustomerResponse>('PATCH', '/v1/customers/me', {
+      body: input,
+      options,
+    });
   }
 
   subscribeSession(sessionId: string, options: StreamSessionOptions): SessionSubscription {

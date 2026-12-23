@@ -560,4 +560,38 @@ describe('StripePaymentAdapter.parseWebhook', () => {
     const unconfigured = new StripePaymentAdapter({ apiKey: 'sk_test_unused' });
     expect(() => unconfigured.parseWebhook(valid)).toThrow(/webhookSecret/);
   });
+
+  it('forwards paymentCustomerId to Stripe paymentIntents.create on hold and direct capture', async () => {
+    const { client } = createMockStripeClient();
+    const stripeAdapter = new StripePaymentAdapter({ client });
+
+    await stripeAdapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_cust_1',
+      amountMinor: 1500,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_1',
+      paymentCustomerId: 'cus_abc123',
+    });
+
+    await stripeAdapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_cust_2',
+      amountMinor: 2500,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_2',
+      paymentCustomerId: 'cus_xyz789',
+    });
+
+    expect(client.paymentIntents.create).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ customer: 'cus_abc123', capture_method: 'manual' }),
+      undefined,
+    );
+    expect(client.paymentIntents.create).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ customer: 'cus_xyz789', capture_method: 'automatic' }),
+      undefined,
+    );
+  });
 });

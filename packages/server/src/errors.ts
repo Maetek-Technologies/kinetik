@@ -129,16 +129,21 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       status = 402;
     } else if (err.code === 'PAYMENT_INDETERMINATE') {
       status = 503;
-    } else if (err.code === 'UNTRUSTED_PRICING_INPUT') {
+    } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {
       status = 403;
     } else if (err.code === 'INVALID_QUOTE_TOTAL' || err.code === 'MISSING_PAYMENT_AMOUNT') {
       status = 422;
-    } else if (err.code === 'PAYMENT_NOT_FOUND' || err.code === 'NOT_FOUND') {
+    } else if (
+      err.code === 'PAYMENT_NOT_FOUND' ||
+      err.code === 'NOT_FOUND' ||
+      err.code === 'CUSTOMER_NOT_FOUND'
+    ) {
       status = 404;
     } else if (
       err.code === 'DUPLICATE_SLUG' ||
       err.code === 'CONFLICT' ||
-      err.code === 'OUT_OF_STOCK'
+      err.code === 'OUT_OF_STOCK' ||
+      err.code === 'IDENTITY_CONFLICT'
     ) {
       status = 409;
     }

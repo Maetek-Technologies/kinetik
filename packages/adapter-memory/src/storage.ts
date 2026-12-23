@@ -1,9 +1,12 @@
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type Customer,
+  type CustomerIdentity,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
+  type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
   type Product,
@@ -42,6 +45,8 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
   private readonly stock = new Map<string, Map<string, number>>();
   private readonly reservations = new Map<string, Map<string, InventoryReservation>>();
+  private readonly customers = new Map<string, Map<string, Customer>>();
+  private readonly customerIdentities = new Map<string, Map<string, string>>();
 
   async saveProduct(tenantId: string, product: Product): Promise<Product> {
     const bucket = getOrCreateBucket(this.products, tenantId);
@@ -341,6 +346,161 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return total;
   }
 
+  private identityKey(provider: string, subject: string): string {
+    return `${provider}\0${subject}`;
+  }
+
+  async saveCustomer(tenantId: string, customer: Customer): Promise<Customer> {
+    const bucket = getOrCreateBucket(this.customers, tenantId);
+    const identityIndex = getOrCreateBucket(this.customerIdentities, tenantId);
+
+    for (const identity of customer.identities) {
+      const key = this.identityKey(identity.provider, identity.subject);
+      const ownerId = identityIndex.get(key);
+      if (ownerId && ownerId !== customer.id) {
+        throw new KinetikError(
+          'IDENTITY_CONFLICT',
+          `Identity "${identity.provider}:${identity.subject}" is already linked to another customer`,
+        );
+      }
+    }
+
+    const previous = bucket.get(customer.id);
+    if (previous) {
+      for (const identity of previous.identities) {
+        const key = this.identityKey(identity.provider, identity.subject);
+        if (identityIndex.get(key) === customer.id) {
+          identityIndex.delete(key);
+        }
+      }
+    }
+
+    const cloned = deepClone(customer);
+    bucket.set(cloned.id, cloned);
+    for (const identity of cloned.identities) {
+      identityIndex.set(this.identityKey(identity.provider, identity.subject), cloned.id);
+    }
+    return deepClone(cloned);
+  }
+
+  async getCustomerById(tenantId: string, customerId: string): Promise<Customer | null> {
+    const found = this.customers.get(tenantId)?.get(customerId);
+    return found ? deepClone(found) : null;
+  }
+
+  async getCustomerByIdentity(
+    tenantId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer | null> {
+    const customerId = this.customerIdentities
+      .get(tenantId)
+      ?.get(this.identityKey(provider, subject));
+    if (!customerId) {
+      return null;
+    }
+    const found = this.customers.get(tenantId)?.get(customerId);
+    return found ? deepClone(found) : null;
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const emailFilter = options.email?.toLowerCase();
+    const customers = Array.from(this.customers.get(tenantId)?.values() ?? []).filter(
+      (customer) => {
+        if (options.status !== undefined && customer.status !== options.status) {
+          return false;
+        }
+        if (emailFilter !== undefined && customer.profile.email?.toLowerCase() !== emailFilter) {
+          return false;
+        }
+        if (
+          options.provider !== undefined &&
+          !customer.identities.some((id) => id.provider === options.provider)
+        ) {
+          return false;
+        }
+        return true;
+      },
+    );
+
+    customers.sort((a, b) => {
+      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (timeCmp !== 0) {
+        return timeCmp;
+      }
+      return b.id.localeCompare(a.id);
+    });
+
+    return customers.slice(0, limit).map((customer) => deepClone(customer));
+  }
+
+  async linkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    identity: CustomerIdentity,
+  ): Promise<Customer> {
+    const bucket = getOrCreateBucket(this.customers, tenantId);
+    const identityIndex = getOrCreateBucket(this.customerIdentities, tenantId);
+    const existing = bucket.get(customerId);
+    if (!existing) {
+      throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+    }
+
+    const key = this.identityKey(identity.provider, identity.subject);
+    const ownerId = identityIndex.get(key);
+    if (ownerId && ownerId !== customerId) {
+      throw new KinetikError(
+        'IDENTITY_CONFLICT',
+        `Identity "${identity.provider}:${identity.subject}" is already linked to another customer`,
+      );
+    }
+
+    const nextIdentities = existing.identities.filter(
+      (item) => !(item.provider === identity.provider && item.subject === identity.subject),
+    );
+    nextIdentities.push(deepClone(identity));
+
+    const updated: Customer = {
+      ...existing,
+      identities: nextIdentities,
+      updatedAt:
+        identity.linkedAt > existing.updatedAt ? identity.linkedAt : new Date().toISOString(),
+    };
+    bucket.set(customerId, updated);
+    identityIndex.set(key, customerId);
+    return deepClone(updated);
+  }
+
+  async unlinkCustomerIdentity(
+    tenantId: string,
+    customerId: string,
+    provider: string,
+    subject: string,
+  ): Promise<Customer> {
+    const bucket = getOrCreateBucket(this.customers, tenantId);
+    const identityIndex = getOrCreateBucket(this.customerIdentities, tenantId);
+    const existing = bucket.get(customerId);
+    if (!existing) {
+      throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+    }
+
+    const key = this.identityKey(provider, subject);
+    if (identityIndex.get(key) === customerId) {
+      identityIndex.delete(key);
+    }
+
+    const updated: Customer = {
+      ...existing,
+      identities: existing.identities.filter(
+        (item) => !(item.provider === provider && item.subject === subject),
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    bucket.set(customerId, updated);
+    return deepClone(updated);
+  }
+
   clear(): void {
     this.products.clear();
     this.productSlugs.clear();
@@ -351,5 +511,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     this.idempotencyRecords.clear();
     this.stock.clear();
     this.reservations.clear();
+    this.customers.clear();
+    this.customerIdentities.clear();
   }
 }

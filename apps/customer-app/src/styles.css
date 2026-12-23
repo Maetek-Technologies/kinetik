@@ -373,3 +373,47 @@ button.primary {
   font-size: 0.8rem;
   color: #475569;
 }
+
+.customer-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.customer-info {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.customer-email {
+  color: #64748b;
+  font-size: 0.85rem;
+}
+
+.customer-badges {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.loyalty-badge,
+.idp-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+}
+
+.loyalty-badge {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.idp-badge {
+  background: #e0f2fe;
+  color: #0369a1;
+}

@@ -167,6 +167,22 @@ export {
   WorkflowEngine,
 } from './workflow/engine';
 
+// Customers & Multi-IdP Identities
+export {
+  type Customer,
+  type CustomerIdentity,
+  CustomerIdentitySchema,
+  type CustomerProfile,
+  CustomerProfileSchema,
+  CustomerSchema,
+  type CustomerStatus,
+  CustomerStatusSchema,
+  type SavedAddress,
+  SavedAddressSchema,
+  safeValidateCustomer,
+  validateCustomer,
+} from './customers/schema';
+
 // Adapter Contracts
 export type {
   CapturePaymentInput,
@@ -176,6 +192,7 @@ export type {
   IdempotencyRecord,
   KinetikStreamEvent,
   KinetikStreamEventType,
+  ListCustomersOptions,
   ListProductsOptions,
   ListSessionsOptions,
   PaymentAdapter,

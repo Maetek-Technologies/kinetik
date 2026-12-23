@@ -1,6 +1,7 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
+  Customer,
   GeoPolygon,
   Product,
   ReservationStatus,
@@ -171,6 +172,38 @@ export const kinetikGeofences = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.code] })],
 );
 
+export const kinetikCustomers = pgTable(
+  'kinetik_customers',
+  {
+    tenantId: text('tenant_id').notNull(),
+    id: text('id').notNull(),
+    status: text('status').notNull().default('active'),
+    email: text('email'),
+    payload: jsonb('payload').$type<Customer>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.id] }),
+    index('kinetik_customers_tenant_email_idx').on(table.tenantId, sql`lower(${table.email})`),
+  ],
+);
+
+export const kinetikCustomerIdentities = pgTable(
+  'kinetik_customer_identities',
+  {
+    tenantId: text('tenant_id').notNull(),
+    provider: text('provider').notNull(),
+    subject: text('subject').notNull(),
+    customerId: text('customer_id').notNull(),
+    linkedAt: timestamp('linked_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.provider, table.subject] }),
+    index('kinetik_customer_identities_customer_idx').on(table.tenantId, table.customerId),
+  ],
+);
+
 export const kinetikSchema = {
   kinetikProducts,
   kinetikRuleSets,
@@ -183,4 +216,6 @@ export const kinetikSchema = {
   kinetikStock,
   kinetikReservations,
   kinetikGeofences,
+  kinetikCustomers,
+  kinetikCustomerIdentities,
 } as const;

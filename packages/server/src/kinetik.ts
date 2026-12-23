@@ -3,6 +3,10 @@ import {
   CartContextSchema,
   type CheckoutSession,
   type CheckoutWorkflow,
+  type Customer,
+  CustomerIdentitySchema,
+  CustomerProfileSchema,
+  CustomerStatusSchema,
   type EnvironmentContext,
   EnvironmentContextSchema,
   GeoPointSchema,
@@ -10,6 +14,7 @@ import {
   KinetikValidationError,
   KinetikWorkflowError,
   type PendingTransition,
+  SavedAddressSchema,
   type StockLevel,
   type StoredQuote,
   type WorkflowActor,
@@ -19,6 +24,7 @@ import {
   findReservedContextKeys,
   getAvailableTransitions,
   transitionSession,
+  validateCustomer,
   validateProduct,
   validateProductInputs,
   validateRuleSet,
@@ -709,6 +715,18 @@ export class Kinetik {
       }
 
       const timestamp = this.now();
+      const requestedCustomerId =
+        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
+          ? body.customer.id
+          : undefined;
+      const targetCustomerId =
+        auth.role === 'customer'
+          ? (auth.customerId ?? auth.userId)
+          : (requestedCustomerId ?? auth.customerId);
+      const storedCustomer = targetCustomerId
+        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
+        : null;
+
       const quoteContext = await resolveQuoteContext({
         auth,
         body,
@@ -716,6 +734,7 @@ export class Kinetik {
         inputs,
         timestamp,
         config: this.config,
+        storedCustomer,
       });
 
       const cartParsed = CartContextSchema.safeParse({
@@ -1027,6 +1046,264 @@ export class Kinetik {
       }
 
       return c.json(success({ sessions: visible }));
+    });
+
+    // Customer self-service routes
+    this.app.get('/v1/customers/me', async (c) => {
+      const auth = c.get('auth');
+      const customerId = auth.customerId ?? auth.userId;
+      let customer = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!customer && auth.role === 'customer') {
+        const timestamp = this.now();
+        customer = await this.config.storage.saveCustomer(auth.tenantId, {
+          id: customerId,
+          tenantId: auth.tenantId,
+          status: 'active',
+          profile: {},
+          identities: auth.identity
+            ? [
+                {
+                  provider: auth.identity.provider,
+                  subject: auth.identity.subject,
+                  linkedAt: timestamp,
+                },
+              ]
+            : [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        });
+      }
+      if (!customer) {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      return c.json(success({ customer }));
+    });
+
+    this.app.patch('/v1/customers/me', async (c) => {
+      const auth = c.get('auth');
+      const body = await readJsonBody(c);
+      const forbiddenFields = [
+        'attributes',
+        'status',
+        'paymentCustomers',
+        'identities',
+        'tenantId',
+        'id',
+      ];
+      const attempted = forbiddenFields.filter((field) => Object.hasOwn(body, field));
+      if (attempted.length > 0) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN_FIELD',
+          `Customers cannot modify server-managed fields: ${attempted.join(', ')}`,
+        );
+      }
+
+      const customerId = auth.customerId ?? auth.userId;
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      const timestamp = this.now();
+      const base: Customer = existing ?? {
+        id: customerId,
+        tenantId: auth.tenantId,
+        status: 'active',
+        profile: {},
+        identities: auth.identity
+          ? [
+              {
+                provider: auth.identity.provider,
+                subject: auth.identity.subject,
+                linkedAt: timestamp,
+              },
+            ]
+          : [],
+        attributes: {},
+        paymentCustomers: {},
+        savedAddresses: [],
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+
+      const nextProfile = Object.hasOwn(body, 'profile')
+        ? CustomerProfileSchema.safeParse(body.profile)
+        : null;
+      if (nextProfile && !nextProfile.success) {
+        throw new KinetikValidationError(
+          'Invalid customer profile',
+          nextProfile.error.issues.map((i) => ({
+            path: i.path.join('.'),
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+
+      const nextAddresses = Object.hasOwn(body, 'savedAddresses')
+        ? SavedAddressSchema.array().safeParse(body.savedAddresses)
+        : null;
+      if (nextAddresses && !nextAddresses.success) {
+        throw new KinetikValidationError(
+          'Invalid saved addresses',
+          nextAddresses.error.issues.map((i) => ({
+            path: i.path.join('.'),
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+
+      const updated: Customer = {
+        ...base,
+        profile: nextProfile ? nextProfile.data : base.profile,
+        savedAddresses: nextAddresses ? nextAddresses.data : base.savedAddresses,
+        updatedAt: timestamp,
+      };
+      const saved = await this.config.storage.saveCustomer(auth.tenantId, updated);
+      return c.json(success({ customer: saved }));
+    });
+
+    // Admin customer & multi-IdP identity linking routes
+    this.app.get('/v1/admin/customers', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+
+      const statusRaw = c.req.query('status')?.trim() || undefined;
+      if (statusRaw !== undefined) {
+        const parsedStatus = CustomerStatusSchema.safeParse(statusRaw);
+        if (!parsedStatus.success) {
+          throw new HttpError(
+            400,
+            'INVALID_QUERY',
+            'Query parameter "status" must be "active" or "suspended"',
+          );
+        }
+      }
+
+      const limitRaw = c.req.query('limit')?.trim() || undefined;
+      let limit = 50;
+      if (limitRaw !== undefined) {
+        const parsed = Number(limitRaw);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new HttpError(
+            400,
+            'INVALID_QUERY',
+            'Query parameter "limit" must be a positive integer',
+          );
+        }
+        limit = Math.min(parsed, 100);
+      }
+
+      const customers = await this.config.storage.listCustomers(auth.tenantId, {
+        status: statusRaw as Customer['status'] | undefined,
+        email: c.req.query('email')?.trim() || undefined,
+        provider: c.req.query('provider')?.trim() || undefined,
+        limit,
+      });
+      return c.json(success({ customers }));
+    });
+
+    this.app.post('/v1/admin/customers', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const timestamp = this.now();
+
+      const customer = validateCustomer({
+        id: typeof body.id === 'string' ? body.id : this.generateId('cust'),
+        tenantId: auth.tenantId,
+        status: body.status ?? 'active',
+        profile: body.profile ?? {},
+        identities: body.identities ?? [],
+        attributes: body.attributes ?? {},
+        paymentCustomers: body.paymentCustomers ?? {},
+        savedAddresses: body.savedAddresses ?? [],
+        createdAt: typeof body.createdAt === 'string' ? body.createdAt : timestamp,
+        updatedAt: typeof body.updatedAt === 'string' ? body.updatedAt : timestamp,
+      });
+      const saved = await this.config.storage.saveCustomer(auth.tenantId, customer);
+      return c.json(success({ customer: saved }), 201);
+    });
+
+    this.app.get('/v1/admin/customers/:customerId', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const customerId = c.req.param('customerId');
+      const customer = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!customer) {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      return c.json(success({ customer }));
+    });
+
+    this.app.patch('/v1/admin/customers/:customerId', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const customerId = c.req.param('customerId');
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!existing) {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      const body = await readJsonBody(c);
+      const customer = validateCustomer({
+        ...existing,
+        ...(Object.hasOwn(body, 'status') ? { status: body.status } : {}),
+        ...(Object.hasOwn(body, 'profile') ? { profile: body.profile } : {}),
+        ...(Object.hasOwn(body, 'attributes') ? { attributes: body.attributes } : {}),
+        ...(Object.hasOwn(body, 'paymentCustomers')
+          ? { paymentCustomers: body.paymentCustomers }
+          : {}),
+        ...(Object.hasOwn(body, 'savedAddresses') ? { savedAddresses: body.savedAddresses } : {}),
+        id: existing.id,
+        tenantId: auth.tenantId,
+        createdAt: existing.createdAt,
+        updatedAt: this.now(),
+      });
+      const saved = await this.config.storage.saveCustomer(auth.tenantId, customer);
+      return c.json(success({ customer: saved }));
+    });
+
+    this.app.post('/v1/admin/customers/:customerId/identities', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const customerId = c.req.param('customerId');
+      const body = await readJsonBody(c);
+      const parsed = CustomerIdentitySchema.safeParse({
+        ...body,
+        linkedAt: typeof body.linkedAt === 'string' ? body.linkedAt : this.now(),
+      });
+      if (!parsed.success) {
+        throw new KinetikValidationError(
+          'Invalid customer identity',
+          parsed.error.issues.map((i) => ({
+            path: i.path.join('.'),
+            message: i.message,
+            code: i.code,
+          })),
+        );
+      }
+      const customer = await this.config.storage.linkCustomerIdentity(
+        auth.tenantId,
+        customerId,
+        parsed.data,
+      );
+      return c.json(success({ customer }));
+    });
+
+    this.app.delete('/v1/admin/customers/:customerId/identities/:provider/:subject', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const customerId = c.req.param('customerId');
+      const provider = c.req.param('provider');
+      const subject = c.req.param('subject');
+      const customer = await this.config.storage.unlinkCustomerIdentity(
+        auth.tenantId,
+        customerId,
+        provider,
+        subject,
+      );
+      return c.json(success({ customer }));
     });
 
     // Session retrieval

@@ -92,6 +92,20 @@ describe('@maetek/kinetik-customer-app', () => {
 
     await waitFor(() => {
       expect(screen.getByText('$23.68')).toBeTruthy();
+      const profilePanel = screen.getByTestId('customer-profile-panel');
+      expect(profilePanel.textContent).toContain('Alex Rivera');
+      expect(profilePanel.textContent).toContain('gold');
+      expect(profilePanel.textContent).toContain('Home (Mission)');
+    });
+
+    // Clicking a saved place updates pickup coordinates & recalculates the quote
+    fireEvent.click(
+      within(screen.getByTestId('customer-profile-panel')).getByRole('button', {
+        name: 'Home (Mission)',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('$23.68')).toBeNull();
     });
 
     // SFO Airport preset is outside the service geofence -> rejected and checkout disabled

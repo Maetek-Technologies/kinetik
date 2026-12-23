@@ -5,6 +5,7 @@ export {
   DOWNTOWN_PICKUP,
   METRORIDE_GEOFENCE,
   METRORIDE_TENANT_ID,
+  metrorideDemoCustomer,
   metrorideRuleSet,
   metrorideStandardProduct,
   metrorideWorkflow,

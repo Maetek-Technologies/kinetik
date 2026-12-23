@@ -430,6 +430,94 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('manages customers, multi-IdP identity linking, conflict detection, and filtering', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const now = '2026-12-23T12:00:00Z';
+        const later = '2026-12-23T13:00:00Z';
+
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_1',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: { displayName: 'Alex Rivera', email: 'Alex@Example.com' },
+          identities: [
+            {
+              provider: 'clerk',
+              subject: 'user_clerk_1',
+              email: 'alex@example.com',
+              emailVerified: true,
+              linkedAt: now,
+            },
+          ],
+          attributes: { loyaltyTier: 'gold' },
+          paymentCustomers: { stripe: 'cus_1' },
+          savedAddresses: [],
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_2',
+          tenantId: 'tnt_1',
+          status: 'suspended',
+          profile: { displayName: 'Sam Lee', email: 'sam@example.com' },
+          identities: [{ provider: 'auth0', subject: 'auth0|sam', linkedAt: later }],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: later,
+          updatedAt: later,
+        });
+
+        expect((await adapter.getCustomerById('tnt_1', 'cust_1'))?.profile.displayName).toBe(
+          'Alex Rivera',
+        );
+        expect(await adapter.getCustomerById('tnt_2', 'cust_1')).toBeNull();
+        expect((await adapter.getCustomerByIdentity('tnt_1', 'clerk', 'user_clerk_1'))?.id).toBe(
+          'cust_1',
+        );
+        expect(await adapter.getCustomerByIdentity('tnt_2', 'clerk', 'user_clerk_1')).toBeNull();
+
+        // Filter by status, case-insensitive email, and provider
+        expect(await adapter.listCustomers('tnt_1', { status: 'active' })).toHaveLength(1);
+        expect(await adapter.listCustomers('tnt_1', { email: 'alex@example.com' })).toHaveLength(1);
+        expect(await adapter.listCustomers('tnt_1', { provider: 'auth0' })).toHaveLength(1);
+
+        // Link a second IdP identity to cust_1
+        const linked = await adapter.linkCustomerIdentity('tnt_1', 'cust_1', {
+          provider: 'auth0',
+          subject: 'auth0|alex',
+          linkedAt: later,
+        });
+        expect(linked.identities).toHaveLength(2);
+        expect((await adapter.getCustomerByIdentity('tnt_1', 'auth0', 'auth0|alex'))?.id).toBe(
+          'cust_1',
+        );
+
+        // Cannot steal an identity linked to another customer
+        await expect(
+          adapter.linkCustomerIdentity('tnt_1', 'cust_1', {
+            provider: 'auth0',
+            subject: 'auth0|sam',
+            linkedAt: later,
+          }),
+        ).rejects.toMatchObject({ code: 'IDENTITY_CONFLICT' });
+
+        // Unlink restores clean state
+        const unlinked = await adapter.unlinkCustomerIdentity(
+          'tnt_1',
+          'cust_1',
+          'clerk',
+          'user_clerk_1',
+        );
+        expect(unlinked.identities).toHaveLength(1);
+        expect(await adapter.getCustomerByIdentity('tnt_1', 'clerk', 'user_clerk_1')).toBeNull();
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 

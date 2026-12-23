@@ -15,6 +15,13 @@ export interface KinetikAuthContext {
   userId: string;
   role: WorkflowActorRole;
   tenantId: string;
+  /** Canonical Kinetik customer ID when resolved against storage. */
+  customerId?: string;
+  /** External identity provider link that authenticated this request. */
+  identity?: {
+    provider: string;
+    subject: string;
+  };
   metadata?: Record<string, unknown>;
 }
 

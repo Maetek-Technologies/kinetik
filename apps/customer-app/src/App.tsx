@@ -8,7 +8,13 @@ import {
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@maetek/kinetik-example-rideshare';
-import { KinetikProvider, useCheckoutSessions, useProduct, useQuote } from '@maetek/kinetik-react';
+import {
+  KinetikProvider,
+  useCheckoutSessions,
+  useCustomer,
+  useProduct,
+  useQuote,
+} from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
@@ -84,6 +90,7 @@ function BookingWorkspace({
   onSessionCreated,
 }: BookingWorkspaceProps) {
   const { product, isLoading: productLoading, error: productError } = useProduct(slug);
+  const customerState = useCustomer();
   const history = useCheckoutSessions({ limit: 10 });
   const tierCode = slug === 'metroride-xl' ? 'xl' : 'standard';
 
@@ -182,8 +189,79 @@ function BookingWorkspace({
   const pickup = (inputs.origin as GeoPoint | undefined) ?? DOWNTOWN_PICKUP;
   const dropoff = (inputs.destination as GeoPoint | undefined) ?? DOWNTOWN_DROPOFF;
 
+  const handleApplySavedAddress = (coords: GeoPoint) => {
+    setInputs((prev) => ({
+      ...prev,
+      [pinMode === 'dropoff' ? 'destination' : 'origin']: coords,
+    }));
+    setFormRevision((r) => r + 1);
+  };
+
+  const handleSaveCurrentPickup = async () => {
+    if (!customerState.customer) return;
+    const nextAddress = {
+      id: `saved_${Date.now()}`,
+      label: `Saved (${pickup.lat.toFixed(3)}, ${pickup.lng.toFixed(3)})`,
+      coordinates: pickup,
+    };
+    await customerState.updateProfile({
+      profile: customerState.customer.profile,
+      savedAddresses: [...customerState.customer.savedAddresses, nextAddress],
+    });
+  };
+
   return (
     <div className="workspace">
+      {customerState.customer ? (
+        <section className="card customer-bar" data-testid="customer-profile-panel">
+          <div className="customer-info">
+            <div>
+              <strong>
+                {customerState.customer.profile.displayName ?? customerState.customer.id}
+              </strong>
+              {customerState.customer.profile.email ? (
+                <span className="customer-email"> · {customerState.customer.profile.email}</span>
+              ) : null}
+            </div>
+            <div className="customer-badges">
+              {typeof customerState.customer.attributes.loyaltyTier === 'string' ? (
+                <span className="loyalty-badge">
+                  {String(customerState.customer.attributes.loyaltyTier)}
+                </span>
+              ) : null}
+              {customerState.customer.identities.map((identity) => (
+                <span key={`${identity.provider}:${identity.subject}`} className="idp-badge">
+                  IdP: {identity.provider}
+                </span>
+              ))}
+            </div>
+          </div>
+          {!sessionId ? (
+            <div className="preset-row">
+              <span className="preset-label">Saved Places:</span>
+              {customerState.customer.savedAddresses
+                .filter((addr) => addr.coordinates !== undefined)
+                .map((addr) => (
+                  <button
+                    key={addr.id}
+                    type="button"
+                    onClick={() => addr.coordinates && handleApplySavedAddress(addr.coordinates)}
+                  >
+                    {addr.label}
+                  </button>
+                ))}
+              <button
+                type="button"
+                disabled={customerState.isUpdating}
+                onClick={() => void handleSaveCurrentPickup()}
+              >
+                Save Current Pickup
+              </button>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
       <div className="card">
         <RouteCanvas
           geofence={METRORIDE_GEOFENCE}

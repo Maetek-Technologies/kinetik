@@ -10,6 +10,8 @@ export {
   stWithinRadiusKmSql,
 } from './postgis';
 export {
+  kinetikCustomerIdentities,
+  kinetikCustomers,
   kinetikGeofences,
   kinetikIdempotencyKeys,
   kinetikProducts,

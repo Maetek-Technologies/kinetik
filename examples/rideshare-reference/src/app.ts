@@ -4,10 +4,19 @@ import {
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
 import type { PaymentAdapter, StorageAdapter } from '@maetek/kinetik-core';
-import { type Kinetik, type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
+import {
+  type IdentityProviderVerifier,
+  type Kinetik,
+  type KinetikAuthConfig,
+  type KinetikAuthContext,
+  createKinetikServer,
+  createMultiIdpAuth,
+  createStaticTokenVerifier,
+} from '@maetek/kinetik-server';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
+  metrorideDemoCustomer,
   metrorideRuleSet,
   metrorideStandardProduct,
   metrorideWorkflow,
@@ -31,6 +40,8 @@ export interface MetroRideAppOptions {
    * When provided, ONLY the non-empty supplied tokens are accepted (demo tokens are disabled).
    */
   tokens?: MetroRideTokenSet;
+  /** Optional additional identity providers (e.g. OIDC/JWKS verifiers for Clerk, Auth0, Entra). */
+  extraAuthProviders?: readonly IdentityProviderVerifier[];
   /** Idempotently seeds MetroRide products, ruleset, and workflow. Default: `true`. */
   seedDemoData?: boolean;
   /** Optional browser origin allowlist for CORS responses and preflight handling. */
@@ -143,6 +154,9 @@ async function seedMetroRideFixtures(storage: StorageAdapter): Promise<void> {
   if (!(await storage.getWorkflowById(METRORIDE_TENANT_ID, metrorideWorkflow.id))) {
     await storage.saveWorkflow(METRORIDE_TENANT_ID, metrorideWorkflow);
   }
+  if (!(await storage.getCustomerById(METRORIDE_TENANT_ID, metrorideDemoCustomer.id))) {
+    await storage.saveCustomer(METRORIDE_TENANT_ID, metrorideDemoCustomer);
+  }
 }
 
 export async function createMetroRideApp(options: MetroRideAppOptions = {}): Promise<MetroRideApp> {
@@ -155,6 +169,26 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
   }
 
   const tokenDirectory = buildTokenDirectory(options.tokens);
+  const staticProvider = createStaticTokenVerifier({
+    provider: 'demo',
+    tokens: Object.fromEntries(
+      Object.entries(tokenDirectory).map(([token, ctx]) => [
+        token,
+        {
+          tenantId: ctx.tenantId,
+          role: ctx.role,
+          subject: ctx.userId,
+          ...(ctx.role === 'customer' ? { customerId: ctx.userId } : {}),
+        },
+      ]),
+    ),
+  });
+  const auth: KinetikAuthConfig = createMultiIdpAuth({
+    storage,
+    now: options.now,
+    generateId: options.generateId,
+    providers: [...(options.extraAuthProviders ?? []), staticProvider],
+  });
 
   const kinetik = createKinetikServer({
     storage,
@@ -239,14 +273,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
         };
       },
     },
-    auth: {
-      verifyRequest: (request) => {
-        const token = request.headers.get('Authorization')?.replace('Bearer ', '');
-        return token && Object.hasOwn(tokenDirectory, token)
-          ? (tokenDirectory[token] ?? null)
-          : null;
-      },
-    },
+    auth,
   });
 
   const baseFetch = (request: Request) => kinetik.fetch(request);

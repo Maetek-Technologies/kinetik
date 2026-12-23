@@ -222,6 +222,15 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
+        let paymentCustomerId = asString(context.paymentCustomerId);
+        if (!paymentCustomerId && input.session.customerId) {
+          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
+          paymentCustomerId =
+            customer?.paymentCustomers.stripe ??
+            customer?.paymentCustomers.default ??
+            Object.values(customer?.paymentCustomers ?? {})[0];
+        }
+
         const createHold = () =>
           payments.createHold({
             tenantId,
@@ -229,6 +238,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             amountMinor,
             currency,
             paymentMethodId,
+            ...(paymentCustomerId ? { paymentCustomerId } : {}),
             idempotencyKey: effectIdempotencyKey,
             metadata: {
               quoteId: input.session.quoteId,
@@ -402,12 +412,22 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
+        let paymentCustomerId = asString(context.paymentCustomerId);
+        if (!paymentCustomerId && input.session.customerId) {
+          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
+          paymentCustomerId =
+            customer?.paymentCustomers.stripe ??
+            customer?.paymentCustomers.default ??
+            Object.values(customer?.paymentCustomers ?? {})[0];
+        }
+
         const capture = () =>
           payments.capture({
             tenantId,
             sessionId: input.session.id,
             paymentIntentId,
             paymentMethodId,
+            ...(paymentCustomerId ? { paymentCustomerId } : {}),
             amountMinor,
             currency,
             idempotencyKey: effectIdempotencyKey,
