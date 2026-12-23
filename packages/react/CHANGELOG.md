@@ -1,5 +1,14 @@
 # @maetek/kinetik-react
 
+## 0.2.1
+
+### Patch Changes
+
+- 071cd13: Pin pricing ruleset versions on quotes (`RECALCULATE_FINAL_QUOTE` now evaluates with the quoted ruleset version) and standardize Kinetik naming and brand assets across packages.
+- Updated dependencies [071cd13]
+  - @maetek/kinetik-core@0.2.1
+  - @maetek/kinetik-client@0.2.1
+
 ## 0.2.0
 
 ### Minor Changes
