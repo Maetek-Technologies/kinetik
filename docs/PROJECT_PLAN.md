@@ -72,14 +72,14 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 
 ## Launch, Web Presence & Distribution Track (`kinetik.build`)
 
-### [-] Phase 5: `@maetek/kinetik-*` Release, Enhancements & `kinetik.build` Distribution
+### [x] Phase 5: `@maetek/kinetik-*` Release, Enhancements & `kinetik.build` Distribution
 - [x] **CI/CD & Packaging Metadata** — Added `.github/workflows/ci.yml` (JS + Rust checks), `.github/workflows/release.yml` (Changesets npm publish), `examples/rideshare-reference/Dockerfile` for `api.kinetik.build`, and standardized `homepage`/`repository`/`bugs` (`https://kinetik.build`) across all 8 `@maetek/kinetik-*` packages.
 - [x] **Namespace Migration (`@maetek/kinetik-*`)** — Renamed all 8 publishable packages and 5 workspace apps/examples under the `@maetek` npm scope and verified `0.1.0` release packaging.
 - [x] **Tauri v2 Bundle Identifiers** — Aligned all three Tauri apps under reverse-domain `build.kinetik.*` (`build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`).
 - [x] **`apps/web` (`kinetik.build` Landing, Live Playground & Docs Portal)** — Built React 19 + Vite 6 static site with `public/CNAME`, copyable install bar, browser-side `@maetek/kinetik-core` pricing playground, and searchable documentation (2/2 tests passing).
 - [x] **First Public npm Release (`0.1.0`) — Priority 1** — Merged PR #1 + 4 payment audit fixes, pushed to `main`, and published all 8 `@maetek/kinetik-*@0.1.0` packages via [Release Run #51233755464](https://github.com/Maetek-Technologies/kinetik/actions/runs/51233755464) (with git tags).
 - [x] **Post-Release Engineering Enhancements (Item 3) — Priority 2** — Added `@maetek/kinetik-eventbus-redis` (distributed multi-instance SSE fan-out for `ioredis` & `node-redis`) and `.github/workflows/tauri-release.yml` (tag-triggered cross-platform Tauri v2 desktop builds).
-- [ ] **Live DNS & Hosting Deployment (`kinetik.build`) — Deferred to Last** — Optionally point `kinetik.build` / `docs.kinetik.build` to `apps/web/dist`, `studio.kinetik.build` to `apps/studio-app/dist`, and `api.kinetik.build` to the containerized `examples/rideshare-reference` server.
+- [x] **Live DNS & Hosting Deployment (`kinetik.build`)** — Deployed `kinetik.build` (`www`, `docs`), `studio.kinetik.build`, and locked-down PostgreSQL-backed `api.kinetik.build` on `maetek-vps-1` via Traefik 2.11 + Cloudflare DNS/SSL (`Full strict`), GHCR images, and `.github/workflows/deploy.yml` auto-deploy.
 
 ---
 
@@ -111,3 +111,4 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 | Phase 6B (`@maetek/kinetik-ui` adaptive primitives & archetypes) | Pass (15/15) | Pass (15/15) | Pass | 177/177 | Pass (`ui@0.2.1`, 15 files, zero-React `./archetypes`) |
 | npm Release (`tokens@0.1.0` + `ui@0.3.0`) | Pass (15/15) | Pass (15/15) | Pass | 177/177 | Published (Release Run `#51386611939`) |
 | Phase 6C (`@maetek/kinetik-cli`, `kinetik mcp`) | Pass (16/16) | Pass (16/16) | Pass | 186/186 | Pass (`cli@0.1.0`, 12 files, live smoke test OK) |
+| Live Deployment (`kinetik.build`, `studio.kinetik.build`, `api.kinetik.build`) | Pass (16/16) | Pass (16/16) | Pass | 189/189 | Deployed to `maetek-vps-1` via GHCR + Traefik |

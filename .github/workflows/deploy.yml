@@ -1,0 +1,100 @@
+name: Deploy kinetik.build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/web/**"
+      - "apps/studio-app/**"
+      - "examples/rideshare-reference/**"
+      - "packages/**"
+      - "deploy/**"
+      - ".github/workflows/deploy.yml"
+      - "pnpm-lock.yaml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/maetek-technologies/kinetik
+
+jobs:
+  build-and-push:
+    name: Build & Push (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [web, studio, api]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: meta
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:latest
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha,scope=kinetik-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=kinetik-${{ matrix.service }}
+
+  deploy:
+    name: Rollout on maetek-vps-1
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: meta
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure SSH deploy key
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Sync Compose stack and rollout
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          IMAGE_TAG: sha-${{ steps.meta.outputs.short_sha }}
+        run: |
+          scp -i ~/.ssh/deploy_key deploy/docker-compose.prod.yml "${VPS_USER}@${VPS_HOST}:/opt/docker/sites/kinetik/docker-compose.prod.yml"
+          ssh -i ~/.ssh/deploy_key "${VPS_USER}@${VPS_HOST}" "cd /opt/docker/sites/kinetik && IMAGE_TAG=${IMAGE_TAG} docker compose -f docker-compose.prod.yml pull && IMAGE_TAG=${IMAGE_TAG} docker compose -f docker-compose.prod.yml up -d --remove-orphans"
+
+      - name: Smoke-check live endpoints
+        run: |
+          curl -fsS --retry 8 --retry-delay 5 --retry-all-errors https://api.kinetik.build/v1/health
+          echo ""
+          curl -fsS --retry 8 --retry-delay 5 --retry-all-errors -o /dev/null -w "kinetik.build HTTP %{http_code}\n" https://kinetik.build
+          curl -fsS --retry 8 --retry-delay 5 --retry-all-errors -o /dev/null -w "studio.kinetik.build HTTP %{http_code}\n" https://studio.kinetik.build

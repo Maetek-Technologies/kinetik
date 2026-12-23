@@ -1,0 +1,67 @@
+services:
+  web:
+    image: ghcr.io/maetek-technologies/kinetik-web:${IMAGE_TAG:-latest}
+    container_name: kinetik-web
+    restart: unless-stopped
+    networks:
+      - traefik-public
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-public"
+      - "traefik.http.routers.kinetik-web.entrypoints=websecure"
+      - "traefik.http.routers.kinetik-web.rule=Host(`kinetik.build`) || Host(`www.kinetik.build`) || Host(`docs.kinetik.build`)"
+      - "traefik.http.routers.kinetik-web.tls=true"
+      - "traefik.http.routers.kinetik-web.tls.certresolver=cloudflare"
+      - "traefik.http.services.kinetik-web.loadbalancer.server.port=80"
+      - "traefik.http.services.kinetik-web.loadbalancer.healthcheck.path=/healthz"
+      - "traefik.http.services.kinetik-web.loadbalancer.healthcheck.interval=30s"
+
+  studio:
+    image: ghcr.io/maetek-technologies/kinetik-studio:${IMAGE_TAG:-latest}
+    container_name: kinetik-studio
+    restart: unless-stopped
+    networks:
+      - traefik-public
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-public"
+      - "traefik.http.routers.kinetik-studio.entrypoints=websecure"
+      - "traefik.http.routers.kinetik-studio.rule=Host(`studio.kinetik.build`)"
+      - "traefik.http.routers.kinetik-studio.tls=true"
+      - "traefik.http.routers.kinetik-studio.tls.certresolver=cloudflare"
+      - "traefik.http.services.kinetik-studio.loadbalancer.server.port=80"
+      - "traefik.http.services.kinetik-studio.loadbalancer.healthcheck.path=/healthz"
+      - "traefik.http.services.kinetik-studio.loadbalancer.healthcheck.interval=30s"
+
+  api:
+    image: ghcr.io/maetek-technologies/kinetik-api:${IMAGE_TAG:-latest}
+    container_name: kinetik-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+    networks:
+      - traefik-public
+      - database-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-public"
+      - "traefik.http.routers.kinetik-api.entrypoints=websecure"
+      - "traefik.http.routers.kinetik-api.rule=Host(`api.kinetik.build`)"
+      - "traefik.http.routers.kinetik-api.tls=true"
+      - "traefik.http.routers.kinetik-api.tls.certresolver=cloudflare"
+      - "traefik.http.routers.kinetik-api.middlewares=kinetik-api-ratelimit"
+      - "traefik.http.middlewares.kinetik-api-ratelimit.ratelimit.average=30"
+      - "traefik.http.middlewares.kinetik-api-ratelimit.ratelimit.burst=60"
+      - "traefik.http.services.kinetik-api.loadbalancer.server.port=4000"
+      - "traefik.http.services.kinetik-api.loadbalancer.responseforwarding.flushinterval=-1"
+      - "traefik.http.services.kinetik-api.loadbalancer.healthcheck.path=/v1/health"
+      - "traefik.http.services.kinetik-api.loadbalancer.healthcheck.interval=30s"
+
+networks:
+  traefik-public:
+    external: true
+  database-network:
+    external: true

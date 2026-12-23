@@ -1,18 +1,108 @@
 import { serve } from '@hono/node-server';
-import { createMetroRideApp } from './app';
+import {
+  PostgresStorageAdapter,
+  bootstrapKinetikSchema,
+  kinetikSchema,
+} from '@maetek/kinetik-adapter-postgres';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import pg from 'pg';
+import { type MetroRideTokenSet, createMetroRideApp } from './app';
 import { DEMO_TOKENS, METRORIDE_TENANT_ID } from './metroride-config';
+
+function parseCorsOrigins(raw: string | undefined): string[] | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const origins = raw
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  return origins.length > 0 ? origins : undefined;
+}
+
+function resolveTokens(isProduction: boolean): MetroRideTokenSet | undefined {
+  const admin = process.env.KINETIK_ADMIN_TOKEN?.trim() || undefined;
+  const driver = process.env.KINETIK_OPERATOR_TOKEN?.trim() || undefined;
+  const rider = process.env.KINETIK_CUSTOMER_TOKEN?.trim() || undefined;
+
+  if (isProduction) {
+    if (!admin || admin.length < 16) {
+      throw new Error(
+        'Production startup blocked: KINETIK_ADMIN_TOKEN must be set to at least 16 characters.',
+      );
+    }
+    return { admin, driver, rider };
+  }
+
+  if (admin || driver || rider) {
+    return { admin, driver, rider };
+  }
+
+  return undefined;
+}
 
 async function main() {
   const port = Number(process.env.PORT ?? 4000);
-  const { kinetik } = await createMetroRideApp();
+  const isProduction = process.env.NODE_ENV === 'production';
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const corsOrigins = parseCorsOrigins(process.env.CORS_ORIGINS);
+  const tokens = resolveTokens(isProduction);
 
-  serve({ fetch: kinetik.fetch, port }, (info) => {
-    console.log(`MetroRide reference server listening on http://localhost:${info.port}`);
-    console.log(`Tenant ID: ${METRORIDE_TENANT_ID}`);
-    console.log(
-      `Demo tokens -> admin: ${DEMO_TOKENS.admin}, rider: ${DEMO_TOKENS.rider}, driver: ${DEMO_TOKENS.driver}`,
-    );
+  let pool: pg.Pool | null = null;
+  let storage: PostgresStorageAdapter | undefined;
+
+  if (databaseUrl) {
+    pool = new pg.Pool({
+      connectionString: databaseUrl,
+      max: 10,
+    });
+    const db = drizzle(pool, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+    storage = new PostgresStorageAdapter({ db });
+  }
+
+  const { fetch } = await createMetroRideApp({
+    storage,
+    tokens,
+    corsOrigins,
   });
+
+  const server = serve({ fetch, port }, (info) => {
+    const activeRoles = tokens
+      ? Object.entries(tokens)
+          .filter(([, value]) => Boolean(value))
+          .map(([role]) => role)
+          .join(', ')
+      : 'demo (local only)';
+    console.log(
+      `Kinetik MetroRide API listening on http://0.0.0.0:${info.port} (storage=${storage ? 'postgres' : 'memory'}, tenant=${METRORIDE_TENANT_ID}, auth=${activeRoles}, cors=${corsOrigins?.length ?? 0})`,
+    );
+    if (!isProduction && !tokens) {
+      console.log(
+        `Local demo tokens -> admin: ${DEMO_TOKENS.admin}, rider: ${DEMO_TOKENS.rider}, driver: ${DEMO_TOKENS.driver}`,
+      );
+    }
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close((err) => {
+      if (err) {
+        console.error('Error closing HTTP server:', err);
+      }
+      void (pool ? pool.end() : Promise.resolve()).finally(() => {
+        process.exit(err ? 1 : 0);
+      });
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 main().catch((err) => {

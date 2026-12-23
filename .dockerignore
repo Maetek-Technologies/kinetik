@@ -1,0 +1,15 @@
+.git
+node_modules
+**/node_modules
+**/dist
+**/.turbo
+target
+**/target
+crates
+apps/customer-app/src-tauri
+apps/operator-app/src-tauri
+apps/studio-app/src-tauri
+.env
+.env.*
+coverage
+*.log
