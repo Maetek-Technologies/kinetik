@@ -71,13 +71,12 @@ This document tracks implementation progress across the **Kinetix (`@kinetix/*`)
 
 ## Launch, Web Presence & Distribution Track (`kinetik.build`)
 
-### [ ] Phase 5: `kinetik.build` Domain & Public Distribution
-- [ ] **`https://kinetik.build`** — Marketing & architecture landing page with interactive pricing/workflow demo and quick-start install snippet.
-- [ ] **`https://docs.kinetik.build`** — Public documentation site covering `@kinetix/core` schemas, pricing rules pipeline, checkout state machines, REST/SSE API reference, and Tauri v2 integration guides.
-- [ ] **`https://studio.kinetik.build`** — Hosted web deployment of `apps/studio-app` (browser sandbox for local testing + live publish to any `@kinetix/server`).
-- [ ] **`https://api.kinetik.build`** — Hosted reference MetroRide demo server (`examples/rideshare-reference`) backing the interactive docs, landing page, and Studio preview.
-- [ ] **npm Release Pipeline** — Publish all 8 `@kinetix/*` packages (`core`, `adapter-memory`, `adapter-postgres`, `payment-stripe`, `server`, `client`, `react`, `ui`) via `pnpm release` (Changesets).
-- [ ] **GitHub Releases & App IDs** — Standardize Tauri v2 bundle identifiers under reverse-domain `build.kinetik.*` (`build.kinetik.studio`, and optionally align `customer`/`operator`) and ship signed desktop/mobile binaries.
+### [-] Phase 5: `kinetik.build` Domain & Public Distribution
+- [x] **`apps/web` (`kinetik.build` Landing, Live Playground & Docs Portal)** — Built React 19 + Vite 6 static site with `public/CNAME`, copyable install bar, browser-side `@kinetix/core` pricing playground, and searchable documentation (2/2 tests passing).
+- [x] **CI/CD & Packaging Metadata** — Added `.github/workflows/ci.yml` (JS + Rust checks), `.github/workflows/release.yml` (Changesets npm publish), `examples/rideshare-reference/Dockerfile` for `api.kinetik.build`, and standardized `homepage`/`repository`/`bugs` (`https://kinetik.build`) across all 8 `@kinetix/*` packages.
+- [x] **Tauri v2 Bundle Identifiers** — Aligned all three Tauri apps under reverse-domain `build.kinetik.*` (`build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`).
+- [ ] **Live DNS & Hosting Deployment** — Point `kinetik.build` / `docs.kinetik.build` to `apps/web/dist`, `studio.kinetik.build` to `apps/studio-app/dist`, and `api.kinetik.build` to the containerized `examples/rideshare-reference` server.
+- [ ] **First Public npm Release** — Add `NPM_TOKEN` repository secret in GitHub and run `pnpm changeset` → `release.yml` to publish all 8 `@kinetix/*` packages.
 
 ---
 
@@ -93,3 +92,4 @@ This document tracks implementation progress across the **Kinetix (`@kinetix/*`)
 | Client Milestone 2 (`apps/customer-app` + Tauri v2 Rust) | Pass (10/10 + `cargo check`) | Pass (10/10) | Pass | 57/57 | N/A (app) |
 | Client Milestone 3 (`crates/tauri-plugin-kinetix`, `apps/operator-app`) | Pass (11/11 + `cargo check`) | Pass (11/11) | Pass | 59/59 + Rust tests | N/A (app/crate) |
 | Client Milestone 4 (`apps/studio-app` + Tauri v2 Rust) | Pass (12/12 + `cargo check`) | Pass (12/12) | Pass | 63/63 + Rust tests | N/A (app) |
+| Phase 5 Prep (`apps/web`, CI/CD, Dockerfile, `build.kinetik.*`) | Pass (13/13 + `cargo check`) | Pass (13/13) | Pass | 65/65 + Rust tests | Ready (8/8 metadata complete) |

@@ -1,0 +1,200 @@
+import { useMemo, useState } from 'react';
+import { LivePlayground } from './components/LivePlayground';
+import { DOC_SECTIONS } from './data/docs';
+
+type View = 'overview' | 'playground' | 'docs';
+
+const INSTALL_CMD = 'pnpm add @kinetix/core @kinetix/server @kinetix/client';
+
+const PACKAGES = [
+  { name: '@kinetix/core', desc: 'Zero-IO schemas, pricing pipeline & workflow state machine.' },
+  { name: '@kinetix/server', desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.' },
+  { name: '@kinetix/client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
+  { name: '@kinetix/adapter-memory', desc: 'In-memory storage, payment & event bus adapters.' },
+  { name: '@kinetix/adapter-postgres', desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.' },
+  { name: '@kinetix/payment-stripe', desc: 'Stripe PaymentIntents holds, increments & refunds.' },
+  { name: '@kinetix/react', desc: 'Headless hooks: useProduct, useQuote, useCheckoutSession.' },
+  { name: '@kinetix/ui', desc: 'DynamicProductConfigurator, QuoteReceiptCard & Orchestrator.' },
+];
+
+export interface WebAppProps {
+  initialView?: View;
+}
+
+export function App({ initialView = 'overview' }: WebAppProps) {
+  const [view, setView] = useState<View>(initialView);
+  const [copied, setCopied] = useState(false);
+  const [docQuery, setDocQuery] = useState('');
+
+  const filteredDocs = useMemo(() => {
+    const q = docQuery.trim().toLowerCase();
+    if (!q) {
+      return DOC_SECTIONS;
+    }
+    return DOC_SECTIONS.filter(
+      (section) =>
+        section.title.toLowerCase().includes(q) ||
+        section.category.toLowerCase().includes(q) ||
+        section.summary.toLowerCase().includes(q),
+    );
+  }, [docQuery]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard?.writeText(INSTALL_CMD);
+    } catch {
+      // Clipboard may be unavailable in headless environments
+    }
+    setCopied(true);
+  };
+
+  return (
+    <div className="site-shell">
+      <header className="nav">
+        <div className="brand">
+          Kinetix <span>kinetik.build</span>
+        </div>
+        <nav className="nav-links" aria-label="Primary navigation">
+          <button
+            type="button"
+            className={view === 'overview' ? 'active' : undefined}
+            onClick={() => setView('overview')}
+          >
+            Overview
+          </button>
+          <button
+            type="button"
+            className={view === 'playground' ? 'active' : undefined}
+            onClick={() => setView('playground')}
+          >
+            Live Playground
+          </button>
+          <button
+            type="button"
+            className={view === 'docs' ? 'active' : undefined}
+            onClick={() => setView('docs')}
+          >
+            Docs
+          </button>
+          <a href="https://studio.kinetik.build" rel="noreferrer">
+            Studio
+          </a>
+          <a href="https://github.com/Maetek-Technologies/kinetix" rel="noreferrer">
+            GitHub
+          </a>
+        </nav>
+      </header>
+
+      <main className="main">
+        {view === 'overview' ? (
+          <>
+            <section className="hero">
+              <h1>Commerce in Motion.</h1>
+              <p>
+                A modular, schema-driven TypeScript &amp; Tauri v2 framework for dynamic pricing,
+                geofenced eligibility, and stateful multi-stage checkout flows.
+              </p>
+              <div className="install-bar">
+                <code data-testid="install-cmd">{INSTALL_CMD}</code>
+                <button type="button" onClick={() => void handleCopy()}>
+                  {copied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <div className="cta-row">
+                <button type="button" className="primary" onClick={() => setView('playground')}>
+                  Try Live Playground
+                </button>
+                <button type="button" onClick={() => setView('docs')}>
+                  Read the Docs
+                </button>
+              </div>
+            </section>
+
+            <section>
+              <h2>8 Publishable Packages</h2>
+              <div className="grid">
+                {PACKAGES.map((pkg) => (
+                  <article className="panel" key={pkg.name}>
+                    <h3>
+                      <code>{pkg.name}</code>
+                    </h3>
+                    <p className="muted">{pkg.desc}</p>
+                  </article>
+                ))}
+              </div>
+            </section>
+
+            <section style={{ marginTop: '2rem' }}>
+              <h2>kinetik.build Ecosystem</h2>
+              <div className="grid">
+                <article className="panel">
+                  <span className="tag">studio.kinetik.build</span>
+                  <h3>Kinetix Studio</h3>
+                  <p className="muted">
+                    Visual Product Builder, local Rule Sandbox, Workflow Graph editor, and embedded
+                    mobile simulator.
+                  </p>
+                </article>
+                <article className="panel">
+                  <span className="tag">api.kinetik.build</span>
+                  <h3>MetroRide Demo API</h3>
+                  <p className="muted">
+                    Live reference server running 5-stage ride-share checkout, surge rules, and SSE
+                    telemetry.
+                  </p>
+                </article>
+                <article className="panel">
+                  <span className="tag">build.kinetik.*</span>
+                  <h3>Tauri v2 Apps</h3>
+                  <p className="muted">
+                    Cross-platform Customer and Operator apps with shared Rust offline command
+                    queue.
+                  </p>
+                </article>
+              </div>
+            </section>
+          </>
+        ) : null}
+
+        {view === 'playground' ? <LivePlayground /> : null}
+
+        {view === 'docs' ? (
+          <section data-testid="docs-view">
+            <div className="docs-toolbar">
+              <input
+                type="search"
+                aria-label="Search documentation"
+                placeholder="Search docs (e.g. Stripe, pricing, Tauri)..."
+                value={docQuery}
+                onChange={(e) => setDocQuery(e.target.value)}
+              />
+            </div>
+            {filteredDocs.map((doc) => (
+              <article className="panel doc-card" key={doc.id}>
+                <span className="tag">{doc.category}</span>
+                <h2>{doc.title}</h2>
+                <p className="muted">{doc.summary}</p>
+                <ul>
+                  {doc.bullets.map((bullet) => (
+                    <li key={bullet}>{bullet}</li>
+                  ))}
+                </ul>
+                <pre>
+                  <code>{doc.code}</code>
+                </pre>
+              </article>
+            ))}
+            {filteredDocs.length === 0 ? (
+              <p className="muted">No documentation sections matched &ldquo;{docQuery}&rdquo;.</p>
+            ) : null}
+          </section>
+        ) : null}
+      </main>
+
+      <footer className="footer">
+        Kinetix · MIT License · <a href="https://kinetik.build">kinetik.build</a> ·{' '}
+        <a href="https://github.com/Maetek-Technologies/kinetix">Maetek-Technologies/kinetix</a>
+      </footer>
+    </div>
+  );
+}

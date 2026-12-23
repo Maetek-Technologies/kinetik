@@ -33,9 +33,10 @@ kinetix/
 ├── crates/
 │   └── tauri-plugin-kinetix/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
 ├── apps/
-│   ├── customer-app/            # @kinetix/customer-app — Tauri v2 Rider / Customer app (implemented)
-│   ├── operator-app/            # @kinetix/operator-app — Tauri v2 Driver / Operator app (implemented)
-│   └── studio-app/              # @kinetix/studio-app — Tauri v2 & web Studio (studio.kinetik.build)
+│   ├── customer-app/            # @kinetix/customer-app — Tauri v2 Rider app (build.kinetik.customer)
+│   ├── operator-app/            # @kinetix/operator-app — Tauri v2 Driver app (build.kinetik.operator)
+│   ├── studio-app/              # @kinetix/studio-app — Tauri v2 & web Studio (build.kinetik.studio)
+│   └── web/                     # @kinetix/web — kinetik.build landing, playground & docs portal
 └── examples/
     └── rideshare-reference/     # Runnable MetroRide two-sided server & demo script
 ```
@@ -56,6 +57,7 @@ kinetix/
 | [`@kinetix/customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
 | [`@kinetix/operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetix`), and auto-flush. |
 | [`@kinetix/studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
+| [`@kinetix/web`](./apps/web) | **Implemented** | Official `kinetik.build` landing page, live `@kinetix/core` pricing playground, and searchable docs portal. |
 | [`tauri-plugin-kinetix`](./crates/tauri-plugin-kinetix) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 
 ## Common Commands

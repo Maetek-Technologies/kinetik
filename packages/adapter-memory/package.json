@@ -4,6 +4,15 @@
   "description": "Zero-setup in-memory storage, payment, and event bus adapters for Kinetix development and testing.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://kinetik.build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "directory": "packages/adapter-memory"
+  },
+  "bugs": {
+    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+  },
   "sideEffects": false,
   "publishConfig": {
     "access": "public"

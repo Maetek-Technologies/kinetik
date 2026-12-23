@@ -4,6 +4,15 @@
   "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetix, built for Tauri v2 desktop/mobile and web apps.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://kinetik.build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "directory": "packages/client"
+  },
+  "bugs": {
+    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+  },
   "sideEffects": false,
   "publishConfig": {
     "access": "public"

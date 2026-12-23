@@ -4,6 +4,15 @@
   "description": "Stripe PaymentIntents payment adapter for Kinetix supporting manual-capture holds, incremental authorizations, captures, releases, refunds, and webhook verification.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://kinetik.build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Maetek-Technologies/kinetix.git",
+    "directory": "packages/payment-stripe"
+  },
+  "bugs": {
+    "url": "https://github.com/Maetek-Technologies/kinetix/issues"
+  },
   "sideEffects": false,
   "publishConfig": {
     "access": "public"
