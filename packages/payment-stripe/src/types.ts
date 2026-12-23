@@ -10,6 +10,7 @@ export interface StripePaymentIntentLike {
   amount_received: number;
   currency: string;
   status: string;
+  client_secret?: string | null;
   payment_method: string | { id: string } | null;
   latest_charge?: string | StripeChargeLike | null;
   metadata?: Record<string, string>;
@@ -66,6 +67,8 @@ export interface StripeClientLike {
 
 export interface StripePaymentAdapterBaseOptions {
   autoIncrementAuthorization?: boolean;
+  /** Signing secret (whsec_...) of the Stripe webhook endpoint for /v1/webhooks/payments. */
+  webhookSecret?: string;
   now?: () => string;
 }
 

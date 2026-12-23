@@ -24,6 +24,7 @@ export type {
   GetSessionResponse,
   HealthResponse,
   KinetixClientConfig,
+  PendingPayment,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   RequestOptions,

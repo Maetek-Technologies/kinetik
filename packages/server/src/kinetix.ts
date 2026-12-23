@@ -6,6 +6,7 @@ import {
   type EnvironmentContext,
   EnvironmentContextSchema,
   GeoPointSchema,
+  KinetixError,
   KinetixValidationError,
   KinetixWorkflowError,
   type PendingTransition,
@@ -32,6 +33,7 @@ import type {
   ExecutedEffectRecord,
   KinetixAuthContext,
   KinetixServerConfig,
+  PendingPayment,
   SessionAction,
 } from './types';
 
@@ -69,6 +71,9 @@ async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
 function success<T>(data: T): ApiSuccessEnvelope<T> {
   return { ok: true, data };
 }
+
+/** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
+const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
 
 function requireAdmin(auth: KinetixAuthContext): void {
   if (auth.role !== 'admin') {
@@ -219,6 +224,112 @@ export class Kinetix {
     return responseBody;
   }
 
+  private async publishTransition(
+    session: CheckoutSession,
+    event: string | undefined,
+    fromState: string,
+    actor: WorkflowActor,
+    effectsExecuted: ExecutedEffectRecord[],
+    timestamp: string,
+  ): Promise<void> {
+    await this.config.eventBus.publish({
+      id: this.generateId('evt'),
+      type: 'session.transitioned',
+      tenantId: session.tenantId,
+      sessionId: session.id,
+      timestamp,
+      data: {
+        event,
+        fromState,
+        toState: session.currentState,
+        status: session.status,
+        actor,
+        effectsExecuted,
+      },
+    });
+  }
+
+  /** The payment the customer has to authenticate. Only the session's owner gets its secret. */
+  private async describePendingPayment(
+    auth: KinetixAuthContext,
+    session: CheckoutSession,
+  ): Promise<PendingPayment | null> {
+    const pending = session.pendingTransition;
+    if (!pending?.awaitingPayment) {
+      return null;
+    }
+    const { paymentIntentId } = pending.awaitingPayment;
+    const base = { event: pending.event, paymentIntentId };
+    if (auth.role !== 'customer') {
+      return { ...base, status: 'requires_action' };
+    }
+    try {
+      const intent = await this.config.payments.getPaymentIntent(auth.tenantId, paymentIntentId);
+      return {
+        ...base,
+        status: intent?.status ?? 'requires_action',
+        ...(intent?.clientSecret ? { clientSecret: intent.clientSecret } : {}),
+      };
+    } catch {
+      // The session stays readable while the payment provider is down.
+      return { ...base, status: 'requires_action' };
+    }
+  }
+
+  private async describeSession(auth: KinetixAuthContext, stored: CheckoutSession) {
+    const session = withoutPending(stored);
+    const workflow = await this.loadWorkflow(auth.tenantId, session.workflowId);
+    return {
+      session,
+      currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
+      availableTransitions: getAvailableTransitions(workflow, session, {
+        id: auth.userId,
+        role: auth.role,
+      }),
+      pendingPayment: await this.describePendingPayment(auth, stored),
+    };
+  }
+
+  /** Continues an unfinished transition on behalf of the actor who started it. */
+  private async finishPending(
+    session: CheckoutSession,
+    pending: PendingTransition,
+  ): Promise<CheckoutSession> {
+    const { tenantId } = session;
+    const { actor } = pending;
+    this.requireUnlocked(session);
+    const workflow = await this.loadWorkflow(tenantId, session.workflowId);
+    const result = await this.runner.resume(tenantId, session, pending);
+
+    if (pending.kind === 'create') {
+      const idempotency =
+        pending.idempotencyKey && pending.requestHash
+          ? {
+              key: pending.idempotencyKey,
+              scope: `create_session:${actor.id}`,
+              requestHash: pending.requestHash,
+            }
+          : undefined;
+      await this.completeSessionCreation(
+        { tenantId, userId: actor.id, role: actor.role },
+        result.session,
+        workflow,
+        result.effectsExecuted,
+        idempotency,
+      );
+    } else {
+      await this.publishTransition(
+        result.session,
+        pending.event,
+        session.currentState,
+        actor,
+        result.effectsExecuted,
+        this.now(),
+      );
+    }
+    return result.session;
+  }
+
   /** Continues an interrupted event transition when the caller retries the same event. */
   private async resumeEvent(
     auth: KinetixAuthContext,
@@ -323,7 +434,7 @@ export class Kinetix {
 
     // Authentication & tenant boundary middleware for all remaining /v1/* routes
     this.app.use('/v1/*', async (c, next) => {
-      if (c.req.path === '/v1/health') {
+      if (c.req.path === '/v1/health' || c.req.path === PAYMENT_WEBHOOK_PATH) {
         await next();
         return;
       }
@@ -344,6 +455,38 @@ export class Kinetix {
 
       c.set('auth', authCtx);
       await next();
+    });
+
+    // Payment provider webhooks. They finish payments whose customer never came back to confirm.
+    this.app.post(PAYMENT_WEBHOOK_PATH, async (c) => {
+      const { payments, storage } = this.config;
+      if (!payments.parseWebhook) {
+        throw new HttpError(404, 'NOT_FOUND', 'The payment adapter does not support webhooks');
+      }
+      const event = await payments.parseWebhook({
+        body: await c.req.text(),
+        getHeader: (name) => c.req.header(name),
+      });
+      const session = event ? await storage.getSessionById(event.tenantId, event.sessionId) : null;
+      const pending = session?.pendingTransition;
+      const awaitedId = pending?.awaitingPayment?.paymentIntentId;
+
+      if (
+        session &&
+        pending &&
+        pending.lastFailure !== 'definitive' &&
+        (awaitedId === undefined || awaitedId === event?.paymentIntentId)
+      ) {
+        try {
+          await this.finishPending(session, pending);
+        } catch (error) {
+          // A certain outcome, such as a failed payment, is recorded. The provider retries the rest.
+          if (!(error instanceof KinetixError) || error.code === 'PAYMENT_INDETERMINATE') {
+            throw error;
+          }
+        }
+      }
+      return c.json(success({ received: true }));
     });
 
     // Admin endpoints
@@ -706,6 +849,7 @@ export class Kinetix {
           payload: {},
           actor: { id: auth.userId, role: auth.role },
           idempotencyKey,
+          requestHash: idempotency?.requestHash,
           startedAt: nowIso,
           effects: created.effectsToExecute,
           outcome: toOutcome(created.session),
@@ -729,17 +873,29 @@ export class Kinetix {
     this.app.get('/v1/checkout/sessions/:sessionId', async (c) => {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
-      const session = withoutPending(await this.loadSession(auth, sessionId, 'read'));
-      const workflow = await this.loadWorkflow(auth.tenantId, session.workflowId);
+      const session = await this.loadSession(auth, sessionId, 'read');
+      return c.json(success(await this.describeSession(auth, session)));
+    });
 
-      const actor: WorkflowActor = { id: auth.userId, role: auth.role };
-      return c.json(
-        success({
-          session,
-          currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-          availableTransitions: getAvailableTransitions(workflow, session, actor),
-        }),
-      );
+    // Finishes a transition after the customer has authenticated its payment
+    this.app.post('/v1/checkout/sessions/:sessionId/payment/confirm', async (c) => {
+      const auth = c.get('auth');
+      const session = await this.loadSession(auth, c.req.param('sessionId'), 'event');
+      const pending = session.pendingTransition;
+      if (!pending) {
+        // Nothing to do, or a webhook got here first.
+        return c.json(success(await this.describeSession(auth, session)));
+      }
+      if (pending.lastFailure === 'definitive') {
+        throw new HttpError(
+          409,
+          'TRANSITION_PENDING',
+          `The "${pending.event ?? 'create'}" transition failed; send it again with a valid payment`,
+          { details: { event: pending.event } },
+        );
+      }
+      const finished = await this.finishPending(session, pending);
+      return c.json(success(await this.describeSession(auth, finished)));
     });
 
     // Session transition event dispatch
@@ -750,7 +906,7 @@ export class Kinetix {
       const scope = `session_event:${sessionId}:${auth.userId}`;
       const scopedEventKey = idempotencyKey ? `${auth.userId}:${idempotencyKey}` : undefined;
 
-      const session = await this.loadSession(auth, sessionId, 'event');
+      let session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
       const requestHash = await hashRequest(auth.userId, body);
 
@@ -796,6 +952,29 @@ export class Kinetix {
       let effectsExecuted: ExecutedEffectRecord[] = [];
       let replayed = false;
 
+      const waiting = session.pendingTransition;
+      if (waiting?.awaitingPayment && waiting.kind === 'event') {
+        const isRetry =
+          waiting.event === eventName &&
+          (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
+        if (!isRetry) {
+          // The customer changed their mind, e.g. to another card. Check that the new event is
+          // valid before canceling the payment they were asked to authenticate.
+          transitionSession(workflow, session, {
+            event: eventName,
+            actor,
+            payload,
+            timestamp: nowIso,
+          });
+          session = await this.runner.abandon(
+            auth.tenantId,
+            session,
+            waiting,
+            waiting.awaitingPayment.paymentIntentId,
+          );
+        }
+      }
+
       if (session.pendingTransition) {
         const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
           event: eventName,
@@ -834,21 +1013,14 @@ export class Kinetix {
       }
 
       if (!replayed) {
-        await this.config.eventBus.publish({
-          id: this.generateId('evt'),
-          type: 'session.transitioned',
-          tenantId: auth.tenantId,
-          sessionId: finalSession.id,
-          timestamp: nowIso,
-          data: {
-            event: eventName,
-            fromState,
-            toState: finalSession.currentState,
-            status: finalSession.status,
-            actor,
-            effectsExecuted,
-          },
-        });
+        await this.publishTransition(
+          finalSession,
+          eventName,
+          fromState,
+          actor,
+          effectsExecuted,
+          nowIso,
+        );
       }
 
       if (replayed) {

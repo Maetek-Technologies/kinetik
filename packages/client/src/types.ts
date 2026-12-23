@@ -4,6 +4,7 @@ import type {
   EnvironmentContext,
   GeoPoint,
   KinetixStreamEvent,
+  PaymentIntentStatus,
   Product,
   RuleSet,
   StoredQuote,
@@ -83,6 +84,17 @@ export interface GetSessionResponse {
   session: CheckoutSession;
   currentStep: UiStep | null;
   availableTransitions: WorkflowTransition[];
+  pendingPayment: PendingPayment | null;
+}
+
+/** A payment that waits for the customer to authenticate, e.g. with 3-D Secure. */
+export interface PendingPayment {
+  /** The event that continues once the payment succeeds. Absent while the session is created. */
+  event?: string;
+  paymentIntentId: string;
+  status: PaymentIntentStatus;
+  /** Pass this to the payment provider's SDK, e.g. stripe.handleNextAction({ clientSecret }). */
+  clientSecret?: string;
 }
 
 export interface DispatchEventRequest {

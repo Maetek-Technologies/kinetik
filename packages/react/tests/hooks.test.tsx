@@ -145,7 +145,10 @@ const workflow: CheckoutWorkflow = {
 
 async function createTestEnv() {
   const storage = new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+  const payments = new MemoryPaymentAdapter({
+    now: () => '2026-12-22T08:00:00Z',
+    requiresAction: (input) => input.paymentMethodId === 'pm_3ds',
+  });
   const eventBus = new MemoryEventBusAdapter();
 
   await storage.saveProduct(TENANT_ID, product);
@@ -195,7 +198,7 @@ async function createTestEnv() {
     </KinetixProvider>
   );
 
-  return { customerClient, operatorClient, wrapper };
+  return { customerClient, operatorClient, payments, wrapper };
 }
 
 describe('@maetek/kinetik-react hooks', () => {
@@ -281,6 +284,44 @@ describe('@maetek/kinetik-react hooks', () => {
     await waitFor(() => {
       expect(result.current.session?.currentState).toBe('Done');
       expect(result.current.session?.status).toBe('completed');
+    });
+  });
+
+  it('exposes a payment that needs 3-D Secure, and follows it when a webhook completes it', async () => {
+    const { customerClient, payments, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+    await waitFor(() => {
+      expect(result.current.connectionState).toBe('open');
+    });
+
+    await act(async () => {
+      await expect(
+        result.current.dispatchEvent('AUTHORIZE', { paymentMethodId: 'pm_3ds' }),
+      ).rejects.toMatchObject({ code: 'PAYMENT_ACTION_REQUIRED' });
+    });
+    expect(result.current.error).toBeNull();
+    const { paymentIntentId = '', clientSecret } = result.current.pendingPayment ?? {};
+    expect(clientSecret).toBe(`${paymentIntentId}_secret`);
+
+    // Another client stands in for the webhook; the hook learns about it from the stream.
+    payments.completeCustomerAction(TENANT_ID, paymentIntentId);
+    await act(async () => {
+      await customerClient.confirmPayment(session.id);
+    });
+    await waitFor(() => {
+      expect(result.current.session?.currentState).toBe('PreAuthHold');
+      expect(result.current.pendingPayment).toBeNull();
+    });
+
+    await act(async () => {
+      const confirmed = await result.current.confirmPayment();
+      expect(confirmed.session.currentState).toBe('PreAuthHold');
     });
   });
 });

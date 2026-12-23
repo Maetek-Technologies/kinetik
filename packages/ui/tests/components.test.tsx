@@ -153,6 +153,48 @@ const rideWorkflow: CheckoutWorkflow = {
   },
 };
 
+async function createCheckout(requiresAction = false) {
+  const storage = new MemoryStorageAdapter();
+  const payments = new MemoryPaymentAdapter({
+    now: () => '2026-12-22T08:00:00Z',
+    requiresAction: () => requiresAction,
+  });
+  const eventBus = new MemoryEventBusAdapter();
+  await storage.saveProduct('tnt_ui', rideProduct);
+  await storage.saveRuleSet('tnt_ui', rideRuleSet);
+  await storage.saveWorkflow('tnt_ui', rideWorkflow);
+
+  const server = createKinetixServer({
+    storage,
+    payments,
+    eventBus,
+    now: () => '2026-12-22T08:00:00Z',
+    auth: { verifyRequest: () => ({ userId: 'u_1', role: 'customer', tenantId: 'tnt_ui' }) },
+  });
+  // Bridge cross-realm jsdom AbortSignal vs. Node undici RequestInit.
+  const serverFetch: FetchLike = async (input, init) => {
+    const { signal: _signal, ...rest } = init ?? {};
+    return server.fetch(new Request(input, rest));
+  };
+  const client = createKinetixClient({
+    baseUrl: 'http://kinetix.local',
+    tenantId: 'tnt_ui',
+    fetch: serverFetch,
+  });
+
+  const { quote } = await client.createQuote({
+    productSlug: 'metroride-standard',
+    inputs: {
+      origin: { lat: 37.7749, lng: -122.4194 },
+      destination: { lat: 37.7897, lng: -122.4014 },
+      vehicleTier: 'standard',
+      passengerCount: 2,
+    },
+  });
+  const { session } = await client.createSession({ quoteId: quote.id });
+  return { client, session, payments };
+}
+
 describe('@maetek/kinetik-ui components', () => {
   it('formats standard and zero-decimal currencies properly', () => {
     expect(formatMinorUnits(2368, 'USD')).toBe('$23.68');
@@ -245,41 +287,7 @@ describe('@maetek/kinetik-ui components', () => {
   });
 
   it('drives CheckoutOrchestrator transitions and supports customStepComponents overrides', async () => {
-    const storage = new MemoryStorageAdapter();
-    const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
-    const eventBus = new MemoryEventBusAdapter();
-    await storage.saveProduct('tnt_ui', rideProduct);
-    await storage.saveRuleSet('tnt_ui', rideRuleSet);
-    await storage.saveWorkflow('tnt_ui', rideWorkflow);
-
-    const server = createKinetixServer({
-      storage,
-      payments,
-      eventBus,
-      now: () => '2026-12-22T08:00:00Z',
-      auth: { verifyRequest: () => ({ userId: 'u_1', role: 'customer', tenantId: 'tnt_ui' }) },
-    });
-    // Bridge cross-realm jsdom AbortSignal vs. Node undici RequestInit.
-    const serverFetch: FetchLike = async (input, init) => {
-      const { signal: _signal, ...rest } = init ?? {};
-      return server.fetch(new Request(input, rest));
-    };
-    const client = createKinetixClient({
-      baseUrl: 'http://kinetix.local',
-      tenantId: 'tnt_ui',
-      fetch: serverFetch,
-    });
-
-    const { quote } = await client.createQuote({
-      productSlug: 'metroride-standard',
-      inputs: {
-        origin: { lat: 37.7749, lng: -122.4194 },
-        destination: { lat: 37.7897, lng: -122.4014 },
-        vehicleTier: 'standard',
-        passengerCount: 2,
-      },
-    });
-    const { session } = await client.createSession({ quoteId: quote.id });
+    const { client, session } = await createCheckout();
 
     render(
       <KinetixProvider client={client} tenantId="tnt_ui">
@@ -315,5 +323,44 @@ describe('@maetek/kinetik-ui components', () => {
     await waitFor(() => {
       expect(screen.getByText('Ride cancelled')).toBeTruthy();
     });
+  });
+
+  it('lets the customer verify a 3-D Secure payment, and shows why it failed', async () => {
+    const { client, session, payments } = await createCheckout(true);
+    let result: 'succeeded' | 'failed' = 'failed';
+    const secrets: string[] = [];
+    const { unmount } = render(
+      <KinetixProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          onPaymentAction={async ({ clientSecret, paymentIntentId }) => {
+            secrets.push(clientSecret);
+            payments.completeCustomerAction('tnt_ui', paymentIntentId, result);
+            // The provider's webhook gets there first, so confirming finds nothing left to do.
+            if (result === 'failed') {
+              await client.confirmPayment(session.id).catch(() => {});
+              throw new Error('Authentication failed');
+            }
+          }}
+        />
+      </KinetixProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Verify payment' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('Authentication failed');
+    });
+    expect(screen.queryByRole('button', { name: 'Verify payment' })).toBeNull();
+
+    result = 'succeeded';
+    fireEvent.click(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Verify payment' }));
+    await waitFor(() => {
+      expect(screen.getByText('Finding a driver')).toBeTruthy();
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(secrets).toHaveLength(2);
+    unmount();
   });
 });
