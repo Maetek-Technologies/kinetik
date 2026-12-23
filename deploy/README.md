@@ -6,7 +6,7 @@ Production deployment stack for `kinetik.build`, `docs.kinetik.build`, `studio.k
 
 | Service | Image | Hostnames | Networks |
 | --- | --- | --- | --- |
-| `web` | `ghcr.io/maetek-technologies/kinetik-web` (`nginx:1.27-alpine`) | `kinetik.build`, `www.kinetik.build`, `docs.kinetik.build` | `traefik-public` |
+| `web` | `ghcr.io/maetek-technologies/kinetik-web` (`nginx:1.27-alpine`) | `kinetik.build`, `docs.kinetik.build` (`www.kinetik.build` 301 → `kinetik.build`) | `traefik-public` |
 | `studio` | `ghcr.io/maetek-technologies/kinetik-studio` (`nginx:1.27-alpine`) | `studio.kinetik.build` | `traefik-public` |
 | `api` | `ghcr.io/maetek-technologies/kinetik-api` (`node:22-alpine`, non-root) | `api.kinetik.build` (`port 4000`, `/v1/health`) | `traefik-public`, `database-network` |
 
@@ -39,6 +39,14 @@ Zone SSL/TLS mode is set to **Full (strict)**. Traefik's Cloudflare DNS-01 ACME 
 - `KINETIK_CUSTOMER_TOKEN` (optional)
 - `CORS_ORIGINS=https://kinetik.build,https://www.kinetik.build,https://docs.kinetik.build,https://studio.kinetik.build`
 - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (optional)
+
+## Monitoring (Uptime Kuma)
+
+Three monitors are registered in Uptime Kuma (`status.maetek.com`, 60s interval, 3 retries):
+
+- **Kinetik Web (`kinetik.build`)** — HTTP `200–299` on `https://kinetik.build`
+- **Kinetik Studio (`studio.kinetik.build`)** — HTTP `200–299` on `https://studio.kinetik.build`
+- **Kinetik API (`api.kinetik.build`)** — Keyword `"status":"ok"` on `https://api.kinetik.build/v1/health`
 
 ## Auto-Deploy & Rollback (`.github/workflows/deploy.yml`)
 

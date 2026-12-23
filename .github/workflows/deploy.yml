@@ -98,3 +98,6 @@ jobs:
           echo ""
           curl -fsS --retry 8 --retry-delay 5 --retry-all-errors -o /dev/null -w "kinetik.build HTTP %{http_code}\n" https://kinetik.build
           curl -fsS --retry 8 --retry-delay 5 --retry-all-errors -o /dev/null -w "studio.kinetik.build HTTP %{http_code}\n" https://studio.kinetik.build
+          www_status=$(curl -sS --retry 6 --retry-delay 5 -o /dev/null -w "%{http_code} %{redirect_url}" https://www.kinetik.build/)
+          echo "www.kinetik.build -> ${www_status}"
+          test "${www_status}" = "301 https://kinetik.build/"
