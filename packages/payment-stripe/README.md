@@ -3,6 +3,7 @@
 Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdapter` interface:
 
 - Manual-capture pre-authorization holds (`createHold`).
+- Forwards optional `paymentCustomerId` to Stripe `paymentIntents.create({ customer })` on manual holds and direct captures.
 - Final & adjusted captures with automatic `incrementAuthorization` when final amount exceeds the hold (`capture`).
 - Immediate capture for linear retail checkout flows.
 - Hold cancellation/release (`releaseHold`).

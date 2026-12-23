@@ -39,6 +39,7 @@ Zone SSL/TLS mode is set to **Full (strict)**. Traefik's Cloudflare DNS-01 ACME 
 - `KINETIK_CUSTOMER_TOKEN` (optional)
 - `CORS_ORIGINS=https://kinetik.build,https://www.kinetik.build,https://docs.kinetik.build,https://studio.kinetik.build`
 - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (optional)
+- `OIDC_ISSUER`, `OIDC_JWKS_URI`, `OIDC_AUDIENCE`, `OIDC_PROVIDER` (optional; enables `RS256`/`ES256` OIDC/JWKS customer authentication via `createOidcJwksVerifier`)
 
 ## Monitoring (Uptime Kuma)
 

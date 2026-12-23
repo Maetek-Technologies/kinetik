@@ -88,15 +88,15 @@ flowchart LR
 | `@maetek/kinetik-adapter-postgres` | `packages/adapter-postgres` | Drizzle ORM + PostgreSQL storage adapter, idempotent schema bootstrap, and PostGIS SQL helpers. |
 | `@maetek/kinetik-payment-stripe` | `packages/payment-stripe` | Stripe PaymentIntents adapter (manual holds, auto `incrementAuthorization`, captures, releases, refunds, webhooks). |
 | `@maetek/kinetik-eventbus-redis` | `packages/eventbus-redis` | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
-| `@maetek/kinetik-server` | `packages/server` | Web-Standard Hono HTTP/SSE server, auth/tenant middleware, idempotency replay, and declarative side-effect executor. |
-| `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` generation. |
-| `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
+| `@maetek/kinetik-server` | `packages/server` | Web-Standard Hono HTTP/SSE server, multi-IdP OIDC/JWKS auth, customer profiles, idempotency replay, and declarative side-effect executor. |
+| `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with customer self-service, admin APIs, and automatic UUID `Idempotency-Key` generation. |
+| `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useCustomer`, `useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
 | `@maetek/kinetik-ui` | `packages/ui` | `<KinetikTargetProvider>`, adaptive `Kinetik.*` primitives, commerce components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`), and zero-React `@maetek/kinetik-ui/archetypes`. |
 | `@maetek/kinetik-tokens` | `packages/tokens` | Zero-dependency W3C design tokens, brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
 | `@maetek/kinetik-cli` | `packages/cli` | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. |
 | `tauri-plugin-kinetik` | `crates/tauri-plugin-kinetik` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
-| `@maetek/kinetik-customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with `PlatformBridge` and Demo Mode. |
-| `@maetek/kinetik-operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with watch GPS and tunnel offline sync. |
+| `@maetek/kinetik-customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with Live Server Mode, interactive map pins, Saved Places (`useCustomer`), Trip History, receipt deltas, and Demo Mode. |
+| `@maetek/kinetik-operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with Live Server Mode, Dispatch Queue (`listSessions`), watch GPS, and tunnel offline sync. |
 | `@maetek/kinetik-studio-app` | `apps/studio-app` | Desktop/web authoring Studio (`build.kinetik.studio` / `studio.kinetik.build`) with builders, sandbox, graph validator, and simulator. |
 | `@maetek/kinetik-web` | `apps/web` | Official `kinetik.build` landing page, live `@maetek/kinetik-core` playground, adaptive preview, and searchable docs portal. |
 | `@maetek/kinetik-example-rideshare` | `examples/rideshare-reference` | Runnable MetroRide reference server (PostgreSQL, locked-down prod auth, 120s/\$5 cancel policy, optional Stripe mode) and two-sided demo script. |
@@ -549,6 +549,14 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/admin/inventory/:sku` | `admin` | Get one stock level |
 | `PUT` | `/v1/admin/inventory/:sku` | `admin` | Set on-hand stock (`{ onHand }`) |
 | `POST` | `/v1/admin/inventory/:sku/adjust` | `admin` | Add or remove stock (`{ delta }`; not idempotent) |
+| `GET` | `/v1/customers/me` | Any auth | Get authenticated customer profile (JIT-creates record for `customer` role if missing) |
+| `PATCH` | `/v1/customers/me` | Any auth | Update `profile` and `savedAddresses` (`403 FORBIDDEN_FIELD` for server-managed fields) |
+| `GET` | `/v1/admin/customers` | `admin` | List tenant customers (`?status=&email=&provider=&limit=`) |
+| `POST` | `/v1/admin/customers` | `admin` | Create or replace a canonical `Customer` record |
+| `GET` | `/v1/admin/customers/:customerId` | `admin` | Get a `Customer` by ID |
+| `PATCH` | `/v1/admin/customers/:customerId` | `admin` | Update `status`, `profile`, `attributes`, `paymentCustomers`, or `savedAddresses` |
+| `POST` | `/v1/admin/customers/:customerId/identities` | `admin` | Link an external `(provider, subject)` identity (`409 IDENTITY_CONFLICT` if taken) |
+| `DELETE` | `/v1/admin/customers/:customerId/identities/:provider/:subject` | `admin` | Unlink an external identity from a customer |
 | `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
@@ -567,9 +575,9 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
   - `400` invalid JSON / missing required field / `INVALID_QUERY`
   - `401` `UNAUTHORIZED`
   - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED`
-  - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED`
-  - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND`
-  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK`
+  - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED` / `CUSTOMER_SUSPENDED` / `FORBIDDEN_FIELD`
+  - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
+  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT`
   - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
@@ -708,6 +716,8 @@ await subscription.done;
 `createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
 
 Use `client.listSessions({ state: 'PreAuthHold', status: 'active' })` for operator dispatch queues or `client.listSessions()` for customer trip history, and `useCheckoutSessions({ state, status, pollIntervalMs })` from `@maetek/kinetik-react` inside React apps.
+
+For customer profiles and saved addresses, use `client.getMe()` / `client.updateMe({ profile, savedAddresses })`, admin identity linking via `client.admin.linkCustomerIdentity(customerId, { provider, subject })`, and `useCustomer()` from `@maetek/kinetik-react`.
 
 ### B. `@maetek/kinetik-react` & `@maetek/kinetik-ui`
 

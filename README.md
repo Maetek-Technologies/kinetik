@@ -17,6 +17,7 @@ Unlike static SKU + linear cart engines, Kinetik models commerce as:
 1. **Configurable Products & Resources** (`physical`, `on_demand_service`, `time_slot_resource`, `digital`) with tenant-defined JSON Schema inputs.
 2. **Deterministic Rules & Pricing Engine** (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing auditable itemized quote traces in integer minor units.
 3. **Stateful Checkout Routines** modeled as declarative directed state graphs supporting both linear retail flows and multi-stage service fulfillment workflows.
+4. **Customer Profiles & Multi-IdP Identity Linking** mapping multiple OIDC Identity Providers (`RS256`/`ES256` JWKS or static tokens) to one canonical tenant-scoped customer with saved addresses, loyalty attributes, and PSP customer IDs (`cus_...`).
 
 ## Workspace Structure
 
@@ -59,20 +60,20 @@ kinetik/
 
 | Package | Status | Role |
 | --- | --- | --- |
-| [`@maetek/kinetik-core`](./packages/core) | **Implemented** | Zero-IO domain schemas (Zod), deterministic pricing & rules engine, checkout state machine engine, and adapter contracts. |
+| [`@maetek/kinetik-core`](./packages/core) | **Implemented** | Zero-IO domain schemas (Zod), customer & multi-IdP identity schemas, deterministic pricing & rules engine, checkout state machine engine, and adapter contracts. |
 | [`@maetek/kinetik-adapter-memory`](./packages/adapter-memory) | **Implemented** | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
-| [`@maetek/kinetik-server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, idempotent transitions, declarative side effects, and pluggable adapters. |
-| [`@maetek/kinetik-client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
-| [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server (PostgreSQL + locked-down prod auth, 120s/\$5 cancel policy, optional Stripe mode) and two-sided demo script. |
-| [`@maetek/kinetik-adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
-| [`@maetek/kinetik-payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
+| [`@maetek/kinetik-server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, multi-IdP OIDC/JWKS auth, customer profiles, idempotent transitions, declarative side effects, and pluggable adapters. |
+| [`@maetek/kinetik-client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK (`getMe`, `updateMe`, `admin.*Customer*`, `listSessions`, `dispatchEvent`) with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
+| [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server (PostgreSQL + locked-down prod auth, optional OIDC/JWKS, seeded demo customer, 120s/\$5 cancel policy, optional Stripe mode) and two-sided demo script. |
+| [`@maetek/kinetik-adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, customer & identity tables, migrations, and PostGIS helpers. |
+| [`@maetek/kinetik-payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, `paymentCustomerId` forwarding, auto increment auth, releases, refunds, webhooks). |
 | [`@maetek/kinetik-eventbus-redis`](./packages/eventbus-redis) | **Implemented** | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
-| [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
+| [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useCustomer`, `useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
 | [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | `<KinetikTargetProvider>`, adaptive `Kinetik.*` primitives, commerce components, and zero-React `@maetek/kinetik-ui/archetypes` contracts. |
 | [`@maetek/kinetik-tokens`](./packages/tokens) | **Implemented** | Zero-dependency W3C design tokens, connector-node brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
 | [`@maetek/kinetik-cli`](./packages/cli) | **Implemented** | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. |
-| [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
-| [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetik`), and auto-flush. |
+| [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with Live Server Mode, interactive map pins, Saved Places (`useCustomer`), Trip History, receipt deltas, and Demo Mode. |
+| [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with Live Server Mode, Dispatch Queue (`listSessions`), free cancel, watch GPS, tunnel offline queue (`tauri-plugin-kinetik`), and auto-flush. |
 | [`@maetek/kinetik-studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
 | [`@maetek/kinetik-web`](./apps/web) | **Implemented** | Official `kinetik.build` landing page, live `@maetek/kinetik-core` pricing playground, and searchable docs portal. |
 | [`tauri-plugin-kinetik`](./crates/tauri-plugin-kinetik) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
