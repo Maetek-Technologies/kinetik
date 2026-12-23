@@ -1,4 +1,4 @@
-import { evaluatePricing } from '@kinetix/core';
+import { evaluatePricing } from '@maetek/kinetik-core';
 import {
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
@@ -6,8 +6,8 @@ import {
   metrorideRuleSet,
   metrorideStandardProduct,
   metrorideXlProduct,
-} from '@kinetix/example-rideshare';
-import { QuoteReceiptCard } from '@kinetix/ui';
+} from '@maetek/kinetik-example-rideshare';
+import { QuoteReceiptCard } from '@maetek/kinetik-ui';
 import { useMemo, useState } from 'react';
 
 const OUTSIDE_GEOFENCE = { lat: 37.6213, lng: -122.379 };
@@ -50,8 +50,8 @@ export function LivePlayground() {
       <div className="panel">
         <h2>Interactive Pricing Sandbox</h2>
         <p className="muted">
-          Running <code>@kinetix/core</code>&apos;s pure <code>evaluatePricing()</code> directly in
-          your browser — zero server round-trips.
+          Running <code>@maetek/kinetik-core</code>&apos;s pure <code>evaluatePricing()</code>{' '}
+          directly in your browser — zero server round-trips.
         </p>
         <div className="controls">
           <label>

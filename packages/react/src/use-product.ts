@@ -1,5 +1,5 @@
-import type { CatalogProductResponse } from '@kinetix/client';
-import type { CheckoutWorkflow, Product } from '@kinetix/core';
+import type { CatalogProductResponse } from '@maetek/kinetik-client';
+import type { CheckoutWorkflow, Product } from '@maetek/kinetik-core';
 import { useCallback, useEffect, useState } from 'react';
 import { useKinetixClient } from './context';
 

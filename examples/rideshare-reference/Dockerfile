@@ -7,8 +7,8 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json turbo.js
 COPY packages ./packages
 COPY examples/rideshare-reference ./examples/rideshare-reference
 
-RUN pnpm install --frozen-lockfile --filter @kinetix/example-rideshare...
-RUN pnpm --filter @kinetix/example-rideshare... build
+RUN pnpm install --frozen-lockfile --filter @maetek/kinetik-example-rideshare...
+RUN pnpm --filter @maetek/kinetik-example-rideshare... build
 
 FROM node:22-alpine AS runner
 WORKDIR /app

@@ -8,7 +8,7 @@ import {
   type RuleSet,
   type StorageAdapter,
   type StoredQuote,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
 function getOrCreateBucket<T>(

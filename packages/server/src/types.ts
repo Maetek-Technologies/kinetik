@@ -8,7 +8,7 @@ import type {
   WorkflowActorRole,
   WorkflowEffect,
   WorkflowEffectType,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 
 export interface KinetixAuthContext {
   userId: string;

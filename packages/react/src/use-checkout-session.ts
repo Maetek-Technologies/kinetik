@@ -1,10 +1,14 @@
-import type { DispatchEventResponse, RequestOptions, StreamConnectionState } from '@kinetix/client';
+import type {
+  DispatchEventResponse,
+  RequestOptions,
+  StreamConnectionState,
+} from '@maetek/kinetik-client';
 import type {
   CheckoutSession,
   KinetixStreamEvent,
   UiStep,
   WorkflowTransition,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useKinetixClient } from './context';
 

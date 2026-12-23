@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   release:
-    name: Version & Publish @kinetix/* Packages
+    name: Version & Publish @maetek/kinetik-* Packages
     runs-on: ubuntu-latest
     steps:
       - name: Verify NPM_TOKEN is configured

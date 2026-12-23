@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   type MemoryPaymentOperation,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
+} from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutSession,
   KinetixError,
@@ -12,7 +12,7 @@ import {
   validateProduct,
   validateRuleSet,
   validateWorkflow,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { type KinetixAuthContext, type KinetixServerConfig, createKinetixServer } from '../src';
 
@@ -502,5 +502,178 @@ describe('unsuccessful payments', () => {
     const { id } = await t.session();
     expect((await t.send(id, 'PAY', CARD)).status).toBe(402);
     expect((await t.storage.getSessionById(TENANT, id))?.currentState).toBe('Cart');
+  });
+});
+
+describe('audit regressions', () => {
+  it('ignores customer-supplied refundAmountMinor and still honors trusted operator overrides', async () => {
+    const t = await setup();
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'refundable',
+        tenantId: TENANT,
+        name: 'refundable',
+        version: 1,
+        initialState: 'Cart',
+        states: {
+          Cart: {
+            id: 'Cart',
+            label: 'Cart',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'PAY',
+                target: 'Paid',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [
+              {
+                event: 'REFUND',
+                target: 'Refunded',
+                allowedActors: ['customer', 'operator'],
+                effects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: 2000 } }],
+              },
+            ],
+          },
+          Refunded: {
+            id: 'Refunded',
+            label: 'Refunded',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+          },
+        },
+      }),
+    );
+
+    const q1 = (await t.quote()).body.data.quote.id;
+    const s1 = (await t.create({ quoteId: q1, workflowId: 'refundable' }, 'admin')).body.data
+      .session.id;
+    expect((await t.send(s1, 'PAY', CARD, 'alice')).status).toBe(200);
+    const customerRefund = await t.send(s1, 'REFUND', { refundAmountMinor: 12000 }, 'alice');
+    expect(customerRefund.status).toBe(200);
+    expect(customerRefund.body.data.session.context.refundedAmountMinor).toBe(2000);
+
+    const q2 = (await t.quote()).body.data.quote.id;
+    const s2 = (await t.create({ quoteId: q2, workflowId: 'refundable' }, 'admin')).body.data
+      .session.id;
+    expect((await t.send(s2, 'PAY', CARD, 'alice')).status).toBe(200);
+    const operatorRefund = await t.send(s2, 'REFUND', { refundAmountMinor: 5000 }, 'driver');
+    expect(operatorRefund.status).toBe(200);
+    expect(operatorRefund.body.data.session.context.refundedAmountMinor).toBe(5000);
+  });
+
+  it('replaces pending.actor when a customer resumes after a definitive failure', async () => {
+    let failCapture = true;
+    const t = await setup({
+      fail: (operation) =>
+        operation === 'capture' && failCapture
+          ? new KinetixError('PAYMENT_FAILED', 'declined')
+          : null,
+    });
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'shared_settle',
+        tenantId: TENANT,
+        name: 'shared_settle',
+        version: 1,
+        initialState: 'Cart',
+        states: {
+          Cart: {
+            id: 'Cart',
+            label: 'Cart',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'SETTLE',
+                target: 'Paid',
+                allowedActors: ['operator', 'customer'],
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }, { type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+
+    const sessionId = (
+      await t.create(
+        { productId: 'default', workflowId: 'shared_settle', customerId: 'alice' },
+        'admin',
+      )
+    ).body.data.session.id;
+
+    // Operator starts SETTLE with no quote: hold succeeds, capture fails definitively.
+    const first = await t.send(sessionId, 'SETTLE', { ...CARD, amountMinor: 12000 }, 'driver');
+    expect(first.status).toBe(402);
+
+    // Customer resumes SETTLE with amountMinor: 1 — must NOT inherit operator's trusted role.
+    failCapture = false;
+    const resumed = await t.send(sessionId, 'SETTLE', { ...CARD, amountMinor: 1 }, 'alice');
+    expect(resumed.status).toBe(422);
+    expect(resumed.body.error.code).toBe('MISSING_PAYMENT_AMOUNT');
+    expect(t.captured()).toBe(0);
+  });
+
+  it('scopes event Idempotency-Key per user on shared sessions', async () => {
+    const t = await setup();
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'two_sided',
+        tenantId: TENANT,
+        name: 'two_sided',
+        version: 1,
+        initialState: 'Requested',
+        states: {
+          Requested: {
+            id: 'Requested',
+            label: 'Requested',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [{ event: 'CONFIRM', target: 'Confirmed', allowedActors: ['customer'] }],
+          },
+          Confirmed: {
+            id: 'Confirmed',
+            label: 'Confirmed',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [{ event: 'ACCEPT', target: 'Accepted', allowedActors: ['operator'] }],
+          },
+          Accepted: {
+            id: 'Accepted',
+            label: 'Accepted',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+
+    const quoteId = (await t.quote({}, 'alice')).body.data.quote.id;
+    const sessionId = (await t.create({ quoteId, workflowId: 'two_sided' }, 'admin')).body.data
+      .session.id;
+
+    const first = await t.send(sessionId, 'CONFIRM', {}, 'alice', 'k1');
+    expect(first.status).toBe(200);
+    expect(first.replayed).toBe(false);
+    expect(first.body.data.session.currentState).toBe('Confirmed');
+
+    const second = await t.send(sessionId, 'ACCEPT', {}, 'driver', 'k1');
+    expect(second.status).toBe(200);
+    expect(second.replayed).toBe(false);
+    expect(second.body.data.session.currentState).toBe('Accepted');
   });
 });

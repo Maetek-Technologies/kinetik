@@ -1,5 +1,5 @@
 {
-  "name": "@kinetix/studio-app",
+  "name": "@maetek/kinetik-studio-app",
   "version": "0.1.0",
   "private": true,
   "description": "Kinetix Studio desktop & web authoring workspace (studio.kinetik.build) for products, pricing rules, and checkout workflows.",
@@ -13,13 +13,13 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/adapter-memory": "workspace:*",
-    "@kinetix/client": "workspace:*",
-    "@kinetix/core": "workspace:*",
-    "@kinetix/example-rideshare": "workspace:*",
-    "@kinetix/react": "workspace:*",
-    "@kinetix/server": "workspace:*",
-    "@kinetix/ui": "workspace:*",
+    "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@maetek/kinetik-client": "workspace:*",
+    "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-example-rideshare": "workspace:*",
+    "@maetek/kinetik-react": "workspace:*",
+    "@maetek/kinetik-server": "workspace:*",
+    "@maetek/kinetik-ui": "workspace:*",
     "@tauri-apps/api": "^2.5.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

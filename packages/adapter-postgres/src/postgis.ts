@@ -4,7 +4,7 @@ import {
   type GeoPolygon,
   GeoPolygonSchema,
   KinetixValidationError,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { type SQL, sql } from 'drizzle-orm';
 
 function assertPoint(point: GeoPoint): GeoPoint {

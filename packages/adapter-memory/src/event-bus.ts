@@ -1,4 +1,4 @@
-import type { EventBusAdapter, EventSubscriber, KinetixStreamEvent } from '@kinetix/core';
+import type { EventBusAdapter, EventSubscriber, KinetixStreamEvent } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
 function channelKey(tenantId: string, sessionId: string): string {

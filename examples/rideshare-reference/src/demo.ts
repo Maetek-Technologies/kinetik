@@ -1,4 +1,4 @@
-import { type FetchLike, createKinetixClient } from '@kinetix/client';
+import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
 import { createMetroRideApp } from './app';
 import {
   DEMO_TOKENS,

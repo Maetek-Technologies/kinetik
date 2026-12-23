@@ -1,5 +1,9 @@
-import { type FetchLike, createKinetixClient } from '@kinetix/client';
-import { DEMO_TOKENS, METRORIDE_TENANT_ID, createMetroRideApp } from '@kinetix/example-rideshare';
+import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import {
+  DEMO_TOKENS,
+  METRORIDE_TENANT_ID,
+  createMetroRideApp,
+} from '@maetek/kinetik-example-rideshare';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App';
@@ -8,7 +12,7 @@ afterEach(() => {
   cleanup();
 });
 
-describe('@kinetix/studio-app', () => {
+describe('@maetek/kinetik-studio-app', () => {
   it('adds custom inputSchema field in Product Builder and updates live form preview', () => {
     render(<App initialTab="product" />);
     expect(screen.getByTestId('product-valid-badge')).toBeTruthy();
@@ -47,7 +51,7 @@ describe('@kinetix/studio-app', () => {
     expect(screen.getByTestId('workflow-issues').textContent).toContain('DANGLING_TARGET');
   });
 
-  it('launches Mobile Simulator and publishes config bundle to @kinetix/server', async () => {
+  it('launches Mobile Simulator and publishes config bundle to @maetek/kinetik-server', async () => {
     const { kinetix } = await createMetroRideApp({ now: () => '2026-12-22T18:00:00Z' });
     const inProcessFetch: FetchLike = async (input, init) => {
       const { signal: _signal, ...rest } = init ?? {};

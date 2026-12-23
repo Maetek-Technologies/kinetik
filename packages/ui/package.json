@@ -1,5 +1,5 @@
 {
-  "name": "@kinetix/ui",
+  "name": "@maetek/kinetik-ui",
   "version": "0.1.0",
   "description": "Schema-driven React UI components for Kinetix: DynamicProductConfigurator, QuoteReceiptCard, and CheckoutOrchestrator.",
   "type": "module",
@@ -40,17 +40,17 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/client": "workspace:*",
-    "@kinetix/core": "workspace:*",
-    "@kinetix/react": "workspace:*"
+    "@maetek/kinetik-client": "workspace:*",
+    "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-react": "workspace:*"
   },
   "peerDependencies": {
     "react": "^18.0.0 || ^19.0.0",
     "react-dom": "^18.0.0 || ^19.0.0"
   },
   "devDependencies": {
-    "@kinetix/adapter-memory": "workspace:*",
-    "@kinetix/server": "workspace:*",
+    "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@maetek/kinetik-server": "workspace:*",
     "@testing-library/react": "^16.3.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",

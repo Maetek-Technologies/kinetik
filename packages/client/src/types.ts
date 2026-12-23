@@ -10,7 +10,7 @@ import type {
   UiStep,
   WorkflowEffectType,
   WorkflowTransition,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 

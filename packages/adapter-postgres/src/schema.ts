@@ -5,7 +5,7 @@ import type {
   Product,
   RuleSet,
   StoredQuote,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import {
   boolean,
   integer,

@@ -1,6 +1,6 @@
-# `@kinetix/payment-stripe`
+# `@maetek/kinetik-payment-stripe`
 
-Stripe PaymentIntents adapter implementing `@kinetix/core`'s `PaymentAdapter` interface:
+Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdapter` interface:
 
 - Manual-capture pre-authorization holds (`createHold`).
 - Final & adjusted captures with automatic `incrementAuthorization` when final amount exceeds the hold (`capture`).

@@ -3,7 +3,7 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
+} from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
@@ -12,8 +12,8 @@ import {
   type RuleSet,
   type StorageAdapter,
   type StoredQuote,
-} from '@kinetix/core';
-import { createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-core';
+import { createKinetixServer } from '@maetek/kinetik-server';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/pglite';
 import { describe, expect, it } from 'vitest';
@@ -274,7 +274,7 @@ runStorageContractSuite('PostgresStorageAdapter (PGlite)', async () => {
   };
 });
 
-describe('PostgresStorageAdapter + @kinetix/server integration', () => {
+describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
   it('persists full quote -> session -> payment capture lifecycle in real PostgreSQL (PGlite)', async () => {
     const client = new PGlite();
     const db = drizzle(client, { schema: kinetixSchema });

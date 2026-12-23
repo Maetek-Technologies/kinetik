@@ -1,4 +1,4 @@
-import type { KinetixClient, PublishTelemetryRequest } from '@kinetix/client';
+import type { KinetixClient, PublishTelemetryRequest } from '@maetek/kinetik-client';
 import { invoke } from '@tauri-apps/api/core';
 
 export interface QueuedOperatorCommand {

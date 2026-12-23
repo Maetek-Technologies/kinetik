@@ -2,7 +2,7 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
+} from '@maetek/kinetik-adapter-memory';
 import type {
   CheckoutWorkflow,
   GeoPoint,
@@ -10,8 +10,8 @@ import type {
   KinetixStreamEvent,
   OnDemandService,
   RuleSet,
-} from '@kinetix/core';
-import { type KinetixAuthContext, createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-core';
+import { type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
 import { describe, expect, it } from 'vitest';
 import {
   type FetchLike,
@@ -192,7 +192,7 @@ function createHarness() {
   return { makeClient, payments };
 }
 
-describe('@kinetix/client', () => {
+describe('@maetek/kinetik-client', () => {
   it('parses chunked SSE streams with CRLF, comments, and multi-line data', () => {
     const first = parseSseChunk(
       '',

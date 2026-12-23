@@ -1,5 +1,5 @@
 {
-  "name": "@kinetix/web",
+  "name": "@maetek/kinetik-web",
   "version": "0.1.0",
   "private": true,
   "description": "Official kinetik.build landing page, live pricing playground, and searchable documentation portal.",
@@ -12,9 +12,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/core": "workspace:*",
-    "@kinetix/example-rideshare": "workspace:*",
-    "@kinetix/ui": "workspace:*",
+    "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-example-rideshare": "workspace:*",
+    "@maetek/kinetik-ui": "workspace:*",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

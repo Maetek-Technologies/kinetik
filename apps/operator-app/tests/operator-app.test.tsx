@@ -1,4 +1,4 @@
-import type { KinetixClient } from '@kinetix/client';
+import type { KinetixClient } from '@maetek/kinetik-client';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
@@ -71,7 +71,7 @@ describe('OfflineCommandQueue', () => {
   });
 });
 
-describe('@kinetix/operator-app', () => {
+describe('@maetek/kinetik-operator-app', () => {
   it('accepts dispatch, sends GPS, queues TRIP_COMPLETED offline in a tunnel, and flushes on reconnect', async () => {
     const queue = createOfflineCommandQueue('web');
     render(<App queue={queue} />);

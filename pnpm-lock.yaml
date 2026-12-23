@@ -196,16 +196,16 @@ importers:
 
   apps/customer-app:
     dependencies:
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../../packages/client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@kinetix/react':
+      '@maetek/kinetik-react':
         specifier: workspace:*
         version: link:../../packages/react
-      '@kinetix/ui':
+      '@maetek/kinetik-ui':
         specifier: workspace:*
         version: link:../../packages/ui
       '@tauri-apps/api':
@@ -218,13 +218,13 @@ importers:
         specifier: ^19.1.0
         version: 19.3.1(react@19.3.1)
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../../packages/adapter-memory
-      '@kinetix/example-rideshare':
+      '@maetek/kinetik-example-rideshare':
         specifier: workspace:*
         version: link:../../examples/rideshare-reference
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../../packages/server
       '@tauri-apps/cli':
@@ -251,16 +251,16 @@ importers:
 
   apps/operator-app:
     dependencies:
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../../packages/client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@kinetix/react':
+      '@maetek/kinetik-react':
         specifier: workspace:*
         version: link:../../packages/react
-      '@kinetix/ui':
+      '@maetek/kinetik-ui':
         specifier: workspace:*
         version: link:../../packages/ui
       '@tauri-apps/api':
@@ -273,13 +273,13 @@ importers:
         specifier: ^19.1.0
         version: 19.3.1(react@19.3.1)
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../../packages/adapter-memory
-      '@kinetix/example-rideshare':
+      '@maetek/kinetik-example-rideshare':
         specifier: workspace:*
         version: link:../../examples/rideshare-reference
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../../packages/server
       '@tauri-apps/cli':
@@ -306,25 +306,25 @@ importers:
 
   apps/studio-app:
     dependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../../packages/adapter-memory
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../../packages/client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@kinetix/example-rideshare':
+      '@maetek/kinetik-example-rideshare':
         specifier: workspace:*
         version: link:../../examples/rideshare-reference
-      '@kinetix/react':
+      '@maetek/kinetik-react':
         specifier: workspace:*
         version: link:../../packages/react
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../../packages/server
-      '@kinetix/ui':
+      '@maetek/kinetik-ui':
         specifier: workspace:*
         version: link:../../packages/ui
       '@tauri-apps/api':
@@ -361,13 +361,13 @@ importers:
 
   apps/web:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@kinetix/example-rideshare':
+      '@maetek/kinetik-example-rideshare':
         specifier: workspace:*
         version: link:../../examples/rideshare-reference
-      '@kinetix/ui':
+      '@maetek/kinetik-ui':
         specifier: workspace:*
         version: link:../../packages/ui
       react:
@@ -401,16 +401,16 @@ importers:
       '@hono/node-server':
         specifier: ^1.14.0
         version: 1.19.20(hono@4.13.27)
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../../packages/adapter-memory
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../../packages/client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../../packages/server
     devDependencies:
@@ -420,13 +420,13 @@ importers:
 
   packages/adapter-memory:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
 
   packages/adapter-postgres:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
       drizzle-orm:
@@ -436,23 +436,23 @@ importers:
       '@electric-sql/pglite':
         specifier: ^0.2.17
         version: 0.2.17
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../server
 
   packages/client:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../server
 
@@ -464,17 +464,17 @@ importers:
 
   packages/payment-stripe:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
       stripe:
         specifier: ^18.0.0
         version: 18.5.0(@types/node@22.20.8)
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../server
       '@types/node':
@@ -483,17 +483,17 @@ importers:
 
   packages/react:
     dependencies:
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../server
       '@testing-library/react':
@@ -517,33 +517,33 @@ importers:
 
   packages/server:
     dependencies:
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
       hono:
         specifier: ^4.7.0
         version: 4.13.27
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
 
   packages/ui:
     dependencies:
-      '@kinetix/client':
+      '@maetek/kinetik-client':
         specifier: workspace:*
         version: link:../client
-      '@kinetix/core':
+      '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
-      '@kinetix/react':
+      '@maetek/kinetik-react':
         specifier: workspace:*
         version: link:../react
     devDependencies:
-      '@kinetix/adapter-memory':
+      '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
-      '@kinetix/server':
+      '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../server
       '@testing-library/react':

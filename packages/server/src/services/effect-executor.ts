@@ -10,7 +10,7 @@ import {
   type WorkflowActor,
   type WorkflowEffect,
   evaluatePricing,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import type { CustomEffectHandler, ExecutedEffectRecord } from '../types';
 
 export interface ExecuteEffectsInput {
@@ -249,6 +249,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             `Final quote total cannot be negative (${recalculated.totalMinor})`,
           );
         }
+        if (!Number.isSafeInteger(finalChargeMinor)) {
+          throw new KinetixError(
+            'INVALID_QUOTE_TOTAL',
+            `Final charge amount overflows safe integer range (${finalChargeMinor})`,
+          );
+        }
 
         context.finalQuote = recalculated;
         context.finalSubtotalMinor = recalculated.subtotalMinor;
@@ -375,13 +381,13 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           break;
         }
 
+        const payloadRefundAmount = trustedActor ? payload.refundAmountMinor : undefined;
         const intent = await payments.refund({
           tenantId,
           sessionId: input.session.id,
           paymentIntentId,
           amountMinor:
-            asNonNegativeInt(payload.refundAmountMinor) ??
-            asNonNegativeInt(effect.params?.amountMinor),
+            asNonNegativeInt(payloadRefundAmount) ?? asNonNegativeInt(effect.params?.amountMinor),
           idempotencyKey: effectIdempotencyKey,
           reason: asString(payload.reason) ?? asString(effect.params?.reason),
         });

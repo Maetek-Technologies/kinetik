@@ -8,7 +8,7 @@ import {
   type PaymentIntentStatus,
   type RefundPaymentInput,
   type ReleasePaymentHoldInput,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import Stripe from 'stripe';
 import type {
   StripeClientLike,
@@ -220,6 +220,13 @@ export class StripePaymentAdapter implements PaymentAdapter {
     if (intent.status === requiredStatus) {
       return intent;
     }
+    if (operation === 'createHold' && intent.status === 'succeeded') {
+      throw new KinetixError(
+        'PAYMENT_INDETERMINATE',
+        'Stripe hold settled immediately instead of requiring capture; manual reconciliation required',
+        { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
+      );
+    }
     try {
       // Abandon it so that it cannot be completed later, after the customer has paid another way.
       await this.client.paymentIntents.cancel(intent.id);
@@ -265,6 +272,13 @@ export class StripePaymentAdapter implements PaymentAdapter {
       if (input.paymentIntentId) {
         if (this.autoIncrementAuthorization) {
           const current = await this.client.paymentIntents.retrieve(input.paymentIntentId);
+          const intentTenantId = current.metadata?.[TENANT_META_KEY];
+          if (intentTenantId && intentTenantId !== input.tenantId) {
+            throw new KinetixError(
+              'PAYMENT_NOT_FOUND',
+              `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
+            );
+          }
           if (current.status === 'requires_capture' && input.amountMinor > current.amount) {
             await this.client.paymentIntents.incrementAuthorization(
               input.paymentIntentId,

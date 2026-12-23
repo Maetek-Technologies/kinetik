@@ -1,12 +1,12 @@
-import { type KinetixClient, createKinetixClient } from '@kinetix/client';
-import type { CheckoutWorkflow, Product, RuleSet } from '@kinetix/core';
+import { type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
   metrorideRuleSet,
   metrorideStandardProduct,
   metrorideWorkflow,
-} from '@kinetix/example-rideshare';
+} from '@maetek/kinetik-example-rideshare';
 import { useState } from 'react';
 import { MobileSimulator } from './components/MobileSimulator';
 import { ProductBuilder } from './components/ProductBuilder';

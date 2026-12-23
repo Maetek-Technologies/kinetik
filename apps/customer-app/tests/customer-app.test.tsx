@@ -7,7 +7,7 @@ afterEach(() => {
   cleanup();
 });
 
-describe('@kinetix/customer-app', () => {
+describe('@maetek/kinetik-customer-app', () => {
   it('provides web fallbacks for PlatformBridge (location, vault, payments)', async () => {
     const bridge = createPlatformBridge({ runtime: 'web' });
     expect(bridge.runtime).toBe('web');

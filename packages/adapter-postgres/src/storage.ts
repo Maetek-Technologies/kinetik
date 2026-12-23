@@ -8,7 +8,7 @@ import {
   type RuleSet,
   type StorageAdapter,
   type StoredQuote,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { and, eq, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {

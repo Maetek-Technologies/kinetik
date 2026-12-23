@@ -23,8 +23,8 @@ export const DOC_SECTIONS: DocSection[] = [
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
-import { createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-adapter-memory';
+import { createKinetixServer } from '@maetek/kinetik-server';
 
 const kinetix = createKinetixServer({
   storage: new MemoryStorageAdapter(),
@@ -43,7 +43,7 @@ export default { port: 4000, fetch: kinetix.fetch };`,
   },
   {
     id: 'core-schemas',
-    title: '@kinetix/core Product Schemas',
+    title: '@maetek/kinetik-core Product Schemas',
     category: 'Core Engine',
     summary:
       'Model static physical SKUs, ephemeral on-demand services, time-slotted resources, and digital entitlements with tenant-defined JSON Schema inputs.',
@@ -52,7 +52,7 @@ export default { port: 4000, fetch: kinetix.fetch };`,
       'Custom inputSchema validates both backend requests and DynamicProductConfigurator.',
       'Zero Node-only runtime dependencies — only zod.',
     ],
-    code: `import { validateProduct, validateProductInputs } from '@kinetix/core';
+    code: `import { validateProduct, validateProductInputs } from '@maetek/kinetik-core';
 
 const ride = validateProduct({
   id: 'prod_std',
@@ -89,7 +89,7 @@ const ride = validateProduct({
       'Deterministic banker (half_even) or half_up rounding prevents float drift.',
       'Supports geospatial operators (within_polygon, within_radius_km).',
     ],
-    code: `import { evaluatePricing } from '@kinetix/core';
+    code: `import { evaluatePricing } from '@maetek/kinetik-core';
 
 const quote = evaluatePricing(product, cartContext, envContext, ruleSet);
 if (quote.eligible) {
@@ -109,7 +109,7 @@ if (quote.eligible) {
       'Enforces allowed actor roles, payload JSON Schemas, guards, and idempotency.',
       'Emits ordered onExit, transition, and onEnter side effects.',
     ],
-    code: `import { transitionSession, validateWorkflow } from '@kinetix/core';
+    code: `import { transitionSession, validateWorkflow } from '@maetek/kinetik-core';
 
 validateWorkflow(workflow);
 const next = transitionSession(workflow, session, {
@@ -131,7 +131,7 @@ const next = transitionSession(workflow, session, {
       'Runtime: GET /v1/catalog/products/:slug, POST /v1/quotes, POST /v1/checkout/sessions.',
       'Live: POST /v1/checkout/sessions/:id/events, /telemetry, GET /stream (SSE).',
     ],
-    code: `// Dispatch an idempotent transition event with @kinetix/client
+    code: `// Dispatch an idempotent transition event with @maetek/kinetik-client
 await client.dispatchEvent(sessionId, {
   event: 'TRIP_COMPLETED',
   payload: { actualDistanceMiles: 5.5, actualDurationMinutes: 16, tipMinor: 500 },
@@ -144,12 +144,12 @@ await client.dispatchEvent(sessionId, {
     summary:
       'Swap in Drizzle ORM + PostgreSQL (with PostGIS helpers) and Stripe PaymentIntents (manual holds + automatic incremental authorization) without changing domain logic.',
     bullets: [
-      '@kinetix/adapter-postgres: composite tenant keys, idempotency table, WKT/PostGIS helpers.',
-      '@kinetix/payment-stripe: manual-capture holds, auto incrementAuthorization, refunds, webhooks.',
-      'Shared contract tests verify parity with @kinetix/adapter-memory.',
+      '@maetek/kinetik-adapter-postgres: composite tenant keys, idempotency table, WKT/PostGIS helpers.',
+      '@maetek/kinetik-payment-stripe: manual-capture holds, auto incrementAuthorization, refunds, webhooks.',
+      'Shared contract tests verify parity with @maetek/kinetik-adapter-memory.',
     ],
-    code: `import { PostgresStorageAdapter } from '@kinetix/adapter-postgres';
-import { StripePaymentAdapter } from '@kinetix/payment-stripe';
+    code: `import { PostgresStorageAdapter } from '@maetek/kinetik-adapter-postgres';
+import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 
 const storage = new PostgresStorageAdapter({ db });
 const payments = new StripePaymentAdapter({ apiKey: stripeSecretKey });`,
@@ -159,14 +159,14 @@ const payments = new StripePaymentAdapter({ apiKey: stripeSecretKey });`,
     title: 'React, UI & Tauri v2 Apps',
     category: 'Client SDK',
     summary:
-      'Ship dynamic desktop and mobile apps with @kinetix/react hooks, @kinetix/ui schema-driven components, and the shared tauri-plugin-kinetix Rust offline queue.',
+      'Ship dynamic desktop and mobile apps with @maetek/kinetik-react hooks, @maetek/kinetik-ui schema-driven components, and the shared tauri-plugin-kinetix Rust offline queue.',
     bullets: [
       'apps/customer-app (build.kinetik.customer): responsive rider storefront + RouteCanvas.',
       'apps/operator-app (build.kinetik.operator): driver console + offline queue auto-flush.',
       'apps/studio-app (build.kinetik.studio): visual authoring workspace for studio.kinetik.build.',
     ],
-    code: `import { KinetixProvider } from '@kinetix/react';
-import { CheckoutOrchestrator } from '@kinetix/ui';
+    code: `import { KinetixProvider } from '@maetek/kinetik-react';
+import { CheckoutOrchestrator } from '@maetek/kinetik-ui';
 
 export function BookingScreen({ sessionId }: { sessionId: string }) {
   return (

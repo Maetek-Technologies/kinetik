@@ -4,7 +4,7 @@ import type {
   GeoPolygon,
   OnDemandService,
   RuleSet,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 
 export const METRORIDE_TENANT_ID = 'tnt_metroride';
 

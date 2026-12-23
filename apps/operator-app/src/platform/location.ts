@@ -1,4 +1,4 @@
-import type { GeoPoint } from '@kinetix/core';
+import type { GeoPoint } from '@maetek/kinetik-core';
 
 export interface WatchLocationProvider {
   watchPosition(onPosition: (point: GeoPoint) => void): () => void;

@@ -1,10 +1,10 @@
-import { KinetixClientError } from '@kinetix/client';
+import { KinetixClientError } from '@maetek/kinetik-client';
 import type {
   EligibilityRejection,
   EnvironmentContext,
   QuoteResult,
   StoredQuote,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useKinetixClient } from './context';
 

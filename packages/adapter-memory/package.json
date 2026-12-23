@@ -1,5 +1,5 @@
 {
-  "name": "@kinetix/adapter-memory",
+  "name": "@maetek/kinetik-adapter-memory",
   "version": "0.1.0",
   "description": "Zero-setup in-memory storage, payment, and event bus adapters for Kinetix development and testing.",
   "type": "module",
@@ -40,6 +40,6 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/core": "workspace:*"
+    "@maetek/kinetik-core": "workspace:*"
   }
 }

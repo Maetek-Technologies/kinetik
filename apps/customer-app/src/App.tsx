@@ -1,5 +1,5 @@
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@kinetix/client';
-import type { GeoPoint, KinetixStreamEvent } from '@kinetix/core';
+import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import type { GeoPoint, KinetixStreamEvent } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
@@ -7,14 +7,14 @@ import {
   METRORIDE_GEOFENCE,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
-} from '@kinetix/example-rideshare';
-import { KinetixProvider, useProduct, useQuote } from '@kinetix/react';
+} from '@maetek/kinetik-example-rideshare';
+import { KinetixProvider, useProduct, useQuote } from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
   QuoteReceiptCard,
   formatMinorUnits,
-} from '@kinetix/ui';
+} from '@maetek/kinetik-ui';
 import { useEffect, useMemo, useState } from 'react';
 import { RouteCanvas } from './components/RouteCanvas';
 import { type PlatformBridge, createPlatformBridge } from './platform/bridge';

@@ -6,7 +6,7 @@ import {
   type PaymentIntentRecord,
   type RefundPaymentInput,
   type ReleasePaymentHoldInput,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
 export type MemoryPaymentOperation = 'createHold' | 'capture' | 'releaseHold' | 'refund';

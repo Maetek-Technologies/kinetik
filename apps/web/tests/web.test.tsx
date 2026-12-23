@@ -6,11 +6,11 @@ afterEach(() => {
   cleanup();
 });
 
-describe('@kinetix/web (kinetik.build)', () => {
+describe('@maetek/kinetik-web (kinetik.build)', () => {
   it('renders the hero, install command, and navigates to Live Playground', () => {
     render(<App />);
     expect(screen.getByText('Commerce in Motion.')).toBeTruthy();
-    expect(screen.getByTestId('install-cmd').textContent).toContain('@kinetix/core');
+    expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');
 
     fireEvent.click(screen.getByRole('button', { name: 'Try Live Playground' }));
     expect(screen.getByTestId('live-playground')).toBeTruthy();

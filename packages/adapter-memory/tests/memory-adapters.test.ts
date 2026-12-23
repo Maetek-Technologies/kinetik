@@ -1,4 +1,4 @@
-import { KinetixError, type Product } from '@kinetix/core';
+import { KinetixError, type Product } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '../src/index';
 

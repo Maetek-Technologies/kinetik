@@ -1,4 +1,4 @@
-import type { GeoPoint } from '@kinetix/core';
+import type { GeoPoint } from '@maetek/kinetik-core';
 import { invoke } from '@tauri-apps/api/core';
 
 export const DEFAULT_DEMO_COORDINATES: GeoPoint = {

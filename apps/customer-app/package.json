@@ -1,8 +1,8 @@
 {
-  "name": "@kinetix/customer-app",
+  "name": "@maetek/kinetik-customer-app",
   "version": "0.1.0",
   "private": true,
-  "description": "Tauri v2 Customer / Rider app built with React 19, Vite 6, @kinetix/react, and @kinetix/ui.",
+  "description": "Tauri v2 Customer / Rider app built with React 19, Vite 6, @maetek/kinetik-react, and @maetek/kinetik-ui.",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,18 +13,18 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/client": "workspace:*",
-    "@kinetix/core": "workspace:*",
-    "@kinetix/react": "workspace:*",
-    "@kinetix/ui": "workspace:*",
+    "@maetek/kinetik-client": "workspace:*",
+    "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-react": "workspace:*",
+    "@maetek/kinetik-ui": "workspace:*",
     "@tauri-apps/api": "^2.5.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@kinetix/adapter-memory": "workspace:*",
-    "@kinetix/example-rideshare": "workspace:*",
-    "@kinetix/server": "workspace:*",
+    "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@maetek/kinetik-example-rideshare": "workspace:*",
+    "@maetek/kinetik-server": "workspace:*",
     "@tauri-apps/cli": "^2.5.0",
     "@testing-library/react": "^16.3.0",
     "@types/react": "^19.1.0",

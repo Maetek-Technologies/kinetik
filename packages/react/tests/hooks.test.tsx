@@ -2,16 +2,16 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
-import { type FetchLike, createKinetixClient } from '@kinetix/client';
+} from '@maetek/kinetik-adapter-memory';
+import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
 import type {
   CheckoutWorkflow,
   GeoPoint,
   GeoPolygon,
   OnDemandService,
   RuleSet,
-} from '@kinetix/core';
-import { type KinetixAuthContext, createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-core';
+import { type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -198,7 +198,7 @@ async function createTestEnv() {
   return { customerClient, operatorClient, wrapper };
 }
 
-describe('@kinetix/react hooks', () => {
+describe('@maetek/kinetik-react hooks', () => {
   it('loads product schema and workflow with useProduct', async () => {
     const { wrapper } = await createTestEnv();
     const { result } = renderHook(() => useProduct('metroride-standard'), { wrapper });

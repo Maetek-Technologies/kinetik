@@ -1,4 +1,4 @@
-import type { CheckoutWorkflow, Product, RuleSet, ValidationIssue } from '@kinetix/core';
+import type { CheckoutWorkflow, Product, RuleSet, ValidationIssue } from '@maetek/kinetik-core';
 import { KinetixClientError } from './errors';
 import { subscribeToSessionStream } from './sse';
 import type {

@@ -1,6 +1,6 @@
-# `@kinetix/client`
+# `@maetek/kinetik-client`
 
-Isomorphic TypeScript SDK for **Kinetix** (`@kinetix/server`), designed for **Tauri v2** desktop/mobile apps, web apps, and server-to-server callers.
+Isomorphic TypeScript SDK for **Kinetix** (`@maetek/kinetik-server`), designed for **Tauri v2** desktop/mobile apps, web apps, and server-to-server callers.
 
 Uses only Web-Standard APIs (`fetch`, `ReadableStream`, `TextDecoder`, `AbortController`, `crypto.randomUUID`).
 

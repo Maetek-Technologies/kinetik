@@ -1,4 +1,4 @@
-import type { EligibilityRejection, QuoteResult } from '@kinetix/core';
+import type { EligibilityRejection, QuoteResult } from '@maetek/kinetik-core';
 import { formatMinorUnits } from './format-money';
 
 export interface QuoteReceiptCardProps {

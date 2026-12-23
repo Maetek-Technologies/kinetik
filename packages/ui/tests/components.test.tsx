@@ -2,11 +2,11 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
-import { type FetchLike, createKinetixClient } from '@kinetix/client';
-import type { CheckoutWorkflow, OnDemandService, QuoteResult, RuleSet } from '@kinetix/core';
-import { KinetixProvider } from '@kinetix/react';
-import { createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-adapter-memory';
+import { type FetchLike, createKinetixClient } from '@maetek/kinetik-client';
+import type { CheckoutWorkflow, OnDemandService, QuoteResult, RuleSet } from '@maetek/kinetik-core';
+import { KinetixProvider } from '@maetek/kinetik-react';
+import { createKinetixServer } from '@maetek/kinetik-server';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -153,7 +153,7 @@ const rideWorkflow: CheckoutWorkflow = {
   },
 };
 
-describe('@kinetix/ui components', () => {
+describe('@maetek/kinetik-ui components', () => {
   it('formats standard and zero-decimal currencies properly', () => {
     expect(formatMinorUnits(2368, 'USD')).toBe('$23.68');
     expect(formatMinorUnits(1500, 'JPY')).toBe('¥1,500');

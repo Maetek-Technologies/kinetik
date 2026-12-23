@@ -1,4 +1,4 @@
-import type { KinetixClient } from '@kinetix/client';
+import type { KinetixClient } from '@maetek/kinetik-client';
 import { type ReactNode, createContext, useContext, useMemo } from 'react';
 
 export interface KinetixContextValue {

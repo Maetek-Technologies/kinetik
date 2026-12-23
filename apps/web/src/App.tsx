@@ -4,17 +4,38 @@ import { DOC_SECTIONS } from './data/docs';
 
 type View = 'overview' | 'playground' | 'docs';
 
-const INSTALL_CMD = 'pnpm add @kinetix/core @kinetix/server @kinetix/client';
+const INSTALL_CMD = 'pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-client';
 
 const PACKAGES = [
-  { name: '@kinetix/core', desc: 'Zero-IO schemas, pricing pipeline & workflow state machine.' },
-  { name: '@kinetix/server', desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.' },
-  { name: '@kinetix/client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
-  { name: '@kinetix/adapter-memory', desc: 'In-memory storage, payment & event bus adapters.' },
-  { name: '@kinetix/adapter-postgres', desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.' },
-  { name: '@kinetix/payment-stripe', desc: 'Stripe PaymentIntents holds, increments & refunds.' },
-  { name: '@kinetix/react', desc: 'Headless hooks: useProduct, useQuote, useCheckoutSession.' },
-  { name: '@kinetix/ui', desc: 'DynamicProductConfigurator, QuoteReceiptCard & Orchestrator.' },
+  {
+    name: '@maetek/kinetik-core',
+    desc: 'Zero-IO schemas, pricing pipeline & workflow state machine.',
+  },
+  {
+    name: '@maetek/kinetik-server',
+    desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.',
+  },
+  { name: '@maetek/kinetik-client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
+  {
+    name: '@maetek/kinetik-adapter-memory',
+    desc: 'In-memory storage, payment & event bus adapters.',
+  },
+  {
+    name: '@maetek/kinetik-adapter-postgres',
+    desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.',
+  },
+  {
+    name: '@maetek/kinetik-payment-stripe',
+    desc: 'Stripe PaymentIntents holds, increments & refunds.',
+  },
+  {
+    name: '@maetek/kinetik-react',
+    desc: 'Headless hooks: useProduct, useQuote, useCheckoutSession.',
+  },
+  {
+    name: '@maetek/kinetik-ui',
+    desc: 'DynamicProductConfigurator, QuoteReceiptCard & Orchestrator.',
+  },
 ];
 
 export interface WebAppProps {

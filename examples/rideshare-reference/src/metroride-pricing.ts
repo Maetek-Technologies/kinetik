@@ -1,5 +1,5 @@
-import { type GeoPoint, GeoPointSchema, haversineDistanceMiles } from '@kinetix/core';
-import type { PricingContextResolver } from '@kinetix/server';
+import { type GeoPoint, GeoPointSchema, haversineDistanceMiles } from '@maetek/kinetik-core';
+import type { PricingContextResolver } from '@maetek/kinetik-server';
 import { DOWNTOWN_DROPOFF, DOWNTOWN_PICKUP, METRORIDE_GEOFENCE } from './metroride-config';
 
 const ROAD_DETOUR_FACTOR = 1.3;

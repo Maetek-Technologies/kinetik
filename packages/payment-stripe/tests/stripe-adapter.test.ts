@@ -1,11 +1,11 @@
-import { MemoryEventBusAdapter, MemoryStorageAdapter } from '@kinetix/adapter-memory';
+import { MemoryEventBusAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutWorkflow,
   KinetixError,
   type OnDemandService,
   type RuleSet,
-} from '@kinetix/core';
-import { createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-core';
+import { createKinetixServer } from '@maetek/kinetik-server';
 import type Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -250,7 +250,7 @@ describe('StripePaymentAdapter', () => {
     );
   });
 
-  it('integrates cleanly with @kinetix/server for hold -> metered increment & capture', async () => {
+  it('integrates cleanly with @maetek/kinetik-server for hold -> metered increment & capture', async () => {
     const { client } = createMockStripeClient();
     const storage = new MemoryStorageAdapter();
     const payments = new StripePaymentAdapter({ client, now: () => '2026-12-22T08:00:00Z' });
@@ -463,5 +463,17 @@ describe('StripePaymentAdapter unsuccessful outcomes', () => {
     };
     const adapter = new StripePaymentAdapter({ client });
     await expect(adapter.createHold(input)).rejects.toMatchObject({ code });
+  });
+
+  it('treats createHold unexpectedly returning succeeded as indeterminate without canceling', async () => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.create = async () => intent('succeeded');
+    const cancel = vi.fn(async () => intent('canceled'));
+    client.paymentIntents.cancel = cancel;
+    const adapter = new StripePaymentAdapter({ client });
+    await expect(adapter.createHold(input)).rejects.toMatchObject({
+      code: 'PAYMENT_INDETERMINATE',
+    });
+    expect(cancel).not.toHaveBeenCalled();
   });
 });

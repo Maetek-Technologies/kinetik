@@ -1,6 +1,6 @@
-# `@kinetix/react`
+# `@maetek/kinetik-react`
 
-Headless React provider and hooks connecting web and Tauri v2 applications to `@kinetix/server` via `@kinetix/client`:
+Headless React provider and hooks connecting web and Tauri v2 applications to `@maetek/kinetik-server` via `@maetek/kinetik-client`:
 
 - `<KinetixProvider client={client} tenantId="..." />`
 - `useProduct(slug)`

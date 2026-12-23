@@ -2,8 +2,8 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
-import { type Kinetix, type KinetixAuthContext, createKinetixServer } from '@kinetix/server';
+} from '@maetek/kinetik-adapter-memory';
+import { type Kinetix, type KinetixAuthContext, createKinetixServer } from '@maetek/kinetik-server';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,

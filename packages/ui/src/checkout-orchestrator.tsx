@@ -1,12 +1,16 @@
-import type { DispatchEventResponse, RequestOptions, StreamConnectionState } from '@kinetix/client';
+import type {
+  DispatchEventResponse,
+  RequestOptions,
+  StreamConnectionState,
+} from '@maetek/kinetik-client';
 import type {
   CheckoutSession,
   KinetixStreamEvent,
   UiStep,
   UiStepType,
   WorkflowTransition,
-} from '@kinetix/core';
-import { useCheckoutSession } from '@kinetix/react';
+} from '@maetek/kinetik-core';
+import { useCheckoutSession } from '@maetek/kinetik-react';
 import { type ComponentType, useState } from 'react';
 import { formatMinorUnits } from './format-money';
 

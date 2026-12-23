@@ -1,6 +1,6 @@
-# `@kinetix/adapter-memory`
+# `@maetek/kinetik-adapter-memory`
 
-Zero-setup in-memory storage, payment, and event bus adapters implementing `@kinetix/core` contracts for local prototyping and automated tests.
+Zero-setup in-memory storage, payment, and event bus adapters implementing `@maetek/kinetik-core` contracts for local prototyping and automated tests.
 
 ## Exports
 

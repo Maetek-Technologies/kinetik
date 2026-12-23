@@ -1,6 +1,10 @@
-import { type Product, type RuleSet, evaluatePricing } from '@kinetix/core';
-import { DOWNTOWN_DROPOFF, DOWNTOWN_PICKUP, METRORIDE_GEOFENCE } from '@kinetix/example-rideshare';
-import { QuoteReceiptCard } from '@kinetix/ui';
+import { type Product, type RuleSet, evaluatePricing } from '@maetek/kinetik-core';
+import {
+  DOWNTOWN_DROPOFF,
+  DOWNTOWN_PICKUP,
+  METRORIDE_GEOFENCE,
+} from '@maetek/kinetik-example-rideshare';
+import { QuoteReceiptCard } from '@maetek/kinetik-ui';
 import { useMemo, useState } from 'react';
 
 const OUTSIDE_GEOFENCE = { lat: 37.6213, lng: -122.379 };
@@ -184,7 +188,7 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
       </section>
 
       <section className="panel">
-        <h2>Local Quote Evaluation (@kinetix/core)</h2>
+        <h2>Local Quote Evaluation (@maetek/kinetik-core)</h2>
         {quoteResult.error ? <p role="alert">{quoteResult.error}</p> : null}
         <QuoteReceiptCard
           breakdown={quoteResult.result?.eligible ? quoteResult.result : null}

@@ -3,7 +3,7 @@ import {
   KinetixError,
   type PendingTransition,
   type WorkflowEffect,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
 import type { ExecutedEffectRecord, KinetixServerConfig } from '../types';
 import { executeEffects } from './effect-executor';

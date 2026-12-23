@@ -1,4 +1,4 @@
-import { KinetixError, type ValidationIssue } from '@kinetix/core';
+import { KinetixError, type ValidationIssue } from '@maetek/kinetik-core';
 
 export interface KinetixClientErrorOptions {
   status: number;

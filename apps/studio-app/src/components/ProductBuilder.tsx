@@ -1,5 +1,9 @@
-import { type JsonSchemaPrimitiveType, type Product, safeValidateProduct } from '@kinetix/core';
-import { DynamicProductConfigurator } from '@kinetix/ui';
+import {
+  type JsonSchemaPrimitiveType,
+  type Product,
+  safeValidateProduct,
+} from '@maetek/kinetik-core';
+import { DynamicProductConfigurator } from '@maetek/kinetik-ui';
 import { useMemo, useState } from 'react';
 
 export interface ProductBuilderProps {

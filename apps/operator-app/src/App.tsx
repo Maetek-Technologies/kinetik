@@ -1,13 +1,13 @@
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@kinetix/client';
-import type { CheckoutSession, GeoPoint } from '@kinetix/core';
+import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import type { CheckoutSession, GeoPoint } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
-} from '@kinetix/example-rideshare';
-import { formatMinorUnits } from '@kinetix/ui';
+} from '@maetek/kinetik-example-rideshare';
+import { formatMinorUnits } from '@maetek/kinetik-ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type OfflineCommandQueue,

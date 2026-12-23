@@ -1,7 +1,7 @@
 {
-  "name": "@kinetix/server",
+  "name": "@maetek/kinetik-server",
   "version": "0.1.0",
-  "description": "Web-Standard Hono HTTP and SSE server orchestrating @kinetix/core engines and pluggable storage, payment, and event bus adapters.",
+  "description": "Web-Standard Hono HTTP and SSE server orchestrating @maetek/kinetik-core engines and pluggable storage, payment, and event bus adapters.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",
@@ -40,10 +40,10 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/core": "workspace:*",
+    "@maetek/kinetik-core": "workspace:*",
     "hono": "^4.7.0"
   },
   "devDependencies": {
-    "@kinetix/adapter-memory": "workspace:*"
+    "@maetek/kinetik-adapter-memory": "workspace:*"
   }
 }

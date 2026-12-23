@@ -3,7 +3,7 @@ import {
   type Product,
   type ValidationIssue,
   validateProductInputs,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { type FormEvent, useId, useState } from 'react';
 
 export interface DynamicProductConfiguratorProps {

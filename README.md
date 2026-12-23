@@ -1,4 +1,4 @@
-# Kinetix (`@kinetix/*`)
+# Kinetix (`@maetek/kinetik-*`)
 
 **Kinetix** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
 
@@ -19,24 +19,24 @@ kinetix/
 ├── turbo.json
 ├── tsconfig.base.json
 ├── biome.json
-├── .changeset/                  # Changesets config for public @kinetix/* npm releases
+├── .changeset/                  # Changesets config for public @maetek/kinetik-* npm releases
 ├── docs/                        # Architecture docs & PROJECT_PLAN.md progress tracker
 ├── packages/
-│   ├── core/                    # @kinetix/core — Zero-IO domain engine & adapter contracts
-│   ├── adapter-memory/          # @kinetix/adapter-memory — In-memory storage, payment & event bus
-│   ├── adapter-postgres/        # @kinetix/adapter-postgres — Drizzle ORM + Postgres/PostGIS adapter
-│   ├── payment-stripe/          # @kinetix/payment-stripe — Stripe PaymentIntents adapter
-│   ├── server/                  # @kinetix/server — Web-Standard Hono HTTP & SSE server
-│   ├── client/                  # @kinetix/client — Isomorphic fetch + SSE SDK for Tauri v2 & web
-│   ├── react/                   # @kinetix/react — Headless React provider & hooks
-│   └── ui/                      # @kinetix/ui — Schema-driven React components
+│   ├── core/                    # @maetek/kinetik-core — Zero-IO domain engine & adapter contracts
+│   ├── adapter-memory/          # @maetek/kinetik-adapter-memory — In-memory storage, payment & event bus
+│   ├── adapter-postgres/        # @maetek/kinetik-adapter-postgres — Drizzle ORM + Postgres/PostGIS adapter
+│   ├── payment-stripe/          # @maetek/kinetik-payment-stripe — Stripe PaymentIntents adapter
+│   ├── server/                  # @maetek/kinetik-server — Web-Standard Hono HTTP & SSE server
+│   ├── client/                  # @maetek/kinetik-client — Isomorphic fetch + SSE SDK for Tauri v2 & web
+│   ├── react/                   # @maetek/kinetik-react — Headless React provider & hooks
+│   └── ui/                      # @maetek/kinetik-ui — Schema-driven React components
 ├── crates/
 │   └── tauri-plugin-kinetix/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
 ├── apps/
-│   ├── customer-app/            # @kinetix/customer-app — Tauri v2 Rider app (build.kinetik.customer)
-│   ├── operator-app/            # @kinetix/operator-app — Tauri v2 Driver app (build.kinetik.operator)
-│   ├── studio-app/              # @kinetix/studio-app — Tauri v2 & web Studio (build.kinetik.studio)
-│   └── web/                     # @kinetix/web — kinetik.build landing, playground & docs portal
+│   ├── customer-app/            # @maetek/kinetik-customer-app — Tauri v2 Rider app (build.kinetik.customer)
+│   ├── operator-app/            # @maetek/kinetik-operator-app — Tauri v2 Driver app (build.kinetik.operator)
+│   ├── studio-app/              # @maetek/kinetik-studio-app — Tauri v2 & web Studio (build.kinetik.studio)
+│   └── web/                     # @maetek/kinetik-web — kinetik.build landing, playground & docs portal
 └── examples/
     └── rideshare-reference/     # Runnable MetroRide two-sided server & demo script
 ```
@@ -45,19 +45,19 @@ kinetix/
 
 | Package | Status | Role |
 | --- | --- | --- |
-| [`@kinetix/core`](./packages/core) | **Implemented** | Zero-IO domain schemas (Zod), deterministic pricing & rules engine, checkout state machine engine, and adapter contracts. |
-| [`@kinetix/adapter-memory`](./packages/adapter-memory) | **Implemented** | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
-| [`@kinetix/server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, idempotent transitions, declarative side effects, and pluggable adapters. |
-| [`@kinetix/client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
+| [`@maetek/kinetik-core`](./packages/core) | **Implemented** | Zero-IO domain schemas (Zod), deterministic pricing & rules engine, checkout state machine engine, and adapter contracts. |
+| [`@maetek/kinetik-adapter-memory`](./packages/adapter-memory) | **Implemented** | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
+| [`@maetek/kinetik-server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, idempotent transitions, declarative side effects, and pluggable adapters. |
+| [`@maetek/kinetik-client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
 | [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server and two-sided rider/driver demo walkthrough. |
-| [`@kinetix/adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
-| [`@kinetix/payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
-| [`@kinetix/react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
-| [`@kinetix/ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
-| [`@kinetix/customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
-| [`@kinetix/operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetix`), and auto-flush. |
-| [`@kinetix/studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
-| [`@kinetix/web`](./apps/web) | **Implemented** | Official `kinetik.build` landing page, live `@kinetix/core` pricing playground, and searchable docs portal. |
+| [`@maetek/kinetik-adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
+| [`@maetek/kinetik-payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
+| [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
+| [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
+| [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
+| [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetix`), and auto-flush. |
+| [`@maetek/kinetik-studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
+| [`@maetek/kinetik-web`](./apps/web) | **Implemented** | Official `kinetik.build` landing page, live `@maetek/kinetik-core` pricing playground, and searchable docs portal. |
 | [`tauri-plugin-kinetix`](./crates/tauri-plugin-kinetix) | **Implemented** | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 
 ## Common Commands
@@ -69,12 +69,12 @@ pnpm typecheck     # Strict TypeScript type checking across source and tests
 pnpm lint          # Lint & format check via Biome
 pnpm format        # Format codebase via Biome
 pnpm test          # Run Vitest unit & integration test suites across all packages
-pnpm --filter @kinetix/example-rideshare demo   # Run two-sided MetroRide walkthrough
+pnpm --filter @maetek/kinetik-example-rideshare demo   # Run two-sided MetroRide walkthrough
 ```
 
 ## Versioning & Publishing
 
-This monorepo uses [`@changesets/cli`](https://github.com/changesets/changesets) configured for public scoped npm releases (`@kinetix/*`):
+This monorepo uses [`@changesets/cli`](https://github.com/changesets/changesets) configured for public scoped npm releases (`@maetek/kinetik-*`):
 
 ```bash
 pnpm changeset         # Record a semver bump & changelog entry

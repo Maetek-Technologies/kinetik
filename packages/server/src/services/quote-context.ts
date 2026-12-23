@@ -1,4 +1,4 @@
-import type { CartContext, Product } from '@kinetix/core';
+import type { CartContext, Product } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
 import type { KinetixAuthContext, KinetixServerConfig, ResolvedPricingContext } from '../types';
 

@@ -5,7 +5,7 @@ import {
   KinetixValidationError,
   KinetixWorkflowError,
   type ValidationIssue,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import type { ApiErrorEnvelope } from './types';
 
 export class HttpError extends Error {

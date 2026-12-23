@@ -1,4 +1,4 @@
-import type { GeoPoint, GeoPolygon } from '@kinetix/core';
+import type { GeoPoint, GeoPolygon } from '@maetek/kinetik-core';
 
 export interface RouteCanvasProps {
   geofence: GeoPolygon;

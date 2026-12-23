@@ -1,4 +1,4 @@
-import { type CheckoutWorkflow, validateWorkflowGraph } from '@kinetix/core';
+import { type CheckoutWorkflow, validateWorkflowGraph } from '@maetek/kinetik-core';
 import { useMemo, useState } from 'react';
 
 export interface WorkflowEditorProps {

@@ -1,5 +1,5 @@
 {
-  "name": "@kinetix/client",
+  "name": "@maetek/kinetik-client",
   "version": "0.1.0",
   "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetix, built for Tauri v2 desktop/mobile and web apps.",
   "type": "module",
@@ -40,10 +40,10 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@kinetix/core": "workspace:*"
+    "@maetek/kinetik-core": "workspace:*"
   },
   "devDependencies": {
-    "@kinetix/adapter-memory": "workspace:*",
-    "@kinetix/server": "workspace:*"
+    "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@maetek/kinetik-server": "workspace:*"
   }
 }

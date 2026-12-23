@@ -2,13 +2,17 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
-import { type FetchLike, type KinetixClient, createKinetixClient } from '@kinetix/client';
-import type { CheckoutWorkflow, Product, RuleSet } from '@kinetix/core';
-import { DOWNTOWN_DROPOFF, DOWNTOWN_PICKUP, METRORIDE_GEOFENCE } from '@kinetix/example-rideshare';
-import { KinetixProvider } from '@kinetix/react';
-import { createKinetixServer } from '@kinetix/server';
-import { CheckoutOrchestrator } from '@kinetix/ui';
+} from '@maetek/kinetik-adapter-memory';
+import { type FetchLike, type KinetixClient, createKinetixClient } from '@maetek/kinetik-client';
+import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
+import {
+  DOWNTOWN_DROPOFF,
+  DOWNTOWN_PICKUP,
+  METRORIDE_GEOFENCE,
+} from '@maetek/kinetik-example-rideshare';
+import { KinetixProvider } from '@maetek/kinetik-react';
+import { createKinetixServer } from '@maetek/kinetik-server';
+import { CheckoutOrchestrator } from '@maetek/kinetik-ui';
 import { useState } from 'react';
 
 export interface MobileSimulatorProps {

@@ -1,4 +1,4 @@
-import type { KinetixStreamEvent } from '@kinetix/core';
+import type { KinetixStreamEvent } from '@maetek/kinetik-core';
 import { KinetixClientError } from './errors';
 import type { FetchLike, SessionSubscription, StreamSessionOptions } from './types';
 

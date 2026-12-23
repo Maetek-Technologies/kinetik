@@ -2,7 +2,7 @@ import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
-} from '@kinetix/adapter-memory';
+} from '@maetek/kinetik-adapter-memory';
 import type {
   CheckoutWorkflow,
   GeoPoint,
@@ -11,7 +11,7 @@ import type {
   OnDemandService,
   PhysicalGood,
   RuleSet,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { type KinetixAuthContext, createKinetixServer } from '../src/index';
 
@@ -359,7 +359,7 @@ function parseSseFrames(raw: string): KinetixStreamEvent[] {
   return frames;
 }
 
-describe('@kinetix/server end-to-end (MetroRide & Retail)', () => {
+describe('@maetek/kinetik-server end-to-end (MetroRide & Retail)', () => {
   it('runs the full 5-stage MetroRide lifecycle with auth, quotes, idempotency, telemetry, SSE, and metered capture', async () => {
     const harness = createTestHarness();
 

@@ -21,7 +21,7 @@ import {
   validateProductInputs,
   validateRuleSet,
   validateWorkflow,
-} from '@kinetix/core';
+} from '@maetek/kinetik-core';
 import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
 import { resolveQuoteContext } from './services/quote-context';
@@ -246,7 +246,11 @@ export class Kinetix {
 
     // After an unknown outcome the original request must be repeated exactly, because the provider
     // may already have carried it out. After a certain failure the caller may correct the payload.
-    const payload = pending.lastFailure === 'definitive' ? request.payload : pending.payload;
+    const isDefinitive = pending.lastFailure === 'definitive';
+    const payload = isDefinitive ? request.payload : pending.payload;
+    const actor: WorkflowActor = isDefinitive
+      ? { id: auth.userId, role: auth.role }
+      : pending.actor;
     const check = canTransition(workflow, session, {
       event: request.event,
       actor: { id: auth.userId, role: auth.role },
@@ -271,13 +275,13 @@ export class Kinetix {
     const keys = pending.outcome.processedIdempotencyKeys;
     return this.runner.resume(auth.tenantId, session, {
       ...pending,
+      actor,
       payload,
       outcome: {
         ...pending.outcome,
-        context:
-          pending.lastFailure === 'definitive'
-            ? { ...pending.outcome.context, ...payload }
-            : pending.outcome.context,
+        context: isDefinitive
+          ? { ...pending.outcome.context, ...payload }
+          : pending.outcome.context,
         processedIdempotencyKeys:
           request.idempotencyKey && !keys.includes(request.idempotencyKey)
             ? [...keys, request.idempotencyKey]
@@ -743,7 +747,8 @@ export class Kinetix {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
       const idempotencyKey = c.req.header('Idempotency-Key');
-      const scope = `session_event:${sessionId}`;
+      const scope = `session_event:${sessionId}:${auth.userId}`;
+      const scopedEventKey = idempotencyKey ? `${auth.userId}:${idempotencyKey}` : undefined;
 
       const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
@@ -795,7 +800,7 @@ export class Kinetix {
         const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
           event: eventName,
           payload,
-          idempotencyKey,
+          idempotencyKey: scopedEventKey,
           requestHash,
         });
         finalSession = result.session;
@@ -805,7 +810,7 @@ export class Kinetix {
           event: eventName,
           actor,
           payload,
-          idempotencyKey,
+          idempotencyKey: scopedEventKey,
           timestamp: nowIso,
         });
         replayed = transitioned.replayed;
@@ -817,7 +822,7 @@ export class Kinetix {
             event: eventName,
             payload,
             actor,
-            idempotencyKey,
+            idempotencyKey: scopedEventKey,
             requestHash,
             startedAt: nowIso,
             effects: transitioned.effectsToExecute,

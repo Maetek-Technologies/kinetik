@@ -1,12 +1,12 @@
-# `@kinetix/server`
+# `@maetek/kinetik-server`
 
 Web-Standard Hono HTTP and SSE server for the Kinetix commerce framework. Runs on Node.js, Bun, Deno, and Cloudflare Workers via standard `Request`/`Response` handlers.
 
 ## Usage
 
 ```ts
-import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '@kinetix/adapter-memory';
-import { Kinetix } from '@kinetix/server';
+import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
+import { Kinetix } from '@maetek/kinetik-server';
 
 const kinetix = new Kinetix({
   storage: new MemoryStorageAdapter(),
