@@ -77,8 +77,8 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 - [x] **Namespace Migration (`@maetek/kinetik-*`)** — Renamed all 8 publishable packages and 5 workspace apps/examples under the `@maetek` npm scope and verified `0.1.0` release packaging.
 - [x] **Tauri v2 Bundle Identifiers** — Aligned all three Tauri apps under reverse-domain `build.kinetik.*` (`build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`).
 - [x] **`apps/web` (`kinetik.build` Landing, Live Playground & Docs Portal)** — Built React 19 + Vite 6 static site with `public/CNAME`, copyable install bar, browser-side `@maetek/kinetik-core` pricing playground, and searchable documentation (2/2 tests passing).
-- [ ] **First Public npm Release (`0.1.0`) — Priority 1** — Merge PR #1 (with payment audit fixes), add `NPM_TOKEN` repository secret in GitHub, and run `release.yml` to publish all 8 `@maetek/kinetik-*` packages at `0.1.0`.
-- [ ] **Post-Release Engineering Enhancements — Priority 2** — Add `@maetek/kinetik-eventbus-redis` (distributed multi-instance SSE fan-out) and `.github/workflows/tauri-release.yml` (tag-triggered cross-platform Tauri v2 desktop builds).
+- [x] **First Public npm Release (`0.1.0`) — Priority 1** — Merged PR #1 + 4 payment audit fixes, pushed to `main`, and published all 8 `@maetek/kinetik-*@0.1.0` packages via [Release Run #51233755464](https://github.com/Maetek-Technologies/kinetix/actions/runs/51233755464) (with git tags).
+- [x] **Post-Release Engineering Enhancements (Item 3) — Priority 2** — Added `@maetek/kinetik-eventbus-redis` (distributed multi-instance SSE fan-out for `ioredis` & `node-redis`) and `.github/workflows/tauri-release.yml` (tag-triggered cross-platform Tauri v2 desktop builds).
 - [ ] **Live DNS & Hosting Deployment (`kinetik.build`) — Deferred to Last** — Optionally point `kinetik.build` / `docs.kinetik.build` to `apps/web/dist`, `studio.kinetik.build` to `apps/studio-app/dist`, and `api.kinetik.build` to the containerized `examples/rideshare-reference` server.
 
 ---
@@ -105,3 +105,4 @@ This document tracks implementation progress across the **Kinetix (`@maetek/kine
 | Client Milestone 3 (`crates/tauri-plugin-kinetix`, `apps/operator-app`) | Pass (11/11 + `cargo check`) | Pass (11/11) | Pass | 59/59 + Rust tests | N/A (app/crate) |
 | Client Milestone 4 (`apps/studio-app` + Tauri v2 Rust) | Pass (12/12 + `cargo check`) | Pass (12/12) | Pass | 63/63 + Rust tests | N/A (app) |
 | Phase 5 Prep (`apps/web`, CI/CD, Dockerfile, `build.kinetik.*`) | Pass (13/13 + `cargo check`) | Pass (13/13) | Pass | 65/65 + Rust tests | Ready (8/8 metadata complete) |
+| Item 3 (`@maetek/kinetik-eventbus-redis`, `tauri-release.yml`) | Pass (14/14) | Pass (14/14) | Pass | 103/103 + Rust tests | Pass (`eventbus-redis@0.1.0`) |

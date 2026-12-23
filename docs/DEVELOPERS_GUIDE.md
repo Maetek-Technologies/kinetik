@@ -79,6 +79,7 @@ flowchart LR
 | `@maetek/kinetik-adapter-memory` | `packages/adapter-memory` | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
 | `@maetek/kinetik-adapter-postgres` | `packages/adapter-postgres` | Drizzle ORM + PostgreSQL storage adapter, idempotent schema bootstrap, and PostGIS SQL helpers. |
 | `@maetek/kinetik-payment-stripe` | `packages/payment-stripe` | Stripe PaymentIntents adapter (manual holds, auto `incrementAuthorization`, captures, releases, refunds, webhooks). |
+| `@maetek/kinetik-eventbus-redis` | `packages/eventbus-redis` | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
 | `@maetek/kinetik-server` | `packages/server` | Web-Standard Hono HTTP/SSE server, auth/tenant middleware, idempotency replay, and declarative side-effect executor. |
 | `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` generation. |
 | `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
@@ -501,7 +502,31 @@ const stripeEvent = payments.verifyWebhookEvent(
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
 - `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them.
 - `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
-- `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for Redis Pub/Sub, NATS, or Postgres `LISTEN/NOTIFY` when scaling horizontally).
+- `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
+
+### D. `@maetek/kinetik-eventbus-redis` (Horizontal SSE Scaling)
+
+Works with any `ioredis`-compatible client out of the box (zero driver lock-in, zero `process.env` reads), or wrap a `node-redis` v4/v5 subscriber with `createNodeRedisSubscriberAdapter`:
+
+```ts
+import {
+  RedisEventBusAdapter,
+  createNodeRedisSubscriberAdapter,
+} from '@maetek/kinetik-eventbus-redis';
+import Redis from 'ioredis';
+
+const publisher = new Redis(redisUrl);
+const subscriber = publisher.duplicate();
+const eventBus = new RedisEventBusAdapter({ publisher, subscriber });
+
+// For node-redis v4/v5:
+// const eventBus = new RedisEventBusAdapter({
+//   publisher,
+//   subscriber: createNodeRedisSubscriberAdapter(rawSubscriber),
+// });
+```
+
+Channels are URI-encoded (`{prefix}:{tenantId}:{sessionId}`), verified against incoming payloads to prevent cross-tenant spoofing, and reference-counted with serialized async subscribe/unsubscribe reconciliation.
 
 ---
 
@@ -639,7 +664,10 @@ pnpm version-packages  # Apply version bumps & update CHANGELOG.md files
 pnpm release           # Build all packages & publish to npm
 ```
 
-On GitHub, `.github/workflows/ci.yml` verifies every push/PR to `main`, and `.github/workflows/release.yml` automates version PRs and npm publishing when `NPM_TOKEN` is configured.
+On GitHub:
+- `.github/workflows/ci.yml` verifies every push/PR to `main`.
+- `.github/workflows/release.yml` automates version PRs and npm publishing when `NPM_TOKEN` is configured.
+- `.github/workflows/tauri-release.yml` builds macOS, Linux, and Windows Tauri v2 desktop installers for `customer-app`, `operator-app`, and `studio-app` on `desktop-v*` tags (creating a draft GitHub Release) or manual `workflow_dispatch`.
 
 ### `kinetik.build` Deployment Topology
 

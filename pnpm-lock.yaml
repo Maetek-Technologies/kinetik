@@ -462,6 +462,19 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
 
+  packages/eventbus-redis:
+    dependencies:
+      '@maetek/kinetik-core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@maetek/kinetik-adapter-memory':
+        specifier: workspace:*
+        version: link:../adapter-memory
+      '@maetek/kinetik-server':
+        specifier: workspace:*
+        version: link:../server
+
   packages/payment-stripe:
     dependencies:
       '@maetek/kinetik-core':

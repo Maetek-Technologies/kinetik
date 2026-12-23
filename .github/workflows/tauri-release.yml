@@ -1,0 +1,116 @@
+name: Tauri Desktop Release
+
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Desktop app to build
+        type: choice
+        default: all
+        options:
+          - all
+          - customer-app
+          - operator-app
+          - studio-app
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.app }} (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == matrix.app
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [customer-app, operator-app, studio-app]
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/${{ matrix.app }}/src-tauri -> target
+
+      - name: Install Tauri Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev
+
+      - name: Install JS workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build app workspace dependencies and frontend
+        run: pnpm --filter @maetek/kinetik-${{ matrix.app }}... build
+
+      - name: Build Tauri v2 desktop bundle
+        run: pnpm --filter @maetek/kinetik-${{ matrix.app }} tauri build
+        # Optional code signing / notarization secrets can be wired here when ready:
+        # env:
+        #   APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        #   APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        #   APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        #   APPLE_ID: ${{ secrets.APPLE_ID }}
+        #   APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        #   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        #   TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinetik-${{ matrix.app }}-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.dmg
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.app.tar.gz
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.deb
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.AppImage
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.rpm
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.msi
+            apps/${{ matrix.app }}/src-tauri/target/release/bundle/**/*.exe
+
+  publish-draft-release:
+    name: Publish Draft GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Create draft GitHub Release with installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s globstar nullglob
+          files=(release-artifacts/**/*.{dmg,app.tar.gz,deb,AppImage,rpm,msi,exe})
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No installer artifacts found under release-artifacts/"
+            exit 1
+          fi
+          gh release create "${{ github.ref_name }}" \
+            --draft \
+            --generate-notes \
+            --title "Kinetix Desktop ${{ github.ref_name }}" \
+            "${files[@]}"

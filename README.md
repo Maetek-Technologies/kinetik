@@ -26,6 +26,7 @@ kinetix/
 │   ├── adapter-memory/          # @maetek/kinetik-adapter-memory — In-memory storage, payment & event bus
 │   ├── adapter-postgres/        # @maetek/kinetik-adapter-postgres — Drizzle ORM + Postgres/PostGIS adapter
 │   ├── payment-stripe/          # @maetek/kinetik-payment-stripe — Stripe PaymentIntents adapter
+│   ├── eventbus-redis/          # @maetek/kinetik-eventbus-redis — Redis Pub/Sub SSE event bus
 │   ├── server/                  # @maetek/kinetik-server — Web-Standard Hono HTTP & SSE server
 │   ├── client/                  # @maetek/kinetik-client — Isomorphic fetch + SSE SDK for Tauri v2 & web
 │   ├── react/                   # @maetek/kinetik-react — Headless React provider & hooks
@@ -52,6 +53,7 @@ kinetix/
 | [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server and two-sided rider/driver demo walkthrough. |
 | [`@maetek/kinetik-adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
 | [`@maetek/kinetik-payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
+| [`@maetek/kinetik-eventbus-redis`](./packages/eventbus-redis) | **Implemented** | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
 | [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
 | [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
 | [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |

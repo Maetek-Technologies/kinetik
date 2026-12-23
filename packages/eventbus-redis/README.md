@@ -1,0 +1,49 @@
+# `@maetek/kinetik-eventbus-redis`
+
+Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance **Kinetix** (`@maetek/kinetik-server`) SSE fan-out.
+
+- Zero native or Redis driver dependencies — works with **`ioredis`**, **`redis` (`node-redis` v4/v5)**, or any compatible client (e.g., Valkey).
+- URI-encoded channel keys (`{prefix}:{tenantId}:{sessionId}`) plus payload channel-matching checks to prevent cross-tenant spoofing.
+- Serialized per-channel `subscribe`/`unsubscribe` reconciliation and subscriber exception isolation.
+- Zero `process.env` reads.
+
+## Usage with `ioredis`
+
+```ts
+import { RedisEventBusAdapter } from '@maetek/kinetik-eventbus-redis';
+import { createKinetixServer } from '@maetek/kinetik-server';
+import Redis from 'ioredis';
+
+const publisher = new Redis(redisUrl);
+const subscriber = publisher.duplicate();
+
+const eventBus = new RedisEventBusAdapter({
+  publisher,
+  subscriber,
+  channelPrefix: 'kinetik:events',
+  onError: ({ phase, channel, error }) => {
+    console.error(`[kinetik-eventbus-redis:${phase}] ${channel}`, error);
+  },
+});
+
+const kinetix = createKinetixServer({ storage, payments, eventBus, auth });
+```
+
+## Usage with `node-redis` (v4 / v5)
+
+```ts
+import {
+  RedisEventBusAdapter,
+  createNodeRedisSubscriberAdapter,
+} from '@maetek/kinetik-eventbus-redis';
+import { createClient } from 'redis';
+
+const publisher = createClient({ url: redisUrl });
+const rawSubscriber = publisher.duplicate();
+await Promise.all([publisher.connect(), rawSubscriber.connect()]);
+
+const eventBus = new RedisEventBusAdapter({
+  publisher,
+  subscriber: createNodeRedisSubscriberAdapter(rawSubscriber),
+});
+```
