@@ -1,0 +1,292 @@
+import type { CheckoutWorkflow, Product, RuleSet, ValidationIssue } from '@kinetix/core';
+import { KinetixClientError } from './errors';
+import { subscribeToSessionStream } from './sse';
+import type {
+  CatalogProductResponse,
+  CreateQuoteRequest,
+  CreateQuoteResponse,
+  CreateSessionRequest,
+  CreateSessionResponse,
+  DispatchEventRequest,
+  DispatchEventResponse,
+  FetchLike,
+  GetSessionResponse,
+  HealthResponse,
+  KinetixClientConfig,
+  PublishTelemetryRequest,
+  PublishTelemetryResponse,
+  RequestOptions,
+  SessionSubscription,
+  StreamSessionOptions,
+} from './types';
+
+function defaultGenerateIdempotencyKey(): string {
+  const globalCrypto = globalThis.crypto;
+  if (globalCrypto && typeof globalCrypto.randomUUID === 'function') {
+    return globalCrypto.randomUUID();
+  }
+  return `idem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function normalizeBaseUrl(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+interface EnvelopeSuccess<T> {
+  ok: true;
+  data: T;
+}
+
+interface EnvelopeError {
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+    issues?: ValidationIssue[];
+  };
+}
+
+type ApiEnvelope<T> = EnvelopeSuccess<T> | EnvelopeError;
+
+export interface KinetixAdminClient {
+  upsertProduct(product: Product, options?: RequestOptions): Promise<Product>;
+  listProducts(options?: { activeOnly?: boolean } & RequestOptions): Promise<Product[]>;
+  upsertRuleSet(ruleSet: RuleSet, options?: RequestOptions): Promise<RuleSet>;
+  listRuleSets(options?: RequestOptions): Promise<RuleSet[]>;
+  upsertWorkflow(workflow: CheckoutWorkflow, options?: RequestOptions): Promise<CheckoutWorkflow>;
+  listWorkflows(options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+}
+
+export class KinetixClient {
+  public readonly admin: KinetixAdminClient;
+
+  private readonly baseUrl: string;
+  private readonly tenantId?: string;
+  private readonly getAuthToken?: KinetixClientConfig['getAuthToken'];
+  private readonly defaultHeaders: Record<string, string>;
+  private readonly fetchImpl: FetchLike;
+  private readonly generateIdempotencyKey: () => string;
+
+  constructor(config: KinetixClientConfig) {
+    this.baseUrl = normalizeBaseUrl(config.baseUrl);
+    this.tenantId = config.tenantId;
+    this.getAuthToken = config.getAuthToken;
+    this.defaultHeaders = { ...(config.headers ?? {}) };
+    this.fetchImpl = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.generateIdempotencyKey = config.generateIdempotencyKey ?? defaultGenerateIdempotencyKey;
+
+    this.admin = {
+      upsertProduct: async (product, options) => {
+        const res = await this.request<{ product: Product }>('POST', '/v1/admin/products', {
+          body: product,
+          options,
+        });
+        return res.product;
+      },
+      listProducts: async (options) => {
+        const query = options?.activeOnly ? '?activeOnly=true' : '';
+        const res = await this.request<{ products: Product[] }>(
+          'GET',
+          `/v1/admin/products${query}`,
+          { options },
+        );
+        return res.products;
+      },
+      upsertRuleSet: async (ruleSet, options) => {
+        const res = await this.request<{ ruleSet: RuleSet }>('POST', '/v1/admin/rulesets', {
+          body: ruleSet,
+          options,
+        });
+        return res.ruleSet;
+      },
+      listRuleSets: async (options) => {
+        const res = await this.request<{ ruleSets: RuleSet[] }>('GET', '/v1/admin/rulesets', {
+          options,
+        });
+        return res.ruleSets;
+      },
+      upsertWorkflow: async (workflow, options) => {
+        const res = await this.request<{ workflow: CheckoutWorkflow }>(
+          'POST',
+          '/v1/admin/workflows',
+          { body: workflow, options },
+        );
+        return res.workflow;
+      },
+      listWorkflows: async (options) => {
+        const res = await this.request<{ workflows: CheckoutWorkflow[] }>(
+          'GET',
+          '/v1/admin/workflows',
+          { options },
+        );
+        return res.workflows;
+      },
+    };
+  }
+
+  private async buildHeaders(
+    options?: RequestOptions,
+    includeJson = false,
+  ): Promise<Record<string, string>> {
+    const headers: Record<string, string> = { ...this.defaultHeaders };
+
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    if (this.tenantId) {
+      headers['X-Kinetix-Tenant'] = this.tenantId;
+    }
+
+    if (this.getAuthToken) {
+      const token = await this.getAuthToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    }
+
+    if (options?.headers) {
+      Object.assign(headers, options.headers);
+    }
+
+    if (options?.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey;
+    }
+
+    return headers;
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    params: { body?: unknown; options?: RequestOptions } = {},
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const hasBody = params.body !== undefined;
+    const headers = await this.buildHeaders(params.options, hasBody);
+
+    const response = await this.fetchImpl(url, {
+      method,
+      headers,
+      body: hasBody ? JSON.stringify(params.body) : undefined,
+      signal: params.options?.signal,
+    });
+
+    let payload: ApiEnvelope<T>;
+    try {
+      payload = (await response.json()) as ApiEnvelope<T>;
+    } catch {
+      throw new KinetixClientError({
+        status: response.status,
+        code: 'INVALID_RESPONSE',
+        message: `Expected JSON response from ${method} ${path} (status ${response.status})`,
+      });
+    }
+
+    if (!response.ok || !payload.ok) {
+      if (!payload.ok && payload.error) {
+        throw new KinetixClientError({
+          status: response.status,
+          code: payload.error.code,
+          message: payload.error.message,
+          details: payload.error.details,
+          issues: payload.error.issues,
+        });
+      }
+      throw new KinetixClientError({
+        status: response.status,
+        code: 'REQUEST_FAILED',
+        message: `Request ${method} ${path} failed with status ${response.status}`,
+      });
+    }
+
+    return payload.data;
+  }
+
+  async health(options?: RequestOptions): Promise<HealthResponse> {
+    return this.request<HealthResponse>('GET', '/v1/health', { options });
+  }
+
+  async getProduct(slug: string, options?: RequestOptions): Promise<CatalogProductResponse> {
+    return this.request<CatalogProductResponse>(
+      'GET',
+      `/v1/catalog/products/${encodeURIComponent(slug)}`,
+      { options },
+    );
+  }
+
+  async createQuote(
+    input: CreateQuoteRequest,
+    options?: RequestOptions,
+  ): Promise<CreateQuoteResponse> {
+    return this.request<CreateQuoteResponse>('POST', '/v1/quotes', {
+      body: input,
+      options,
+    });
+  }
+
+  async createSession(
+    input: CreateSessionRequest,
+    options?: RequestOptions,
+  ): Promise<CreateSessionResponse> {
+    const idempotencyKey = options?.idempotencyKey ?? this.generateIdempotencyKey();
+    return this.request<CreateSessionResponse>('POST', '/v1/checkout/sessions', {
+      body: input,
+      options: { ...options, idempotencyKey },
+    });
+  }
+
+  async getSession(sessionId: string, options?: RequestOptions): Promise<GetSessionResponse> {
+    return this.request<GetSessionResponse>(
+      'GET',
+      `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+      { options },
+    );
+  }
+
+  async dispatchEvent(
+    sessionId: string,
+    input: DispatchEventRequest,
+    options?: RequestOptions,
+  ): Promise<DispatchEventResponse> {
+    const idempotencyKey = options?.idempotencyKey ?? this.generateIdempotencyKey();
+    return this.request<DispatchEventResponse>(
+      'POST',
+      `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/events`,
+      {
+        body: input,
+        options: { ...options, idempotencyKey },
+      },
+    );
+  }
+
+  async publishTelemetry(
+    sessionId: string,
+    input: PublishTelemetryRequest,
+    options?: RequestOptions,
+  ): Promise<PublishTelemetryResponse> {
+    return this.request<PublishTelemetryResponse>(
+      'POST',
+      `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/telemetry`,
+      {
+        body: input,
+        options,
+      },
+    );
+  }
+
+  subscribeSession(sessionId: string, options: StreamSessionOptions): SessionSubscription {
+    const url = `${this.baseUrl}/v1/checkout/sessions/${encodeURIComponent(sessionId)}/stream`;
+    return subscribeToSessionStream({
+      url,
+      fetchImpl: this.fetchImpl,
+      buildHeaders: () => this.buildHeaders(),
+      options,
+    });
+  }
+}
+
+export function createKinetixClient(config: KinetixClientConfig): KinetixClient {
+  return new KinetixClient(config);
+}

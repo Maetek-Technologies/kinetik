@@ -1,0 +1,160 @@
+import {
+  KinetixEligibilityError,
+  KinetixError,
+  KinetixRuleError,
+  KinetixValidationError,
+  KinetixWorkflowError,
+  type ValidationIssue,
+} from '@kinetix/core';
+import type { ApiErrorEnvelope } from './types';
+
+export class HttpError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly details?: Record<string, unknown>;
+  public readonly issues?: ValidationIssue[];
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    options?: {
+      details?: Record<string, unknown>;
+      issues?: ValidationIssue[];
+    },
+  ) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+    this.code = code;
+    this.details = options?.details;
+    this.issues = options?.issues;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface MappedHttpError {
+  status: number;
+  body: ApiErrorEnvelope;
+}
+
+export function mapErrorToHttp(err: unknown): MappedHttpError {
+  if (err instanceof HttpError) {
+    return {
+      status: err.status,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+          ...(err.issues ? { issues: err.issues } : {}),
+        },
+      },
+    };
+  }
+
+  if (err instanceof KinetixValidationError) {
+    return {
+      status: 422,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          issues: err.issues,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      },
+    };
+  }
+
+  if (err instanceof KinetixEligibilityError) {
+    return {
+      status: 422,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          details: { ...(err.details ?? {}), rejections: err.rejections },
+        },
+      },
+    };
+  }
+
+  if (err instanceof KinetixWorkflowError) {
+    let status = 409;
+    if (err.code === 'UNAUTHORIZED_ACTOR') {
+      status = 403;
+    } else if (err.code === 'INVALID_TRANSITION_PAYLOAD' || err.code === 'GUARD_FAILED') {
+      status = 422;
+    }
+
+    return {
+      status,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          details: {
+            ...(err.details ?? {}),
+            ...(err.fromState ? { fromState: err.fromState } : {}),
+            ...(err.event ? { event: err.event } : {}),
+            ...(err.actorRole ? { actorRole: err.actorRole } : {}),
+          },
+        },
+      },
+    };
+  }
+
+  if (err instanceof KinetixRuleError) {
+    return {
+      status: 422,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      },
+    };
+  }
+
+  if (err instanceof KinetixError) {
+    let status = 400;
+    if (err.code === 'PAYMENT_FAILED') {
+      status = 402;
+    } else if (err.code === 'PAYMENT_NOT_FOUND' || err.code === 'NOT_FOUND') {
+      status = 404;
+    } else if (err.code === 'DUPLICATE_SLUG' || err.code === 'CONFLICT') {
+      status = 409;
+    }
+
+    return {
+      status,
+      body: {
+        ok: false,
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      },
+    };
+  }
+
+  const message = err instanceof Error ? err.message : 'An unexpected internal error occurred';
+  return {
+    status: 500,
+    body: {
+      ok: false,
+      error: {
+        code: 'INTERNAL_ERROR',
+        message,
+      },
+    },
+  };
+}

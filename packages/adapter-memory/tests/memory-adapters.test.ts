@@ -1,0 +1,192 @@
+import { KinetixError, type Product } from '@kinetix/core';
+import { describe, expect, it } from 'vitest';
+import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '../src/index';
+
+const sampleProduct: Product = {
+  id: 'prod_1',
+  tenantId: 'tnt_a',
+  slug: 'city-ride',
+  name: 'City Ride',
+  archetype: 'digital',
+  baseCurrency: 'USD',
+  active: true,
+  inputSchema: { type: 'object', properties: {} },
+  fulfillmentConfig: { deliveryMethod: 'api_entitlement' },
+};
+
+describe('MemoryStorageAdapter', () => {
+  it('enforces tenant isolation and deep-clone immutability', async () => {
+    const storage = new MemoryStorageAdapter();
+    const saved = await storage.saveProduct('tnt_a', sampleProduct);
+    saved.name = 'Mutated Name';
+
+    const loadedA = await storage.getProductBySlug('tnt_a', 'city-ride');
+    const loadedB = await storage.getProductBySlug('tnt_b', 'city-ride');
+
+    expect(loadedA?.name).toBe('City Ride');
+    expect(loadedB).toBeNull();
+    expect(await storage.listProducts('tnt_a')).toHaveLength(1);
+    expect(await storage.listProducts('tnt_b')).toHaveLength(0);
+  });
+
+  it('prevents duplicate slugs across different product IDs and cleans up renamed slugs', async () => {
+    const storage = new MemoryStorageAdapter();
+    await storage.saveProduct('tnt_a', sampleProduct);
+
+    await expect(storage.saveProduct('tnt_a', { ...sampleProduct, id: 'prod_2' })).rejects.toThrow(
+      KinetixError,
+    );
+
+    await storage.saveProduct('tnt_a', { ...sampleProduct, slug: 'metro-ride' });
+    expect(await storage.getProductBySlug('tnt_a', 'city-ride')).toBeNull();
+    expect((await storage.getProductBySlug('tnt_a', 'metro-ride'))?.id).toBe('prod_1');
+  });
+});
+
+describe('MemoryPaymentAdapter', () => {
+  it('supports pre-auth hold, adjusted capture, partial/full refund, and idempotency', async () => {
+    let clock = 0;
+    const payments = new MemoryPaymentAdapter({
+      now: () => `2026-12-22T12:00:0${clock++}Z`,
+    });
+
+    const hold1 = await payments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+      idempotencyKey: 'hold_key',
+    });
+    const hold2 = await payments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+      idempotencyKey: 'hold_key',
+    });
+    expect(hold1.id).toBe('pi_mem_1');
+    expect(hold2).toEqual(hold1);
+    expect(payments.listIntents('tnt_a')).toHaveLength(1);
+
+    const captured = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      paymentIntentId: hold1.id,
+      amountMinor: 2450,
+      currency: 'USD',
+    });
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(2450);
+
+    const partial = await payments.refund({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      paymentIntentId: hold1.id,
+      amountMinor: 450,
+    });
+    expect(partial.status).toBe('captured');
+    expect(partial.refundedAmountMinor).toBe(450);
+
+    const full = await payments.refund({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      paymentIntentId: hold1.id,
+    });
+    expect(full.status).toBe('refunded');
+    expect(full.refundedAmountMinor).toBe(2450);
+  });
+
+  it('supports immediate capture, release hold, invalid state checks, and failure injection', async () => {
+    const payments = new MemoryPaymentAdapter();
+    const direct = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_2',
+      paymentMethodId: 'pm_instant',
+      amountMinor: 1500,
+      currency: 'USD',
+    });
+    expect(direct.status).toBe('captured');
+
+    const hold = await payments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3',
+      paymentMethodId: 'pm_card',
+      amountMinor: 1000,
+      currency: 'USD',
+    });
+    const released = await payments.releaseHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3',
+      paymentIntentId: hold.id,
+      reason: 'customer_cancelled',
+    });
+    expect(released.status).toBe('released');
+
+    await expect(
+      payments.capture({
+        tenantId: 'tnt_a',
+        sessionId: 'sess_3',
+        paymentIntentId: hold.id,
+        amountMinor: 1000,
+        currency: 'USD',
+      }),
+    ).rejects.toThrow(KinetixError);
+
+    const failing = new MemoryPaymentAdapter({
+      shouldFail: (op) => (op === 'createHold' ? 'Card declined' : null),
+    });
+    await expect(
+      failing.createHold({
+        tenantId: 'tnt_a',
+        sessionId: 'sess_4',
+        paymentMethodId: 'pm_bad',
+        amountMinor: 500,
+        currency: 'USD',
+      }),
+    ).rejects.toThrow('Card declined');
+  });
+});
+
+describe('MemoryEventBusAdapter', () => {
+  it('delivers events per tenant/session, isolates listener errors, and unsubscribes cleanly', async () => {
+    const bus = new MemoryEventBusAdapter();
+    const received: string[] = [];
+
+    bus.subscribe('tnt_a', 'sess_1', () => {
+      throw new Error('listener boom');
+    });
+    const unsub = bus.subscribe('tnt_a', 'sess_1', (event) => {
+      received.push(event.id);
+    });
+    bus.subscribe('tnt_b', 'sess_1', (event) => {
+      received.push(`wrong:${event.id}`);
+    });
+
+    await bus.publish({
+      id: 'evt_1',
+      type: 'session.transitioned',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-22T12:00:00Z',
+      data: { toState: 'PreAuthHold' },
+    });
+
+    unsub();
+    unsub(); // idempotent unsubscribe
+
+    await bus.publish({
+      id: 'evt_2',
+      type: 'session.telemetry',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-22T12:00:01Z',
+      data: { lat: 37.77, lng: -122.41 },
+    });
+
+    expect(received).toEqual(['evt_1']);
+    expect(bus.getPublishedEvents('tnt_a', 'sess_1')).toHaveLength(2);
+    expect(bus.getPublishedEvents('tnt_b', 'sess_1')).toHaveLength(0);
+  });
+});

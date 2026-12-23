@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+
+# OS & editor
+.DS_Store
+
+# Environment
+.env
+.env.*
+
+# Packed tarballs
+*.tgz
+
+# Rust / Tauri build artifacts
+target/

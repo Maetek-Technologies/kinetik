@@ -1,0 +1,174 @@
+import {
+  type CheckoutSession,
+  type CheckoutWorkflow,
+  type IdempotencyRecord,
+  KinetixError,
+  type ListProductsOptions,
+  type Product,
+  type RuleSet,
+  type StorageAdapter,
+  type StoredQuote,
+} from '@kinetix/core';
+import { deepClone } from './clone';
+
+function getOrCreateBucket<T>(
+  store: Map<string, Map<string, T>>,
+  tenantId: string,
+): Map<string, T> {
+  let bucket = store.get(tenantId);
+  if (!bucket) {
+    bucket = new Map<string, T>();
+    store.set(tenantId, bucket);
+  }
+  return bucket;
+}
+
+export class MemoryStorageAdapter implements StorageAdapter {
+  private readonly products = new Map<string, Map<string, Product>>();
+  private readonly productSlugs = new Map<string, Map<string, string>>();
+  private readonly ruleSets = new Map<string, Map<string, RuleSet>>();
+  private readonly workflows = new Map<string, Map<string, CheckoutWorkflow>>();
+  private readonly quotes = new Map<string, Map<string, StoredQuote>>();
+  private readonly sessions = new Map<string, Map<string, CheckoutSession>>();
+  private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
+
+  async saveProduct(tenantId: string, product: Product): Promise<Product> {
+    const bucket = getOrCreateBucket(this.products, tenantId);
+    const slugIndex = getOrCreateBucket(this.productSlugs, tenantId);
+
+    const existingOwner = slugIndex.get(product.slug);
+    if (existingOwner !== undefined && existingOwner !== product.id) {
+      throw new KinetixError(
+        'DUPLICATE_SLUG',
+        `Product slug "${product.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
+        { tenantId, slug: product.slug, existingProductId: existingOwner },
+      );
+    }
+
+    const previous = bucket.get(product.id);
+    if (previous && previous.slug !== product.slug) {
+      slugIndex.delete(previous.slug);
+    }
+
+    const cloned = deepClone(product);
+    bucket.set(cloned.id, cloned);
+    slugIndex.set(cloned.slug, cloned.id);
+    return deepClone(cloned);
+  }
+
+  async getProductById(tenantId: string, productId: string): Promise<Product | null> {
+    const found = this.products.get(tenantId)?.get(productId);
+    return found ? deepClone(found) : null;
+  }
+
+  async getProductBySlug(tenantId: string, slug: string): Promise<Product | null> {
+    const productId = this.productSlugs.get(tenantId)?.get(slug);
+    if (!productId) {
+      return null;
+    }
+    return this.getProductById(tenantId, productId);
+  }
+
+  async listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]> {
+    const bucket = this.products.get(tenantId);
+    if (!bucket) {
+      return [];
+    }
+    const items = Array.from(bucket.values());
+    const filtered = options?.activeOnly ? items.filter((item) => item.active) : items;
+    return filtered.map((item) => deepClone(item));
+  }
+
+  async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
+    const bucket = getOrCreateBucket(this.ruleSets, tenantId);
+    const cloned = deepClone(ruleSet);
+    bucket.set(cloned.id, cloned);
+    return deepClone(cloned);
+  }
+
+  async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
+    const found = this.ruleSets.get(tenantId)?.get(ruleSetId);
+    return found ? deepClone(found) : null;
+  }
+
+  async listRuleSets(tenantId: string): Promise<RuleSet[]> {
+    const bucket = this.ruleSets.get(tenantId);
+    if (!bucket) {
+      return [];
+    }
+    return Array.from(bucket.values()).map((item) => deepClone(item));
+  }
+
+  async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
+    const bucket = getOrCreateBucket(this.workflows, tenantId);
+    const cloned = deepClone(workflow);
+    bucket.set(cloned.id, cloned);
+    return deepClone(cloned);
+  }
+
+  async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
+    const found = this.workflows.get(tenantId)?.get(workflowId);
+    return found ? deepClone(found) : null;
+  }
+
+  async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
+    const bucket = this.workflows.get(tenantId);
+    if (!bucket) {
+      return [];
+    }
+    return Array.from(bucket.values()).map((item) => deepClone(item));
+  }
+
+  async saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote> {
+    const bucket = getOrCreateBucket(this.quotes, tenantId);
+    const cloned = deepClone(quote);
+    bucket.set(cloned.id, cloned);
+    return deepClone(cloned);
+  }
+
+  async getQuoteById(tenantId: string, quoteId: string): Promise<StoredQuote | null> {
+    const found = this.quotes.get(tenantId)?.get(quoteId);
+    return found ? deepClone(found) : null;
+  }
+
+  async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
+    const bucket = getOrCreateBucket(this.sessions, tenantId);
+    const cloned = deepClone(session);
+    bucket.set(cloned.id, cloned);
+    return deepClone(cloned);
+  }
+
+  async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
+    const found = this.sessions.get(tenantId)?.get(sessionId);
+    return found ? deepClone(found) : null;
+  }
+
+  async getIdempotencyRecord(
+    tenantId: string,
+    scope: string,
+    key: string,
+  ): Promise<IdempotencyRecord | null> {
+    const found = this.idempotencyRecords.get(tenantId)?.get(`${scope}:${key}`);
+    return found ? deepClone(found) : null;
+  }
+
+  async saveIdempotencyRecord(
+    tenantId: string,
+    record: IdempotencyRecord,
+  ): Promise<IdempotencyRecord> {
+    const bucket = getOrCreateBucket(this.idempotencyRecords, tenantId);
+    const cloned = deepClone(record);
+    bucket.set(`${cloned.scope}:${cloned.key}`, cloned);
+    return deepClone(cloned);
+  }
+
+  clear(): void {
+    this.products.clear();
+    this.productSlugs.clear();
+    this.ruleSets.clear();
+    this.workflows.clear();
+    this.quotes.clear();
+    this.sessions.clear();
+    this.idempotencyRecords.clear();
+  }
+}

@@ -1,0 +1,408 @@
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@kinetix/adapter-memory';
+import type {
+  CheckoutWorkflow,
+  GeoPoint,
+  GeoPolygon,
+  KinetixStreamEvent,
+  OnDemandService,
+  RuleSet,
+} from '@kinetix/core';
+import { type KinetixAuthContext, createKinetixServer } from '@kinetix/server';
+import { describe, expect, it } from 'vitest';
+import {
+  type FetchLike,
+  KinetixClientError,
+  type StreamConnectionState,
+  createKinetixClient,
+  parseSseChunk,
+  subscribeToSessionStream,
+} from '../src/index';
+
+const TENANT_ID = 'tnt_client_test';
+const GEOFENCE: GeoPolygon = [
+  { lat: 37.7, lng: -122.52 },
+  { lat: 37.7, lng: -122.36 },
+  { lat: 37.82, lng: -122.36 },
+  { lat: 37.82, lng: -122.52 },
+];
+const PICKUP: GeoPoint = { lat: 37.7749, lng: -122.4194 };
+const DROPOFF: GeoPoint = { lat: 37.7897, lng: -122.4014 };
+const OUTSIDE: GeoPoint = { lat: 37.6213, lng: -122.379 };
+
+const product: OnDemandService = {
+  id: 'prod_ride',
+  tenantId: TENANT_ID,
+  slug: 'city-ride',
+  name: 'City Ride',
+  archetype: 'on_demand_service',
+  baseCurrency: 'USD',
+  defaultWorkflowId: 'wf_ride',
+  defaultRuleSetId: 'rs_ride',
+  active: true,
+  inputSchema: {
+    type: 'object',
+    required: ['origin', 'destination', 'vehicleTier'],
+    properties: {
+      origin: { type: 'object', format: 'coordinates', properties: {} },
+      destination: { type: 'object', format: 'coordinates', properties: {} },
+      vehicleTier: { type: 'string', enum: ['standard', 'xl'] },
+    },
+  },
+  fulfillmentConfig: {
+    requiresOperatorMatch: true,
+    requiresOriginDestination: true,
+    supportsLiveMetering: true,
+    serviceTiers: [
+      { code: 'standard', label: 'Standard', capacity: 4 },
+      { code: 'xl', label: 'XL', capacity: 6 },
+    ],
+  },
+};
+
+const ruleSet: RuleSet = {
+  id: 'rs_ride',
+  tenantId: TENANT_ID,
+  name: 'City Ride Pricing',
+  version: 1,
+  currency: 'USD',
+  roundingMode: 'half_even',
+  rules: [
+    {
+      id: 'elig_pickup',
+      name: 'Pickup geofence',
+      phase: 'eligibility',
+      priority: 1,
+      enabled: true,
+      conditions: {
+        not: { fact: 'inputs.origin', operator: 'within_polygon', value: 'env.geofences.downtown' },
+      },
+      actions: [{ type: 'reject', code: 'OUT_OF_ZONE', message: 'Outside service zone' }],
+    },
+    {
+      id: 'base_fare',
+      name: 'Base fare',
+      phase: 'base_rate',
+      priority: 1,
+      enabled: true,
+      conditions: {},
+      actions: [
+        { type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 400 },
+        {
+          type: 'add_per_unit',
+          code: 'DIST',
+          label: 'Distance',
+          fact: 'metrics.distanceMiles',
+          rateMinor: 200,
+        },
+      ],
+    },
+  ],
+};
+
+const workflow: CheckoutWorkflow = {
+  id: 'wf_ride',
+  tenantId: TENANT_ID,
+  name: 'Ride Flow',
+  version: 1,
+  initialState: 'Quote',
+  states: {
+    Quote: {
+      id: 'Quote',
+      label: 'Quote',
+      terminal: false,
+      uiStepSchema: { stepType: 'payment_authorization' },
+      transitions: [
+        {
+          event: 'AUTHORIZE',
+          target: 'Matched',
+          allowedActors: ['customer'],
+          payloadSchema: {
+            type: 'object',
+            required: ['paymentMethodId'],
+            properties: { paymentMethodId: { type: 'string', minLength: 1 } },
+          },
+          effects: [{ type: 'CREATE_PAYMENT_HOLD' }, { type: 'EMIT_DISPATCH_EVENT' }],
+        },
+      ],
+    },
+    Matched: {
+      id: 'Matched',
+      label: 'Matched',
+      terminal: false,
+      uiStepSchema: { stepType: 'live_fulfillment' },
+      transitions: [
+        {
+          event: 'COMPLETE',
+          target: 'Done',
+          allowedActors: ['operator'],
+          effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+        },
+      ],
+    },
+    Done: {
+      id: 'Done',
+      label: 'Done',
+      terminal: true,
+      uiStepSchema: { stepType: 'post_fulfillment' },
+      transitions: [],
+    },
+  },
+};
+
+function createHarness() {
+  const storage = new MemoryStorageAdapter();
+  const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+  const eventBus = new MemoryEventBusAdapter();
+  const users: Record<string, KinetixAuthContext> = {
+    tok_admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
+    tok_cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
+    tok_op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
+  };
+  let seq = 0;
+
+  const server = createKinetixServer({
+    storage,
+    payments,
+    eventBus,
+    now: () => '2026-12-22T08:00:00Z',
+    generateId: (prefix) => `${prefix}_${++seq}`,
+    auth: {
+      verifyRequest: (req) => {
+        const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+        return token ? (users[token] ?? null) : null;
+      },
+    },
+  });
+
+  const serverFetch: FetchLike = async (input, init) => server.fetch(new Request(input, init));
+
+  const makeClient = (token?: string) =>
+    createKinetixClient({
+      baseUrl: 'https://kinetix.test/',
+      tenantId: TENANT_ID,
+      getAuthToken: () => token,
+      fetch: serverFetch,
+    });
+
+  return { makeClient, payments };
+}
+
+describe('@kinetix/client', () => {
+  it('parses chunked SSE streams with CRLF, comments, and multi-line data', () => {
+    const first = parseSseChunk(
+      '',
+      ': heartbeat\r\nid: evt_1\r\nevent: session.snapshot\r\ndata: {"a":',
+    );
+    expect(first.frames).toHaveLength(0);
+
+    const second = parseSseChunk(
+      first.remainder,
+      '1}\r\n\r\nid: evt_2\ndata: line1\ndata: line2\n\n',
+    );
+    expect(second.remainder).toBe('');
+    expect(second.frames).toEqual([
+      { id: 'evt_1', event: 'session.snapshot', data: '{"a":1}' },
+      { id: 'evt_2', event: undefined, data: 'line1\nline2' },
+    ]);
+  });
+
+  it('drives admin, catalog, quotes, idempotent transitions, telemetry, and live SSE', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    expect((await customer.health()).status).toBe('ok');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+    expect(await admin.admin.listProducts()).toHaveLength(1);
+    expect(await admin.admin.listRuleSets()).toHaveLength(1);
+    expect(await admin.admin.listWorkflows()).toHaveLength(1);
+
+    const catalog = await customer.getProduct('city-ride');
+    expect(catalog.product.slug).toBe('city-ride');
+    expect(catalog.workflow?.id).toBe('wf_ride');
+
+    // Ineligible quote throws typed KinetixClientError
+    await expect(
+      customer.createQuote({
+        productSlug: 'city-ride',
+        inputs: { origin: OUTSIDE, destination: DROPOFF, vehicleTier: 'standard' },
+        metrics: { distanceMiles: 3 },
+        environment: { geofences: { downtown: GEOFENCE } },
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetixClientError',
+      status: 422,
+      code: 'QUOTE_INELIGIBLE',
+    });
+
+    // Eligible quote: 400 + 3*200 = 1000
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    expect(quote.result.totalMinor).toBe(1000);
+
+    const { session } = await customer.createSession({ quoteId: quote.id });
+    const receivedEvents: KinetixStreamEvent[] = [];
+    const states: StreamConnectionState[] = [];
+
+    const subscription = customer.subscribeSession(session.id, {
+      onEvent: (event) => receivedEvents.push(event),
+      onStateChange: (state) => states.push(state),
+    });
+
+    // Allow snapshot to arrive
+    await new Promise((r) => setTimeout(r, 15));
+
+    const firstAuth = await customer.dispatchEvent(
+      session.id,
+      { event: 'AUTHORIZE', payload: { paymentMethodId: 'pm_card' } },
+      { idempotencyKey: 'idem_client_auth' },
+    );
+    expect(firstAuth.toState).toBe('Matched');
+    expect(firstAuth.replayed).toBe(false);
+
+    const replayAuth = await customer.dispatchEvent(
+      session.id,
+      { event: 'AUTHORIZE', payload: { paymentMethodId: 'pm_card' } },
+      { idempotencyKey: 'idem_client_auth' },
+    );
+    expect(replayAuth.replayed).toBe(true);
+    expect(harness.payments.listIntents(TENANT_ID)).toHaveLength(1);
+
+    await operator.publishTelemetry(session.id, {
+      coordinates: PICKUP,
+      heading: 90,
+      speedKmh: 30,
+      etaSeconds: 120,
+    });
+
+    // Actual distance 5 miles -> 400 + 5*200 = 1400 + 200 tip = 1600
+    const completed = await operator.dispatchEvent(session.id, {
+      event: 'COMPLETE',
+      payload: { actualDistanceMiles: 5, tipMinor: 200 },
+    });
+    expect(completed.toState).toBe('Done');
+    expect(completed.session.context.capturedAmountMinor).toBe(1600);
+
+    const fetched = await customer.getSession(session.id);
+    expect(fetched.session.status).toBe('completed');
+
+    subscription.close();
+    await subscription.done;
+
+    const types = receivedEvents.map((e) => e.type);
+    expect(types).toContain('session.snapshot');
+    expect(types).toContain('payment.updated');
+    expect(types).toContain('dispatch.requested');
+    expect(types).toContain('session.transitioned');
+    expect(types).toContain('session.telemetry');
+    expect(states[0]).toBe('connecting');
+    expect(states).toContain('open');
+    expect(states[states.length - 1]).toBe('closed');
+  });
+
+  it('reconnects SSE automatically with Last-Event-ID after a dropped stream', async () => {
+    const encoder = new TextEncoder();
+    const seenLastEventIds: Array<string | null> = [];
+    const received: string[] = [];
+    const states: StreamConnectionState[] = [];
+    let attempt = 0;
+
+    const mockFetch: FetchLike = async (_input, init) => {
+      attempt += 1;
+      const reqHeaders = new Headers(init?.headers);
+      seenLastEventIds.push(reqHeaders.get('Last-Event-ID'));
+
+      if (attempt === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `id: evt_1\nevent: session.snapshot\ndata: ${JSON.stringify({
+                  id: 'evt_1',
+                  type: 'session.snapshot',
+                  tenantId: 'tnt',
+                  sessionId: 'sess_1',
+                  timestamp: '2026-12-22T08:00:00Z',
+                  data: {},
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `id: evt_2\nevent: session.transitioned\ndata: ${JSON.stringify({
+                id: 'evt_2',
+                type: 'session.transitioned',
+                tenantId: 'tnt',
+                sessionId: 'sess_1',
+                timestamp: '2026-12-22T08:00:01Z',
+                data: {},
+              })}\n\n`,
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const sub = subscribeToSessionStream({
+      url: 'https://kinetix.test/v1/checkout/sessions/sess_1/stream',
+      fetchImpl: mockFetch,
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_cust' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 1,
+        onEvent: (event) => received.push(event.id),
+        onStateChange: (state) => states.push(state),
+      },
+    });
+
+    await sub.done;
+
+    expect(attempt).toBe(2);
+    expect(seenLastEventIds).toEqual([null, 'evt_1']);
+    expect(received).toEqual(['evt_1', 'evt_2']);
+    expect(states).toContain('reconnecting');
+    expect(states[states.length - 1]).toBe('closed');
+  });
+
+  it('surfaces network/HTTP errors as KinetixClientError', async () => {
+    const harness = createHarness();
+    const anon = harness.makeClient();
+    try {
+      await anon.getProduct('city-ride');
+      expect.unreachable('should have thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(KinetixClientError);
+      expect((err as KinetixClientError).status).toBe(401);
+      expect((err as KinetixClientError).code).toBe('UNAUTHORIZED');
+    }
+  });
+});

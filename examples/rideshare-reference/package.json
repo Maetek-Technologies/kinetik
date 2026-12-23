@@ -1,0 +1,25 @@
+{
+  "name": "@kinetix/example-rideshare",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference ride-share server and two-sided rider/driver demo built on Kinetix (MetroRide).",
+  "type": "module",
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/server.js",
+    "demo": "node dist/demo.js",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "@kinetix/adapter-memory": "workspace:*",
+    "@kinetix/client": "workspace:*",
+    "@kinetix/core": "workspace:*",
+    "@kinetix/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}

@@ -1,0 +1,148 @@
+import type { QuoteResult } from '../pricing/engine';
+import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema';
+import type { CurrencyCode } from '../primitives/money';
+import type { Product } from '../products/schema';
+import type { CheckoutSession, CheckoutWorkflow } from '../workflow/schema';
+
+export interface StoredQuote {
+  id: string;
+  tenantId: string;
+  productId: string;
+  productSlug: string;
+  ruleSetId: string;
+  ruleSetVersion: number;
+  cartContext: CartContext;
+  environmentContext: EnvironmentContext;
+  result: QuoteResult;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface IdempotencyRecord {
+  key: string;
+  tenantId: string;
+  scope: string;
+  statusCode: number;
+  responseBody: unknown;
+  createdAt: string;
+}
+
+export interface ListProductsOptions {
+  activeOnly?: boolean;
+}
+
+export interface StorageAdapter {
+  saveProduct(tenantId: string, product: Product): Promise<Product>;
+  getProductById(tenantId: string, productId: string): Promise<Product | null>;
+  getProductBySlug(tenantId: string, slug: string): Promise<Product | null>;
+  listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]>;
+
+  saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet>;
+  getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
+  listRuleSets(tenantId: string): Promise<RuleSet[]>;
+
+  saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow>;
+  getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null>;
+  listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]>;
+
+  saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote>;
+  getQuoteById(tenantId: string, quoteId: string): Promise<StoredQuote | null>;
+
+  saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession>;
+  getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
+
+  getIdempotencyRecord(
+    tenantId: string,
+    scope: string,
+    key: string,
+  ): Promise<IdempotencyRecord | null>;
+  saveIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<IdempotencyRecord>;
+}
+
+export type PaymentIntentStatus = 'authorized' | 'captured' | 'released' | 'refunded' | 'failed';
+
+export interface PaymentIntentRecord {
+  id: string;
+  tenantId: string;
+  sessionId: string;
+  status: PaymentIntentStatus;
+  currency: CurrencyCode;
+  authorizedAmountMinor: number;
+  capturedAmountMinor: number;
+  refundedAmountMinor: number;
+  paymentMethodId: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePaymentHoldInput {
+  tenantId: string;
+  sessionId: string;
+  amountMinor: number;
+  currency: CurrencyCode;
+  paymentMethodId: string;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CapturePaymentInput {
+  tenantId: string;
+  sessionId: string;
+  paymentIntentId?: string;
+  paymentMethodId?: string;
+  amountMinor: number;
+  currency: CurrencyCode;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ReleasePaymentHoldInput {
+  tenantId: string;
+  sessionId: string;
+  paymentIntentId: string;
+  idempotencyKey?: string;
+  reason?: string;
+}
+
+export interface RefundPaymentInput {
+  tenantId: string;
+  sessionId: string;
+  paymentIntentId: string;
+  amountMinor?: number;
+  idempotencyKey?: string;
+  reason?: string;
+}
+
+export interface PaymentAdapter {
+  createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord>;
+  capture(input: CapturePaymentInput): Promise<PaymentIntentRecord>;
+  releaseHold(input: ReleasePaymentHoldInput): Promise<PaymentIntentRecord>;
+  refund(input: RefundPaymentInput): Promise<PaymentIntentRecord>;
+  getPaymentIntent(tenantId: string, paymentIntentId: string): Promise<PaymentIntentRecord | null>;
+}
+
+export type KinetixStreamEventType =
+  | 'session.snapshot'
+  | 'session.created'
+  | 'session.transitioned'
+  | 'session.telemetry'
+  | 'dispatch.requested'
+  | 'payment.updated'
+  | 'notification.sent';
+
+export interface KinetixStreamEvent {
+  id: string;
+  type: KinetixStreamEventType;
+  tenantId: string;
+  sessionId: string;
+  timestamp: string;
+  data: Record<string, unknown>;
+}
+
+export type EventSubscriber = (event: KinetixStreamEvent) => void;
+
+export interface EventBusAdapter {
+  publish(event: KinetixStreamEvent): Promise<void>;
+  subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void;
+}

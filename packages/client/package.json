@@ -1,0 +1,40 @@
+{
+  "name": "@kinetix/client",
+  "version": "0.1.0",
+  "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetix, built for Tauri v2 desktop/mobile and web apps.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@kinetix/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@kinetix/adapter-memory": "workspace:*",
+    "@kinetix/server": "workspace:*"
+  }
+}

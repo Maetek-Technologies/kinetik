@@ -1,0 +1,183 @@
+// Errors
+export {
+  type EligibilityRejection,
+  KinetixEligibilityError,
+  KinetixError,
+  KinetixRuleError,
+  KinetixValidationError,
+  KinetixWorkflowError,
+  type ValidationIssue,
+  type WorkflowErrorCode,
+  type WorkflowErrorContext,
+} from './errors';
+
+// Primitives: Money
+export {
+  type CurrencyCode,
+  CurrencyCodeSchema,
+  type MinorUnits,
+  MinorUnitsSchema,
+  type Money,
+  MoneySchema,
+  multiplyMinorUnits,
+  type RoundingMode,
+  RoundingModeSchema,
+  roundMinorUnits,
+} from './primitives/money';
+
+// Primitives: Geo
+export {
+  type GeoPoint,
+  GeoPointSchema,
+  type GeoPolygon,
+  GeoPolygonSchema,
+  haversineDistanceKm,
+  haversineDistanceMiles,
+  isPointInPolygon,
+  isPointWithinRadiusKm,
+} from './primitives/geo';
+
+// Primitives: JSON Schema
+export {
+  type JsonSchemaFormat,
+  JsonSchemaFormatSchema,
+  type JsonSchemaObject,
+  JsonSchemaObjectSchema,
+  type JsonSchemaPrimitiveType,
+  JsonSchemaPrimitiveTypeSchema,
+  type JsonSchemaProperty,
+  JsonSchemaPropertySchema,
+  type JsonSchemaValidationIssue,
+  type JsonSchemaValidationResult,
+  validateAgainstJsonSchema,
+} from './primitives/json-schema';
+
+// Products
+export {
+  type CancellationPolicy,
+  CancellationPolicySchema,
+  DigitalFulfillmentConfigSchema,
+  type DigitalProduct,
+  DigitalProductSchema,
+  type OnDemandService,
+  OnDemandServiceFulfillmentConfigSchema,
+  OnDemandServiceSchema,
+  type PhysicalGood,
+  PhysicalFulfillmentConfigSchema,
+  PhysicalGoodSchema,
+  type Product,
+  type ProductArchetype,
+  ProductArchetypeSchema,
+  type ProductDefinition,
+  ProductDefinitionSchema,
+  ProductSchema,
+  type ServiceTier,
+  ServiceTierSchema,
+  type TimeSlotResource,
+  TimeSlotResourceFulfillmentConfigSchema,
+  TimeSlotResourceSchema,
+} from './products/schema';
+export {
+  type SafeValidationResult,
+  safeValidateProduct,
+  validateProduct,
+  validateProductInputs,
+} from './products/validator';
+
+// Pricing & Rules Engine
+export {
+  type CartContext,
+  CartContextSchema,
+  type CommerceRule,
+  CommerceRuleSchema,
+  type ConditionGroup,
+  ConditionGroupSchema,
+  type ConditionOperator,
+  ConditionOperatorSchema,
+  type EnvironmentContext,
+  EnvironmentContextSchema,
+  type PricingAction,
+  PricingActionSchema,
+  type PricingPhase,
+  PricingPhaseSchema,
+  type RuleCondition,
+  RuleConditionSchema,
+  type RuleSet,
+  RuleSetSchema,
+} from './pricing/schema';
+export {
+  type ConditionEvalDetail,
+  type ConditionEvaluationResult,
+  evaluateConditionGroup,
+  evaluatePricing,
+  PRICING_PHASE_ORDER,
+  type QuoteLineItem,
+  type QuotePhaseTotals,
+  type QuoteResult,
+  resolveFact,
+  RuleEngine,
+  type RuleTraceEntry,
+  safeValidateRuleSet,
+  validateRuleSet,
+} from './pricing/engine';
+
+// Checkout Workflow State Machine
+export {
+  type CheckoutSession,
+  CheckoutSessionSchema,
+  type CheckoutWorkflow,
+  CheckoutWorkflowSchema,
+  type TransitionHistoryEntry,
+  TransitionHistoryEntrySchema,
+  type UiStep,
+  UiStepSchema,
+  type UiStepType,
+  UiStepTypeSchema,
+  validateWorkflowGraph,
+  type WorkflowActor,
+  type WorkflowActorRole,
+  WorkflowActorRoleSchema,
+  WorkflowActorSchema,
+  type WorkflowEffect,
+  WorkflowEffectSchema,
+  type WorkflowEffectType,
+  WorkflowEffectTypeSchema,
+  type WorkflowGraphIssue,
+  type WorkflowStateNode,
+  WorkflowStateNodeSchema,
+  type WorkflowTransition,
+  WorkflowTransitionSchema,
+} from './workflow/schema';
+export {
+  type CanTransitionResult,
+  type CreateCheckoutSessionParams,
+  type CreateCheckoutSessionResult,
+  canTransition,
+  createCheckoutSession,
+  getAvailableTransitions,
+  safeValidateWorkflow,
+  type TransitionRequest,
+  type TransitionResult,
+  transitionSession,
+  validateWorkflow,
+  WorkflowEngine,
+} from './workflow/engine';
+
+// Adapter Contracts
+export type {
+  CapturePaymentInput,
+  CreatePaymentHoldInput,
+  EventBusAdapter,
+  EventSubscriber,
+  IdempotencyRecord,
+  KinetixStreamEvent,
+  KinetixStreamEventType,
+  ListProductsOptions,
+  PaymentAdapter,
+  PaymentIntentRecord,
+  PaymentIntentStatus,
+  RefundPaymentInput,
+  ReleasePaymentHoldInput,
+  StorageAdapter,
+  StoredQuote,
+} from './adapters/contracts';

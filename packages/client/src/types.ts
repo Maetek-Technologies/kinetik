@@ -1,0 +1,129 @@
+import type {
+  CheckoutSession,
+  CheckoutWorkflow,
+  EnvironmentContext,
+  GeoPoint,
+  KinetixStreamEvent,
+  Product,
+  RuleSet,
+  StoredQuote,
+  UiStep,
+  WorkflowEffectType,
+  WorkflowTransition,
+} from '@kinetix/core';
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface KinetixClientConfig {
+  baseUrl: string;
+  tenantId?: string;
+  getAuthToken?: () => string | null | undefined | Promise<string | null | undefined>;
+  headers?: Record<string, string>;
+  fetch?: FetchLike;
+  generateIdempotencyKey?: () => string;
+}
+
+export interface RequestOptions {
+  idempotencyKey?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface ExecutedEffectSummary {
+  type: WorkflowEffectType;
+  status: 'executed' | 'skipped';
+  details?: Record<string, unknown>;
+}
+
+export interface HealthResponse {
+  status: string;
+  timestamp: string;
+}
+
+export interface CatalogProductResponse {
+  product: Product;
+  workflow: CheckoutWorkflow | null;
+}
+
+export interface CreateQuoteRequest {
+  productSlug?: string;
+  productId?: string;
+  ruleSetId?: string;
+  quantity?: number;
+  inputs?: Record<string, unknown>;
+  metrics?: Record<string, unknown>;
+  promoCodes?: string[];
+  customer?: Record<string, unknown>;
+  environment?: Partial<EnvironmentContext>;
+  metadata?: Record<string, unknown>;
+  ttlSeconds?: number;
+}
+
+export interface CreateQuoteResponse {
+  quote: StoredQuote;
+}
+
+export interface CreateSessionRequest {
+  quoteId?: string;
+  productId?: string;
+  workflowId?: string;
+  initialContext?: Record<string, unknown>;
+}
+
+export interface CreateSessionResponse {
+  session: CheckoutSession;
+  currentStep: UiStep | null;
+  availableTransitions: WorkflowTransition[];
+  effectsExecuted: ExecutedEffectSummary[];
+}
+
+export interface GetSessionResponse {
+  session: CheckoutSession;
+  currentStep: UiStep | null;
+  availableTransitions: WorkflowTransition[];
+}
+
+export interface DispatchEventRequest {
+  event: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface DispatchEventResponse {
+  session: CheckoutSession;
+  fromState: string;
+  toState: string;
+  event: string;
+  currentStep: UiStep | null;
+  availableTransitions: WorkflowTransition[];
+  effectsExecuted: ExecutedEffectSummary[];
+  replayed: boolean;
+}
+
+export interface PublishTelemetryRequest {
+  coordinates: GeoPoint;
+  heading?: number;
+  speedKmh?: number;
+  etaSeconds?: number;
+}
+
+export interface PublishTelemetryResponse {
+  event: KinetixStreamEvent;
+}
+
+export type StreamConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
+
+export interface StreamSessionOptions {
+  onEvent: (event: KinetixStreamEvent) => void;
+  onError?: (error: unknown) => void;
+  onStateChange?: (state: StreamConnectionState) => void;
+  initialRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  maxRetries?: number;
+  lastEventId?: string;
+  signal?: AbortSignal;
+}
+
+export interface SessionSubscription {
+  close: () => void;
+  done: Promise<void>;
+}

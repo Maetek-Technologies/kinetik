@@ -1,0 +1,302 @@
+import { z } from 'zod';
+import { ConditionGroupSchema } from '../pricing/schema';
+import { JsonSchemaObjectSchema } from '../primitives/json-schema';
+
+export const WorkflowActorRoleSchema = z.enum(['customer', 'operator', 'system', 'admin']);
+
+export type WorkflowActorRole = z.infer<typeof WorkflowActorRoleSchema>;
+
+export const WorkflowEffectTypeSchema = z.enum([
+  'CREATE_PAYMENT_HOLD',
+  'CAPTURE_PAYMENT',
+  'RELEASE_PAYMENT_HOLD',
+  'REFUND_PAYMENT',
+  'EMIT_DISPATCH_EVENT',
+  'RECALCULATE_FINAL_QUOTE',
+  'RESERVE_INVENTORY',
+  'RELEASE_INVENTORY',
+  'SEND_NOTIFICATION',
+  'CUSTOM',
+]);
+
+export type WorkflowEffectType = z.infer<typeof WorkflowEffectTypeSchema>;
+
+export const WorkflowEffectSchema = z.object({
+  type: WorkflowEffectTypeSchema,
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type WorkflowEffect = z.infer<typeof WorkflowEffectSchema>;
+
+export const UiStepTypeSchema = z.enum([
+  'collect_inputs',
+  'payment_authorization',
+  'awaiting_assignment',
+  'live_fulfillment',
+  'post_fulfillment',
+  'receipt',
+  'cancelled',
+  'custom',
+]);
+
+export type UiStepType = z.infer<typeof UiStepTypeSchema>;
+
+export const UiStepSchema = z.object({
+  stepType: UiStepTypeSchema,
+  title: z.string().optional(),
+  description: z.string().optional(),
+  inputSchema: JsonSchemaObjectSchema.optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type UiStep = z.infer<typeof UiStepSchema>;
+
+export const WorkflowTransitionSchema = z.object({
+  event: z.string().min(1),
+  target: z.string().min(1),
+  allowedActors: z.array(WorkflowActorRoleSchema).min(1),
+  guard: ConditionGroupSchema.optional(),
+  payloadSchema: JsonSchemaObjectSchema.optional(),
+  effects: z.array(WorkflowEffectSchema).optional(),
+  description: z.string().optional(),
+});
+
+export type WorkflowTransition = z.infer<typeof WorkflowTransitionSchema>;
+
+export const WorkflowStateNodeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  terminal: z.boolean().default(false),
+  uiStepSchema: UiStepSchema,
+  onEnterEffects: z.array(WorkflowEffectSchema).optional(),
+  onExitEffects: z.array(WorkflowEffectSchema).optional(),
+  transitions: z.array(WorkflowTransitionSchema).default([]),
+});
+
+export type WorkflowStateNode = z.infer<typeof WorkflowStateNodeSchema>;
+
+export interface WorkflowGraphIssue {
+  path: string;
+  message: string;
+  code: string;
+}
+
+/**
+ * Validates structural invariants of a checkout workflow state graph:
+ * 1. initialState exists in states
+ * 2. each states record key matches its node.id
+ * 3. every transition target exists in states
+ * 4. at least one terminal state exists
+ * 5. terminal states have zero outgoing transitions
+ * 6. non-terminal states have at least one outgoing transition
+ * 7. all states are reachable from initialState (forward BFS)
+ * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
+ */
+export function validateWorkflowGraph(workflow: {
+  initialState: string;
+  states: Record<string, WorkflowStateNode>;
+}): WorkflowGraphIssue[] {
+  const issues: WorkflowGraphIssue[] = [];
+  const stateKeys = Object.keys(workflow.states);
+
+  if (!Object.hasOwn(workflow.states, workflow.initialState)) {
+    issues.push({
+      path: 'initialState',
+      code: 'MISSING_INITIAL_STATE',
+      message: `Initial state "${workflow.initialState}" does not exist in states`,
+    });
+  }
+
+  const terminalStates: string[] = [];
+  const reverseAdj = new Map<string, string[]>();
+  for (const key of stateKeys) {
+    reverseAdj.set(key, []);
+  }
+
+  for (const key of stateKeys) {
+    const node = workflow.states[key];
+    if (!node) {
+      continue;
+    }
+
+    if (node.id !== key) {
+      issues.push({
+        path: `states.${key}.id`,
+        code: 'STATE_KEY_MISMATCH',
+        message: `State key "${key}" does not match node id "${node.id}"`,
+      });
+    }
+
+    if (node.terminal) {
+      terminalStates.push(key);
+      if (node.transitions.length > 0) {
+        issues.push({
+          path: `states.${key}.transitions`,
+          code: 'TERMINAL_HAS_TRANSITIONS',
+          message: `Terminal state "${key}" cannot have outgoing transitions`,
+        });
+      }
+    } else if (node.transitions.length === 0) {
+      issues.push({
+        path: `states.${key}.transitions`,
+        code: 'NON_TERMINAL_NO_TRANSITIONS',
+        message: `Non-terminal state "${key}" must define at least one outgoing transition`,
+      });
+    }
+
+    for (let i = 0; i < node.transitions.length; i += 1) {
+      const transition = node.transitions[i];
+      if (!transition) {
+        continue;
+      }
+      if (!Object.hasOwn(workflow.states, transition.target)) {
+        issues.push({
+          path: `states.${key}.transitions.${i}.target`,
+          code: 'DANGLING_TARGET',
+          message: `Transition "${transition.event}" from "${key}" targets unknown state "${transition.target}"`,
+        });
+      } else {
+        reverseAdj.get(transition.target)?.push(key);
+      }
+    }
+  }
+
+  if (terminalStates.length === 0) {
+    issues.push({
+      path: 'states',
+      code: 'NO_TERMINAL_STATE',
+      message: 'Workflow must define at least one terminal state',
+    });
+  }
+
+  // Forward BFS reachability from initialState
+  if (Object.hasOwn(workflow.states, workflow.initialState)) {
+    const reachable = new Set<string>();
+    const queue: string[] = [workflow.initialState];
+    reachable.add(workflow.initialState);
+
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (current === undefined) {
+        break;
+      }
+      const node = workflow.states[current];
+      if (!node) {
+        continue;
+      }
+      for (const transition of node.transitions) {
+        if (
+          Object.hasOwn(workflow.states, transition.target) &&
+          !reachable.has(transition.target)
+        ) {
+          reachable.add(transition.target);
+          queue.push(transition.target);
+        }
+      }
+    }
+
+    for (const key of stateKeys) {
+      if (!reachable.has(key)) {
+        issues.push({
+          path: `states.${key}`,
+          code: 'UNREACHABLE_STATE',
+          message: `State "${key}" is not reachable from initial state "${workflow.initialState}"`,
+        });
+      }
+    }
+  }
+
+  // Reverse BFS from all terminal states to ensure no inescapable loops exist
+  if (terminalStates.length > 0) {
+    const canReachTerminal = new Set<string>(terminalStates);
+    const revQueue: string[] = [...terminalStates];
+
+    while (revQueue.length > 0) {
+      const current = revQueue.shift();
+      if (current === undefined) {
+        break;
+      }
+      const parents = reverseAdj.get(current) ?? [];
+      for (const parent of parents) {
+        if (!canReachTerminal.has(parent)) {
+          canReachTerminal.add(parent);
+          revQueue.push(parent);
+        }
+      }
+    }
+
+    for (const key of stateKeys) {
+      if (!canReachTerminal.has(key)) {
+        issues.push({
+          path: `states.${key}`,
+          code: 'INESCAPABLE_LOOP',
+          message: `State "${key}" cannot reach any terminal state`,
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+export const CheckoutWorkflowSchema = z
+  .object({
+    id: z.string().min(1),
+    tenantId: z.string().min(1),
+    name: z.string().min(1),
+    version: z.number().int().positive().default(1),
+    initialState: z.string().min(1),
+    states: z.record(z.string(), WorkflowStateNodeSchema),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })
+  .superRefine((workflow, ctx) => {
+    const issues = validateWorkflowGraph(workflow);
+    for (const issue of issues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: issue.path.split('.'),
+        message: issue.message,
+      });
+    }
+  });
+
+export type CheckoutWorkflow = z.infer<typeof CheckoutWorkflowSchema>;
+
+export const WorkflowActorSchema = z.object({
+  id: z.string().min(1),
+  role: WorkflowActorRoleSchema,
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type WorkflowActor = z.infer<typeof WorkflowActorSchema>;
+
+export const TransitionHistoryEntrySchema = z.object({
+  event: z.string().min(1),
+  fromState: z.string().min(1),
+  toState: z.string().min(1),
+  actor: WorkflowActorSchema,
+  timestamp: z.string().min(1),
+  idempotencyKey: z.string().min(1).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+  effectsEmitted: z.array(WorkflowEffectSchema),
+});
+
+export type TransitionHistoryEntry = z.infer<typeof TransitionHistoryEntrySchema>;
+
+export const CheckoutSessionSchema = z.object({
+  id: z.string().min(1),
+  tenantId: z.string().min(1),
+  workflowId: z.string().min(1),
+  workflowVersion: z.number().int().positive(),
+  productId: z.string().min(1),
+  quoteId: z.string().min(1).optional(),
+  currentState: z.string().min(1),
+  status: z.enum(['active', 'completed']),
+  context: z.record(z.string(), z.unknown()),
+  history: z.array(TransitionHistoryEntrySchema),
+  processedIdempotencyKeys: z.array(z.string()),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+
+export type CheckoutSession = z.infer<typeof CheckoutSessionSchema>;
