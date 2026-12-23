@@ -115,6 +115,11 @@ export interface KinetixServerConfig {
    * payment provider's request timeout. Default: 120.
    */
   transitionLeaseSeconds?: number;
+  /**
+   * How long RESERVE_INVENTORY keeps stock for a customer who has not paid, and how long a customer
+   * has to authenticate a payment before others can get its stock. Default: 900.
+   */
+  inventoryReservationTtlSeconds?: number;
 }
 
 export interface ApiSuccessEnvelope<T> {

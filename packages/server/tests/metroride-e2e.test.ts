@@ -814,6 +814,7 @@ describe('@maetek/kinetik-server end-to-end (MetroRide & Retail)', () => {
     };
 
     await harness.req('/v1/admin/products', { method: 'POST', token: 'admin', body: sneaker });
+    await harness.storage.setStockOnHand(TENANT_ID, 'prod_sneaker', 1);
     await harness.req('/v1/admin/rulesets', { method: 'POST', token: 'admin', body: retailRules });
     await harness.req('/v1/admin/workflows', {
       method: 'POST',

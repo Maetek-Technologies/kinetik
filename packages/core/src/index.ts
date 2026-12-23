@@ -187,3 +187,10 @@ export type {
   StorageAdapter,
   StoredQuote,
 } from './adapters/contracts';
+export {
+  type InventoryReservation,
+  type ReservationStatus,
+  type StockLevel,
+  isReservationActive,
+  planReservation,
+} from './inventory/reservations';

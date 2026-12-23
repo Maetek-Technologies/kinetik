@@ -44,6 +44,8 @@ export interface HealthResponse {
 export interface CatalogProductResponse {
   product: Product;
   workflow: CheckoutWorkflow | null;
+  /** Null when the product's stock is not tracked. */
+  inventory: { inStock: boolean } | null;
 }
 
 export interface CreateQuoteRequest {

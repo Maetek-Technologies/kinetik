@@ -7,6 +7,7 @@ import {
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type InventoryReservation,
   KinetixError,
   type Product,
   type RuleSet,
@@ -101,6 +102,81 @@ function runStorageContractSuite(
   createAdapter: () => Promise<{ adapter: StorageAdapter; cleanup?: () => Promise<void> }>,
 ) {
   describe(`StorageAdapter contract: ${name}`, () => {
+    it('never reserves more than the stock, and tracks it through every status', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      const now = '2026-12-22T12:00:00.000Z';
+      const later = '2026-12-22T12:15:00.000Z';
+      const hold = (id: string, quantity = 1): InventoryReservation => ({
+        id,
+        sku: 'SKU',
+        quantity,
+        status: 'held',
+        expiresAt: later,
+      });
+      const level = async (at = now) => {
+        const stock = await adapter.getStockLevel('tnt_1', 'SKU', at);
+        return stock && [stock.onHand, stock.reserved, stock.available];
+      };
+      try {
+        expect(await level()).toBeNull();
+        expect(await adapter.applyReservation('tnt_1', hold('a'), now)).toBe(false);
+        expect(await adapter.adjustStockOnHand('tnt_1', 'SKU', -1)).toBe(false);
+        expect(await adapter.adjustStockOnHand('tnt_1', 'SKU', 5)).toBe(true);
+        await adapter.setStockOnHand('tnt_2', 'SKU', 100);
+        await adapter.setStockOnHand('tnt_1', 'OTHER', 7);
+
+        const races = await Promise.all(
+          ['a', 'b', 'c', 'd'].map((id) => adapter.applyReservation('tnt_1', hold(id, 2), now)),
+        );
+        expect(races.filter(Boolean)).toHaveLength(2);
+        expect(await level()).toEqual([5, 4, 1]);
+        expect((await adapter.listStockLevels('tnt_1', now)).map((s) => s.sku)).toEqual([
+          'OTHER',
+          'SKU',
+        ]);
+
+        // Holds lapse; locks do not.
+        expect(await level(later)).toEqual([5, 0, 5]);
+        expect(
+          await adapter.applyReservation('tnt_1', { ...hold('a', 2), status: 'locked' }, now),
+        ).toBe(true);
+        expect(await level(later)).toEqual([5, 2, 3]);
+        expect(await adapter.listOverdueReservations('tnt_1', 'SKU', now, 5)).toEqual([]);
+        expect(
+          (await adapter.listOverdueReservations('tnt_1', 'SKU', later, 5)).map((r) => r.id),
+        ).toEqual(['a']);
+        expect(await adapter.getReservation('tnt_1', 'a')).toEqual({
+          ...hold('a', 2),
+          status: 'locked',
+        });
+        expect(await adapter.getReservation('tnt_2', 'a')).toBeNull();
+
+        // Selling takes units off the shelf once; releasing a sale puts them back once.
+        const sold = { ...hold('a', 2), status: 'committed' as const, expiresAt: null };
+        await adapter.applyReservation('tnt_1', sold, later);
+        await adapter.applyReservation('tnt_1', sold, later);
+        expect(await level(later)).toEqual([3, 0, 3]);
+        const released = { ...sold, status: 'released' as const };
+        await adapter.applyReservation('tnt_1', released, later);
+        await adapter.applyReservation('tnt_1', released, later);
+        expect(await level(later)).toEqual([5, 0, 5]);
+
+        // Reducing stock does not break a reservation that already has its units.
+        await adapter.applyReservation('tnt_1', { ...hold('e', 3), status: 'locked' }, later);
+        await adapter.setStockOnHand('tnt_1', 'SKU', 1);
+        expect(
+          await adapter.applyReservation(
+            'tnt_1',
+            { ...hold('e', 3), status: 'committed', expiresAt: null },
+            later,
+          ),
+        ).toBe(true);
+        expect(await level(later)).toEqual([-2, 0, 0]);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports tenant-scoped CRUD, activeOnly, slug rename, and DUPLICATE_SLUG conflicts', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {

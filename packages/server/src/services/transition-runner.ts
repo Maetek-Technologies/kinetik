@@ -8,15 +8,24 @@ import {
 import { HttpError } from '../errors';
 import type { ExecutedEffectRecord, KinetixServerConfig } from '../types';
 import { CustomerActionRequiredError, executeEffects } from './effect-executor';
+import { OutOfStockError, SessionInventory } from './inventory';
 
-/** Effects that change something outside the session and so cannot be undone by discarding it. */
+/**
+ * Effects that cannot be undone when a transition fails, so that it must be resumed instead.
+ * RESERVE_INVENTORY is not one of them: rolling back gives the stock back.
+ */
 const EXTERNAL_EFFECTS: ReadonlySet<WorkflowEffect['type']> = new Set([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
   'RELEASE_PAYMENT_HOLD',
   'REFUND_PAYMENT',
+  'COMMIT_INVENTORY',
+  'RELEASE_INVENTORY',
   'CUSTOM',
 ]);
+
+/** Abandoned payments to cancel at most when a checkout runs out of stock. */
+const RECLAIM_LIMIT = 20;
 
 export type NewPendingTransition = Pick<
   PendingTransition,
@@ -36,6 +45,7 @@ export interface TransitionRunnerConfig
   now: () => string;
   generateId: (prefix: string) => string;
   leaseSeconds: number;
+  inventoryTtlSeconds: number;
   allowClientPricingContext: boolean;
 }
 
@@ -154,7 +164,11 @@ export class TransitionRunner {
       status = current?.status;
     }
 
-    const next = this.afterFailure(claimed, pending, status === 'released');
+    const isCanceled = status === 'released';
+    if (isCanceled) {
+      await this.giveBackInventory(tenantId, session.id, pending);
+    }
+    const next = this.afterFailure(claimed, pending, isCanceled);
     await this.write(tenantId, next, claimed.revision ?? 0);
     if (next.pendingTransition) {
       throw new HttpError(
@@ -190,23 +204,39 @@ export class TransitionRunner {
       while (pending.nextEffectIndex < pending.effects.length) {
         const index = pending.nextEffectIndex;
         const effect = pending.effects[index] as WorkflowEffect;
-        const result = await executeEffects({
-          tenantId,
-          session: { ...withoutPending(current), ...pending.outcome },
-          effects: [effect],
-          firstEffectIndex: index,
-          awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
-          payload: pending.payload,
-          actor: pending.actor,
-          idempotencyKey: `${pending.id}:a${pending.attempt}`,
-          timestamp: pending.startedAt,
-          storage: this.config.storage,
-          payments: this.config.payments,
-          eventBus: this.config.eventBus,
-          generateId: this.config.generateId,
-          customEffectHandlers: this.config.customEffectHandlers,
-          allowClientPricingContext: this.config.allowClientPricingContext,
-        });
+        const execute = () =>
+          executeEffects({
+            tenantId,
+            session: { ...withoutPending(current), ...pending.outcome },
+            effects: [effect],
+            firstEffectIndex: index,
+            awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
+            payload: pending.payload,
+            actor: pending.actor,
+            idempotencyKey: `${pending.id}:a${pending.attempt}`,
+            timestamp: pending.startedAt,
+            now: this.config.now,
+            inventoryTtlSeconds: this.config.inventoryTtlSeconds,
+            storage: this.config.storage,
+            payments: this.config.payments,
+            eventBus: this.config.eventBus,
+            generateId: this.config.generateId,
+            customEffectHandlers: this.config.customEffectHandlers,
+            allowClientPricingContext: this.config.allowClientPricingContext,
+          });
+        let result: Awaited<ReturnType<typeof execute>>;
+        try {
+          result = await execute();
+        } catch (error) {
+          // Stock is checked before any payment is made, so the effect can simply run again.
+          if (
+            !(error instanceof OutOfStockError) ||
+            !(await this.reclaimInventory(tenantId, error.sku))
+          ) {
+            throw error;
+          }
+          result = await execute();
+        }
 
         const { awaitingPayment: _awaitingPayment, ...rest } = pending;
         pending = {
@@ -247,6 +277,69 @@ export class TransitionRunner {
     }
   }
 
+  private inventoryOf(tenantId: string, sessionId: string): SessionInventory {
+    const { storage, now, inventoryTtlSeconds } = this.config;
+    return new SessionInventory(storage, tenantId, sessionId, now, inventoryTtlSeconds);
+  }
+
+  private canRollBack(pending: PendingTransition): boolean {
+    return pending.kind === 'event' && !hasExternalProgress(pending);
+  }
+
+  /**
+   * Undoes the inventory changes of a transition that certainly failed. Runs while the session is
+   * still claimed, so that it cannot undo those of a later transition.
+   */
+  private async giveBackInventory(
+    tenantId: string,
+    sessionId: string,
+    pending: PendingTransition,
+  ): Promise<void> {
+    if (pending.outcome.context.inventoryReserved !== true) {
+      return;
+    }
+    const inventory = this.inventoryOf(tenantId, sessionId);
+    const reservedHere = pending.effectsExecuted.some(
+      (record) => record.type === 'RESERVE_INVENTORY' && record.details?.isNew === true,
+    );
+    if (reservedHere && this.canRollBack(pending)) {
+      await inventory.release();
+    } else {
+      await inventory.unlockAfterFailure();
+    }
+  }
+
+  /** Cancels payments that customers left unauthenticated for too long, to free their stock. */
+  private async reclaimInventory(tenantId: string, sku: string): Promise<boolean> {
+    const { storage, now } = this.config;
+    const overdue = await storage.listOverdueReservations(tenantId, sku, now(), RECLAIM_LIMIT);
+    let reclaimed = false;
+    for (const { id } of overdue) {
+      const session = await storage.getSessionById(tenantId, id);
+      const pending = session?.pendingTransition;
+      if (!session || !pending?.awaitingPayment || this.isLeased(pending)) {
+        continue;
+      }
+      const { paymentIntentId } = pending.awaitingPayment;
+      try {
+        await this.abandon(tenantId, session, pending, paymentIntentId);
+      } catch {
+        // The payment went through after all, or another request is handling it.
+        continue;
+      }
+      reclaimed = true;
+      await this.config.eventBus.publish({
+        id: this.config.generateId('evt'),
+        type: 'payment.updated',
+        tenantId,
+        sessionId: id,
+        timestamp: now(),
+        data: { paymentIntentId, status: 'failed', reason: 'expired' },
+      });
+    }
+    return reclaimed;
+  }
+
   private afterFailure(
     current: CheckoutSession,
     pending: PendingTransition,
@@ -254,8 +347,7 @@ export class TransitionRunner {
   ): CheckoutSession {
     const revision = (current.revision ?? 0) + 1;
     // Nothing happened outside the session: forget the transition so any event can follow.
-    const canRollBack = definitive && pending.kind === 'event' && !hasExternalProgress(pending);
-    if (canRollBack) {
+    if (definitive && this.canRollBack(pending)) {
       return { ...withoutPending(current), revision };
     }
     const { awaitingPayment, ...rest } = pending;
@@ -281,6 +373,9 @@ export class TransitionRunner {
   ): Promise<void> {
     const next = this.afterFailure(current, pending, definitive);
     try {
+      if (definitive) {
+        await this.giveBackInventory(tenantId, current.id, pending);
+      }
       await this.config.storage.compareAndSaveSession(tenantId, next, current.revision ?? 0);
     } catch {
       // The journal is still stored. It becomes resumable when the lease expires.

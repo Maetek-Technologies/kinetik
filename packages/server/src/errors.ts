@@ -135,7 +135,11 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       status = 422;
     } else if (err.code === 'PAYMENT_NOT_FOUND' || err.code === 'NOT_FOUND') {
       status = 404;
-    } else if (err.code === 'DUPLICATE_SLUG' || err.code === 'CONFLICT') {
+    } else if (
+      err.code === 'DUPLICATE_SLUG' ||
+      err.code === 'CONFLICT' ||
+      err.code === 'OUT_OF_STOCK'
+    ) {
       status = 409;
     }
 
