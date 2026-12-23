@@ -11,6 +11,11 @@ export {
   type UseCheckoutSessionResult,
 } from './use-checkout-session';
 export {
+  useCheckoutSessions,
+  type UseCheckoutSessionsOptions,
+  type UseCheckoutSessionsResult,
+} from './use-checkout-sessions';
+export {
   useProduct,
   type UseProductOptions,
   type UseProductResult,

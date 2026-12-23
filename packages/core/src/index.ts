@@ -177,6 +177,7 @@ export type {
   KinetikStreamEvent,
   KinetikStreamEventType,
   ListProductsOptions,
+  ListSessionsOptions,
   PaymentAdapter,
   PaymentIntentRecord,
   PaymentIntentStatus,

@@ -425,6 +425,9 @@ importers:
       '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@maetek/kinetik-payment-stripe':
+        specifier: workspace:*
+        version: link:../../packages/payment-stripe
       '@maetek/kinetik-server':
         specifier: workspace:*
         version: link:../../packages/server

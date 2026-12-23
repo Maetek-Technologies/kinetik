@@ -36,6 +36,14 @@ export interface ListProductsOptions {
   activeOnly?: boolean;
 }
 
+export interface ListSessionsOptions {
+  state?: string;
+  status?: 'active' | 'completed';
+  customerId?: string;
+  operatorId?: string;
+  limit?: number;
+}
+
 export interface StorageAdapter {
   saveProduct(tenantId: string, product: Product): Promise<Product>;
   getProductById(tenantId: string, productId: string): Promise<Product | null>;
@@ -85,6 +93,8 @@ export interface StorageAdapter {
     expectedRevision: number | null,
   ): Promise<boolean>;
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
+  /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
+  listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
 
   getIdempotencyRecord(
     tenantId: string,

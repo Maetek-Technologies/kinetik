@@ -1,6 +1,13 @@
 import { MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
+import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import { describe, expect, it } from 'vitest';
-import { DEMO_TOKENS, METRORIDE_TENANT_ID, createMetroRideApp } from '../src/index';
+import {
+  DEMO_TOKENS,
+  DOWNTOWN_DROPOFF,
+  DOWNTOWN_PICKUP,
+  METRORIDE_TENANT_ID,
+  createMetroRideApp,
+} from '../src/index';
 
 describe('MetroRide production hardening', () => {
   it('locks out hardcoded demo tokens when explicit tokens are provided', async () => {
@@ -82,5 +89,88 @@ describe('MetroRide production hardening', () => {
 
     const products = await sharedStorage.listProducts(METRORIDE_TENANT_ID);
     expect(products).toHaveLength(2);
+  });
+
+  it('enforces MetroRide 120s free window / $5 cancellation fee and supports listSessions dispatch', async () => {
+    let now = '2026-12-23T18:00:00Z';
+    const { fetch, payments } = await createMetroRideApp({ now: () => now });
+    const inProcessFetch: FetchLike = async (input, init) => fetch(new Request(input, init));
+
+    const rider = createKinetikClient({
+      baseUrl: 'http://api.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.rider,
+      fetch: inProcessFetch,
+    });
+    const driver = createKinetikClient({
+      baseUrl: 'http://api.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.driver,
+      fetch: inProcessFetch,
+    });
+
+    const bookAndMatch = async () => {
+      const { quote } = await rider.createQuote({
+        productSlug: 'metroride-standard',
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+          passengerCount: 1,
+        },
+      });
+      const { session } = await rider.createSession({ quoteId: quote.id });
+      await rider.dispatchEvent(session.id, {
+        event: 'AUTHORIZE_PAYMENT',
+        payload: { paymentMethodId: 'pm_cancel_card' },
+      });
+      const queue = await driver.listSessions({ state: 'PreAuthHold', status: 'active' });
+      expect(queue.sessions.some((s) => s.id === session.id)).toBe(true);
+      await driver.dispatchEvent(session.id, {
+        event: 'OPERATOR_ASSIGNED',
+        payload: { operatorId: 'drv_42' },
+      });
+      return session.id;
+    };
+
+    // 1. Free customer cancellation within 120s (at +60s)
+    const freeSessionId = await bookAndMatch();
+    now = '2026-12-23T18:01:00Z';
+    const freeCancel = await rider.dispatchEvent(freeSessionId, { event: 'CANCEL' });
+    expect(freeCancel.session.context.cancellationFeeMinor).toBe(0);
+    const freeIntent = await payments.getPaymentIntent(
+      METRORIDE_TENANT_ID,
+      String(freeCancel.session.context.paymentIntentId),
+    );
+    expect(freeIntent?.status).toBe('released');
+
+    // 2. Late customer cancellation (> 120s, at +180s) captures $5.00 fee
+    now = '2026-12-23T18:10:00Z';
+    const lateSessionId = await bookAndMatch();
+    now = '2026-12-23T18:13:00Z';
+    const lateCancel = await rider.dispatchEvent(lateSessionId, { event: 'CANCEL' });
+    expect(lateCancel.session.context.cancellationFeeMinor).toBe(500);
+    const lateIntent = await payments.getPaymentIntent(
+      METRORIDE_TENANT_ID,
+      String(lateCancel.session.context.paymentIntentId),
+    );
+    expect(lateIntent?.status).toBe('captured');
+    expect(lateIntent?.capturedAmountMinor).toBe(500);
+
+    // 3. Late operator cancellation (> 120s) never charges rider
+    now = '2026-12-23T18:20:00Z';
+    const opCancelSessionId = await bookAndMatch();
+    now = '2026-12-23T18:25:00Z';
+    const opCancel = await driver.dispatchEvent(opCancelSessionId, { event: 'CANCEL' });
+    expect(opCancel.session.context.cancellationFeeMinor).toBe(0);
+    const opIntent = await payments.getPaymentIntent(
+      METRORIDE_TENANT_ID,
+      String(opCancel.session.context.paymentIntentId),
+    );
+    expect(opIntent?.status).toBe('released');
+
+    // Rider trip history shows all 3 sessions
+    const riderHistory = await rider.listSessions();
+    expect(riderHistory.sessions).toHaveLength(3);
   });
 });

@@ -333,6 +333,47 @@ function runStorageContractSuite(
         expect((await adapter.getSessionById('tnt_1', 'sess_1'))?.currentState).toBe('Done');
         expect(await adapter.getSessionById('tnt_2', 'sess_1')).toBeNull();
 
+        // listSessions filtering, tenant isolation, sorting, and limit
+        await adapter.saveSession('tnt_1', {
+          ...session,
+          id: 'sess_q1',
+          customerId: 'cust_a',
+          currentState: 'PreAuthHold',
+          status: 'active',
+          context: { quotedTotalMinor: 1500 },
+          updatedAt: '2026-12-22T12:05:00Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...session,
+          id: 'sess_q2',
+          customerId: 'cust_b',
+          currentState: 'DispatchMatch',
+          status: 'active',
+          context: { quotedTotalMinor: 1800, operatorId: 'drv_1' },
+          updatedAt: '2026-12-22T12:10:00Z',
+        });
+        await adapter.saveSession('tnt_2', {
+          ...session,
+          id: 'sess_other_tenant',
+          tenantId: 'tnt_2',
+          customerId: 'cust_a',
+          currentState: 'PreAuthHold',
+          status: 'active',
+          updatedAt: '2026-12-22T12:20:00Z',
+        });
+        expect(
+          (await adapter.listSessions('tnt_1', { state: 'PreAuthHold' })).map((s) => s.id),
+        ).toEqual(['sess_q1']);
+        expect(
+          (await adapter.listSessions('tnt_1', { operatorId: 'drv_1' })).map((s) => s.id),
+        ).toEqual(['sess_q2']);
+        expect(
+          (await adapter.listSessions('tnt_1', { customerId: 'cust_a' })).map((s) => s.id),
+        ).toEqual(['sess_q1']);
+        expect(
+          (await adapter.listSessions('tnt_1', { status: 'active', limit: 1 })).map((s) => s.id),
+        ).toEqual(['sess_q2']);
+
         // Compare-and-swap: a session without a revision counts as 0
         expect(await adapter.compareAndSaveSession('tnt_1', { ...session, revision: 1 }, 5)).toBe(
           false,

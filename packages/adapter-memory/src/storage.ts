@@ -5,6 +5,7 @@ import {
   type InventoryReservation,
   KinetikError,
   type ListProductsOptions,
+  type ListSessionsOptions,
   type Product,
   type RuleSet,
   type StockLevel,
@@ -190,6 +191,38 @@ export class MemoryStorageAdapter implements StorageAdapter {
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const found = this.sessions.get(tenantId)?.get(sessionId);
     return found ? deepClone(found) : null;
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
+      if (options.state !== undefined && session.currentState !== options.state) {
+        return false;
+      }
+      if (options.status !== undefined && session.status !== options.status) {
+        return false;
+      }
+      if (options.customerId !== undefined && session.customerId !== options.customerId) {
+        return false;
+      }
+      if (options.operatorId !== undefined && session.context.operatorId !== options.operatorId) {
+        return false;
+      }
+      return true;
+    });
+
+    sessions.sort((a, b) => {
+      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (timeCmp !== 0) {
+        return timeCmp;
+      }
+      return b.id.localeCompare(a.id);
+    });
+
+    return sessions.slice(0, limit).map((session) => deepClone(session));
   }
 
   async getIdempotencyRecord(

@@ -5,6 +5,7 @@ import {
   type InventoryReservation,
   KinetikError,
   type ListProductsOptions,
+  type ListSessionsOptions,
   type Product,
   type RuleSet,
   type StockLevel,
@@ -421,6 +422,38 @@ export class PostgresStorageAdapter implements StorageAdapter {
       .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, sessionId)))
       .limit(1);
     return rows[0]?.payload ?? null;
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const conditions = [eq(kinetikSessions.tenantId, tenantId)];
+
+    if (options.state !== undefined) {
+      conditions.push(eq(kinetikSessions.currentState, options.state));
+    }
+    if (options.status !== undefined) {
+      conditions.push(eq(kinetikSessions.status, options.status));
+    }
+    if (options.customerId !== undefined) {
+      conditions.push(sql`${kinetikSessions.payload}->>'customerId' = ${options.customerId}`);
+    }
+    if (options.operatorId !== undefined) {
+      conditions.push(
+        sql`${kinetikSessions.payload}->'context'->>'operatorId' = ${options.operatorId}`,
+      );
+    }
+
+    const rows = await this.db
+      .select({ payload: kinetikSessions.payload })
+      .from(kinetikSessions)
+      .where(and(...conditions))
+      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .limit(limit);
+
+    return rows.map((row) => row.payload);
   }
 
   async getIdempotencyRecord(

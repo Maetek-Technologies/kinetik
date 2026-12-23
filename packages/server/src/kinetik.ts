@@ -974,6 +974,61 @@ export class Kinetik {
       );
     });
 
+    // Session listing (tenant- and actor-scoped; customers can only list their own sessions)
+    this.app.get('/v1/checkout/sessions', async (c) => {
+      const auth = c.get('auth');
+      const state = c.req.query('state')?.trim() || undefined;
+      const statusRaw = c.req.query('status')?.trim() || undefined;
+      if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
+        throw new HttpError(
+          400,
+          'INVALID_QUERY',
+          'Query parameter "status" must be "active" or "completed"',
+        );
+      }
+
+      const limitRaw = c.req.query('limit')?.trim() || undefined;
+      let limit = 50;
+      if (limitRaw !== undefined) {
+        const parsed = Number(limitRaw);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new HttpError(
+            400,
+            'INVALID_QUERY',
+            'Query parameter "limit" must be a positive integer',
+          );
+        }
+        limit = Math.min(parsed, 100);
+      }
+
+      const requestedCustomerId = c.req.query('customerId')?.trim() || undefined;
+      const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
+      const operatorId = c.req.query('operatorId')?.trim() || undefined;
+
+      const sessions = await this.config.storage.listSessions(auth.tenantId, {
+        state,
+        status: statusRaw,
+        customerId,
+        operatorId,
+        limit,
+      });
+
+      const visible: CheckoutSession[] = [];
+      for (const session of sessions) {
+        const clean = withoutPending(session);
+        const allowed = await (this.config.authorizeSession?.({
+          auth,
+          session: clean,
+          action: 'read',
+        }) ?? true);
+        if (allowed) {
+          visible.push(clean);
+        }
+      }
+
+      return c.json(success({ sessions: visible }));
+    });
+
     // Session retrieval
     this.app.get('/v1/checkout/sessions/:sessionId', async (c) => {
       const auth = c.get('auth');

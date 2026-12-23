@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import type { StorageAdapter } from '@maetek/kinetik-core';
+import type { PaymentAdapter, StorageAdapter } from '@maetek/kinetik-core';
 import { type Kinetik, type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import {
   DEMO_TOKENS,
@@ -25,6 +25,7 @@ export interface MetroRideAppOptions {
   now?: () => string;
   generateId?: (prefix: string) => string;
   storage?: StorageAdapter;
+  payments?: PaymentAdapter;
   /**
    * Explicit bearer tokens. When omitted, local `DEMO_TOKENS` are registered.
    * When provided, ONLY the non-empty supplied tokens are accepted (demo tokens are disabled).
@@ -40,7 +41,7 @@ export interface MetroRideApp {
   kinetik: Kinetik;
   fetch: (request: Request) => Promise<Response> | Response;
   storage: StorageAdapter;
-  payments: MemoryPaymentAdapter;
+  payments: PaymentAdapter;
   eventBus: MemoryEventBusAdapter;
 }
 
@@ -146,7 +147,7 @@ async function seedMetroRideFixtures(storage: StorageAdapter): Promise<void> {
 
 export async function createMetroRideApp(options: MetroRideAppOptions = {}): Promise<MetroRideApp> {
   const storage = options.storage ?? new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: options.now });
+  const payments = options.payments ?? new MemoryPaymentAdapter({ now: options.now });
   const eventBus = new MemoryEventBusAdapter();
 
   if (options.seedDemoData !== false) {
@@ -162,6 +163,82 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     now: options.now,
     generateId: options.generateId,
     resolvePricingContext: resolveMetroRidePricing,
+    customEffectHandlers: {
+      metroride_cancel_with_policy: async ({
+        tenantId,
+        session,
+        payments: activePayments,
+        storage: activeStorage,
+        idempotencyKey,
+        timestamp,
+      }) => {
+        const paymentIntentId =
+          typeof session.context.paymentIntentId === 'string' &&
+          session.context.paymentIntentId.length > 0
+            ? session.context.paymentIntentId
+            : undefined;
+        if (!paymentIntentId) {
+          return { feeApplied: false, feeMinor: 0, reason: 'no_payment_intent' };
+        }
+
+        const product = await activeStorage.getProductById(tenantId, session.productId);
+        const policy =
+          product?.archetype === 'on_demand_service'
+            ? product.fulfillmentConfig.cancellationPolicy
+            : undefined;
+
+        const cancelEntry = session.history[session.history.length - 1];
+        const holdEntry = session.history.find((entry) => entry.toState === 'PreAuthHold');
+        const holdEnteredAt = holdEntry?.timestamp ?? session.createdAt;
+        const elapsedSeconds = Math.max(
+          0,
+          (Date.parse(timestamp) - Date.parse(holdEnteredAt)) / 1000,
+        );
+
+        const shouldChargeFee =
+          cancelEntry?.actor.role === 'customer' &&
+          policy !== undefined &&
+          policy.feeMinor > 0 &&
+          elapsedSeconds > policy.freeWindowSeconds;
+
+        if (shouldChargeFee && policy) {
+          const currency =
+            typeof session.context.currency === 'string'
+              ? session.context.currency
+              : (product?.baseCurrency ?? 'USD');
+          const captured = await activePayments.capture({
+            tenantId,
+            sessionId: session.id,
+            paymentIntentId,
+            amountMinor: policy.feeMinor,
+            currency,
+            idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_fee` : undefined,
+          });
+          session.context.cancellationFeeMinor = policy.feeMinor;
+          session.context.capturedAmountMinor = captured.capturedAmountMinor;
+          session.context.paymentStatus = captured.status;
+          return {
+            feeApplied: true,
+            feeMinor: policy.feeMinor,
+            elapsedSeconds,
+          };
+        }
+
+        const released = await activePayments.releaseHold({
+          tenantId,
+          sessionId: session.id,
+          paymentIntentId,
+          idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_release` : undefined,
+        });
+        session.context.cancellationFeeMinor = 0;
+        session.context.paymentStatus = released.status;
+        return {
+          feeApplied: false,
+          feeMinor: 0,
+          elapsedSeconds,
+        };
+      },
+    },
     auth: {
       verifyRequest: (request) => {
         const token = request.headers.get('Authorization')?.replace('Bearer ', '');

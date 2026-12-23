@@ -404,7 +404,7 @@ export const metrorideWorkflow: CheckoutWorkflow = {
           event: 'CANCEL',
           target: 'Cancelled',
           allowedActors: ['customer', 'operator', 'system'],
-          effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+          effects: [{ type: 'CUSTOM', params: { name: 'metroride_cancel_with_policy' } }],
         },
       ],
     },

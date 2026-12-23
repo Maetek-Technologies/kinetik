@@ -96,9 +96,11 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 
 ### [-] Phase 7: Post-Launch Polish, Desktop Releases & Ecosystem Expansion
 - [x] **7.1 — Refresh `kinetik.build` & Adopt Phase 6 Tokens/Adaptive Primitives Across Reference Apps** — Showcase all 11 `@maetek/kinetik-*` packages, brand sub-marks, interactive `web`/`desktop`/`mobile` `Kinetik.*` preview, and `kinetik mcp` quickstart on `apps/web`, and wire `@maetek/kinetik-tokens/tokens.css` + `<KinetikTargetProvider>` into `apps/web`, `apps/studio-app`, `apps/customer-app`, and `apps/operator-app`.
-- [ ] **7.2 — Ship First Desktop Installers (`desktop-v0.1.0`)** — Trigger `.github/workflows/tauri-release.yml` for macOS, Windows, and Linux bundles (`studio-app`, `customer-app`, `operator-app`) and link GitHub Release downloads on `kinetik.build`.
+- [x] **7.2A — Core Session Listing, Cancellation Policy & Optional Stripe Mode** — Add tenant- and actor-scoped `listSessions` across `core`, `adapter-memory`, `adapter-postgres`, `server`, `client`, and `react` (`useCheckoutSessions`), enforce MetroRide's 120s free-window / `$5.00` cancellation fee policy, and support optional Stripe test mode in `examples/rideshare-reference/src/server.ts`.
+- [ ] **7.2B — Two-Sided Live Rideshare Apps** — Wire Live Server Mode + Dispatch Queue into `apps/operator-app`, and add interactive map pin selection + Trip History / receipt deltas into `apps/customer-app` so two clients run a live ride against `https://api.kinetik.build`.
 - [ ] **7.3 — Production Ops Polish on `maetek-vps-1`** — Register `kinetik.build`, `studio.kinetik.build`, and `api.kinetik.build/v1/health` in Uptime Kuma; add `www.kinetik.build → kinetik.build` redirect middleware in Traefik; optionally wire Stripe test mode (`@maetek/kinetik-payment-stripe`) + Redis SSE (`@maetek/kinetik-eventbus-redis`).
-- [ ] **7.4 — Second Domain Vertical Reference App** — Dogfood `kinetik generate screen`, `validate --json`, and `simulate --json` to build a second vertical (Time-Slot Booking or Physical Retail with Inventory Holds & 3-D Secure).
+- [ ] **7.4 — Ship First Desktop Installers (`desktop-v0.1.0`)** — Trigger `.github/workflows/tauri-release.yml` for macOS, Windows, and Linux bundles (`studio-app`, `customer-app`, `operator-app`) and link GitHub Release downloads on `kinetik.build`.
+- [ ] **7.5 — Second Domain Vertical Reference App** — Dogfood `kinetik generate screen`, `validate --json`, and `simulate --json` to build a second vertical (Time-Slot Booking or Physical Retail with Inventory Holds & 3-D Secure).
 
 ---
 
@@ -123,3 +125,4 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 | Phase 6C (`@maetek/kinetik-cli`, `kinetik mcp`) | Pass (16/16) | Pass (16/16) | Pass | 186/186 | Pass (`cli@0.1.0`, 12 files, live smoke test OK) |
 | Live Deployment (`kinetik.build`, `studio.kinetik.build`, `api.kinetik.build`) | Pass (16/16) | Pass (16/16) | Pass | 189/189 | Deployed to `maetek-vps-1` via GHCR + Traefik |
 | Phase 7.1 (`kinetik.build` refresh & app token adoption) | Pass (16/16) | Pass (16/16) | Pass | 190/190 | Auto-deployed to `kinetik.build` & `studio.kinetik.build` |
+| Phase 7.2A (`listSessions`, cancel fee policy, optional Stripe) | Pass (16/16) | Pass (16/16) | Pass | 193/193 | Auto-deployed to `api.kinetik.build` |

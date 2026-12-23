@@ -11,6 +11,7 @@ export {
   subscribeToSessionStream,
   type SubscribeStreamParams,
 } from './sse';
+export type { ListSessionsOptions } from '@maetek/kinetik-core';
 export type {
   CatalogProductResponse,
   CreateQuoteRequest,
@@ -24,6 +25,7 @@ export type {
   GetSessionResponse,
   HealthResponse,
   KinetikClientConfig,
+  ListSessionsResponse,
   PendingPayment,
   PublishTelemetryRequest,
   PublishTelemetryResponse,

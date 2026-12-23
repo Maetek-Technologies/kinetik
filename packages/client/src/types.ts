@@ -89,6 +89,10 @@ export interface GetSessionResponse {
   pendingPayment: PendingPayment | null;
 }
 
+export interface ListSessionsResponse {
+  sessions: CheckoutSession[];
+}
+
 /** A payment that waits for the customer to authenticate, e.g. with 3-D Secure. */
 export interface PendingPayment {
   /** The event that continues once the payment succeeds. Absent while the session is created. */

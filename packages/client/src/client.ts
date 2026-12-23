@@ -1,5 +1,6 @@
 import type {
   CheckoutWorkflow,
+  ListSessionsOptions,
   Product,
   RuleSet,
   StockLevel,
@@ -19,6 +20,7 @@ import type {
   GetSessionResponse,
   HealthResponse,
   KinetikClientConfig,
+  ListSessionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   RequestOptions,
@@ -271,6 +273,32 @@ export class KinetikClient {
     return this.request<CreateSessionResponse>('POST', '/v1/checkout/sessions', {
       body: input,
       options: { ...options, idempotencyKey },
+    });
+  }
+
+  async listSessions(
+    params?: ListSessionsOptions,
+    options?: RequestOptions,
+  ): Promise<ListSessionsResponse> {
+    const query = new URLSearchParams();
+    if (params?.state !== undefined) {
+      query.set('state', params.state);
+    }
+    if (params?.status !== undefined) {
+      query.set('status', params.status);
+    }
+    if (params?.customerId !== undefined) {
+      query.set('customerId', params.customerId);
+    }
+    if (params?.operatorId !== undefined) {
+      query.set('operatorId', params.operatorId);
+    }
+    if (params?.limit !== undefined) {
+      query.set('limit', String(params.limit));
+    }
+    const qs = query.toString();
+    return this.request<ListSessionsResponse>('GET', `/v1/checkout/sessions${qs ? `?${qs}` : ''}`, {
+      options,
     });
   }
 

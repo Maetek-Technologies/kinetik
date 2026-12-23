@@ -4,6 +4,7 @@ import {
   bootstrapKinetikSchema,
   kinetikSchema,
 } from '@maetek/kinetik-adapter-postgres';
+import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { type MetroRideTokenSet, createMetroRideApp } from './app';
@@ -61,8 +62,18 @@ async function main() {
     storage = new PostgresStorageAdapter({ db });
   }
 
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || undefined;
+  const payments = stripeSecretKey
+    ? new StripePaymentAdapter({
+        apiKey: stripeSecretKey,
+        webhookSecret: stripeWebhookSecret,
+      })
+    : undefined;
+
   const { fetch } = await createMetroRideApp({
     storage,
+    payments,
     tokens,
     corsOrigins,
   });
@@ -75,7 +86,7 @@ async function main() {
           .join(', ')
       : 'demo (local only)';
     console.log(
-      `Kinetik MetroRide API listening on http://0.0.0.0:${info.port} (storage=${storage ? 'postgres' : 'memory'}, tenant=${METRORIDE_TENANT_ID}, auth=${activeRoles}, cors=${corsOrigins?.length ?? 0})`,
+      `Kinetik MetroRide API listening on http://0.0.0.0:${info.port} (storage=${storage ? 'postgres' : 'memory'}, payments=${payments ? 'stripe' : 'memory'}, tenant=${METRORIDE_TENANT_ID}, auth=${activeRoles}, cors=${corsOrigins?.length ?? 0})`,
     );
     if (!isProduction && !tokens) {
       console.log(
