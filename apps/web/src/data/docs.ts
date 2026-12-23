@@ -176,4 +176,77 @@ export function BookingScreen({ sessionId }: { sessionId: string }) {
   );
 }`,
   },
+  {
+    id: 'tokens-brand',
+    title: 'Design Tokens & Brand System (@maetek/kinetik-tokens)',
+    category: 'Agent-First',
+    summary:
+      'Zero-dependency W3C design tokens, platform sub-marks, and CSS, SwiftUI, Jetpack Compose, SVG, and ANSI emitters shared across every runtime.',
+    bullets: [
+      'Brand sub-marks: Web (#00C6FF), Desktop (#0052FF), Mobile (#FF5500), Agent (#7B2CBF).',
+      'Subpath exports: @maetek/kinetik-tokens/tokens.css and ./tokens.json.',
+      'Target density presets enforce >= 48px touch targets on mobile.',
+    ],
+    code: `import '@maetek/kinetik-tokens/tokens.css';
+import { BRAND_SUBMARKS, emitSwiftUiTokens } from '@maetek/kinetik-tokens';
+
+const mobileHex = BRAND_SUBMARKS.mobile.hex; // "#FF5500"
+const swiftCode = emitSwiftUiTokens();`,
+  },
+  {
+    id: 'adaptive-ui',
+    title: 'Adaptive UI & Layout Archetypes (@maetek/kinetik-ui)',
+    category: 'Agent-First',
+    summary:
+      'Write screens once with Kinetik.* primitives and validate platform layout blueprints with the zero-React @maetek/kinetik-ui/archetypes contract.',
+    bullets: [
+      'Kinetik.Page, DataGrid, Action, Sheet, and StatusBanner adapt across web, desktop, and mobile.',
+      'safeValidateScreenArchetype() catches cross-platform mismatches before build time.',
+      'KinetikTargetProvider sets data-kinetik-target and data-kinetik-theme automatically.',
+    ],
+    code: `import { Kinetik } from '@maetek/kinetik-ui';
+import { safeValidateScreenArchetype } from '@maetek/kinetik-ui/archetypes';
+
+<Kinetik.TargetProvider target="mobile">
+  <Kinetik.Page title="Dispatch">
+    <Kinetik.Action fab label="Go Online" onClick={() => {}} />
+  </Kinetik.Page>
+</Kinetik.TargetProvider>;`,
+  },
+  {
+    id: 'cli-mcp',
+    title: 'Agent-First CLI & MCP Server (@maetek/kinetik-cli)',
+    category: 'Agent-First',
+    summary:
+      'Scaffold multi-target screens, compile tokens, validate domain JSON, simulate pricing/workflows in-process, and expose grounded MCP tools to coding agents.',
+    bullets: [
+      'Every CLI command supports --json for pure machine-readable stdout.',
+      'kinetik mcp exposes 7 tools and 3 resources over stdio JSON-RPC 2.0.',
+      'Includes a bundled Agent Skill at skill/SKILL.md and kinetik.config.json manifest schema.',
+    ],
+    code: `npx @maetek/kinetik-cli validate --json
+npx @maetek/kinetik-cli simulate --input sim.json --json
+npx @maetek/kinetik-cli generate screen trip-history --targets web,desktop,mobile --json
+npx @maetek/kinetik-cli mcp`,
+  },
+  {
+    id: 'eventbus-redis',
+    title: 'Distributed Redis Event Bus (@maetek/kinetik-eventbus-redis)',
+    category: 'Production',
+    summary:
+      'Scale real-time SSE checkout streams across multiple server instances using any ioredis- or node-redis-compatible client.',
+    bullets: [
+      'URI-encoded tenant/session channels with payload verification to prevent cross-tenant spoofing.',
+      'Reference-counted subscriptions with serialized async subscribe/unsubscribe.',
+      'Zero process.env reads and zero driver lock-in.',
+    ],
+    code: `import { RedisEventBusAdapter } from '@maetek/kinetik-eventbus-redis';
+import Redis from 'ioredis';
+
+const publisher = new Redis(redisUrl);
+const eventBus = new RedisEventBusAdapter({
+  publisher,
+  subscriber: publisher.duplicate(),
+});`,
+  },
 ];

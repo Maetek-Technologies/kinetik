@@ -28,6 +28,7 @@ describe('@maetek/kinetik-customer-app', () => {
   it('completes the full 5-stage MetroRide flow with live telemetry in Demo Mode', async () => {
     const bridge = createPlatformBridge({ runtime: 'web' });
     render(<App bridge={bridge} initialMode="demo" />);
+    expect(document.querySelector('[data-kinetik-target="mobile"]')).not.toBeNull();
     expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
 
     // Wait for product schema & peak-hour Standard quote ($23.68)

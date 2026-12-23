@@ -12,6 +12,7 @@ import { KinetikProvider, useProduct, useQuote } from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
+  KinetikTargetProvider,
   QuoteReceiptCard,
   formatMinorUnits,
 } from '@maetek/kinetik-ui';
@@ -387,111 +388,113 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
   };
 
   return (
-    <div className="app-shell" data-runtime={bridge.runtime}>
-      <aside className="sidebar">
-        <div className="brand">
-          <img
-            src="/logo-mark.png"
-            alt="Kinetik logo"
-            className="brand-logo"
-            width={36}
-            height={36}
-          />
+    <KinetikTargetProvider target="mobile" theme="light">
+      <div className="app-shell" data-runtime={bridge.runtime}>
+        <aside className="sidebar">
+          <div className="brand">
+            <img
+              src="/logo-mark.png"
+              alt="Kinetik logo"
+              className="brand-logo"
+              width={36}
+              height={36}
+            />
+            <div>
+              <h1>Kinetik Customer</h1>
+              <p>Runtime: {bridge.runtime} · Schema-driven UI</p>
+            </div>
+          </div>
+
+          <div className="mode-switch">
+            <button
+              type="button"
+              className={mode === 'demo' ? 'active' : undefined}
+              onClick={() => {
+                setSessionId(null);
+                setMode('demo');
+              }}
+            >
+              Demo Mode
+            </button>
+            <button
+              type="button"
+              className={mode === 'live' ? 'active' : undefined}
+              onClick={() => {
+                setSessionId(null);
+                setMode('live');
+              }}
+            >
+              Live Server
+            </button>
+          </div>
+
+          {mode === 'live' ? (
+            <div className="server-settings">
+              <label htmlFor="kinetik-server-url">Server URL</label>
+              <input
+                id="kinetik-server-url"
+                type="url"
+                value={serverUrl}
+                onChange={(e) => setServerUrl(e.target.value)}
+              />
+              <label htmlFor="kinetik-auth-token">Bearer Token</label>
+              <input
+                id="kinetik-auth-token"
+                type="text"
+                value={authToken}
+                onChange={(e) => void handleSaveToken(e.target.value)}
+              />
+            </div>
+          ) : null}
+
           <div>
-            <h1>Kinetik Customer</h1>
-            <p>Runtime: {bridge.runtime} · Schema-driven UI</p>
+            <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0 0 0.5rem' }}>
+              Vehicle Tier
+            </p>
+            <div className="tier-list">
+              <button
+                type="button"
+                className={selectedSlug === 'metroride-standard' ? 'active' : undefined}
+                onClick={() => {
+                  setSessionId(null);
+                  setSelectedSlug('metroride-standard');
+                }}
+              >
+                Standard
+              </button>
+              <button
+                type="button"
+                className={selectedSlug === 'metroride-xl' ? 'active' : undefined}
+                onClick={() => {
+                  setSessionId(null);
+                  setSelectedSlug('metroride-xl');
+                }}
+              >
+                XL
+              </button>
+            </div>
           </div>
-        </div>
+        </aside>
 
-        <div className="mode-switch">
-          <button
-            type="button"
-            className={mode === 'demo' ? 'active' : undefined}
-            onClick={() => {
-              setSessionId(null);
-              setMode('demo');
-            }}
-          >
-            Demo Mode
-          </button>
-          <button
-            type="button"
-            className={mode === 'live' ? 'active' : undefined}
-            onClick={() => {
-              setSessionId(null);
-              setMode('live');
-            }}
-          >
-            Live Server
-          </button>
-        </div>
-
-        {mode === 'live' ? (
-          <div className="server-settings">
-            <label htmlFor="kinetik-server-url">Server URL</label>
-            <input
-              id="kinetik-server-url"
-              type="url"
-              value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
-            />
-            <label htmlFor="kinetik-auth-token">Bearer Token</label>
-            <input
-              id="kinetik-auth-token"
-              type="text"
-              value={authToken}
-              onChange={(e) => void handleSaveToken(e.target.value)}
-            />
-          </div>
-        ) : null}
-
-        <div>
-          <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: '0 0 0.5rem' }}>
-            Vehicle Tier
-          </p>
-          <div className="tier-list">
-            <button
-              type="button"
-              className={selectedSlug === 'metroride-standard' ? 'active' : undefined}
-              onClick={() => {
-                setSessionId(null);
-                setSelectedSlug('metroride-standard');
-              }}
-            >
-              Standard
-            </button>
-            <button
-              type="button"
-              className={selectedSlug === 'metroride-xl' ? 'active' : undefined}
-              onClick={() => {
-                setSessionId(null);
-                setSelectedSlug('metroride-xl');
-              }}
-            >
-              XL
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      <main>
-        {runtimeCtx ? (
-          <KinetikProvider client={runtimeCtx.riderClient} tenantId={METRORIDE_TENANT_ID}>
-            <BookingWorkspace
-              slug={selectedSlug}
-              bridge={bridge}
-              riderClient={runtimeCtx.riderClient}
-              driverClient={runtimeCtx.driverClient}
-              sessionId={sessionId}
-              onSessionCreated={setSessionId}
-            />
-          </KinetikProvider>
-        ) : (
-          <div className="workspace">
-            <div className="card">Initializing Kinetik runtime...</div>
-          </div>
-        )}
-      </main>
-    </div>
+        <main>
+          {runtimeCtx ? (
+            <KinetikProvider client={runtimeCtx.riderClient} tenantId={METRORIDE_TENANT_ID}>
+              <BookingWorkspace
+                slug={selectedSlug}
+                bridge={bridge}
+                riderClient={runtimeCtx.riderClient}
+                driverClient={runtimeCtx.driverClient}
+                sessionId={sessionId}
+                onSessionCreated={setSessionId}
+              />
+            </KinetikProvider>
+          ) : (
+            <div className="workspace">
+              <div className="card">Initializing Kinetik runtime...</div>
+            </div>
+          )}
+        </main>
+      </div>
+    </KinetikTargetProvider>
   );
 }

@@ -14,6 +14,7 @@
   "dependencies": {
     "@maetek/kinetik-core": "workspace:*",
     "@maetek/kinetik-example-rideshare": "workspace:*",
+    "@maetek/kinetik-tokens": "workspace:*",
     "@maetek/kinetik-ui": "workspace:*",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

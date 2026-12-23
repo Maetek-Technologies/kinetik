@@ -15,6 +15,7 @@ afterEach(() => {
 describe('@maetek/kinetik-studio-app', () => {
   it('adds custom inputSchema field in Product Builder and updates live form preview', () => {
     render(<App initialTab="product" />);
+    expect(document.querySelector('[data-kinetik-target="desktop"]')).not.toBeNull();
     expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
     expect(screen.getByTestId('product-valid-badge')).toBeTruthy();
 

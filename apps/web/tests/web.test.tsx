@@ -34,5 +34,36 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     });
     expect(screen.getByText('Postgres & Stripe Adapters')).toBeTruthy();
     expect(screen.queryByText('Quickstart')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('Search documentation'), {
+      target: { value: 'MCP' },
+    });
+    expect(screen.getByText('Agent-First CLI & MCP Server (@maetek/kinetik-cli)')).toBeTruthy();
+  });
+
+  it('showcases all 11 packages, switches adaptive preview targets, and toggles theme', () => {
+    const { container } = render(<App />);
+    expect(screen.getByText('11 Publishable Packages')).toBeTruthy();
+    expect(screen.getByText('@maetek/kinetik-tokens')).toBeTruthy();
+    expect(screen.getByText('@maetek/kinetik-cli')).toBeTruthy();
+    expect(screen.getByText('@maetek/kinetik-eventbus-redis')).toBeTruthy();
+    expect(screen.getByTestId('mcp-quickstart')).toBeTruthy();
+
+    // Theme toggle flips data-kinetik-theme
+    const rootProvider = container.firstElementChild as HTMLElement;
+    expect(rootProvider.getAttribute('data-kinetik-theme')).toBe('dark');
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle color theme' }));
+    expect(rootProvider.getAttribute('data-kinetik-theme')).toBe('light');
+
+    // Adaptive preview switches between desktop (kbd shortcut) and mobile (48px fab + offline queue)
+    const preview = screen.getByTestId('adaptive-preview');
+    fireEvent.click(screen.getByRole('button', { name: 'Desktop' }));
+    expect(preview.querySelector('[data-kinetik-target="desktop"]')).not.toBeNull();
+    expect(preview.querySelector('kbd[data-kinetik-shortcut="true"]')?.textContent).toBe('⌘K');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Mobile' }));
+    expect(preview.querySelector('[data-kinetik-target="mobile"]')).not.toBeNull();
+    expect(preview.querySelector('[data-kinetik-action-mode="fab"]')).not.toBeNull();
+    expect(preview.querySelector('[data-kinetik-queue-count="2"]')?.textContent).toBe('2 queued');
   });
 });

@@ -75,6 +75,7 @@ describe('@maetek/kinetik-operator-app', () => {
   it('accepts dispatch, sends GPS, queues TRIP_COMPLETED offline in a tunnel, and flushes on reconnect', async () => {
     const queue = createOfflineCommandQueue('web');
     render(<App queue={queue} />);
+    expect(document.querySelector('[data-kinetik-target="mobile"]')).not.toBeNull();
     expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
 
     // Pre-seeded PreAuthHold dispatch offer loads

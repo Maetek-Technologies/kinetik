@@ -7,7 +7,7 @@ import {
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@maetek/kinetik-example-rideshare';
-import { formatMinorUnits } from '@maetek/kinetik-ui';
+import { KinetikTargetProvider, formatMinorUnits } from '@maetek/kinetik-ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type OfflineCommandQueue,
@@ -228,205 +228,207 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
       : null;
 
   return (
-    <main className="op-shell">
-      <header className="op-header">
-        <div className="op-brand">
-          <img
-            src="/logo-mark.png"
-            alt="Kinetik logo"
-            className="brand-logo"
-            width={36}
-            height={36}
-          />
-          <div>
-            <h1>Kinetik Operator</h1>
-            <small style={{ color: '#94a3b8' }}>Driver drv_42 · MetroRide Dispatch</small>
-          </div>
-        </div>
-        <div className="btn-row" style={{ marginTop: 0 }}>
-          <span
-            className={`status-pill ${online ? 'online' : 'offline'}`}
-            data-testid="network-status"
-          >
-            {online ? 'ONLINE' : 'OFFLINE (TUNNEL)'}
-          </span>
-          <button
-            type="button"
-            className={online ? 'warning' : 'success'}
-            onClick={() => setOnline((prev) => !prev)}
-          >
-            {online ? 'Simulate Offline (Tunnel)' : 'Go Online'}
-          </button>
-        </div>
-      </header>
-
-      {error ? <p role="alert">{error}</p> : null}
-
-      <section className="card" data-testid="dispatch-card">
-        <h2>Active Fulfillment</h2>
-        {!session ? (
-          <p>Loading dispatch offer...</p>
-        ) : (
-          <>
-            <p>
-              Session: <code>{session.id}</code>
-            </p>
-            <p>
-              State: <strong data-testid="operator-state">{session.currentState}</strong>
-            </p>
-            {session.context.authorizedAmountMinor !== undefined ? (
-              <p>
-                Authorized Hold:{' '}
-                {formatMinorUnits(
-                  Number(session.context.authorizedAmountMinor),
-                  String(session.context.currency ?? 'USD'),
-                )}
-              </p>
-            ) : null}
-            {capturedMinor !== null ? (
-              <p data-testid="operator-captured">
-                Final Captured:{' '}
-                {formatMinorUnits(capturedMinor, String(session.context.currency ?? 'USD'))}
-              </p>
-            ) : null}
-            {lastCoords ? (
-              <p data-testid="operator-coords">
-                Last GPS: {lastCoords.lat.toFixed(4)}, {lastCoords.lng.toFixed(4)}
-              </p>
-            ) : null}
-
-            <div className="btn-row">
-              {session.currentState === 'PreAuthHold' ? (
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={busy}
-                  onClick={() =>
-                    void sendOrQueueTransition('OPERATOR_ASSIGNED', { operatorId: 'drv_42' })
-                  }
-                >
-                  Accept Dispatch
-                </button>
-              ) : null}
-
-              {session.currentState === 'DispatchMatch' ? (
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={busy}
-                  onClick={() => void sendOrQueueTransition('TRIP_STARTED')}
-                >
-                  Start Trip
-                </button>
-              ) : null}
-
-              {session.currentState === 'DispatchMatch' ||
-              session.currentState === 'InProgressMetering' ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void sendOrQueueTelemetry({ lat: 37.7812, lng: -122.4112 })}
-                  >
-                    Send GPS Ping
-                  </button>
-                  <button type="button" onClick={() => setWatchingGps((prev) => !prev)}>
-                    {watchingGps ? 'Stop GPS Watch' : 'Start GPS Watch'}
-                  </button>
-                </>
-              ) : null}
-
-              {session.status === 'completed' && env ? (
-                <button type="button" onClick={() => void spawnOffer(env)}>
-                  Spawn New Ride Offer
-                </button>
-              ) : null}
+    <KinetikTargetProvider target="mobile" theme="light">
+      <main className="op-shell">
+        <header className="op-header">
+          <div className="op-brand">
+            <img
+              src="/logo-mark.png"
+              alt="Kinetik logo"
+              className="brand-logo"
+              width={36}
+              height={36}
+            />
+            <div>
+              <h1>Kinetik Operator</h1>
+              <small style={{ color: '#94a3b8' }}>Driver drv_42 · MetroRide Dispatch</small>
             </div>
+          </div>
+          <div className="btn-row" style={{ marginTop: 0 }}>
+            <span
+              className={`status-pill ${online ? 'online' : 'offline'}`}
+              data-testid="network-status"
+            >
+              {online ? 'ONLINE' : 'OFFLINE (TUNNEL)'}
+            </span>
+            <button
+              type="button"
+              className={online ? 'warning' : 'success'}
+              onClick={() => setOnline((prev) => !prev)}
+            >
+              {online ? 'Simulate Offline (Tunnel)' : 'Go Online'}
+            </button>
+          </div>
+        </header>
 
-            {session.currentState === 'InProgressMetering' ? (
-              <div>
-                <div className="meter-grid">
-                  <label>
-                    Actual Distance (mi)
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      value={actualDistanceMiles}
-                      onChange={(e) => setActualDistanceMiles(Number(e.target.value))}
-                    />
-                  </label>
-                  <label>
-                    Actual Duration (min)
-                    <input
-                      type="number"
-                      step="1"
-                      min="0"
-                      value={actualDurationMinutes}
-                      onChange={(e) => setActualDurationMinutes(Number(e.target.value))}
-                    />
-                  </label>
-                  <label>
-                    Tip (cents)
-                    <input
-                      type="number"
-                      step="50"
-                      min="0"
-                      value={tipMinor}
-                      onChange={(e) => setTipMinor(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
-                <div className="btn-row">
+        {error ? <p role="alert">{error}</p> : null}
+
+        <section className="card" data-testid="dispatch-card">
+          <h2>Active Fulfillment</h2>
+          {!session ? (
+            <p>Loading dispatch offer...</p>
+          ) : (
+            <>
+              <p>
+                Session: <code>{session.id}</code>
+              </p>
+              <p>
+                State: <strong data-testid="operator-state">{session.currentState}</strong>
+              </p>
+              {session.context.authorizedAmountMinor !== undefined ? (
+                <p>
+                  Authorized Hold:{' '}
+                  {formatMinorUnits(
+                    Number(session.context.authorizedAmountMinor),
+                    String(session.context.currency ?? 'USD'),
+                  )}
+                </p>
+              ) : null}
+              {capturedMinor !== null ? (
+                <p data-testid="operator-captured">
+                  Final Captured:{' '}
+                  {formatMinorUnits(capturedMinor, String(session.context.currency ?? 'USD'))}
+                </p>
+              ) : null}
+              {lastCoords ? (
+                <p data-testid="operator-coords">
+                  Last GPS: {lastCoords.lat.toFixed(4)}, {lastCoords.lng.toFixed(4)}
+                </p>
+              ) : null}
+
+              <div className="btn-row">
+                {session.currentState === 'PreAuthHold' ? (
                   <button
                     type="button"
-                    className="success"
+                    className="primary"
                     disabled={busy}
                     onClick={() =>
-                      void sendOrQueueTransition('TRIP_COMPLETED', {
-                        actualDistanceMiles,
-                        actualDurationMinutes,
-                        tipMinor,
-                      })
+                      void sendOrQueueTransition('OPERATOR_ASSIGNED', { operatorId: 'drv_42' })
                     }
                   >
-                    Complete Trip
+                    Accept Dispatch
                   </button>
-                </div>
-              </div>
-            ) : null}
-          </>
-        )}
-      </section>
+                ) : null}
 
-      <section className="card" data-testid="offline-queue-panel">
-        <h3>
-          Offline Command Queue (<span data-testid="queue-count">{pendingQueue.length}</span>)
-        </h3>
-        {pendingQueue.length === 0 ? (
-          <p style={{ color: '#94a3b8', fontSize: '0.85rem', margin: 0 }}>
-            Queue empty — all commands synced.
-          </p>
-        ) : (
-          <ul className="queue-list">
-            {pendingQueue.map((cmd) => (
-              <li key={cmd.idempotencyKey}>
-                <code>{cmd.kind === 'transition' ? cmd.event : 'TELEMETRY'}</code> ·{' '}
-                {cmd.idempotencyKey.slice(0, 8)}
-              </li>
+                {session.currentState === 'DispatchMatch' ? (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => void sendOrQueueTransition('TRIP_STARTED')}
+                  >
+                    Start Trip
+                  </button>
+                ) : null}
+
+                {session.currentState === 'DispatchMatch' ||
+                session.currentState === 'InProgressMetering' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void sendOrQueueTelemetry({ lat: 37.7812, lng: -122.4112 })}
+                    >
+                      Send GPS Ping
+                    </button>
+                    <button type="button" onClick={() => setWatchingGps((prev) => !prev)}>
+                      {watchingGps ? 'Stop GPS Watch' : 'Start GPS Watch'}
+                    </button>
+                  </>
+                ) : null}
+
+                {session.status === 'completed' && env ? (
+                  <button type="button" onClick={() => void spawnOffer(env)}>
+                    Spawn New Ride Offer
+                  </button>
+                ) : null}
+              </div>
+
+              {session.currentState === 'InProgressMetering' ? (
+                <div>
+                  <div className="meter-grid">
+                    <label>
+                      Actual Distance (mi)
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        value={actualDistanceMiles}
+                        onChange={(e) => setActualDistanceMiles(Number(e.target.value))}
+                      />
+                    </label>
+                    <label>
+                      Actual Duration (min)
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        value={actualDurationMinutes}
+                        onChange={(e) => setActualDurationMinutes(Number(e.target.value))}
+                      />
+                    </label>
+                    <label>
+                      Tip (cents)
+                      <input
+                        type="number"
+                        step="50"
+                        min="0"
+                        value={tipMinor}
+                        onChange={(e) => setTipMinor(Number(e.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="success"
+                      disabled={busy}
+                      onClick={() =>
+                        void sendOrQueueTransition('TRIP_COMPLETED', {
+                          actualDistanceMiles,
+                          actualDurationMinutes,
+                          tipMinor,
+                        })
+                      }
+                    >
+                      Complete Trip
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          )}
+        </section>
+
+        <section className="card" data-testid="offline-queue-panel">
+          <h3>
+            Offline Command Queue (<span data-testid="queue-count">{pendingQueue.length}</span>)
+          </h3>
+          {pendingQueue.length === 0 ? (
+            <p style={{ color: '#94a3b8', fontSize: '0.85rem', margin: 0 }}>
+              Queue empty — all commands synced.
+            </p>
+          ) : (
+            <ul className="queue-list">
+              {pendingQueue.map((cmd) => (
+                <li key={cmd.idempotencyKey}>
+                  <code>{cmd.kind === 'transition' ? cmd.event : 'TELEMETRY'}</code> ·{' '}
+                  {cmd.idempotencyKey.slice(0, 8)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="card">
+          <h3>Activity Log</h3>
+          <ul className="event-log">
+            {eventLog.map((entry, idx) => (
+              <li key={`${idx}-${entry}`}>{entry}</li>
             ))}
           </ul>
-        )}
-      </section>
-
-      <section className="card">
-        <h3>Activity Log</h3>
-        <ul className="event-log">
-          {eventLog.map((entry, idx) => (
-            <li key={`${idx}-${entry}`}>{entry}</li>
-          ))}
-        </ul>
-      </section>
-    </main>
+        </section>
+      </main>
+    </KinetikTargetProvider>
   );
 }

@@ -16,6 +16,7 @@
     "@maetek/kinetik-client": "workspace:*",
     "@maetek/kinetik-core": "workspace:*",
     "@maetek/kinetik-react": "workspace:*",
+    "@maetek/kinetik-tokens": "workspace:*",
     "@maetek/kinetik-ui": "workspace:*",
     "@tauri-apps/api": "^2.5.0",
     "react": "^19.1.0",

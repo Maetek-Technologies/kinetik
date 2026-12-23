@@ -305,3 +305,96 @@ select {
   display: block;
   opacity: 0.9;
 }
+
+[data-kinetik-theme="light"] .site-shell {
+  color: var(--kinetik-color-text-primary, #0f172a);
+  background: var(--kinetik-color-surface-canvas, #f8fafc);
+}
+
+[data-kinetik-theme="light"] .nav {
+  background: rgba(248, 250, 252, 0.92);
+  border-bottom-color: var(--kinetik-color-border-subtle, #e2e8f0);
+}
+
+[data-kinetik-theme="light"] .panel {
+  background: var(--kinetik-color-surface-elevated, #ffffff);
+  border-color: var(--kinetik-color-border-subtle, #e2e8f0);
+}
+
+[data-kinetik-theme="light"] .muted {
+  color: var(--kinetik-color-text-muted, #64748b);
+}
+
+[data-kinetik-theme="light"] button {
+  background: var(--kinetik-color-surface-elevated, #ffffff);
+  color: var(--kinetik-color-text-primary, #0f172a);
+  border-color: var(--kinetik-color-border-default, #cbd5e1);
+}
+
+[data-kinetik-theme="light"] button.primary,
+[data-kinetik-theme="light"] button.active {
+  background: var(--kinetik-color-brand-primary, #0052ff);
+  border-color: var(--kinetik-color-brand-primary, #0052ff);
+  color: #ffffff;
+}
+
+.submark-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.submark-head h3 {
+  margin: 0;
+}
+
+.swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.adaptive-card,
+.mcp-card {
+  margin-top: 1.25rem;
+}
+
+.adaptive-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.target-switch {
+  display: flex;
+  gap: 0.4rem;
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+
+.adaptive-stage {
+  margin-top: 1rem;
+  padding: 1rem;
+  border-radius: 10px;
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+}
+
+.adaptive-stage-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.mcp-bar {
+  margin: 0 0 0.75rem;
+  justify-content: space-between;
+}
+
+.mcp-pre {
+  margin: 0;
+}
