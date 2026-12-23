@@ -1,3 +1,4 @@
+import type { InventoryReservation, StockLevel } from '../inventory/reservations';
 import type { QuoteResult } from '../pricing/engine';
 import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema';
 import type { CurrencyCode } from '../primitives/money';
@@ -74,6 +75,28 @@ export interface StorageAdapter {
   /** Atomically inserts the record. Returns false without writing if the key already exists. */
   claimIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<boolean>;
   saveIdempotencyRecord(tenantId: string, record: IdempotencyRecord): Promise<IdempotencyRecord>;
+
+  /** `now` decides which held reservations have lapsed. Null if no stock was ever set. */
+  getStockLevel(tenantId: string, sku: string, now: string): Promise<StockLevel | null>;
+  listStockLevels(tenantId: string, now: string): Promise<StockLevel[]>;
+  setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void>;
+  /** Atomically adds to on-hand stock. Returns false without writing if it would drop below 0. */
+  adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean>;
+
+  getReservation(tenantId: string, reservationId: string): Promise<InventoryReservation | null>;
+  /**
+   * Atomically creates or changes a reservation, and the on-hand stock with it, as decided by
+   * planReservation(). Returns false without writing if there is not enough stock. Changes to one
+   * SKU must be serialized across processes, or stock can be sold twice.
+   */
+  applyReservation(tenantId: string, next: InventoryReservation, now: string): Promise<boolean>;
+  /** Locked reservations of the SKU whose expiresAt has passed, oldest first. */
+  listOverdueReservations(
+    tenantId: string,
+    sku: string,
+    now: string,
+    limit: number,
+  ): Promise<InventoryReservation[]>;
 }
 
 export type PaymentIntentStatus =

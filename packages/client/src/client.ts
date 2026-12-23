@@ -1,4 +1,10 @@
-import type { CheckoutWorkflow, Product, RuleSet, ValidationIssue } from '@maetek/kinetik-core';
+import type {
+  CheckoutWorkflow,
+  Product,
+  RuleSet,
+  StockLevel,
+  ValidationIssue,
+} from '@maetek/kinetik-core';
 import { KinetixClientError } from './errors';
 import { subscribeToSessionStream } from './sse';
 import type {
@@ -59,6 +65,12 @@ export interface KinetixAdminClient {
   listRuleSets(options?: RequestOptions): Promise<RuleSet[]>;
   upsertWorkflow(workflow: CheckoutWorkflow, options?: RequestOptions): Promise<CheckoutWorkflow>;
   listWorkflows(options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+  listStock(options?: RequestOptions): Promise<StockLevel[]>;
+  getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
+  /** Replaces the on-hand count, e.g. after a stocktake. Use adjustStock for deliveries. */
+  setStock(sku: string, onHand: number, options?: RequestOptions): Promise<StockLevel>;
+  /** Adds or removes units. Not idempotent: after a timeout, check getStock before retrying. */
+  adjustStock(sku: string, delta: number, options?: RequestOptions): Promise<StockLevel>;
 }
 
 export class KinetixClient {
@@ -125,7 +137,29 @@ export class KinetixClient {
         );
         return res.workflows;
       },
+      listStock: async (options) => {
+        const res = await this.request<{ stock: StockLevel[] }>('GET', '/v1/admin/inventory', {
+          options,
+        });
+        return res.stock;
+      },
+      getStock: (sku, options) => this.requestStock('GET', sku, '', undefined, options),
+      setStock: (sku, onHand, options) => this.requestStock('PUT', sku, '', { onHand }, options),
+      adjustStock: (sku, delta, options) =>
+        this.requestStock('POST', sku, '/adjust', { delta }, options),
     };
+  }
+
+  private async requestStock(
+    method: string,
+    sku: string,
+    suffix: string,
+    body: unknown,
+    options?: RequestOptions,
+  ): Promise<StockLevel> {
+    const path = `/v1/admin/inventory/${encodeURIComponent(sku)}${suffix}`;
+    const res = await this.request<{ stock: StockLevel }>(method, path, { body, options });
+    return res.stock;
   }
 
   private async buildHeaders(

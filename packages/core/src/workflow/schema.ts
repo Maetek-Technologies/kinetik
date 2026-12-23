@@ -15,6 +15,7 @@ export const WorkflowEffectTypeSchema = z.enum([
   'RECALCULATE_FINAL_QUOTE',
   'RESERVE_INVENTORY',
   'RELEASE_INVENTORY',
+  'COMMIT_INVENTORY',
   'SEND_NOTIFICATION',
   'CUSTOM',
 ]);
@@ -301,6 +302,7 @@ export const RESERVED_CONTEXT_KEYS = [
   'finalTotalMinor',
   'finalChargeMinor',
   'inventoryReserved',
+  'inventoryReservedUntil',
 ] as const;
 
 export function findReservedContextKeys(input: Record<string, unknown>): string[] {

@@ -423,4 +423,21 @@ describe('@maetek/kinetik-client', () => {
     expect((await client.confirmPayment('sess_1')).pendingPayment).toBeNull();
     expect(calls).toBe(3);
   });
+
+  it('manages stock as an admin', async () => {
+    const { admin } = createHarness().makeClient('tok_admin');
+    await expect(admin.getStock('A/1')).rejects.toMatchObject({ code: 'STOCK_NOT_FOUND' });
+    expect(await admin.setStock('A/1', 5)).toEqual({
+      sku: 'A/1',
+      onHand: 5,
+      reserved: 0,
+      available: 5,
+    });
+    expect((await admin.adjustStock('A/1', -2)).onHand).toBe(3);
+    await expect(admin.adjustStock('A/1', -4)).rejects.toMatchObject({
+      code: 'INSUFFICIENT_STOCK',
+    });
+    await expect(admin.setStock('A/1', -1)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect((await admin.listStock()).map((stock) => stock.sku)).toEqual(['A/1']);
+  });
 });

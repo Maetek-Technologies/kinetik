@@ -2,21 +2,26 @@ import {
   type CheckoutSession,
   type CheckoutWorkflow,
   type IdempotencyRecord,
+  type InventoryReservation,
   KinetixError,
   type ListProductsOptions,
   type Product,
   type RuleSet,
+  type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  planReservation,
 } from '@maetek/kinetik-core';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetixIdempotencyKeys,
   kinetixProducts,
   kinetixQuotes,
+  kinetixReservations,
   kinetixRuleSets,
   kinetixSessions,
+  kinetixStock,
   kinetixWorkflows,
 } from './schema';
 
@@ -43,6 +48,25 @@ function getPgErrorCode(error: unknown): string | undefined {
   }
   return undefined;
 }
+
+type ReservationRow = typeof kinetixReservations.$inferSelect;
+
+function toReservation(row: ReservationRow): InventoryReservation {
+  return {
+    id: row.id,
+    sku: row.sku,
+    quantity: row.quantity,
+    status: row.status,
+    expiresAt: row.expiresAt?.toISOString() ?? null,
+  };
+}
+
+/** SQL counterpart of isReservationActive(). */
+function isActiveSql(now: string) {
+  return sql`(${kinetixReservations.status} = 'locked' OR (${kinetixReservations.status} = 'held' AND ${kinetixReservations.expiresAt} > ${now}::timestamptz))`;
+}
+
+const reservedUnitsSql = sql<number>`coalesce(sum(${kinetixReservations.quantity}), 0)::integer`;
 
 export class PostgresStorageAdapter implements StorageAdapter {
   private readonly db: KinetixPostgresDb;
@@ -377,5 +401,176 @@ export class PostgresStorageAdapter implements StorageAdapter {
         },
       });
     return record;
+  }
+
+  async getStockLevel(tenantId: string, sku: string, now: string): Promise<StockLevel | null> {
+    const levels = await this.queryStockLevels(tenantId, now, sku);
+    return levels[0] ?? null;
+  }
+
+  async listStockLevels(tenantId: string, now: string): Promise<StockLevel[]> {
+    return this.queryStockLevels(tenantId, now);
+  }
+
+  private async queryStockLevels(
+    tenantId: string,
+    now: string,
+    sku?: string,
+  ): Promise<StockLevel[]> {
+    const rows = await this.db
+      .select({
+        sku: kinetixStock.sku,
+        onHand: kinetixStock.onHand,
+        reserved: reservedUnitsSql,
+      })
+      .from(kinetixStock)
+      .leftJoin(
+        kinetixReservations,
+        and(
+          eq(kinetixReservations.tenantId, kinetixStock.tenantId),
+          eq(kinetixReservations.sku, kinetixStock.sku),
+          isActiveSql(now),
+        ),
+      )
+      .where(and(eq(kinetixStock.tenantId, tenantId), sku ? eq(kinetixStock.sku, sku) : undefined))
+      .groupBy(kinetixStock.sku, kinetixStock.onHand)
+      .orderBy(asc(kinetixStock.sku));
+    return rows.map((row) => ({ ...row, available: Math.max(0, row.onHand - row.reserved) }));
+  }
+
+  async setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void> {
+    const values = { onHand, updatedAt: new Date() };
+    await this.db
+      .insert(kinetixStock)
+      .values({ tenantId, sku, ...values })
+      .onConflictDoUpdate({ target: [kinetixStock.tenantId, kinetixStock.sku], set: values });
+  }
+
+  async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {
+    const set = { onHand: sql`${kinetixStock.onHand} + ${delta}`, updatedAt: new Date() };
+    if (delta >= 0) {
+      await this.db
+        .insert(kinetixStock)
+        .values({ tenantId, sku, onHand: delta })
+        .onConflictDoUpdate({ target: [kinetixStock.tenantId, kinetixStock.sku], set });
+      return true;
+    }
+    const updated = await this.db
+      .update(kinetixStock)
+      .set(set)
+      .where(
+        and(
+          eq(kinetixStock.tenantId, tenantId),
+          eq(kinetixStock.sku, sku),
+          sql`${kinetixStock.onHand} + ${delta} >= 0`,
+        ),
+      )
+      .returning({ sku: kinetixStock.sku });
+    return updated.length > 0;
+  }
+
+  async getReservation(
+    tenantId: string,
+    reservationId: string,
+  ): Promise<InventoryReservation | null> {
+    const rows = await this.db
+      .select()
+      .from(kinetixReservations)
+      .where(
+        and(eq(kinetixReservations.tenantId, tenantId), eq(kinetixReservations.id, reservationId)),
+      )
+      .limit(1);
+    return rows[0] ? toReservation(rows[0]) : null;
+  }
+
+  async applyReservation(
+    tenantId: string,
+    next: InventoryReservation,
+    now: string,
+  ): Promise<boolean> {
+    const isStock = and(eq(kinetixStock.tenantId, tenantId), eq(kinetixStock.sku, next.sku));
+    // Read committed, so that the reads after the row lock see what earlier holders of it wrote.
+    return this.db.transaction(
+      async (tx) => {
+        const [stock] = await tx
+          .select({ onHand: kinetixStock.onHand })
+          .from(kinetixStock)
+          .where(isStock)
+          .for('update');
+        const [previous] = await tx
+          .select()
+          .from(kinetixReservations)
+          .where(
+            and(eq(kinetixReservations.tenantId, tenantId), eq(kinetixReservations.id, next.id)),
+          );
+        const [others] = await tx
+          .select({ units: reservedUnitsSql })
+          .from(kinetixReservations)
+          .where(
+            and(
+              eq(kinetixReservations.tenantId, tenantId),
+              eq(kinetixReservations.sku, next.sku),
+              ne(kinetixReservations.id, next.id),
+              isActiveSql(now),
+            ),
+          );
+
+        const plan = planReservation({
+          onHand: stock?.onHand ?? 0,
+          reservedByOthers: others?.units ?? 0,
+          previous: previous ? toReservation(previous) : null,
+          next,
+          now,
+        });
+        if (!plan) {
+          return false;
+        }
+
+        if (stock && plan.onHand !== stock.onHand) {
+          await tx
+            .update(kinetixStock)
+            .set({ onHand: plan.onHand, updatedAt: new Date() })
+            .where(isStock);
+        }
+        const values = {
+          sku: next.sku,
+          quantity: next.quantity,
+          status: next.status,
+          expiresAt: next.expiresAt ? new Date(next.expiresAt) : null,
+          updatedAt: new Date(),
+        };
+        await tx
+          .insert(kinetixReservations)
+          .values({ tenantId, id: next.id, ...values })
+          .onConflictDoUpdate({
+            target: [kinetixReservations.tenantId, kinetixReservations.id],
+            set: values,
+          });
+        return true;
+      },
+      { isolationLevel: 'read committed' },
+    );
+  }
+
+  async listOverdueReservations(
+    tenantId: string,
+    sku: string,
+    now: string,
+    limit: number,
+  ): Promise<InventoryReservation[]> {
+    const rows = await this.db
+      .select()
+      .from(kinetixReservations)
+      .where(
+        and(
+          eq(kinetixReservations.tenantId, tenantId),
+          eq(kinetixReservations.sku, sku),
+          eq(kinetixReservations.status, 'locked'),
+          lte(kinetixReservations.expiresAt, new Date(now)),
+        ),
+      )
+      .orderBy(asc(kinetixReservations.expiresAt))
+      .limit(limit);
+    return rows.map(toReservation);
   }
 }

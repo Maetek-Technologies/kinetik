@@ -12,6 +12,7 @@ import {
   evaluatePricing,
 } from '@maetek/kinetik-core';
 import type { CustomEffectHandler, ExecutedEffectRecord } from '../types';
+import { SessionInventory, trackedSku } from './inventory';
 
 export interface ExecuteEffectsInput {
   tenantId: string;
@@ -27,6 +28,9 @@ export interface ExecuteEffectsInput {
   allowClientPricingContext?: boolean;
   idempotencyKey?: string;
   timestamp: string;
+  /** The current time, for expiries. `timestamp` stays the same when a transition is resumed. */
+  now: () => string;
+  inventoryTtlSeconds: number;
   storage: StorageAdapter;
   payments: PaymentAdapter;
   eventBus: EventBusAdapter;
@@ -183,6 +187,14 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
   const context: Record<string, unknown> = { ...input.session.context };
   const effectsExecuted: ExecutedEffectRecord[] = [];
+  const inventory = new SessionInventory(
+    storage,
+    tenantId,
+    input.session.id,
+    input.now,
+    input.inventoryTtlSeconds,
+  );
+  const hasReservation = () => context.inventoryReserved === true;
 
   for (let offset = 0; offset < effects.length; offset += 1) {
     const effect = effects[offset];
@@ -223,6 +235,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               effectIndex: i,
             },
           });
+        // A payment that already waits for the customer keeps its lock, and its deadline.
+        if (hasReservation() && !awaitedPaymentIntentId) {
+          await inventory.lockForPayment(false);
+        }
         const intent = await obtainPayment(
           input,
           'hold',
@@ -234,6 +250,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
         context.authorizedAmountMinor = intent.authorizedAmountMinor;
+        if (hasReservation()) {
+          await inventory.lockForPayment(true);
+          context.inventoryReservedUntil = undefined;
+        }
 
         await eventBus.publish({
           id: generateId('evt'),
@@ -392,6 +412,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               effectIndex: i,
             },
           });
+        // A payment that already waits for the customer keeps its lock, and its deadline.
+        if (hasReservation() && !awaitedPaymentIntentId) {
+          await inventory.lockForPayment(context.paymentStatus === 'authorized');
+        }
         const intent = await obtainPayment(
           input,
           'capture',
@@ -403,6 +427,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
         context.capturedAmountMinor = intent.capturedAmountMinor;
+        if (hasReservation()) {
+          await inventory.commit();
+          context.inventoryReservedUntil = undefined;
+        }
 
         await eventBus.publish({
           id: generateId('evt'),
@@ -447,6 +475,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         requireStatus('release', intent, ['released']);
 
         context.paymentStatus = intent.status;
+        if (hasReservation()) {
+          // In case the workflow has no RELEASE_INVENTORY, the stock lapses instead of staying locked.
+          await inventory.unlock();
+        }
 
         await eventBus.publish({
           id: generateId('evt'),
@@ -562,21 +594,63 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       }
 
       case 'RESERVE_INVENTORY': {
+        const product = await storage.getProductById(tenantId, input.session.productId);
+        const sku = trackedSku(product);
+        if (!sku) {
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: { reason: 'Inventory is not tracked for this product' },
+          });
+          break;
+        }
+        const quote = input.session.quoteId
+          ? await storage.getQuoteById(tenantId, input.session.quoteId)
+          : null;
+        const reservation = await inventory.reserve(
+          sku,
+          quote?.cartContext.quantity ?? 1,
+          asNonNegativeInt(effect.params?.ttlSeconds) || undefined,
+        );
+
+        const isNew = !hasReservation();
         context.inventoryReserved = true;
+        context.inventoryReservedUntil = reservation.expiresAt ?? undefined;
         effectsExecuted.push({
           type: effect.type,
           status: 'executed',
-          details: { inventoryReserved: true },
+          details: {
+            sku: reservation.sku,
+            quantity: reservation.quantity,
+            expiresAt: reservation.expiresAt,
+            isNew,
+          },
         });
         break;
       }
 
+      case 'COMMIT_INVENTORY':
       case 'RELEASE_INVENTORY': {
-        context.inventoryReserved = false;
+        const isCommit = effect.type === 'COMMIT_INVENTORY';
+        const reservation = !hasReservation()
+          ? null
+          : isCommit
+            ? await inventory.commit()
+            : await inventory.release();
+        if (!reservation) {
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: { reason: 'The session has no reserved inventory' },
+          });
+          break;
+        }
+        context.inventoryReserved = isCommit;
+        context.inventoryReservedUntil = undefined;
         effectsExecuted.push({
           type: effect.type,
           status: 'executed',
-          details: { inventoryReserved: false },
+          details: { sku: reservation.sku, quantity: reservation.quantity },
         });
         break;
       }

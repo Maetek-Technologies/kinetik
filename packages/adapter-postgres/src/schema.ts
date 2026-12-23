@@ -3,11 +3,14 @@ import type {
   CheckoutWorkflow,
   GeoPolygon,
   Product,
+  ReservationStatus,
   RuleSet,
   StoredQuote,
 } from '@maetek/kinetik-core';
+import { sql } from 'drizzle-orm';
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -97,6 +100,36 @@ export const kinetixIdempotencyKeys = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.scope, table.key] })],
 );
 
+export const kinetixStock = pgTable(
+  'kinetix_stock',
+  {
+    tenantId: text('tenant_id').notNull(),
+    sku: text('sku').notNull(),
+    onHand: integer('on_hand').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.sku] })],
+);
+
+export const kinetixReservations = pgTable(
+  'kinetix_reservations',
+  {
+    tenantId: text('tenant_id').notNull(),
+    id: text('id').notNull(),
+    sku: text('sku').notNull(),
+    quantity: integer('quantity').notNull(),
+    status: text('status').$type<ReservationStatus>().notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.id] }),
+    index('kinetix_reservations_active_idx')
+      .on(table.tenantId, table.sku)
+      .where(sql`status IN ('held', 'locked')`),
+  ],
+);
+
 export const kinetixGeofences = pgTable(
   'kinetix_geofences',
   {
@@ -116,5 +149,7 @@ export const kinetixSchema = {
   kinetixQuotes,
   kinetixSessions,
   kinetixIdempotencyKeys,
+  kinetixStock,
+  kinetixReservations,
   kinetixGeofences,
 } as const;

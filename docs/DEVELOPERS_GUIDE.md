@@ -358,6 +358,7 @@ export interface KinetixServerConfig {
   allowClientPricingContext?: boolean;    // Simulators and tests only. Default: false
   authorizeSession?: (request) => boolean | Promise<boolean>; // Narrows session access further
   transitionLeaseSeconds?: number;        // Default: 120
+  inventoryReservationTtlSeconds?: number; // Default: 900
 }
 ```
 
@@ -439,6 +440,40 @@ Set these up in production. Without them, a customer who authenticates and then 
 
 The route is authenticated by its signature, not by `auth.verifyRequest`, and needs the unmodified request body. The server uses a webhook only as a prompt to read the payment back from the provider. Refund and dispute events are ignored. The signature check needs Node.js crypto.
 
+### Inventory
+
+Stock is tracked for `physical` products with `inventoryTracking: true`, per `fulfillmentConfig.sku` (or the product ID without one). Products with the same SKU share stock. Set the stock first: without it, nothing can be reserved.
+
+```ts
+await client.admin.setStock('AERO-RUN-001', 50);     // replaces the count, e.g. after a stocktake
+await client.admin.adjustStock('AERO-RUN-001', 20);  // adds a delivery
+await client.admin.getStock('AERO-RUN-001');         // { sku, onHand, reserved, available }
+```
+
+Then reserve before paying in the workflow. For most shops this is enough:
+
+```ts
+{ event: 'PAY', target: 'Paid', effects: [{ type: 'RESERVE_INVENTORY' }, { type: 'CAPTURE_PAYMENT' }] }
+```
+
+| Effect | What happens to the stock |
+| --- | --- |
+| `RESERVE_INVENTORY` | Holds the quoted quantity for `params.ttlSeconds` (default 15 minutes), or fails with `409 OUT_OF_STOCK`. The session shows the deadline as `context.inventoryReservedUntil`. |
+| `CREATE_PAYMENT_HOLD` | Keeps the reservation until the payment is captured or released. |
+| `CAPTURE_PAYMENT` | Checks the reservation again before charging, then marks the units as sold. |
+| `RELEASE_PAYMENT_HOLD` | Lets the reservation lapse. Add `RELEASE_INVENTORY` to free it at once. |
+| `RELEASE_INVENTORY` | Frees the units, or returns sold units to stock. Use it after `REFUND_PAYMENT` only if the goods come back. |
+| `COMMIT_INVENTORY` | Marks the units as sold without a payment, e.g. for free orders. |
+
+- **A declined payment** gives back stock that was reserved in the same transition.
+- **3-D Secure:** customers have the default reservation time to authenticate. After that, if another customer needs the stock, the server cancels the waiting payment and frees it. A payment that has already gone through keeps its stock.
+- **An authorized hold keeps its stock** until your workflow captures or releases it, even if the authorization expires at the provider.
+- **Only workflows with `RESERVE_INVENTORY` are protected.** Tracked products are not reserved automatically.
+- **Quantity comes from the quote.** Make sure your pricing rules multiply by it.
+- **Variants** such as sizes need a product and SKU each. Slot capacity of `time_slot_resource` products is not enforced yet.
+
+`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers, without the count.
+
 ### REST & SSE Endpoint Reference
 
 All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` require authentication. If `X-Kinetix-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
@@ -452,6 +487,10 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/admin/rulesets` | `admin` | List tenant rulesets |
 | `POST` | `/v1/admin/workflows` | `admin` | Create or update a `CheckoutWorkflow` |
 | `GET` | `/v1/admin/workflows` | `admin` | List tenant workflows |
+| `GET` | `/v1/admin/inventory` | `admin` | List stock levels |
+| `GET` | `/v1/admin/inventory/:sku` | `admin` | Get one stock level |
+| `PUT` | `/v1/admin/inventory/:sku` | `admin` | Set on-hand stock (`{ onHand }`) |
+| `POST` | `/v1/admin/inventory/:sku/adjust` | `admin` | Add or remove stock (`{ delta }`; not idempotent) |
 | `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
@@ -470,8 +509,8 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
   - `401` `UNAUTHORIZED`
   - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED`
   - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED`
-  - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND`
-  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS`
+  - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND`
+  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK`
   - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
@@ -481,7 +520,7 @@ The server automatically runs emitted workflow effects sequentially:
 - `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`, `REFUND_PAYMENT`
 - `RECALCULATE_FINAL_QUOTE` (merges `actualDistanceMiles`, `actualDurationMinutes`, or `actualMetrics`, re-evaluates pricing, adds `tipMinor`)
 - `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
-- `RESERVE_INVENTORY`, `RELEASE_INVENTORY`
+- `RESERVE_INVENTORY`, `COMMIT_INVENTORY`, `RELEASE_INVENTORY` (see [Inventory](#inventory))
 - `CUSTOM`: invokes `customEffectHandlers[effect.params.name]`:
 
 ```ts
@@ -505,7 +544,7 @@ const kinetix = createKinetixServer({
 
 ### PostgreSQL + PostGIS (`@maetek/kinetik-adapter-postgres`)
 
-Works with any Drizzle `PgDatabase` driver (`node-postgres`, `postgres.js`, Neon, or PGlite for local/CI tests).
+Works with any Drizzle `PgDatabase` driver (`node-postgres`, `postgres.js`, Neon, or PGlite for local/CI tests). Inventory needs interactive transactions, so use Neon's WebSocket driver (`neon-serverless`), not `neon-http`.
 
 ```ts
 import {
@@ -527,7 +566,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_stock`, `kinetix_reservations`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -550,7 +589,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them.
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`.
 - `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 

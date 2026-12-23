@@ -60,6 +60,25 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     PRIMARY KEY (tenant_id, scope, key)
   );`,
   'ALTER TABLE kinetix_idempotency_keys ADD COLUMN IF NOT EXISTS request_hash text;',
+  `CREATE TABLE IF NOT EXISTS kinetix_stock (
+    tenant_id text NOT NULL,
+    sku text NOT NULL,
+    on_hand integer NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, sku)
+  );`,
+  `CREATE TABLE IF NOT EXISTS kinetix_reservations (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    sku text NOT NULL,
+    quantity integer NOT NULL,
+    status text NOT NULL,
+    expires_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+  );`,
+  `CREATE INDEX IF NOT EXISTS kinetix_reservations_active_idx
+    ON kinetix_reservations (tenant_id, sku) WHERE status IN ('held', 'locked');`,
   `CREATE TABLE IF NOT EXISTS kinetix_geofences (
     tenant_id text NOT NULL,
     code text NOT NULL,

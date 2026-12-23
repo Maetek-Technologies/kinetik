@@ -10,6 +10,7 @@ import {
   KinetixValidationError,
   KinetixWorkflowError,
   type PendingTransition,
+  type StockLevel,
   type StoredQuote,
   type WorkflowActor,
   canTransition,
@@ -25,6 +26,7 @@ import {
 } from '@maetek/kinetik-core';
 import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
+import { trackedSku } from './services/inventory';
 import { resolveQuoteContext } from './services/quote-context';
 import { hashRequest } from './services/request-hash';
 import { TransitionRunner, withoutPending } from './services/transition-runner';
@@ -81,6 +83,20 @@ function requireAdmin(auth: KinetixAuthContext): void {
   }
 }
 
+const MAX_STOCK = 2_147_483_647;
+
+function requireStockInteger(body: Record<string, unknown>, field: string, min: number): number {
+  const value = body[field];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > MAX_STOCK) {
+    throw new HttpError(
+      422,
+      'VALIDATION_ERROR',
+      `"${field}" must be an integer from ${min} to ${MAX_STOCK}`,
+    );
+  }
+  return value;
+}
+
 function requireSameRequest(storedHash: string | undefined, requestHash: string): void {
   if (storedHash !== undefined && storedHash !== requestHash) {
     throw new HttpError(
@@ -132,6 +148,7 @@ export class Kinetix {
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,
+      inventoryTtlSeconds: config.inventoryReservationTtlSeconds ?? 900,
       allowClientPricingContext: config.allowClientPricingContext ?? false,
     });
 
@@ -168,6 +185,14 @@ export class Kinetix {
       throw new HttpError(404, 'WORKFLOW_NOT_FOUND', `Workflow "${workflowId}" not found`);
     }
     return workflow;
+  }
+
+  private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
+    const stock = await this.config.storage.getStockLevel(tenantId, sku, this.now());
+    if (!stock) {
+      throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
+    }
+    return stock;
   }
 
   private requireUnlocked(session: CheckoutSession): void {
@@ -539,6 +564,44 @@ export class Kinetix {
       return c.json(success({ workflows }));
     });
 
+    // Inventory
+    this.app.get('/v1/admin/inventory', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const stock = await this.config.storage.listStockLevels(auth.tenantId, this.now());
+      return c.json(success({ stock }));
+    });
+
+    this.app.get('/v1/admin/inventory/:sku', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, c.req.param('sku')) }));
+    });
+
+    this.app.put('/v1/admin/inventory/:sku', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sku = c.req.param('sku');
+      const onHand = requireStockInteger(await readJsonBody(c), 'onHand', 0);
+      await this.config.storage.setStockOnHand(auth.tenantId, sku, onHand);
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+    });
+
+    this.app.post('/v1/admin/inventory/:sku/adjust', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sku = c.req.param('sku');
+      const delta = requireStockInteger(await readJsonBody(c), 'delta', -MAX_STOCK);
+      if (!(await this.config.storage.adjustStockOnHand(auth.tenantId, sku, delta))) {
+        throw new HttpError(
+          409,
+          'INSUFFICIENT_STOCK',
+          `Stock of "${sku}" is too low to remove ${-delta}`,
+        );
+      }
+      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+    });
+
     // Catalog lookup
     this.app.get('/v1/catalog/products/:slug', async (c) => {
       const auth = c.get('auth');
@@ -552,7 +615,13 @@ export class Kinetix {
         ? await this.config.storage.getWorkflowById(auth.tenantId, product.defaultWorkflowId)
         : null;
 
-      return c.json(success({ product, workflow }));
+      const sku = trackedSku(product);
+      const stock = sku
+        ? await this.config.storage.getStockLevel(auth.tenantId, sku, this.now())
+        : null;
+      const inventory = sku ? { inStock: (stock?.available ?? 0) > 0 } : null;
+
+      return c.json(success({ product, workflow, inventory }));
     });
 
     // Pricing quote evaluation

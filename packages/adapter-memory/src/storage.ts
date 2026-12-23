@@ -2,12 +2,16 @@ import {
   type CheckoutSession,
   type CheckoutWorkflow,
   type IdempotencyRecord,
+  type InventoryReservation,
   KinetixError,
   type ListProductsOptions,
   type Product,
   type RuleSet,
+  type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  isReservationActive,
+  planReservation,
 } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
@@ -31,6 +35,8 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly quotes = new Map<string, Map<string, StoredQuote>>();
   private readonly sessions = new Map<string, Map<string, CheckoutSession>>();
   private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
+  private readonly stock = new Map<string, Map<string, number>>();
+  private readonly reservations = new Map<string, Map<string, InventoryReservation>>();
 
   async saveProduct(tenantId: string, product: Product): Promise<Product> {
     const bucket = getOrCreateBucket(this.products, tenantId);
@@ -187,6 +193,93 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return deepClone(cloned);
   }
 
+  async getStockLevel(tenantId: string, sku: string, now: string): Promise<StockLevel | null> {
+    const onHand = this.stock.get(tenantId)?.get(sku);
+    if (onHand === undefined) {
+      return null;
+    }
+    const reserved = this.countReserved(tenantId, sku, now);
+    return { sku, onHand, reserved, available: Math.max(0, onHand - reserved) };
+  }
+
+  async listStockLevels(tenantId: string, now: string): Promise<StockLevel[]> {
+    const skus = Array.from(this.stock.get(tenantId)?.keys() ?? []).sort();
+    const levels = await Promise.all(skus.map((sku) => this.getStockLevel(tenantId, sku, now)));
+    return levels.filter((level) => level !== null);
+  }
+
+  async setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void> {
+    getOrCreateBucket(this.stock, tenantId).set(sku, onHand);
+  }
+
+  async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {
+    const bucket = getOrCreateBucket(this.stock, tenantId);
+    const onHand = (bucket.get(sku) ?? 0) + delta;
+    if (delta < 0 && onHand < 0) {
+      return false;
+    }
+    bucket.set(sku, onHand);
+    return true;
+  }
+
+  async getReservation(
+    tenantId: string,
+    reservationId: string,
+  ): Promise<InventoryReservation | null> {
+    const found = this.reservations.get(tenantId)?.get(reservationId);
+    return found ? { ...found } : null;
+  }
+
+  async applyReservation(
+    tenantId: string,
+    next: InventoryReservation,
+    now: string,
+  ): Promise<boolean> {
+    const stock = getOrCreateBucket(this.stock, tenantId);
+    const reservations = getOrCreateBucket(this.reservations, tenantId);
+    const plan = planReservation({
+      onHand: stock.get(next.sku) ?? 0,
+      reservedByOthers: this.countReserved(tenantId, next.sku, now, next.id),
+      previous: reservations.get(next.id) ?? null,
+      next,
+      now,
+    });
+    if (!plan) {
+      return false;
+    }
+    if (stock.has(next.sku)) {
+      stock.set(next.sku, plan.onHand);
+    }
+    reservations.set(next.id, { ...next });
+    return true;
+  }
+
+  async listOverdueReservations(
+    tenantId: string,
+    sku: string,
+    now: string,
+    limit: number,
+  ): Promise<InventoryReservation[]> {
+    const expiry = (item: InventoryReservation) => Date.parse(item.expiresAt ?? '');
+    return Array.from(this.reservations.get(tenantId)?.values() ?? [])
+      .filter(
+        (item) => item.sku === sku && item.status === 'locked' && expiry(item) <= Date.parse(now),
+      )
+      .sort((a, b) => expiry(a) - expiry(b))
+      .slice(0, limit)
+      .map((item) => ({ ...item }));
+  }
+
+  private countReserved(tenantId: string, sku: string, now: string, exceptId?: string): number {
+    let total = 0;
+    for (const item of this.reservations.get(tenantId)?.values() ?? []) {
+      if (item.sku === sku && item.id !== exceptId && isReservationActive(item, now)) {
+        total += item.quantity;
+      }
+    }
+    return total;
+  }
+
   clear(): void {
     this.products.clear();
     this.productSlugs.clear();
@@ -195,5 +288,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     this.quotes.clear();
     this.sessions.clear();
     this.idempotencyRecords.clear();
+    this.stock.clear();
+    this.reservations.clear();
   }
 }
