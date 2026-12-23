@@ -39,7 +39,8 @@ kinetik/
 │   ├── server/                  # @maetek/kinetik-server — Web-Standard Hono HTTP & SSE server
 │   ├── client/                  # @maetek/kinetik-client — Isomorphic fetch + SSE SDK for Tauri v2 & web
 │   ├── react/                   # @maetek/kinetik-react — Headless React provider & hooks
-│   └── ui/                      # @maetek/kinetik-ui — Schema-driven React components
+│   ├── ui/                      # @maetek/kinetik-ui — Schema-driven React components
+│   └── tokens/                  # @maetek/kinetik-tokens — W3C design tokens, brand marks & emitters
 ├── crates/
 │   └── tauri-plugin-kinetik/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
 ├── apps/
@@ -65,6 +66,7 @@ kinetik/
 | [`@maetek/kinetik-eventbus-redis`](./packages/eventbus-redis) | **Implemented** | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
 | [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
 | [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
+| [`@maetek/kinetik-tokens`](./packages/tokens) | **Implemented** | Zero-dependency W3C design tokens, connector-node brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
 | [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
 | [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetik`), and auto-flush. |
 | [`@maetek/kinetik-studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |

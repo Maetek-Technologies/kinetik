@@ -1,0 +1,44 @@
+{
+  "name": "@maetek/kinetik-tokens",
+  "version": "0.1.0",
+  "description": "Multi-platform W3C design tokens, brand marks, and CSS/SwiftUI/Compose/ANSI emitters for Kinetik Web, Desktop, Mobile, and Agent surfaces.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://kinetik.build",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Maetek-Technologies/kinetik.git",
+    "directory": "packages/tokens"
+  },
+  "bugs": {
+    "url": "https://github.com/Maetek-Technologies/kinetik/issues"
+  },
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./tokens.css": "./dist/tokens.css",
+    "./tokens.json": "./dist/tokens.json"
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "clean": "rm -rf dist"
+  }
+}
