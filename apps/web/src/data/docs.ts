@@ -127,15 +127,35 @@ const next = transitionSession(workflow, session, {
     summary:
       'Tenant-scoped HTTP and Server-Sent Events routes returning consistent { ok, data } / { ok, error } envelopes.',
     bullets: [
-      'Admin: POST/GET /v1/admin/products, /v1/admin/rulesets, /v1/admin/workflows.',
-      'Runtime: GET /v1/catalog/products/:slug, POST /v1/quotes, POST /v1/checkout/sessions.',
-      'Live: POST /v1/checkout/sessions/:id/events, /telemetry, GET /stream (SSE).',
+      'Admin: POST/GET /v1/admin/products, /v1/admin/rulesets, /v1/admin/workflows, /v1/admin/inventory.',
+      'Runtime: GET /v1/catalog/products/:slug, POST /v1/quotes, POST /v1/checkout/sessions, GET /v1/checkout/sessions (listSessions with state/status/customerId/operatorId/limit).',
+      'Live & Payments: POST /v1/checkout/sessions/:id/events, /payment/confirm, /telemetry, GET /stream (SSE), POST /v1/webhooks/payments.',
     ],
-    code: `// Dispatch an idempotent transition event with @maetek/kinetik-client
+    code: `// Discover active dispatch offers (customers are automatically pinned to their own userId)
+const { sessions } = await client.listSessions({ state: 'PreAuthHold', status: 'active' });
+
+// Dispatch an idempotent transition event with @maetek/kinetik-client
 await client.dispatchEvent(sessionId, {
   event: 'TRIP_COMPLETED',
   payload: { actualDistanceMiles: 5.5, actualDurationMinutes: 16, tipMinor: 500 },
 });`,
+  },
+  {
+    id: 'payments-3ds-inventory',
+    title: '3-D Secure, Webhooks, Inventory & Versioning',
+    category: 'Production',
+    summary:
+      'Built-in payment safety guarantees including at-most-once transition leases, 3-D Secure authentication, signature-verified webhooks, atomic inventory holds, and immutable workflow/ruleset versions.',
+    bullets: [
+      '3-D Secure returns 402 PAYMENT_ACTION_REQUIRED with pendingPayment; call confirmPayment() or wire POST /v1/webhooks/payments.',
+      'Inventory effects: RESERVE_INVENTORY, COMMIT_INVENTORY, and RELEASE_INVENTORY protect tracked physical SKUs.',
+      'Active checkouts stay pinned to session.workflowVersion and final quotes use quote.ruleSetVersion.',
+    ],
+    code: `// After stripe.handleNextAction({ clientSecret }) completes:
+const { session } = await client.confirmPayment(sessionId);
+
+// Track stock for a physical SKU before reserving in a workflow:
+await admin.admin.setStock('AERO-RUN-001', 50);`,
   },
   {
     id: 'adapters-payments',
@@ -161,18 +181,20 @@ const payments = new StripePaymentAdapter({ apiKey: stripeSecretKey });`,
     summary:
       'Ship dynamic desktop and mobile apps with @maetek/kinetik-react hooks, @maetek/kinetik-ui schema-driven components, and the shared tauri-plugin-kinetik Rust offline queue.',
     bullets: [
-      'apps/customer-app (build.kinetik.customer): responsive rider storefront + RouteCanvas.',
-      'apps/operator-app (build.kinetik.operator): driver console + offline queue auto-flush.',
-      'apps/studio-app (build.kinetik.studio): visual authoring workspace for studio.kinetik.build.',
+      'useCheckoutSessions({ state, status, pollIntervalMs }) powers operator dispatch queues and trip history.',
+      'apps/customer-app (build.kinetik.customer) & apps/operator-app (build.kinetik.operator) use target="mobile".',
+      'apps/studio-app (build.kinetik.studio) uses target="desktop" with @maetek/kinetik-tokens/tokens.css.',
     ],
-    code: `import { KinetikProvider } from '@maetek/kinetik-react';
-import { CheckoutOrchestrator } from '@maetek/kinetik-ui';
+    code: `import { KinetikProvider, useCheckoutSessions } from '@maetek/kinetik-react';
+import { CheckoutOrchestrator, KinetikTargetProvider } from '@maetek/kinetik-ui';
 
 export function BookingScreen({ sessionId }: { sessionId: string }) {
   return (
-    <KinetikProvider client={client} tenantId="tnt_metroride">
-      <CheckoutOrchestrator sessionId={sessionId} />
-    </KinetikProvider>
+    <KinetikTargetProvider target="mobile">
+      <KinetikProvider client={client} tenantId="tnt_metroride">
+        <CheckoutOrchestrator sessionId={sessionId} />
+      </KinetikProvider>
+    </KinetikTargetProvider>
   );
 }`,
   },
@@ -248,5 +270,21 @@ const eventBus = new RedisEventBusAdapter({
   publisher,
   subscriber: publisher.duplicate(),
 });`,
+  },
+  {
+    id: 'self-hosting-deploy',
+    title: 'Docker, PostgreSQL & Auto-Deploy',
+    category: 'Production',
+    summary:
+      'Self-host kinetik.build, studio.kinetik.build, and api.kinetik.build behind Traefik with multi-stage Docker images, GHCR auto-deploy, and a dedicated PostgreSQL database.',
+    bullets: [
+      'deploy/Dockerfile.{web,studio,api} and deploy/docker-compose.prod.yml configure healthchecks, rate limits, and Traefik flushinterval=-1 for unbuffered SSE.',
+      'api.kinetik.build requires KINETIK_ADMIN_TOKEN (>= 16 chars) in production and accepts DATABASE_URL, CORS_ORIGINS, and optional STRIPE_SECRET_KEY.',
+      '.github/workflows/deploy.yml builds linux/amd64 images to GHCR, rolls out over SSH, and smoke-checks live HTTPS endpoints.',
+    ],
+    code: `# Roll back to any previous commit SHA on the VPS:
+cd /opt/docker/sites/kinetik
+IMAGE_TAG=sha-<short-sha> docker compose -f docker-compose.prod.yml pull
+IMAGE_TAG=sha-<short-sha> docker compose -f docker-compose.prod.yml up -d`,
   },
 ];

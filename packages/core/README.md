@@ -7,6 +7,7 @@ Zero-IO domain engine for the Kinetik commerce and fulfillment framework. Runs i
 - **Product & Resource Schemas:** Discriminated union supporting `physical`, `on_demand_service`, `time_slot_resource`, and `digital` archetypes with tenant-defined JSON Schema input validation.
 - **Deterministic Pricing & Rules Engine:** Stateless 4-phase evaluator (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing auditable itemized quote traces in integer minor units.
 - **Checkout Workflow State Machine:** Declarative directed state graph validator and pure transition engine with role-based actor authorization, JSON Schema payloads, guards, idempotency replay, and ordered side-effect emission.
+- **Adapter Contracts, Inventory Reservations & Immutable Versioning:** Pure TypeScript interfaces (`StorageAdapter` including `listSessions`, `PaymentAdapter`, `EventBusAdapter`) plus deterministic planners (`planReservation`, `planWorkflowVersion`, `planRuleSetVersion`).
 - **Pure Geospatial & Money Primitives:** Deterministic rounding (`half_even`, `half_up`, `floor`, `ceil`), haversine distance calculations, and ray-casting polygon geofencing.
 
 ## Runtime Dependencies

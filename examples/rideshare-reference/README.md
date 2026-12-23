@@ -3,8 +3,9 @@
 Runnable two-sided ride-share reference implementation showcasing:
 - **Standard** and **XL** `on_demand_service` product definitions with custom JSON Schema inputs (`origin`, `destination`, `vehicleTier`, `passengerCount`).
 - Deterministic 4-phase pricing rules: downtown geofence eligibility, passenger capacity checks, base + per-mile + per-minute rates, peak-hour `1.35x` surge, minimum fare floors, platform fee, and municipal transit tax.
-- 5-stage stateful checkout workflow: `Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip` (with cancellation hold release).
-- Live SSE session streaming and operator GPS telemetry via `@maetek/kinetik-client`.
+- 5-stage stateful checkout workflow: `Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip`, plus cancellation fee policy (`metroride_cancel_with_policy`: free within `120s` or on operator cancel; `$5.00` fee captured on late customer cancel after `DispatchMatch`).
+- Live SSE session streaming, dispatch queue discovery (`listSessions`), and operator GPS telemetry via `@maetek/kinetik-client`.
+- **Production server (`src/server.ts`, deployed at `https://api.kinetik.build`):** Supports PostgreSQL (`DATABASE_URL` via `@maetek/kinetik-adapter-postgres`), locked-down production auth (`NODE_ENV=production` disables demo tokens), `CORS_ORIGINS`, optional Stripe test/live mode (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`), and graceful `SIGTERM` shutdown.
 
 ## Commands
 
@@ -12,10 +13,24 @@ Runnable two-sided ride-share reference implementation showcasing:
 pnpm --filter @maetek/kinetik-example-rideshare build   # Build server, demo, and library bundles
 pnpm --filter @maetek/kinetik-example-rideshare demo    # Run the in-process two-sided XL walkthrough
 pnpm --filter @maetek/kinetik-example-rideshare start   # Start HTTP/SSE server on http://localhost:4000
-pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard & XL integration tests
+pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard, XL & production-hardening tests
 ```
 
-## Demo Bearer Tokens
+## Environment Variables (`src/server.ts`)
+
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | Listen port (default `4000`) |
+| `NODE_ENV` | Set `production` to enforce locked-down Bearer tokens (disables demo tokens) |
+| `DATABASE_URL` | Optional PostgreSQL connection string (`PostgresStorageAdapter` + `bootstrapKinetikSchema`) |
+| `KINETIK_ADMIN_TOKEN` | Required in production (`>= 16` chars) |
+| `KINETIK_OPERATOR_TOKEN` | Optional operator/driver Bearer token |
+| `KINETIK_CUSTOMER_TOKEN` | Optional customer/rider Bearer token |
+| `CORS_ORIGINS` | Comma-separated allowed browser origins |
+| `STRIPE_SECRET_KEY` | Optional; switches from `MemoryPaymentAdapter` to `StripePaymentAdapter` |
+| `STRIPE_WEBHOOK_SECRET` | Optional Stripe webhook signing secret for `/v1/webhooks/payments` |
+
+## Local Demo Bearer Tokens (non-production only)
 
 | Role | Token |
 | --- | --- |

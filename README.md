@@ -28,6 +28,8 @@ kinetik/
 ├── tsconfig.base.json
 ├── biome.json
 ├── .changeset/                  # Changesets config for public @maetek/kinetik-* npm releases
+├── kinetik.config.json          # Declarative workspace manifest for @maetek/kinetik-cli
+├── deploy/                      # Dockerfiles, Nginx SPA config, Traefik Compose stack & runbook
 ├── images/                      # Canonical brand logo & transparent marks (kinetik.jpeg, kinetik-mark.png)
 ├── docs/                        # Architecture docs & PROJECT_PLAN.md progress tracker
 ├── packages/
@@ -39,8 +41,9 @@ kinetik/
 │   ├── server/                  # @maetek/kinetik-server — Web-Standard Hono HTTP & SSE server
 │   ├── client/                  # @maetek/kinetik-client — Isomorphic fetch + SSE SDK for Tauri v2 & web
 │   ├── react/                   # @maetek/kinetik-react — Headless React provider & hooks
-│   ├── ui/                      # @maetek/kinetik-ui — Schema-driven React components
-│   └── tokens/                  # @maetek/kinetik-tokens — W3C design tokens, brand marks & emitters
+│   ├── ui/                      # @maetek/kinetik-ui — Adaptive Kinetik.* primitives, commerce UI & archetypes
+│   ├── tokens/                  # @maetek/kinetik-tokens — W3C design tokens, brand marks & emitters
+│   └── cli/                     # @maetek/kinetik-cli — Scaffolding CLI, --json tools & kinetik mcp server
 ├── crates/
 │   └── tauri-plugin-kinetik/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
 ├── apps/
@@ -60,13 +63,14 @@ kinetik/
 | [`@maetek/kinetik-adapter-memory`](./packages/adapter-memory) | **Implemented** | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
 | [`@maetek/kinetik-server`](./packages/server) | **Implemented** | Hono-based Web-Standard HTTP/SSE server orchestrating core engines, idempotent transitions, declarative side effects, and pluggable adapters. |
 | [`@maetek/kinetik-client`](./packages/client) | **Implemented** | Typed fetch + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` headers for Tauri v2 and web apps. |
-| [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server and two-sided rider/driver demo walkthrough. |
+| [`examples/rideshare-reference`](./examples/rideshare-reference) | **Implemented** | Runnable MetroRide reference server (PostgreSQL + locked-down prod auth, 120s/\$5 cancel policy, optional Stripe mode) and two-sided demo script. |
 | [`@maetek/kinetik-adapter-postgres`](./packages/adapter-postgres) | **Implemented** | Drizzle ORM + PostgreSQL storage adapter with composite tenant keys, migrations, and PostGIS helpers. |
 | [`@maetek/kinetik-payment-stripe`](./packages/payment-stripe) | **Implemented** | Stripe PaymentIntents adapter (manual/auto capture, auto increment auth, releases, refunds, webhooks). |
 | [`@maetek/kinetik-eventbus-redis`](./packages/eventbus-redis) | **Implemented** | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
-| [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
-| [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`). |
+| [`@maetek/kinetik-react`](./packages/react) | **Implemented** | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
+| [`@maetek/kinetik-ui`](./packages/ui) | **Implemented** | `<KinetikTargetProvider>`, adaptive `Kinetik.*` primitives, commerce components, and zero-React `@maetek/kinetik-ui/archetypes` contracts. |
 | [`@maetek/kinetik-tokens`](./packages/tokens) | **Implemented** | Zero-dependency W3C design tokens, connector-node brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
+| [`@maetek/kinetik-cli`](./packages/cli) | **Implemented** | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. |
 | [`@maetek/kinetik-customer-app`](./apps/customer-app) | **Implemented** | Tauri v2 desktop/mobile Customer & Rider app with responsive layout, `PlatformBridge`, and Demo Mode. |
 | [`@maetek/kinetik-operator-app`](./apps/operator-app) | **Implemented** | Tauri v2 Operator & Driver app with watch GPS, tunnel offline queue (`tauri-plugin-kinetik`), and auto-flush. |
 | [`@maetek/kinetik-studio-app`](./apps/studio-app) | **Implemented** | Tauri v2 desktop & web authoring Studio (`studio.kinetik.build`) with Product Builder, local Rule Sandbox, Workflow Graph editor, and Mobile Simulator. |
@@ -83,6 +87,8 @@ pnpm lint          # Lint & format check via Biome
 pnpm format        # Format codebase via Biome
 pnpm test          # Run Vitest unit & integration test suites across all packages
 pnpm --filter @maetek/kinetik-example-rideshare demo   # Run two-sided MetroRide walkthrough
+npx @maetek/kinetik-cli validate --json                # Validate config, products, rulesets, workflows & screens
+npx @maetek/kinetik-cli mcp                            # Start built-in stdio MCP server for AI agents
 ```
 
 ## Versioning & Publishing

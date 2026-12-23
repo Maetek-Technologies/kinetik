@@ -39,6 +39,21 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
       target: { value: 'MCP' },
     });
     expect(screen.getByText('Agent-First CLI & MCP Server (@maetek/kinetik-cli)')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Search documentation'), {
+      target: { value: '3-D Secure' },
+    });
+    expect(screen.getByText('3-D Secure, Webhooks, Inventory & Versioning')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Search documentation'), {
+      target: { value: 'listSessions' },
+    });
+    expect(screen.getByText('REST & SSE API Reference')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Search documentation'), {
+      target: { value: 'Docker' },
+    });
+    expect(screen.getByText('Docker, PostgreSQL & Auto-Deploy')).toBeTruthy();
   });
 
   it('showcases all 11 packages, switches adaptive preview targets, and toggles theme', () => {

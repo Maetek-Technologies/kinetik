@@ -6,7 +6,7 @@ Uses only Web-Standard APIs (`fetch`, `ReadableStream`, `TextDecoder`, `AbortCon
 
 ## Features
 
-- Typed methods for health, admin config (`products`, `rulesets`, `workflows`), catalog discovery, quotes, checkout sessions, transitions, and operator telemetry.
+- Typed methods for health, admin config (`products`, `rulesets`, `workflows`, plus inventory `listStock`, `getStock`, `setStock`, `adjustStock`), catalog discovery, quotes, checkout sessions (`createSession`, `getSession`, `listSessions`), transitions (`dispatchEvent`), 3-D Secure completion (`confirmPayment`), and operator telemetry.
 - Automatic UUID `Idempotency-Key` generation on `createSession` and `dispatchEvent`.
 - Auto-reconnecting `fetch`-based SSE stream subscription (`subscribeSession`) with exponential backoff and `Last-Event-ID` propagation.
 - Structured `KinetikClientError` preserving HTTP status, error `code`, `details`, and validation `issues`.

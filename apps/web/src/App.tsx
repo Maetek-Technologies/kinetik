@@ -89,7 +89,9 @@ export function App({ initialView = 'overview' }: WebAppProps) {
       (section) =>
         section.title.toLowerCase().includes(q) ||
         section.category.toLowerCase().includes(q) ||
-        section.summary.toLowerCase().includes(q),
+        section.summary.toLowerCase().includes(q) ||
+        section.bullets.some((bullet) => bullet.toLowerCase().includes(q)) ||
+        section.code.toLowerCase().includes(q),
     );
   }, [docQuery]);
 

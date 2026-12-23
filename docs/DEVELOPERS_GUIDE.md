@@ -90,15 +90,16 @@ flowchart LR
 | `@maetek/kinetik-eventbus-redis` | `packages/eventbus-redis` | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
 | `@maetek/kinetik-server` | `packages/server` | Web-Standard Hono HTTP/SSE server, auth/tenant middleware, idempotency replay, and declarative side-effect executor. |
 | `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with automatic UUID `Idempotency-Key` generation. |
-| `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`). |
-| `@maetek/kinetik-ui` | `packages/ui` | Schema-driven React components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`, `formatMinorUnits`). |
+| `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`). |
+| `@maetek/kinetik-ui` | `packages/ui` | `<KinetikTargetProvider>`, adaptive `Kinetik.*` primitives, commerce components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`), and zero-React `@maetek/kinetik-ui/archetypes`. |
 | `@maetek/kinetik-tokens` | `packages/tokens` | Zero-dependency W3C design tokens, brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
+| `@maetek/kinetik-cli` | `packages/cli` | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. |
 | `tauri-plugin-kinetik` | `crates/tauri-plugin-kinetik` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 | `@maetek/kinetik-customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with `PlatformBridge` and Demo Mode. |
 | `@maetek/kinetik-operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with watch GPS and tunnel offline sync. |
 | `@maetek/kinetik-studio-app` | `apps/studio-app` | Desktop/web authoring Studio (`build.kinetik.studio` / `studio.kinetik.build`) with builders, sandbox, graph validator, and simulator. |
-| `@maetek/kinetik-web` | `apps/web` | Official `kinetik.build` landing page, live `@maetek/kinetik-core` playground, and searchable docs portal. |
-| `@maetek/kinetik-example-rideshare` | `examples/rideshare-reference` | Runnable MetroRide reference server (`@hono/node-server`), Dockerfile, and two-sided demo script. |
+| `@maetek/kinetik-web` | `apps/web` | Official `kinetik.build` landing page, live `@maetek/kinetik-core` playground, adaptive preview, and searchable docs portal. |
+| `@maetek/kinetik-example-rideshare` | `examples/rideshare-reference` | Runnable MetroRide reference server (PostgreSQL, locked-down prod auth, 120s/\$5 cancel policy, optional Stripe mode) and two-sided demo script. |
 
 ---
 
@@ -513,6 +514,7 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
+| `GET` | `/v1/checkout/sessions` | Any auth | List tenant-scoped sessions (`?state=&status=&customerId=&operatorId=&limit=`; customers pinned to own `userId`) |
 | `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, `availableTransitions`, and `pendingPayment` |
 | `POST` | `/v1/checkout/sessions/:sessionId/payment/confirm` | Any auth | Finish a payment after the customer authenticated it |
 | `POST` | `/v1/webhooks/payments` | Provider signature | Payment provider webhooks |
@@ -524,7 +526,7 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 
 - **Success:** `{ ok: true, data: T }`
 - **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
-  - `400` invalid JSON / missing required field
+  - `400` invalid JSON / missing required field / `INVALID_QUERY`
   - `401` `UNAUTHORIZED`
   - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED`
   - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED`
@@ -608,7 +610,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` and `saveRuleSet` should use `planWorkflowVersion()` and `planRuleSetVersion()`, and keep every earlier version for `getWorkflowVersion` and `getRuleSetVersion`.
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions (including `listSessions` with `state`, `status`, `customerId`, `operatorId`, `limit`), and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` and `saveRuleSet` should use `planWorkflowVersion()` and `planRuleSetVersion()`, and keep every earlier version for `getWorkflowVersion` and `getRuleSetVersion`.
 - `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetikError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 
@@ -666,6 +668,8 @@ await subscription.done;
 ```
 
 `createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
+
+Use `client.listSessions({ state: 'PreAuthHold', status: 'active' })` for operator dispatch queues or `client.listSessions()` for customer trip history, and `useCheckoutSessions({ state, status, pollIntervalMs })` from `@maetek/kinetik-react` inside React apps.
 
 ### B. `@maetek/kinetik-react` & `@maetek/kinetik-ui`
 
@@ -793,10 +797,10 @@ To launch any Tauri desktop window, run `pnpm --filter @maetek/kinetik-<app-name
 
 ```bash
 pnpm install      # Install and link all workspace packages
-pnpm build        # Build all 13 JS/TS projects via Turborepo
+pnpm build        # Build all 16 JS/TS projects via Turborepo
 pnpm typecheck    # Strict TypeScript checks across source and test configs
 pnpm lint         # Biome formatting & lint checks
-pnpm test         # Vitest unit, contract, E2E & RTL suites (65+ tests)
+pnpm test         # Vitest unit, contract, E2E & RTL suites (193+ tests)
 
 # Rust checks
 cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml
@@ -807,7 +811,7 @@ cargo check --manifest-path apps/studio-app/src-tauri/Cargo.toml
 
 ### NPM Publishing (Changesets)
 
-All 8 `@maetek/kinetik-*` packages are configured with `publishConfig.access: "public"`, dual ESM/CJS `exports`, sourcemaps, and `.d.ts`/`.d.cts` declarations.
+All 11 `@maetek/kinetik-*` packages are configured with `publishConfig.access: "public"`, dual ESM/CJS `exports`, sourcemaps, and `.d.ts`/`.d.cts` declarations.
 
 ```bash
 pnpm changeset         # Record a semver bump & changelog entry
@@ -818,15 +822,18 @@ pnpm release           # Build all packages & publish to npm
 On GitHub:
 - `.github/workflows/ci.yml` verifies every push/PR to `main`.
 - `.github/workflows/release.yml` automates version PRs and npm publishing when `NPM_TOKEN` is configured.
+- `.github/workflows/deploy.yml` builds and pushes `linux/amd64` GHCR images (`web`, `studio`, `api`), rolls out `deploy/docker-compose.prod.yml` on `maetek-vps-1` over SSH, and smoke-checks all live HTTPS endpoints.
 - `.github/workflows/tauri-release.yml` builds macOS, Linux, and Windows Tauri v2 desktop installers for `customer-app`, `operator-app`, and `studio-app` on `desktop-v*` tags (creating a draft GitHub Release) or manual `workflow_dispatch`.
 
 ### `kinetik.build` Deployment Topology
 
 | Hostname | Source Artifact |
 | --- | --- |
-| `kinetik.build` / `docs.kinetik.build` | Static build `apps/web/dist` (includes `CNAME`) |
-| `studio.kinetik.build` | Static build `apps/studio-app/dist` |
-| `api.kinetik.build` | Docker image `examples/rideshare-reference/Dockerfile` (`PORT=4000`) |
+| `kinetik.build` / `www.kinetik.build` / `docs.kinetik.build` | `deploy/Dockerfile.web` (`apps/web/dist` behind Nginx + Traefik 2.11, Cloudflare proxied) |
+| `studio.kinetik.build` | `deploy/Dockerfile.studio` (`apps/studio-app/dist` behind Nginx + Traefik 2.11, Cloudflare proxied) |
+| `api.kinetik.build` | `deploy/Dockerfile.api` (`examples/rideshare-reference/dist/server.js`, `PORT=4000`, `/v1/health`, dedicated `kinetik` PostgreSQL DB, Cloudflare DNS-only for unbuffered SSE) |
+
+See [deploy/README.md](../deploy/README.md) for environment variables, Traefik labels, and SHA rollback commands.
 
 ### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
 
@@ -845,6 +852,8 @@ kinetik mcp   # Stdio JSON-RPC 2.0 server exposing tokens, taxonomy, archetypes,
 
 ## Further Reading
 
-- [PROJECT_PLAN.md](./PROJECT_PLAN.md) — Milestone tracker and Phase 5 launch checklist
+- [PROJECT_PLAN.md](./PROJECT_PLAN.md) — Milestone tracker and Phase 7 roadmap
+- [AGENT_FIRST_ARCHITECTURE.md](./AGENT_FIRST_ARCHITECTURE.md) — Phase 6 brand tokens, adaptive UI, archetype contracts, CLI & MCP blueprint
+- [deploy/README.md](../deploy/README.md) — Production Docker, Traefik, Cloudflare & PostgreSQL runbook
 - [kinetik_backend_npm_framework_context.md](./kinetik_backend_npm_framework_context.md) — Original backend architecture context
 - [kinetik_tauri_v2_client_ui_sdk_context.md](./kinetik_tauri_v2_client_ui_sdk_context.md) — Original Tauri v2 client architecture context

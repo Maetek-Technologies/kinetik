@@ -1,0 +1,53 @@
+# `deploy/` — Production Docker & Auto-Deploy Runbook (`kinetik.build`)
+
+Production deployment stack for `kinetik.build`, `docs.kinetik.build`, `studio.kinetik.build`, and `api.kinetik.build`, running on Docker behind **Traefik 2.11** with Cloudflare DNS/TLS (**Full strict**).
+
+## Services & Images (GHCR)
+
+| Service | Image | Hostnames | Networks |
+| --- | --- | --- | --- |
+| `web` | `ghcr.io/maetek-technologies/kinetik-web` (`nginx:1.27-alpine`) | `kinetik.build`, `www.kinetik.build`, `docs.kinetik.build` | `traefik-public` |
+| `studio` | `ghcr.io/maetek-technologies/kinetik-studio` (`nginx:1.27-alpine`) | `studio.kinetik.build` | `traefik-public` |
+| `api` | `ghcr.io/maetek-technologies/kinetik-api` (`node:22-alpine`, non-root) | `api.kinetik.build` (`port 4000`, `/v1/health`) | `traefik-public`, `database-network` |
+
+## Files
+
+- `Dockerfile.web`, `Dockerfile.studio`, `Dockerfile.api` — Multi-stage `linux/amd64` builds from repo root context.
+- `nginx-spa.conf` — Gzip, security headers, immutable `/assets/` cache, SPA fallback, `/healthz`.
+- `docker-compose.prod.yml` — Traefik labels (`certresolver=cloudflare`, rate limiting on `api`, `responseforwarding.flushinterval=-1` for unbuffered SSE).
+- `.env.example` — Template for VPS-local `/opt/docker/sites/kinetik/.env` (`chmod 600`; never commit real secrets).
+
+## Cloudflare DNS & TLS
+
+| Hostname | Type | Proxy Mode | Notes |
+| --- | --- | --- | --- |
+| `kinetik.build` | `A` | Proxied (Orange) | Static site + docs |
+| `www.kinetik.build` | `CNAME` | Proxied (Orange) | Points to `kinetik.build` |
+| `docs.kinetik.build` | `CNAME` | Proxied (Orange) | Points to `kinetik.build` |
+| `studio.kinetik.build` | `A` | Proxied (Orange) | Public browser Studio UI |
+| `api.kinetik.build` | `A` | DNS-only (Grey) | Avoids 100s proxy idle timeout on SSE streams |
+
+Zone SSL/TLS mode is set to **Full (strict)**. Traefik's Cloudflare DNS-01 ACME token must have access to the `kinetik.build` zone.
+
+## Environment Variables (`/opt/docker/sites/kinetik/.env`)
+
+- `NODE_ENV=production`
+- `PORT=4000`
+- `DATABASE_URL=postgres://kinetik:<password>@postgres:5432/kinetik` (direct port `5432`, bypasses transaction-mode pgbouncer for interactive inventory transactions)
+- `KINETIK_ADMIN_TOKEN` (required in production, `>= 16` chars)
+- `KINETIK_OPERATOR_TOKEN` (optional)
+- `KINETIK_CUSTOMER_TOKEN` (optional)
+- `CORS_ORIGINS=https://kinetik.build,https://www.kinetik.build,https://docs.kinetik.build,https://studio.kinetik.build`
+- `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (optional)
+
+## Auto-Deploy & Rollback (`.github/workflows/deploy.yml`)
+
+Every push to `main` touching `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `packages/**`, `deploy/**`, or `pnpm-lock.yaml` builds and pushes `:latest` and `:sha-<short>` images to GHCR, syncs `docker-compose.prod.yml` to `/opt/docker/sites/kinetik/` over SSH (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`), pulls/restarts containers, and smoke-checks all live HTTPS endpoints.
+
+To roll back to a previous commit on the VPS:
+
+```bash
+cd /opt/docker/sites/kinetik
+IMAGE_TAG=sha-<previous-short-sha> docker compose -f docker-compose.prod.yml pull
+IMAGE_TAG=sha-<previous-short-sha> docker compose -f docker-compose.prod.yml up -d
+```
