@@ -8,7 +8,7 @@ import {
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@maetek/kinetik-example-rideshare';
-import { KinetikProvider, useProduct, useQuote } from '@maetek/kinetik-react';
+import { KinetikProvider, useCheckoutSessions, useProduct, useQuote } from '@maetek/kinetik-react';
 import {
   CheckoutOrchestrator,
   DynamicProductConfigurator,
@@ -21,6 +21,29 @@ import { RouteCanvas } from './components/RouteCanvas';
 import { type PlatformBridge, createPlatformBridge } from './platform/bridge';
 
 const VAULT_TOKEN_KEY = 'kinetik_customer_token';
+const DEFAULT_LIVE_SERVER_URL = 'https://api.kinetik.build';
+const LOCAL_SERVER_URL = 'http://localhost:4000';
+
+const ROUTE_PRESETS = [
+  {
+    id: 'downtown',
+    label: 'Downtown → Financial District',
+    origin: DOWNTOWN_PICKUP,
+    destination: DOWNTOWN_DROPOFF,
+  },
+  {
+    id: 'mission',
+    label: 'Mission → Ferry Building',
+    origin: { lat: 37.7599, lng: -122.4148 },
+    destination: { lat: 37.7955, lng: -122.3937 },
+  },
+  {
+    id: 'sfo',
+    label: 'SFO Airport (Outside Geofence)',
+    origin: { lat: 37.6213, lng: -122.379 },
+    destination: DOWNTOWN_DROPOFF,
+  },
+] as const;
 
 interface RuntimeContext {
   mode: 'demo' | 'live';
@@ -31,6 +54,8 @@ interface RuntimeContext {
 export interface AppProps {
   bridge?: PlatformBridge;
   initialMode?: 'demo' | 'live';
+  liveClient?: KinetikClient;
+  initialServerUrl?: string;
 }
 
 interface BookingWorkspaceProps {
@@ -42,6 +67,14 @@ interface BookingWorkspaceProps {
   onSessionCreated: (id: string | null) => void;
 }
 
+function formatSignedDelta(deltaMinor: number, currency: string): string {
+  if (deltaMinor === 0) {
+    return formatMinorUnits(0, currency);
+  }
+  const sign = deltaMinor > 0 ? '+' : '-';
+  return `${sign}${formatMinorUnits(Math.abs(deltaMinor), currency)}`;
+}
+
 function BookingWorkspace({
   slug,
   bridge,
@@ -51,6 +84,7 @@ function BookingWorkspace({
   onSessionCreated,
 }: BookingWorkspaceProps) {
   const { product, isLoading: productLoading, error: productError } = useProduct(slug);
+  const history = useCheckoutSessions({ limit: 10 });
   const tierCode = slug === 'metroride-xl' ? 'xl' : 'standard';
 
   const [inputs, setInputs] = useState<Record<string, unknown>>({
@@ -59,6 +93,8 @@ function BookingWorkspace({
     vehicleTier: tierCode,
     passengerCount: tierCode === 'xl' ? 5 : 2,
   });
+  const [pinMode, setPinMode] = useState<'pickup' | 'dropoff'>('pickup');
+  const [formRevision, setFormRevision] = useState(0);
   const [driverLocation, setDriverLocation] = useState<GeoPoint | null>(null);
   const [activeState, setActiveState] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -70,6 +106,7 @@ function BookingWorkspace({
       vehicleTier: tierCode,
       passengerCount: tierCode === 'xl' ? 5 : 2,
     }));
+    setFormRevision((r) => r + 1);
   }, [tierCode]);
 
   const quoteState = useQuote(slug, inputs, {
@@ -80,6 +117,24 @@ function BookingWorkspace({
   const handleLocatePickup = async () => {
     const pos = await bridge.location.getCurrentPosition();
     setInputs((prev) => ({ ...prev, origin: pos }));
+    setFormRevision((r) => r + 1);
+  };
+
+  const handleMapSelectPoint = (point: GeoPoint) => {
+    setInputs((prev) => ({
+      ...prev,
+      [pinMode === 'dropoff' ? 'destination' : 'origin']: point,
+    }));
+    setFormRevision((r) => r + 1);
+  };
+
+  const handleApplyPreset = (preset: (typeof ROUTE_PRESETS)[number]) => {
+    setInputs((prev) => ({
+      ...prev,
+      origin: preset.origin,
+      destination: preset.destination,
+    }));
+    setFormRevision((r) => r + 1);
   };
 
   const handleStartCheckout = async () => {
@@ -92,6 +147,7 @@ function BookingWorkspace({
       setActiveState(session.currentState);
       setDriverLocation(null);
       onSessionCreated(session.id);
+      void history.refresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
@@ -106,6 +162,7 @@ function BookingWorkspace({
     }
     if (event.type === 'session.transitioned' && typeof event.data.toState === 'string') {
       setActiveState(event.data.toState);
+      void history.refresh();
     }
   };
 
@@ -114,6 +171,7 @@ function BookingWorkspace({
     setActionError(null);
     try {
       await fn();
+      void history.refresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -132,8 +190,28 @@ function BookingWorkspace({
           pickup={pickup}
           dropoff={dropoff}
           driverLocation={driverLocation}
+          pinMode={pinMode}
+          onSelectPoint={!sessionId ? handleMapSelectPoint : undefined}
         />
         <div className="toolbar">
+          {!sessionId ? (
+            <>
+              <button
+                type="button"
+                className={pinMode === 'pickup' ? 'active' : undefined}
+                onClick={() => setPinMode('pickup')}
+              >
+                Set Pickup Pin
+              </button>
+              <button
+                type="button"
+                className={pinMode === 'dropoff' ? 'active' : undefined}
+                onClick={() => setPinMode('dropoff')}
+              >
+                Set Dropoff Pin
+              </button>
+            </>
+          ) : null}
           <button type="button" onClick={() => void handleLocatePickup()}>
             Use Current Location
           </button>
@@ -144,12 +222,23 @@ function BookingWorkspace({
                 onSessionCreated(null);
                 setActiveState(null);
                 setDriverLocation(null);
+                void history.refresh();
               }}
             >
               Book Another Ride
             </button>
           ) : null}
         </div>
+        {!sessionId ? (
+          <div className="preset-row">
+            <span className="preset-label">Route Presets:</span>
+            {ROUTE_PRESETS.map((preset) => (
+              <button key={preset.id} type="button" onClick={() => handleApplyPreset(preset)}>
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
 
       {actionError ? <p role="alert">{actionError}</p> : null}
@@ -161,7 +250,7 @@ function BookingWorkspace({
             {productError ? <p role="alert">{productError.message}</p> : null}
             {product ? (
               <DynamicProductConfigurator
-                key={product.slug}
+                key={`${product.slug}-${formRevision}`}
                 product={product}
                 initialValues={inputs}
                 onChange={(next) => setInputs(next)}
@@ -217,7 +306,7 @@ function BookingWorkspace({
                   </button>
                 </div>
               ),
-              live_fulfillment: ({ session, latestTelemetry }) => {
+              live_fulfillment: ({ session, latestTelemetry, dispatchEvent, isTransitioning }) => {
                 const coords = latestTelemetry?.data.coordinates as GeoPoint | undefined;
                 const eta = latestTelemetry?.data.etaSeconds;
                 return (
@@ -238,6 +327,90 @@ function BookingWorkspace({
                     ) : (
                       <p>Waiting for driver GPS telemetry...</p>
                     )}
+                    {session.currentState === 'DispatchMatch' ? (
+                      <button
+                        type="button"
+                        disabled={isTransitioning}
+                        onClick={() => void dispatchEvent('CANCEL')}
+                      >
+                        Cancel Ride
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              },
+              post_fulfillment: ({ session }) => {
+                const currency = String(session.context.currency ?? 'USD');
+                const quotedTotal =
+                  typeof session.context.quotedTotalMinor === 'number'
+                    ? session.context.quotedTotalMinor
+                    : 0;
+                const tipMinor =
+                  typeof session.context.tipMinor === 'number' ? session.context.tipMinor : 0;
+                const finalCharge =
+                  typeof session.context.finalChargeMinor === 'number'
+                    ? session.context.finalChargeMinor
+                    : typeof session.context.capturedAmountMinor === 'number'
+                      ? session.context.capturedAmountMinor
+                      : quotedTotal;
+                const deltaMinor = finalCharge - quotedTotal;
+
+                return (
+                  <div data-testid="receipt-summary">
+                    <h3>Trip Complete — Receipt</h3>
+                    <p>
+                      State: <strong>{session.currentState}</strong>
+                    </p>
+                    <dl className="receipt-grid">
+                      <dt>Initial Quote</dt>
+                      <dd>{formatMinorUnits(quotedTotal, currency)}</dd>
+                      {tipMinor > 0 ? (
+                        <>
+                          <dt>Tip</dt>
+                          <dd>{formatMinorUnits(tipMinor, currency)}</dd>
+                        </>
+                      ) : null}
+                      <dt>Delta vs. Initial Quote</dt>
+                      <dd data-testid="receipt-delta">{formatSignedDelta(deltaMinor, currency)}</dd>
+                    </dl>
+                    <p data-kinetik-final-charge="true">
+                      <strong>Total charged: {formatMinorUnits(finalCharge, currency)}</strong>
+                    </p>
+                  </div>
+                );
+              },
+              cancelled: ({ session }) => {
+                const currency = String(session.context.currency ?? 'USD');
+                const quotedTotal =
+                  typeof session.context.quotedTotalMinor === 'number'
+                    ? session.context.quotedTotalMinor
+                    : null;
+                const cancellationFee =
+                  typeof session.context.cancellationFeeMinor === 'number'
+                    ? session.context.cancellationFeeMinor
+                    : 0;
+
+                return (
+                  <div data-testid="cancelled-summary">
+                    <h3>Ride Cancelled</h3>
+                    <p>
+                      State: <strong>{session.currentState}</strong>
+                    </p>
+                    <dl className="receipt-grid">
+                      <dt>Cancellation Fee</dt>
+                      <dd>
+                        {formatMinorUnits(cancellationFee, currency)}{' '}
+                        {cancellationFee === 0
+                          ? '(Free cancellation — hold released)'
+                          : '(Cancellation fee charged)'}
+                      </dd>
+                      {quotedTotal !== null ? (
+                        <>
+                          <dt>Original Quoted Fare</dt>
+                          <dd>{formatMinorUnits(quotedTotal, currency)}</dd>
+                        </>
+                      ) : null}
+                    </dl>
                   </div>
                 );
               },
@@ -319,14 +492,74 @@ function BookingWorkspace({
           </div>
         </div>
       ) : null}
+
+      <section className="card" data-testid="trip-history-panel">
+        <div className="history-header">
+          <h3>Trip History &amp; Active Rides ({history.sessions.length})</h3>
+          <button type="button" disabled={history.isLoading} onClick={() => void history.refresh()}>
+            {history.isLoading ? 'Refreshing...' : 'Refresh History'}
+          </button>
+        </div>
+        {history.error ? <p role="alert">{history.error.message}</p> : null}
+        {history.sessions.length === 0 ? (
+          <p className="history-empty">No rides yet — start checkout to record your first trip.</p>
+        ) : (
+          <ul className="history-list">
+            {history.sessions.map((s) => {
+              const currency = String(s.context.currency ?? 'USD');
+              const amountMinor =
+                s.currentState === 'Cancelled'
+                  ? Number(s.context.cancellationFeeMinor ?? 0)
+                  : Number(
+                      s.context.finalChargeMinor ??
+                        s.context.capturedAmountMinor ??
+                        s.context.quotedTotalMinor ??
+                        0,
+                    );
+              const amountLabel =
+                s.currentState === 'Cancelled'
+                  ? `Cancel fee ${formatMinorUnits(amountMinor, currency)}`
+                  : s.status === 'completed'
+                    ? `Charged ${formatMinorUnits(amountMinor, currency)}`
+                    : `Quoted ${formatMinorUnits(amountMinor, currency)}`;
+
+              return (
+                <li key={s.id} className="history-item">
+                  <div>
+                    <code>{s.id}</code>
+                    <div className="history-meta">
+                      <strong>{s.currentState}</strong> · {s.status} · {amountLabel}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSessionCreated(s.id);
+                      setActiveState(s.currentState);
+                      setDriverLocation(null);
+                    }}
+                  >
+                    View / Resume
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }
 
-export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) {
+export function App({
+  bridge: providedBridge,
+  initialMode = 'demo',
+  liveClient,
+  initialServerUrl,
+}: AppProps) {
   const bridge = useMemo(() => providedBridge ?? createPlatformBridge(), [providedBridge]);
   const [mode, setMode] = useState<'demo' | 'live'>(initialMode);
-  const [serverUrl, setServerUrl] = useState('http://localhost:4000');
+  const [serverUrl, setServerUrl] = useState(initialServerUrl ?? DEFAULT_LIVE_SERVER_URL);
   const [authToken, setAuthToken] = useState<string>(DEMO_TOKENS.rider);
   const [selectedSlug, setSelectedSlug] = useState<'metroride-standard' | 'metroride-xl'>(
     'metroride-standard',
@@ -364,6 +597,13 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
         return;
       }
 
+      if (liveClient) {
+        if (active) {
+          setRuntimeCtx({ mode: 'live', riderClient: liveClient, driverClient: null });
+        }
+        return;
+      }
+
       const stored = (await bridge.vault.get(VAULT_TOKEN_KEY)) ?? authToken;
       const riderClient = createKinetikClient({
         baseUrl: serverUrl,
@@ -380,7 +620,7 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
     return () => {
       active = false;
     };
-  }, [mode, serverUrl, authToken, bridge]);
+  }, [mode, serverUrl, authToken, bridge, liveClient]);
 
   const handleSaveToken = async (nextToken: string) => {
     setAuthToken(nextToken);
@@ -437,6 +677,14 @@ export function App({ bridge: providedBridge, initialMode = 'demo' }: AppProps) 
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
               />
+              <div className="server-presets">
+                <button type="button" onClick={() => setServerUrl(DEFAULT_LIVE_SERVER_URL)}>
+                  api.kinetik.build
+                </button>
+                <button type="button" onClick={() => setServerUrl(LOCAL_SERVER_URL)}>
+                  localhost:4000
+                </button>
+              </div>
               <label htmlFor="kinetik-auth-token">Bearer Token</label>
               <input
                 id="kinetik-auth-token"

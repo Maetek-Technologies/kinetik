@@ -18,23 +18,67 @@ import {
 } from './offline/queue';
 import { createWatchLocationProvider } from './platform/location';
 
+const OPERATOR_TOKEN_KEY = 'kinetik_operator_token';
+const DEFAULT_LIVE_SERVER_URL = 'https://api.kinetik.build';
+const LOCAL_SERVER_URL = 'http://localhost:4000';
+const OPERATOR_ID = 'drv_42';
+
+function readStoredOperatorToken(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(OPERATOR_TOKEN_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredOperatorToken(token: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(OPERATOR_TOKEN_KEY, token);
+    }
+  } catch {
+    // Ignore storage failures in restricted environments.
+  }
+}
+
 export interface OperatorAppProps {
   queue?: OfflineCommandQueue;
+  initialMode?: 'demo' | 'live';
+  liveClient?: KinetikClient;
+  initialServerUrl?: string;
+  initialToken?: string;
+  pollIntervalMs?: number;
 }
 
-interface DemoEnv {
-  riderClient: KinetikClient;
+interface OperatorRuntime {
+  mode: 'demo' | 'live';
   driverClient: KinetikClient;
+  riderClient: KinetikClient | null;
 }
 
-export function App({ queue: providedQueue }: OperatorAppProps) {
+export function App({
+  queue: providedQueue,
+  initialMode = 'demo',
+  liveClient,
+  initialServerUrl,
+  initialToken,
+  pollIntervalMs = 4000,
+}: OperatorAppProps) {
   const queue = useMemo(() => providedQueue ?? createOfflineCommandQueue(), [providedQueue]);
   const locationProvider = useMemo(() => createWatchLocationProvider(true), []);
 
+  const [mode, setMode] = useState<'demo' | 'live'>(initialMode);
+  const [serverUrl, setServerUrl] = useState<string>(initialServerUrl ?? DEFAULT_LIVE_SERVER_URL);
+  const [authToken, setAuthToken] = useState<string>(
+    () => initialToken ?? readStoredOperatorToken() ?? DEMO_TOKENS.driver,
+  );
   const [online, setOnline] = useState(true);
   const [watchingGps, setWatchingGps] = useState(false);
-  const [env, setEnv] = useState<DemoEnv | null>(null);
+  const [env, setEnv] = useState<OperatorRuntime | null>(null);
   const [session, setSession] = useState<CheckoutSession | null>(null);
+  const [pendingOffers, setPendingOffers] = useState<CheckoutSession[]>([]);
+  const [assignedTrips, setAssignedTrips] = useState<CheckoutSession[]>([]);
+  const [queueLoading, setQueueLoading] = useState(false);
   const [pendingQueue, setPendingQueue] = useState<QueuedOperatorCommand[]>([]);
   const [eventLog, setEventLog] = useState<string[]>([]);
   const [lastCoords, setLastCoords] = useState<GeoPoint | null>(null);
@@ -56,8 +100,26 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
     setPendingQueue(await queue.list());
   }, [queue]);
 
+  const refreshDispatchQueue = useCallback(async (client: KinetikClient) => {
+    setQueueLoading(true);
+    try {
+      const [offersRes, assignedRes] = await Promise.all([
+        client.listSessions({ state: 'PreAuthHold', status: 'active', limit: 20 }),
+        client.listSessions({ operatorId: OPERATOR_ID, status: 'active', limit: 20 }),
+      ]);
+      setPendingOffers(offersRes.sessions);
+      setAssignedTrips(assignedRes.sessions);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQueueLoading(false);
+    }
+  }, []);
+
   const spawnOffer = useCallback(
-    async (runtime: DemoEnv) => {
+    async (runtime: OperatorRuntime) => {
+      if (!runtime.riderClient) return;
       const { quote } = await runtime.riderClient.createQuote({
         productSlug: 'metroride-standard',
         inputs: {
@@ -75,43 +137,81 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
       setSession(authorized.session);
       setLastCoords(null);
       appendLog(`Dispatch offer received (${authorized.session.id})`);
+      await refreshDispatchQueue(runtime.driverClient);
     },
-    [appendLog],
+    [appendLog, refreshDispatchQueue],
   );
 
   useEffect(() => {
     let active = true;
     const boot = async () => {
-      const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
-      const inProcessFetch: FetchLike = async (input, init) => {
-        const { signal: _signal, ...rest } = init ?? {};
-        return kinetik.fetch(new Request(input, rest));
-      };
-      const runtime: DemoEnv = {
-        riderClient: createKinetikClient({
-          baseUrl: 'http://metroride.local',
-          tenantId: METRORIDE_TENANT_ID,
-          getAuthToken: () => DEMO_TOKENS.rider,
-          fetch: inProcessFetch,
-        }),
-        driverClient: createKinetikClient({
-          baseUrl: 'http://metroride.local',
-          tenantId: METRORIDE_TENANT_ID,
-          getAuthToken: () => DEMO_TOKENS.driver,
-          fetch: inProcessFetch,
-        }),
-      };
+      setError(null);
+      if (mode === 'demo') {
+        const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
+        const inProcessFetch: FetchLike = async (input, init) => {
+          const { signal: _signal, ...rest } = init ?? {};
+          return kinetik.fetch(new Request(input, rest));
+        };
+        const runtime: OperatorRuntime = {
+          mode: 'demo',
+          riderClient: createKinetikClient({
+            baseUrl: 'http://metroride.local',
+            tenantId: METRORIDE_TENANT_ID,
+            getAuthToken: () => DEMO_TOKENS.rider,
+            fetch: inProcessFetch,
+          }),
+          driverClient: createKinetikClient({
+            baseUrl: 'http://metroride.local',
+            tenantId: METRORIDE_TENANT_ID,
+            getAuthToken: () => DEMO_TOKENS.driver,
+            fetch: inProcessFetch,
+          }),
+        };
 
+        if (!active) return;
+        setEnv(runtime);
+        await spawnOffer(runtime);
+        await refreshQueue();
+        return;
+      }
+
+      const driverClient =
+        liveClient ??
+        createKinetikClient({
+          baseUrl: serverUrl,
+          tenantId: METRORIDE_TENANT_ID,
+          getAuthToken: () => authToken,
+        });
+      const runtime: OperatorRuntime = {
+        mode: 'live',
+        driverClient,
+        riderClient: null,
+      };
       if (!active) return;
+      setSession(null);
+      setLastCoords(null);
       setEnv(runtime);
-      await spawnOffer(runtime);
+      await refreshDispatchQueue(driverClient);
       await refreshQueue();
     };
     void boot();
     return () => {
       active = false;
     };
-  }, [spawnOffer, refreshQueue]);
+  }, [mode, liveClient, serverUrl, authToken, spawnOffer, refreshDispatchQueue, refreshQueue]);
+
+  // Poll dispatch queue in Live Server Mode when online.
+  useEffect(() => {
+    if (mode !== 'live' || !online || !env || pollIntervalMs <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refreshDispatchQueue(env.driverClient);
+    }, pollIntervalMs);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [mode, online, env, pollIntervalMs, refreshDispatchQueue]);
 
   // Flush queued commands automatically when connectivity returns.
   useEffect(() => {
@@ -140,13 +240,16 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
           setSession(latest.session);
         }
       }
+      if (!cancelled) {
+        await refreshDispatchQueue(env.driverClient);
+      }
     };
 
     void sync();
     return () => {
       cancelled = true;
     };
-  }, [online, env, queue, refreshQueue, appendLog, session]);
+  }, [online, env, queue, refreshQueue, refreshDispatchQueue, appendLog, session]);
 
   const sendOrQueueTransition = useCallback(
     async (event: string, payload: Record<string, unknown> = {}) => {
@@ -178,13 +281,14 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
         );
         setSession(res.session);
         appendLog(`Transitioned -> ${res.toState}`);
+        await refreshDispatchQueue(env.driverClient);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusy(false);
       }
     },
-    [env, session, queue, refreshQueue, appendLog],
+    [env, session, queue, refreshQueue, refreshDispatchQueue, appendLog],
   );
 
   const sendOrQueueTelemetry = useCallback(
@@ -226,6 +330,16 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
     typeof session?.context.capturedAmountMinor === 'number'
       ? session.context.capturedAmountMinor
       : null;
+  const cancellationFeeMinor =
+    typeof session?.context.cancellationFeeMinor === 'number'
+      ? session.context.cancellationFeeMinor
+      : 0;
+  const currency = String(session?.context.currency ?? 'USD');
+
+  const handleTokenChange = (nextToken: string) => {
+    setAuthToken(nextToken);
+    saveStoredOperatorToken(nextToken);
+  };
 
   return (
     <KinetikTargetProvider target="mobile" theme="light">
@@ -241,10 +355,26 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
             />
             <div>
               <h1>Kinetik Operator</h1>
-              <small style={{ color: '#94a3b8' }}>Driver drv_42 · MetroRide Dispatch</small>
+              <small style={{ color: '#94a3b8' }}>Driver {OPERATOR_ID} · MetroRide Dispatch</small>
             </div>
           </div>
           <div className="btn-row" style={{ marginTop: 0 }}>
+            <div className="mode-switch">
+              <button
+                type="button"
+                className={mode === 'demo' ? 'active' : undefined}
+                onClick={() => setMode('demo')}
+              >
+                Demo Mode
+              </button>
+              <button
+                type="button"
+                className={mode === 'live' ? 'active' : undefined}
+                onClick={() => setMode('live')}
+              >
+                Live Server
+              </button>
+            </div>
             <span
               className={`status-pill ${online ? 'online' : 'offline'}`}
               data-testid="network-status"
@@ -261,12 +391,154 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
           </div>
         </header>
 
+        {mode === 'live' ? (
+          <section className="card" data-testid="live-connection-panel">
+            <div className="section-header">
+              <h2>Live Server Connection</h2>
+              <div className="btn-row" style={{ marginTop: 0 }}>
+                <button type="button" onClick={() => setServerUrl(DEFAULT_LIVE_SERVER_URL)}>
+                  Production (api.kinetik.build)
+                </button>
+                <button type="button" onClick={() => setServerUrl(LOCAL_SERVER_URL)}>
+                  Localhost (4000)
+                </button>
+              </div>
+            </div>
+            <div className="live-grid">
+              <label htmlFor="op-server-url">
+                Server URL
+                <input
+                  id="op-server-url"
+                  type="url"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                />
+              </label>
+              <label htmlFor="op-auth-token">
+                Operator Bearer Token
+                <input
+                  id="op-auth-token"
+                  type="text"
+                  value={authToken}
+                  onChange={(e) => handleTokenChange(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="btn-row">
+              <button
+                type="button"
+                disabled={!env || queueLoading}
+                onClick={() => env && void refreshDispatchQueue(env.driverClient)}
+              >
+                {queueLoading ? 'Refreshing...' : 'Refresh Queue'}
+              </button>
+            </div>
+          </section>
+        ) : null}
+
         {error ? <p role="alert">{error}</p> : null}
+
+        <section className="card" data-testid="dispatch-queue-panel">
+          <div className="section-header">
+            <h2>Dispatch Queue ({pendingOffers.length})</h2>
+            <div className="btn-row" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                disabled={!env || queueLoading}
+                onClick={() => env && void refreshDispatchQueue(env.driverClient)}
+              >
+                Refresh Queue
+              </button>
+              {env?.riderClient ? (
+                <button type="button" onClick={() => void spawnOffer(env)}>
+                  Spawn Ride Offer
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <h3>Incoming Offers (PreAuthHold)</h3>
+          {pendingOffers.length === 0 ? (
+            <p style={{ color: '#94a3b8', fontSize: '0.85rem', margin: '0.25rem 0 0' }}>
+              No incoming ride offers waiting for dispatch.
+            </p>
+          ) : (
+            <ul className="dispatch-list">
+              {pendingOffers.map((offer) => {
+                const isSelected = session?.id === offer.id;
+                return (
+                  <li
+                    key={offer.id}
+                    className={`dispatch-item${isSelected ? ' selected' : ''}`}
+                    data-testid={`offer-${offer.id}`}
+                  >
+                    <div>
+                      <code>{offer.id}</code>
+                      <div style={{ color: '#94a3b8', fontSize: '0.8rem' }}>
+                        {offer.currentState} · Hold{' '}
+                        {formatMinorUnits(
+                          Number(offer.context.authorizedAmountMinor ?? 0),
+                          String(offer.context.currency ?? 'USD'),
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={isSelected ? 'primary' : undefined}
+                      onClick={() => {
+                        setSession(offer);
+                        setLastCoords(null);
+                        appendLog(`Selected offer (${offer.id})`);
+                      }}
+                    >
+                      {isSelected ? 'Selected' : 'Select Offer'}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {assignedTrips.length > 0 ? (
+            <div style={{ marginTop: '1rem' }}>
+              <h3>My Active Trips ({OPERATOR_ID})</h3>
+              <ul className="dispatch-list">
+                {assignedTrips.map((trip) => {
+                  const isSelected = session?.id === trip.id;
+                  return (
+                    <li key={trip.id} className={`dispatch-item${isSelected ? ' selected' : ''}`}>
+                      <div>
+                        <code>{trip.id}</code>
+                        <div style={{ color: '#94a3b8', fontSize: '0.8rem' }}>
+                          {trip.currentState}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={isSelected ? 'primary' : undefined}
+                        onClick={() => {
+                          setSession(trip);
+                          appendLog(`Resumed trip (${trip.id})`);
+                        }}
+                      >
+                        {isSelected ? 'Active' : 'Resume Trip'}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+        </section>
 
         <section className="card" data-testid="dispatch-card">
           <h2>Active Fulfillment</h2>
           {!session ? (
-            <p>Loading dispatch offer...</p>
+            <p style={{ color: '#94a3b8', fontSize: '0.9rem' }}>
+              {mode === 'live'
+                ? 'Select an incoming offer from the Dispatch Queue or resume an active trip.'
+                : 'Loading dispatch offer...'}
+            </p>
           ) : (
             <>
               <p>
@@ -278,16 +550,18 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
               {session.context.authorizedAmountMinor !== undefined ? (
                 <p>
                   Authorized Hold:{' '}
-                  {formatMinorUnits(
-                    Number(session.context.authorizedAmountMinor),
-                    String(session.context.currency ?? 'USD'),
-                  )}
+                  {formatMinorUnits(Number(session.context.authorizedAmountMinor), currency)}
                 </p>
               ) : null}
-              {capturedMinor !== null ? (
+              {capturedMinor !== null && session.currentState !== 'Cancelled' ? (
                 <p data-testid="operator-captured">
-                  Final Captured:{' '}
-                  {formatMinorUnits(capturedMinor, String(session.context.currency ?? 'USD'))}
+                  Final Captured: {formatMinorUnits(capturedMinor, currency)}
+                </p>
+              ) : null}
+              {session.currentState === 'Cancelled' ? (
+                <p data-testid="operator-cancelled">
+                  Cancellation Fee: {formatMinorUnits(cancellationFeeMinor, currency)}{' '}
+                  {cancellationFeeMinor === 0 ? '(Hold released)' : '(Fee charged)'}
                 </p>
               ) : null}
               {lastCoords ? (
@@ -303,7 +577,7 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
                     className="primary"
                     disabled={busy}
                     onClick={() =>
-                      void sendOrQueueTransition('OPERATOR_ASSIGNED', { operatorId: 'drv_42' })
+                      void sendOrQueueTransition('OPERATOR_ASSIGNED', { operatorId: OPERATOR_ID })
                     }
                   >
                     Accept Dispatch
@@ -311,14 +585,24 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
                 ) : null}
 
                 {session.currentState === 'DispatchMatch' ? (
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={busy}
-                    onClick={() => void sendOrQueueTransition('TRIP_STARTED')}
-                  >
-                    Start Trip
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => void sendOrQueueTransition('TRIP_STARTED')}
+                    >
+                      Start Trip
+                    </button>
+                    <button
+                      type="button"
+                      className="warning"
+                      disabled={busy}
+                      onClick={() => void sendOrQueueTransition('CANCEL')}
+                    >
+                      Cancel Dispatch
+                    </button>
+                  </>
                 ) : null}
 
                 {session.currentState === 'DispatchMatch' ||
@@ -337,7 +621,7 @@ export function App({ queue: providedQueue }: OperatorAppProps) {
                   </>
                 ) : null}
 
-                {session.status === 'completed' && env ? (
+                {session.status === 'completed' && env?.riderClient ? (
                   <button type="button" onClick={() => void spawnOffer(env)}>
                     Spawn New Ride Offer
                   </button>

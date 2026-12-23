@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App';
 import { createPlatformBridge } from '../src/platform/bridge';
@@ -67,11 +67,69 @@ describe('@maetek/kinetik-customer-app', () => {
       expect(screen.getByTestId('live-tracking-view').textContent).toContain('InProgressMetering');
     });
 
-    // Driver Simulator: Complete Trip (+$5 Tip) -> FinalCaptureAndTip
+    // Driver Simulator: Complete Trip (+$5 Tip) -> FinalCaptureAndTip with receipt delta
     fireEvent.click(screen.getByRole('button', { name: 'Complete Trip (+$5 Tip)' }));
     await waitFor(() => {
-      expect(screen.getByText('FinalCaptureAndTip')).toBeTruthy();
+      expect(screen.getByTestId('receipt-summary')).toBeTruthy();
+      expect(screen.getByTestId('receipt-delta')).toBeTruthy();
+      expect(
+        within(screen.getByTestId('receipt-summary')).getByText('FinalCaptureAndTip'),
+      ).toBeTruthy();
       expect(screen.getByText(/Total charged:/)).toBeTruthy();
+    });
+
+    // Completed trip appears in Trip History panel
+    await waitFor(() => {
+      const historyPanel = screen.getByTestId('trip-history-panel');
+      expect(historyPanel.textContent).toContain('FinalCaptureAndTip');
+      expect(historyPanel.textContent).toContain('Charged');
+    });
+  });
+
+  it('updates live quotes for route presets, rejects out-of-geofence SFO pickup, and lets riders reopen trips from Trip History', async () => {
+    const bridge = createPlatformBridge({ runtime: 'web' });
+    render(<App bridge={bridge} initialMode="demo" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('$23.68')).toBeTruthy();
+    });
+
+    // SFO Airport preset is outside the service geofence -> rejected and checkout disabled
+    fireEvent.click(screen.getByRole('button', { name: 'SFO Airport (Outside Geofence)' }));
+    await waitFor(() => {
+      expect(screen.getByText(/outside the MetroRide service zone/i)).toBeTruthy();
+      expect(
+        (screen.getByRole('button', { name: 'Start Checkout' }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+
+    // Mission -> Ferry Building preset recalculates a valid higher quote
+    fireEvent.click(screen.getByRole('button', { name: 'Mission → Ferry Building' }));
+    await waitFor(() => {
+      const startBtn = screen.getByRole('button', { name: 'Start Checkout' }) as HTMLButtonElement;
+      expect(startBtn.disabled).toBe(false);
+      expect(screen.queryByText('$23.68')).toBeNull();
+    });
+
+    // Start checkout, return to booking, and reopen from Trip History
+    fireEvent.click(screen.getByRole('button', { name: 'Start Checkout' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Book Another Ride' }));
+    await waitFor(() => {
+      const historyPanel = screen.getByTestId('trip-history-panel');
+      expect(within(historyPanel).getByRole('button', { name: 'View / Resume' })).toBeTruthy();
+    });
+
+    fireEvent.click(
+      within(screen.getByTestId('trip-history-panel')).getByRole('button', {
+        name: 'View / Resume',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeTruthy();
     });
   });
 });

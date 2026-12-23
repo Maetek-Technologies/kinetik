@@ -1,5 +1,12 @@
-import type { KinetikClient } from '@maetek/kinetik-client';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { type FetchLike, type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
+import {
+  DEMO_TOKENS,
+  DOWNTOWN_DROPOFF,
+  DOWNTOWN_PICKUP,
+  METRORIDE_TENANT_ID,
+  createMetroRideApp,
+} from '@maetek/kinetik-example-rideshare';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { createOfflineCommandQueue, flushOfflineQueue } from '../src/offline/queue';
@@ -115,6 +122,100 @@ describe('@maetek/kinetik-operator-app', () => {
       expect(screen.getByTestId('queue-count').textContent).toBe('0');
       expect(screen.getByTestId('operator-state').textContent).toBe('FinalCaptureAndTip');
       expect(screen.getByTestId('operator-captured')).toBeTruthy();
+    });
+  });
+
+  it('discovers and completes a live rider trip via Live Server Mode dispatch queue', async () => {
+    const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
+    const inProcessFetch: FetchLike = async (input, init) => {
+      const { signal: _signal, ...rest } = init ?? {};
+      return kinetik.fetch(new Request(input, rest));
+    };
+    const riderClient = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.rider,
+      fetch: inProcessFetch,
+    });
+    const driverClient = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.driver,
+      fetch: inProcessFetch,
+    });
+
+    const { quote } = await riderClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: {
+        origin: DOWNTOWN_PICKUP,
+        destination: DOWNTOWN_DROPOFF,
+        vehicleTier: 'standard',
+        passengerCount: 2,
+      },
+    });
+    const created = await riderClient.createSession({ quoteId: quote.id });
+    await riderClient.dispatchEvent(created.session.id, {
+      event: 'AUTHORIZE_PAYMENT',
+      payload: { paymentMethodId: 'pm_rider_live' },
+    });
+
+    const queue = createOfflineCommandQueue('web');
+    render(<App queue={queue} initialMode="live" liveClient={driverClient} pollIntervalMs={0} />);
+
+    // Live offer appears in Dispatch Queue panel
+    await waitFor(() => {
+      expect(screen.getByTestId(`offer-${created.session.id}`)).toBeTruthy();
+    });
+
+    // Select offer and run through full fulfillment lifecycle
+    fireEvent.click(
+      within(screen.getByTestId(`offer-${created.session.id}`)).getByRole('button', {
+        name: 'Select Offer',
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('PreAuthHold');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Accept Dispatch' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('DispatchMatch');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Trip' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('InProgressMetering');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Complete Trip' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('FinalCaptureAndTip');
+      expect(screen.getByTestId('operator-captured')).toBeTruthy();
+    });
+
+    // Rider observes completed session on the shared server
+    const riderView = await riderClient.getSession(created.session.id);
+    expect(riderView.session.currentState).toBe('FinalCaptureAndTip');
+  });
+
+  it('allows operator to cancel a matched dispatch with zero cancellation fee', async () => {
+    const queue = createOfflineCommandQueue('web');
+    render(<App queue={queue} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('PreAuthHold');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Accept Dispatch' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('DispatchMatch');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Dispatch' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-state').textContent).toBe('Cancelled');
+      expect(screen.getByTestId('operator-cancelled').textContent).toContain('$0.00');
+      expect(screen.getByTestId('operator-cancelled').textContent).toContain('Hold released');
     });
   });
 });
