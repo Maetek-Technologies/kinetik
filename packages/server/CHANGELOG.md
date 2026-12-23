@@ -1,0 +1,39 @@
+# @maetek/kinetik-server
+
+## 0.2.0
+
+### Minor Changes
+
+- 9bc9ce9: Reserve real stock. `RESERVE_INVENTORY` and `RELEASE_INVENTORY` previously only set a flag.
+
+  - Stock is tracked per SKU, checked before a customer is charged, and cannot be oversold by concurrent checkouts. Unpaid reservations lapse after 15 minutes.
+  - New `COMMIT_INVENTORY` effect, `/v1/admin/inventory` endpoints, and `client.admin` stock methods. The catalog endpoint returns `inventory.inStock`.
+
+  Breaking changes:
+
+  - Workflows with `RESERVE_INVENTORY` fail with `409 OUT_OF_STOCK` for products with `inventoryTracking: true` until their stock is set.
+  - `StorageAdapter` requires the new stock and reservation methods.
+  - Postgres: run `bootstrapKinetixSchema` again to add `kinetix_stock` and `kinetix_reservations`.
+
+- 86c73ff: Support cards that need customer authentication (3-D Secure), and add a payment webhook route.
+
+  - Payments that need authentication now wait for the customer instead of being canceled. The client reads `pendingPayment` from the session, authenticates, and calls `confirmPayment`.
+  - `POST /v1/webhooks/payments` finishes payments when the customer does not return. Set `webhookSecret` on `StripePaymentAdapter` to use it.
+  - `PaymentIntentStatus` has two new values: `requires_action` and `processing`.
+
+- d193aa7: Checkouts now finish on the workflow version they started with, instead of switching when a workflow is edited.
+
+  - Publishing changed workflow content always creates a new version, even with an unchanged `version` number. Publishing identical content does nothing.
+
+  Breaking changes:
+
+  - The `version` returned by `saveWorkflow` and `POST /v1/admin/workflows` can be higher than the one sent.
+  - `StorageAdapter` requires `getWorkflowVersion`, and `saveWorkflow` must keep earlier versions.
+  - Postgres: run `bootstrapKinetixSchema` before deploying, to add `kinetix_workflow_versions` and copy existing workflows into it.
+
+### Patch Changes
+
+- Updated dependencies [9bc9ce9]
+- Updated dependencies [86c73ff]
+- Updated dependencies [d193aa7]
+  - @maetek/kinetik-core@0.2.0
