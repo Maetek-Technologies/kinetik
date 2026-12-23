@@ -353,14 +353,40 @@ export class Kinetix {
         idempotency,
       );
     } else {
+      const timestamp = this.now();
       await this.publishTransition(
         result.session,
         pending.event,
         session.currentState,
         actor,
         result.effectsExecuted,
-        this.now(),
+        timestamp,
       );
+      if (pending.idempotencyKey && pending.requestHash) {
+        const prefix = `${actor.id}:`;
+        const rawKey = pending.idempotencyKey.startsWith(prefix)
+          ? pending.idempotencyKey.slice(prefix.length)
+          : pending.idempotencyKey;
+        const responseBody = success({
+          session: result.session,
+          fromState: session.currentState,
+          toState: result.session.currentState,
+          event: pending.event,
+          currentStep: workflow.states[result.session.currentState]?.uiStepSchema ?? null,
+          availableTransitions: getAvailableTransitions(workflow, result.session, actor),
+          effectsExecuted: result.effectsExecuted,
+          replayed: false,
+        });
+        await this.config.storage.saveIdempotencyRecord(tenantId, {
+          key: rawKey,
+          tenantId,
+          scope: `session_event:${session.id}:${actor.id}`,
+          requestHash: pending.requestHash,
+          statusCode: 200,
+          responseBody,
+          createdAt: timestamp,
+        });
+      }
     }
     return result.session;
   }

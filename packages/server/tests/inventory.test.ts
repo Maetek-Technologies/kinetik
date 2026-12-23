@@ -250,4 +250,24 @@ describe('inventory reservations', () => {
     expect((await read('default')).inventory).toBeNull();
     expect((await t.call('alice', 'GET', '/v1/admin/inventory')).status).toBe(403);
   });
+
+  it('reclaims overdue stock on the first try from a non-rollbackable 3-D Secure session creation', async () => {
+    const t = await setupShop(1, { initialEffects: RESERVE_AND_PAY, effects: [] });
+    const q1 = (await t.quote({ productId: 'shoe' }, 'alice')).body.data.quote.id;
+    const waiting = await t.create(
+      { quoteId: q1, initialContext: { paymentMethodId: 'pm_3ds' } },
+      'alice',
+    );
+    expect(waiting.status).toBe(402);
+    expect(waiting.body.error.code).toBe('PAYMENT_ACTION_REQUIRED');
+    const intentId = waiting.body.error.details?.paymentIntentId as string;
+
+    t.advance(901);
+
+    const q2 = (await t.quote({ productId: 'shoe' }, 'bob')).body.data.quote.id;
+    const bob = await t.create({ quoteId: q2, initialContext: { paymentMethodId: 'pm_1' } }, 'bob');
+    expect(bob.status).toBe(201);
+    expect((await t.payments.getPaymentIntent(TENANT, intentId))?.status).toBe('released');
+    expect(await t.stock()).toEqual([0, 0]);
+  });
 });

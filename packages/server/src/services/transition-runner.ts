@@ -146,7 +146,9 @@ export class TransitionRunner {
     session: CheckoutSession,
     pending: PendingTransition,
     paymentIntentId: string,
+    options: { requireRollback?: boolean } = {},
   ): Promise<CheckoutSession> {
+    const requireRollback = options.requireRollback ?? true;
     const { payments } = this.config;
     const claimed = await this.claim(tenantId, session, pending);
     let status: PaymentIntentStatus | undefined;
@@ -170,7 +172,7 @@ export class TransitionRunner {
     }
     const next = this.afterFailure(claimed, pending, isCanceled);
     await this.write(tenantId, next, claimed.revision ?? 0);
-    if (next.pendingTransition) {
+    if (!isCanceled || (requireRollback && next.pendingTransition)) {
       throw new HttpError(
         409,
         'TRANSITION_PENDING',
@@ -322,7 +324,9 @@ export class TransitionRunner {
       }
       const { paymentIntentId } = pending.awaitingPayment;
       try {
-        await this.abandon(tenantId, session, pending, paymentIntentId);
+        await this.abandon(tenantId, session, pending, paymentIntentId, {
+          requireRollback: false,
+        });
       } catch {
         // The payment went through after all, or another request is handling it.
         continue;

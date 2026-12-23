@@ -20,14 +20,32 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Resolve Desktop Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.set-matrix.outputs.apps }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTED_APP: ${{ inputs.app }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$SELECTED_APP" ] && [ "$SELECTED_APP" != "all" ]; then
+            echo "apps=[\"$SELECTED_APP\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo 'apps=["customer-app","operator-app","studio-app"]' >> "$GITHUB_OUTPUT"
+          fi
+
   build-desktop:
     name: Build ${{ matrix.app }} (${{ matrix.os }})
-    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == matrix.app
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        app: [customer-app, operator-app, studio-app]
+        app: ${{ fromJSON(needs.prepare.outputs.apps) }}
         os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4

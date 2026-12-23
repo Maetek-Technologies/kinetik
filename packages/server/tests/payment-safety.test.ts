@@ -650,4 +650,26 @@ describe('customer authentication (3-D Secure)', () => {
     const t = await setup();
     expect((await t.webhook({})).status).toBe(404);
   });
+
+  it('records the event Idempotency-Key when 3-D Secure finishes via confirmPayment', async () => {
+    const t = await setup3ds();
+    const { id } = await t.session();
+    const waiting = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' }, 'alice', 'k-3ds');
+    expect(waiting.status).toBe(402);
+    const intentId = waiting.body.error.details?.paymentIntentId as string;
+
+    t.payments.completeCustomerAction(TENANT, intentId);
+    const confirmed = await t.confirm(id);
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.data.session.currentState).toBe('Paid');
+
+    const reused = await t.send(id, 'CANCEL', {}, 'alice', 'k-3ds');
+    expect(reused.status).toBe(422);
+    expect(reused.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED');
+
+    const replayed = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' }, 'alice', 'k-3ds');
+    expect(replayed.status).toBe(200);
+    expect(replayed.replayed).toBe(true);
+    expect(t.captured()).toBe(1);
+  });
 });
