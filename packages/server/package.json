@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Web-Standard Hono HTTP and SSE server orchestrating @maetek/kinetik-core engines and pluggable storage, payment, and event bus adapters.",
   "type": "module",
   "license": "MIT",

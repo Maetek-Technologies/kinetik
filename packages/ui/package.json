@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Schema-driven React UI components for Kinetix: DynamicProductConfigurator, QuoteReceiptCard, and CheckoutOrchestrator.",
   "type": "module",
   "license": "MIT",

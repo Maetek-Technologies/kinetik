@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-IO domain engine for Kinetix: product schemas, deterministic pricing & rules evaluator, and checkout state machine.",
   "type": "module",
   "license": "MIT",

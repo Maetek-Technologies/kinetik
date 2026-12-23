@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-adapter-memory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-setup in-memory storage, payment, and event bus adapters for Kinetix development and testing.",
   "type": "module",
   "license": "MIT",
