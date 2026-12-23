@@ -11,8 +11,9 @@ import {
   type StorageAdapter,
   type StoredQuote,
   planReservation,
+  planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, eq, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetixIdempotencyKeys,
@@ -22,6 +23,7 @@ import {
   kinetixRuleSets,
   kinetixSessions,
   kinetixStock,
+  kinetixWorkflowVersions,
   kinetixWorkflows,
 } from './schema';
 
@@ -48,6 +50,8 @@ function getPgErrorCode(error: unknown): string | undefined {
   }
   return undefined;
 }
+
+const MAX_VERSION_ATTEMPTS = 50;
 
 type ReservationRow = typeof kinetixReservations.$inferSelect;
 
@@ -176,22 +180,56 @@ export class PostgresStorageAdapter implements StorageAdapter {
   }
 
   async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
+    const saved = await this.insertWorkflowVersion(tenantId, workflow);
+    // Also when nothing changed, in case an earlier save was interrupted before this step.
+    const values = { definition: saved, updatedAt: new Date() };
     await this.db
       .insert(kinetixWorkflows)
-      .values({
-        tenantId,
-        id: workflow.id,
-        definition: workflow,
-        updatedAt: new Date(),
-      })
+      .values({ tenantId, id: saved.id, ...values })
       .onConflictDoUpdate({
         target: [kinetixWorkflows.tenantId, kinetixWorkflows.id],
-        set: {
-          definition: workflow,
-          updatedAt: new Date(),
-        },
+        set: values,
+        // A concurrent save may already have published a later version.
+        setWhere: sql`(${kinetixWorkflows.definition}->>'version')::bigint < ${saved.version}`,
       });
-    return workflow;
+    return saved;
+  }
+
+  private async insertWorkflowVersion(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+  ): Promise<CheckoutWorkflow> {
+    for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
+      const rows = await this.db
+        .select({ definition: kinetixWorkflowVersions.definition })
+        .from(kinetixWorkflowVersions)
+        .where(
+          and(
+            eq(kinetixWorkflowVersions.tenantId, tenantId),
+            eq(kinetixWorkflowVersions.id, workflow.id),
+          ),
+        )
+        .orderBy(desc(kinetixWorkflowVersions.version))
+        .limit(1);
+      const latest = rows[0]?.definition ?? null;
+      const next = planWorkflowVersion(latest, workflow);
+      if (next === latest) {
+        return latest;
+      }
+      const inserted = await this.db
+        .insert(kinetixWorkflowVersions)
+        .values({ tenantId, id: next.id, version: next.version, definition: next })
+        .onConflictDoNothing()
+        .returning({ version: kinetixWorkflowVersions.version });
+      if (inserted.length > 0) {
+        return next;
+      }
+      // Another save took this version number.
+    }
+    throw new KinetixError(
+      'CONFLICT',
+      `Workflow "${workflow.id}" is being changed by other requests; try again`,
+    );
   }
 
   async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
@@ -199,6 +237,25 @@ export class PostgresStorageAdapter implements StorageAdapter {
       .select({ definition: kinetixWorkflows.definition })
       .from(kinetixWorkflows)
       .where(and(eq(kinetixWorkflows.tenantId, tenantId), eq(kinetixWorkflows.id, workflowId)))
+      .limit(1);
+    return rows[0]?.definition ?? null;
+  }
+
+  async getWorkflowVersion(
+    tenantId: string,
+    workflowId: string,
+    version: number,
+  ): Promise<CheckoutWorkflow | null> {
+    const rows = await this.db
+      .select({ definition: kinetixWorkflowVersions.definition })
+      .from(kinetixWorkflowVersions)
+      .where(
+        and(
+          eq(kinetixWorkflowVersions.tenantId, tenantId),
+          eq(kinetixWorkflowVersions.id, workflowId),
+          eq(kinetixWorkflowVersions.version, version),
+        ),
+      )
       .limit(1);
     return rows[0]?.definition ?? null;
   }

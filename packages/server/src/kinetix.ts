@@ -187,6 +187,16 @@ export class Kinetix {
     return workflow;
   }
 
+  /** The workflow version the session started with, whatever was published since. */
+  private async loadSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow> {
+    const { tenantId, workflowId, workflowVersion } = session;
+    return (
+      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
+      // Sessions from before versions were kept can only continue on the current one.
+      (await this.loadWorkflow(tenantId, workflowId))
+    );
+  }
+
   private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
     const stock = await this.config.storage.getStockLevel(tenantId, sku, this.now());
     if (!stock) {
@@ -303,7 +313,7 @@ export class Kinetix {
 
   private async describeSession(auth: KinetixAuthContext, stored: CheckoutSession) {
     const session = withoutPending(stored);
-    const workflow = await this.loadWorkflow(auth.tenantId, session.workflowId);
+    const workflow = await this.loadSessionWorkflow(session);
     return {
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
@@ -323,7 +333,7 @@ export class Kinetix {
     const { tenantId } = session;
     const { actor } = pending;
     this.requireUnlocked(session);
-    const workflow = await this.loadWorkflow(tenantId, session.workflowId);
+    const workflow = await this.loadSessionWorkflow(session);
     const result = await this.runner.resume(tenantId, session, pending);
 
     if (pending.kind === 'create') {
@@ -797,7 +807,7 @@ export class Kinetix {
           const started = await this.config.storage.getSessionById(tenantId, sessionId);
           if (started) {
             this.requireUnlocked(started);
-            const workflow = await this.loadWorkflow(tenantId, started.workflowId);
+            const workflow = await this.loadSessionWorkflow(started);
             const result =
               started.pendingTransition?.kind === 'create'
                 ? await this.runner.resume(tenantId, started, started.pendingTransition)
@@ -999,7 +1009,7 @@ export class Kinetix {
         }
       }
 
-      const workflow = await this.loadWorkflow(auth.tenantId, session.workflowId);
+      const workflow = await this.loadSessionWorkflow(session);
 
       const eventName = typeof body.event === 'string' && body.event.length > 0 ? body.event : null;
       if (!eventName) {
