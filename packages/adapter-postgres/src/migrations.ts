@@ -29,6 +29,18 @@ export const KINETIX_POSTGRES_SCHEMA_SQL: readonly string[] = [
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
+  `CREATE TABLE IF NOT EXISTS kinetix_workflow_versions (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    version bigint NOT NULL,
+    definition jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id, version)
+  );`,
+  // Workflows saved before versions were kept.
+  `INSERT INTO kinetix_workflow_versions (tenant_id, id, version, definition)
+    SELECT tenant_id, id, (definition->>'version')::bigint, definition FROM kinetix_workflows
+    ON CONFLICT DO NOTHING;`,
   `CREATE TABLE IF NOT EXISTS kinetix_quotes (
     tenant_id text NOT NULL,
     id text NOT NULL,

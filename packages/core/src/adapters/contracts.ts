@@ -45,8 +45,19 @@ export interface StorageAdapter {
   getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
   listRuleSets(tenantId: string): Promise<RuleSet[]>;
 
+  /**
+   * Stores the workflow as decided by planWorkflowVersion() and returns it with its final version.
+   * Stored versions must never be changed or deleted: running sessions depend on them.
+   */
   saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow>;
+  /** The latest version. */
   getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null>;
+  getWorkflowVersion(
+    tenantId: string,
+    workflowId: string,
+    version: number,
+  ): Promise<CheckoutWorkflow | null>;
+  /** The latest version of each workflow. */
   listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]>;
 
   saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote>;

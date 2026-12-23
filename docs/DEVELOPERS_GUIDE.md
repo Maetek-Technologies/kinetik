@@ -381,6 +381,16 @@ const kinetix = createKinetixServer({
 });
 ```
 
+### Workflow Versions
+
+A checkout finishes on the workflow version it started with (`session.workflowVersion`). Publishing a change only affects new checkouts.
+
+- **Changed content always gets a new version**, even if you publish it with the same `version` number. The response contains the final number. A higher number of your own is kept.
+- **Publishing the same content again changes nothing**, so you can seed workflows every time your server starts.
+- **To undo a change,** publish the old definition again. It becomes the newest version.
+- **A fix does not reach checkouts that have already started.** They follow the old version until they end.
+- **Only workflows are versioned.** `RECALCULATE_FINAL_QUOTE` uses the current ruleset, so a price change also affects running checkouts that use it.
+
 ### Transitions Run Payments at Most Once
 
 Before running effects, the server claims the session with a compare-and-swap write and journals the transition. Concurrent requests get `409`. If a transition is interrupted:
@@ -485,8 +495,8 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/admin/products?activeOnly=true` | `admin` | List tenant products |
 | `POST` | `/v1/admin/rulesets` | `admin` | Create or update a `RuleSet` |
 | `GET` | `/v1/admin/rulesets` | `admin` | List tenant rulesets |
-| `POST` | `/v1/admin/workflows` | `admin` | Create or update a `CheckoutWorkflow` |
-| `GET` | `/v1/admin/workflows` | `admin` | List tenant workflows |
+| `POST` | `/v1/admin/workflows` | `admin` | Publish a `CheckoutWorkflow`; changed content gets a new version |
+| `GET` | `/v1/admin/workflows` | `admin` | List the latest version of each workflow |
 | `GET` | `/v1/admin/inventory` | `admin` | List stock levels |
 | `GET` | `/v1/admin/inventory/:sku` | `admin` | Get one stock level |
 | `PUT` | `/v1/admin/inventory/:sku` | `admin` | Set on-hand stock (`{ onHand }`) |
@@ -566,7 +576,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_stock`, `kinetix_reservations`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+All tables (`kinetix_products`, `kinetix_rulesets`, `kinetix_workflows`, `kinetix_workflow_versions`, `kinetix_quotes`, `kinetix_sessions`, `kinetix_idempotency_keys`, `kinetix_stock`, `kinetix_reservations`, `kinetix_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -589,7 +599,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`.
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions, and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` should use `planWorkflowVersion()` and keep every earlier version for `getWorkflowVersion`.
 - `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetixError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
 - `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 

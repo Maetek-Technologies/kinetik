@@ -9,6 +9,7 @@ import type {
 } from '@maetek/kinetik-core';
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -47,6 +48,7 @@ export const kinetixRuleSets = pgTable(
   (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
 );
 
+/** The latest version of each workflow. */
 export const kinetixWorkflows = pgTable(
   'kinetix_workflows',
   {
@@ -56,6 +58,19 @@ export const kinetixWorkflows = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
+);
+
+/** Every version of each workflow. Rows are never changed, since running sessions use them. */
+export const kinetixWorkflowVersions = pgTable(
+  'kinetix_workflow_versions',
+  {
+    tenantId: text('tenant_id').notNull(),
+    id: text('id').notNull(),
+    version: bigint('version', { mode: 'number' }).notNull(),
+    definition: jsonb('definition').$type<CheckoutWorkflow>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.id, table.version] })],
 );
 
 export const kinetixQuotes = pgTable(
@@ -146,6 +161,7 @@ export const kinetixSchema = {
   kinetixProducts,
   kinetixRuleSets,
   kinetixWorkflows,
+  kinetixWorkflowVersions,
   kinetixQuotes,
   kinetixSessions,
   kinetixIdempotencyKeys,

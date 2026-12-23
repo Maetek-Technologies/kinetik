@@ -12,6 +12,7 @@ import {
   type StoredQuote,
   isReservationActive,
   planReservation,
+  planWorkflowVersion,
 } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
 
@@ -31,7 +32,8 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly products = new Map<string, Map<string, Product>>();
   private readonly productSlugs = new Map<string, Map<string, string>>();
   private readonly ruleSets = new Map<string, Map<string, RuleSet>>();
-  private readonly workflows = new Map<string, Map<string, CheckoutWorkflow>>();
+  /** All versions of each workflow, oldest first. */
+  private readonly workflows = new Map<string, Map<string, CheckoutWorkflow[]>>();
   private readonly quotes = new Map<string, Map<string, StoredQuote>>();
   private readonly sessions = new Map<string, Map<string, CheckoutSession>>();
   private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
@@ -106,23 +108,35 @@ export class MemoryStorageAdapter implements StorageAdapter {
   }
 
   async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
-    const bucket = getOrCreateBucket(this.workflows, tenantId);
-    const cloned = deepClone(workflow);
-    bucket.set(cloned.id, cloned);
-    return deepClone(cloned);
+    const versions = getOrCreateBucket(this.workflows, tenantId);
+    const existing = versions.get(workflow.id) ?? [];
+    const latest = existing.at(-1) ?? null;
+    const saved = planWorkflowVersion(latest, workflow);
+    if (saved !== latest) {
+      versions.set(workflow.id, [...existing, deepClone(saved)]);
+    }
+    return deepClone(saved);
   }
 
   async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
-    const found = this.workflows.get(tenantId)?.get(workflowId);
+    const latest = this.workflows.get(tenantId)?.get(workflowId)?.at(-1);
+    return latest ? deepClone(latest) : null;
+  }
+
+  async getWorkflowVersion(
+    tenantId: string,
+    workflowId: string,
+    version: number,
+  ): Promise<CheckoutWorkflow | null> {
+    const versions = this.workflows.get(tenantId)?.get(workflowId);
+    const found = versions?.find((item) => item.version === version);
     return found ? deepClone(found) : null;
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
-    const bucket = this.workflows.get(tenantId);
-    if (!bucket) {
-      return [];
-    }
-    return Array.from(bucket.values()).map((item) => deepClone(item));
+    return Array.from(this.workflows.get(tenantId)?.values() ?? []).flatMap((versions) =>
+      versions.slice(-1).map((item) => deepClone(item)),
+    );
   }
 
   async saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote> {
