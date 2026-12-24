@@ -190,6 +190,7 @@ export class Kinetik {
       payments: config.payments,
       eventBus: config.eventBus,
       customEffectHandlers: config.customEffectHandlers,
+      resolveFinalMetrics: config.resolveFinalMetrics,
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,

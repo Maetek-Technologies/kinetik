@@ -132,6 +132,8 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'PAYMENT_INCREMENT_DECLINED'
     ) {
       status = 402;
+    } else if (err.code === 'MISSING_CUSTOM_EFFECT_HANDLER') {
+      status = 500;
     } else if (err.code === 'PAYMENT_CONFIGURATION_ERROR') {
       status = 502;
     } else if (err.code === 'PAYMENT_INDETERMINATE') {
@@ -139,6 +141,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {
       status = 403;
     } else if (
+      err.code === 'FINAL_QUOTE_INELIGIBLE' ||
       err.code === 'INVALID_QUOTE_TOTAL' ||
       err.code === 'MISSING_PAYMENT_AMOUNT' ||
       err.code === 'INVALID_SLOT_BOOKING' ||

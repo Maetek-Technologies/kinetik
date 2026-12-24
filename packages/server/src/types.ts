@@ -5,7 +5,9 @@ import type {
   PaymentIntentStatus,
   Product,
   StorageAdapter,
+  StoredQuote,
   ValidationIssue,
+  WorkflowActor,
   WorkflowActorRole,
   WorkflowEffect,
   WorkflowEffectType,
@@ -85,6 +87,23 @@ export type PricingContextResolver = (
   request: PricingContextRequest,
 ) => Promise<ResolvedPricingContext> | ResolvedPricingContext;
 
+export interface FinalMetricsRequest {
+  tenantId: string;
+  session: CheckoutSession;
+  quote: StoredQuote;
+  product: Product;
+  effect: WorkflowEffect;
+  payload: Record<string, unknown>;
+  actor?: WorkflowActor;
+  /** Baseline metrics (previous context.finalMetrics or initial quote metrics) plus any allowed payload overrides. */
+  currentMetrics: Record<string, unknown>;
+  timestamp: string;
+}
+
+export type FinalMetricsResolver = (
+  request: FinalMetricsRequest,
+) => Promise<Record<string, unknown>> | Record<string, unknown>;
+
 export type SessionAction = 'read' | 'event' | 'telemetry' | 'stream';
 
 export interface SessionAuthorizationRequest {
@@ -128,6 +147,11 @@ export interface KinetikServerConfig {
    * result replaces whatever a customer or operator sent; admin and system values take precedence.
    */
   resolvePricingContext?: PricingContextResolver;
+  /**
+   * Computes final metered usage (e.g. from server-side telemetry) during
+   * `RECALCULATE_FINAL_QUOTE`. Returned metrics merge over baseline and operator-supplied metrics.
+   */
+  resolveFinalMetrics?: FinalMetricsResolver;
   /**
    * Lets non-back-office callers supply metrics, environment and customer attributes, and so choose
    * their own price. For local simulators and tests only. Default: false.

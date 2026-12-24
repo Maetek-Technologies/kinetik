@@ -12,7 +12,12 @@ import {
   type WorkflowEffect,
   evaluatePricing,
 } from '@maetek/kinetik-core';
-import { type CustomEffectHandler, type ExecutedEffectRecord, isBackOfficeRole } from '../types';
+import {
+  type CustomEffectHandler,
+  type ExecutedEffectRecord,
+  type FinalMetricsResolver,
+  isBackOfficeRole,
+} from '../types';
 import { SessionInventory, resolveInventoryTarget } from './inventory';
 
 export interface ExecuteEffectsInput {
@@ -37,6 +42,7 @@ export interface ExecuteEffectsInput {
   eventBus: EventBusAdapter;
   generateId: (prefix: string) => string;
   customEffectHandlers?: Record<string, CustomEffectHandler>;
+  resolveFinalMetrics?: FinalMetricsResolver;
 }
 
 export interface ExecuteEffectsResult {
@@ -64,6 +70,21 @@ function asString(value: unknown): string | undefined {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function applyPayloadMetrics(
+  target: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): void {
+  if (typeof payload.actualDistanceMiles === 'number') {
+    target.distanceMiles = payload.actualDistanceMiles;
+  }
+  if (typeof payload.actualDurationMinutes === 'number') {
+    target.durationMinutes = payload.actualDurationMinutes;
+  }
+  if (isPlainRecord(payload.actualMetrics)) {
+    Object.assign(target, payload.actualMetrics);
+  }
 }
 
 function requireAmount(...candidates: unknown[]): number {
@@ -335,11 +356,19 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           payload.actualDistanceMiles !== undefined ||
           payload.actualDurationMinutes !== undefined ||
           payload.actualMetrics !== undefined;
-        if (hasMeteredPayload && !canSupplyMeteredUsage && !input.allowClientPricingContext) {
-          throw new KinetikError(
-            'UNTRUSTED_PRICING_INPUT',
-            'Customers cannot supply the metered usage that determines their final price',
-          );
+        if (hasMeteredPayload) {
+          if (!canSupplyMeteredUsage && !input.allowClientPricingContext) {
+            throw new KinetikError(
+              'UNTRUSTED_PRICING_INPUT',
+              'Customers cannot supply the metered usage that determines their final price',
+            );
+          }
+          if (input.actor?.role === 'operator' && effect.params?.allowOperatorMetrics === false) {
+            throw new KinetikError(
+              'UNTRUSTED_PRICING_INPUT',
+              'Operators are not permitted to supply metered usage for this transition',
+            );
+          }
         }
 
         const storedQuote = await storage.getQuoteById(tenantId, input.session.quoteId);
@@ -363,17 +392,33 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        const mergedMetrics: Record<string, unknown> = {
-          ...(storedQuote.cartContext.metrics ?? {}),
-        };
-        if (typeof payload.actualDistanceMiles === 'number') {
-          mergedMetrics.distanceMiles = payload.actualDistanceMiles;
-        }
-        if (typeof payload.actualDurationMinutes === 'number') {
-          mergedMetrics.durationMinutes = payload.actualDurationMinutes;
-        }
-        if (isPlainRecord(payload.actualMetrics)) {
-          Object.assign(mergedMetrics, payload.actualMetrics);
+        const mergedMetrics: Record<string, unknown> = isPlainRecord(context.finalMetrics)
+          ? { ...context.finalMetrics }
+          : { ...(storedQuote.cartContext.metrics ?? {}) };
+        applyPayloadMetrics(mergedMetrics, payload);
+        if (input.resolveFinalMetrics) {
+          const updatedSession: CheckoutSession = {
+            ...input.session,
+            ...(operatorId !== undefined ? { operatorId } : {}),
+            context,
+          };
+          const resolvedMetrics = await input.resolveFinalMetrics({
+            tenantId,
+            session: updatedSession,
+            quote: storedQuote,
+            product,
+            effect,
+            payload,
+            actor: input.actor,
+            currentMetrics: { ...mergedMetrics },
+            timestamp,
+          });
+          if (isPlainRecord(resolvedMetrics)) {
+            Object.assign(mergedMetrics, resolvedMetrics);
+          }
+          if (trustedBackOffice && hasMeteredPayload) {
+            applyPayloadMetrics(mergedMetrics, payload);
+          }
         }
 
         const recalculated = evaluatePricing(
@@ -387,6 +432,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             timestamp,
           },
           ruleSet,
+          { skipEligibility: effect.params?.enforceEligibility !== true },
         );
 
         if (!recalculated.eligible) {
@@ -764,17 +810,17 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       case 'CUSTOM': {
         const handlerName = asString(effect.params?.name);
         const handler = handlerName ? customEffectHandlers?.[handlerName] : undefined;
-        if (!handler) {
-          effectsExecuted.push({
-            type: effect.type,
-            status: 'skipped',
-            details: {
-              reason: handlerName
-                ? `No handler registered for "${handlerName}"`
-                : 'Missing params.name',
+        if (!handlerName || !handler) {
+          throw new KinetikError(
+            'MISSING_CUSTOM_EFFECT_HANDLER',
+            handlerName
+              ? `No custom effect handler registered for "${handlerName}"`
+              : 'CUSTOM workflow effect is missing params.name',
+            {
+              sessionId: input.session.id,
+              ...(handlerName ? { handlerName } : {}),
             },
-          });
-          break;
+          );
         }
 
         const updatedSession: CheckoutSession = {

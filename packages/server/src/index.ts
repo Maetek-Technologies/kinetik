@@ -27,6 +27,8 @@ export {
   type CustomEffectHandler,
   type EffectExecutionContext,
   type ExecutedEffectRecord,
+  type FinalMetricsRequest,
+  type FinalMetricsResolver,
   type KinetikAuthConfig,
   type KinetikAuthContext,
   type KinetikCorsConfig,

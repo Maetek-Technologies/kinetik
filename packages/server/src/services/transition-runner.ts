@@ -41,7 +41,10 @@ export type NewPendingTransition = Pick<
 >;
 
 export interface TransitionRunnerConfig
-  extends Pick<KinetikServerConfig, 'storage' | 'payments' | 'eventBus' | 'customEffectHandlers'> {
+  extends Pick<
+    KinetikServerConfig,
+    'storage' | 'payments' | 'eventBus' | 'customEffectHandlers' | 'resolveFinalMetrics'
+  > {
   now: () => string;
   generateId: (prefix: string) => string;
   leaseSeconds: number;
@@ -275,6 +278,7 @@ export class TransitionRunner {
             eventBus: this.config.eventBus,
             generateId: this.config.generateId,
             customEffectHandlers: this.config.customEffectHandlers,
+            resolveFinalMetrics: this.config.resolveFinalMetrics,
             allowClientPricingContext: this.config.allowClientPricingContext,
           });
         let result: Awaited<ReturnType<typeof execute>>;
