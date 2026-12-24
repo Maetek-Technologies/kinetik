@@ -1,3 +1,4 @@
+import { MemoryEventBusAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   KinetikError,
   type SessionPaymentEntry,
@@ -21,6 +22,7 @@ interface RideHarnessOptions {
   requiresAction?: SetupOptions['requiresAction'];
   fail?: SetupOptions['fail'];
   wrapPayments?: SetupOptions['wrapPayments'];
+  eventBus?: NonNullable<SetupOptions['config']>['eventBus'];
 }
 
 async function setupRideFlow(options: RideHarnessOptions = {}) {
@@ -30,6 +32,7 @@ async function setupRideFlow(options: RideHarnessOptions = {}) {
     wrapPayments: options.wrapPayments,
     config: {
       operatorSessionAccess: 'tenant_wide',
+      ...(options.eventBus ? { eventBus: options.eventBus } : {}),
     },
   });
 
@@ -645,5 +648,200 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       .filter((op) => op.operation === 'refund' && op.sessionId === s3);
     expect(ops3.filter((op) => op.paymentIntentId === shortfallId3)).toHaveLength(1);
     expect(ops3.filter((op) => op.paymentIntentId === holdId3)).toHaveLength(1);
+  });
+
+  it('rejects invalid negative, zero, float, or non-numeric refundAmountMinor without triggering a full refund', async () => {
+    const t = await setupRideFlow();
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+
+    for (const invalidAmount of [-100, 0, 12.5, '100', null]) {
+      const res = await t.send(
+        sessionId,
+        'PARTIAL_REFUND',
+        { refundAmountMinor: invalidAmount },
+        'admin',
+      );
+      expect(res.status).toBe(402);
+      expect(res.body.error.code).toBe('PAYMENT_FAILED');
+    }
+
+    // Zero provider refund calls should have occurred
+    const refundOps = t.payments
+      .getOperationLog()
+      .filter((op) => op.operation === 'refund' && op.sessionId === sessionId);
+    expect(refundOps).toHaveLength(0);
+
+    // Also verify legacy session (without context.paymentIntents) rejects negative/float refundAmountMinor
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (stored) {
+      const { paymentIntents: _removed, ...legacyContext } = stored.context;
+      await t.storage.compareAndSaveSession(
+        TENANT,
+        { ...stored, revision: (stored.revision ?? 0) + 1, context: legacyContext },
+        stored.revision ?? 0,
+      );
+    }
+
+    for (const invalidAmount of [-50, 0, 9.99]) {
+      const res = await t.send(
+        sessionId,
+        'PARTIAL_REFUND',
+        { refundAmountMinor: invalidAmount },
+        'admin',
+      );
+      expect(res.status).toBe(402);
+      expect(res.body.error.code).toBe('PAYMENT_FAILED');
+    }
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sessionId),
+    ).toHaveLength(0);
+
+    // Also verify invalid effect.params.amountMinor is rejected
+    const tBadParam = await setupRideFlow({
+      refundEffects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: -25 } }],
+    });
+    const { sessionId: sBad } = await tBadParam.createAuthorizedRide(1414);
+    expect(
+      (await tBadParam.send(sBad, 'COMPLETE', { actualMetrics: { fareMinor: 1414 } }, 'driver'))
+        .status,
+    ).toBe(200);
+    const badParamRes = await tBadParam.send(sBad, 'REFUND', {}, 'admin');
+    expect(badParamRes.status).toBe(400);
+    expect(badParamRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+    expect(
+      tBadParam.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sBad),
+    ).toHaveLength(0);
+  });
+
+  it('checkpoints Intent #1 refund via onContextProgress before publishing payment.updated', async () => {
+    const baseBus = new MemoryEventBusAdapter();
+    const probe: {
+      failFirstRefundPublish: boolean;
+      persistedStatusAtPublish?: string;
+      targetSessionId?: string;
+      shortfallIntentId?: string;
+      storage?: Awaited<ReturnType<typeof setupRideFlow>>['storage'];
+    } = { failFirstRefundPublish: true };
+
+    const eventBus: MemoryEventBusAdapter = Object.assign(Object.create(baseBus), {
+      subscribe: baseBus.subscribe.bind(baseBus),
+      publish: async (event: Parameters<MemoryEventBusAdapter['publish']>[0]) => {
+        if (
+          event.type === 'payment.updated' &&
+          event.sessionId === probe.targetSessionId &&
+          event.data.paymentIntentId === probe.shortfallIntentId &&
+          event.data.status === 'refunded'
+        ) {
+          const persisted = await probe.storage?.getSessionById(TENANT, event.sessionId);
+          const pendingIntents = persisted?.pendingTransition?.outcome.context.paymentIntents as
+            | SessionPaymentEntry[]
+            | undefined;
+          probe.persistedStatusAtPublish = pendingIntents?.find(
+            (e) => e.paymentIntentId === probe.shortfallIntentId,
+          )?.status;
+
+          if (probe.failFirstRefundPublish) {
+            probe.failFirstRefundPublish = false;
+            throw new KinetikError('EVENT_BUS_UNAVAILABLE', 'Simulated event bus outage');
+          }
+        }
+        return baseBus.publish(event);
+      },
+    });
+
+    const t = await setupRideFlow({ eventBus });
+    probe.storage = t.storage;
+
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    const completed = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(completed.status).toBe(200);
+    const completedLedger = getLedger(completed.body.data.session.context);
+    const shortfallIntentId = completedLedger.find((e) => e.kind === 'shortfall')
+      ?.paymentIntentId as string;
+    const holdIntentId = completedLedger.find((e) => e.kind === 'hold')?.paymentIntentId as string;
+    probe.shortfallIntentId = shortfallIntentId;
+    probe.targetSessionId = sessionId;
+
+    // First REFUND fails during eventBus.publish after Intent #1 refund was already checkpointed
+    const first = await t.send(sessionId, 'REFUND', {}, 'admin');
+    expect(first.status).toBe(400);
+    expect(first.body.error.code).toBe('EVENT_BUS_UNAVAILABLE');
+    // The durable CAS checkpoint MUST already have recorded Intent #1 as refunded before publish ran
+    expect(probe.persistedStatusAtPublish).toBe('refunded');
+
+    // Retry REFUND: must NOT roll back or replay Intent #1; only Intent #2 is refunded
+    const retry = await t.send(sessionId, 'REFUND', {}, 'admin');
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.session.currentState).toBe('Refunded');
+    expect(retry.body.data.session.context.refundedAmountMinor).toBe(3627);
+    expect(retry.body.data.session.context.paymentStatus).toBe('refunded');
+
+    const refundOps = t.payments
+      .getOperationLog()
+      .filter((op) => op.operation === 'refund' && op.sessionId === sessionId);
+    expect(refundOps.filter((op) => op.paymentIntentId === shortfallIntentId)).toHaveLength(1);
+    expect(refundOps.filter((op) => op.paymentIntentId === holdIntentId)).toHaveLength(1);
+  });
+
+  it('preserves ledger paymentMethodId when adapter returns empty string on capture so COLLECT_PAYMENT_SHORTFALL succeeds', async () => {
+    const t = await setupRideFlow({
+      wrapPayments: (payments) => ({
+        createHold: payments.createHold.bind(payments),
+        releaseHold: payments.releaseHold.bind(payments),
+        refund: payments.refund.bind(payments),
+        getPaymentIntent: payments.getPaymentIntent.bind(payments),
+        capture: async (input) => {
+          const result = await payments.capture(input);
+          // Simulate StripePaymentAdapter.toPaymentIntentRecord returning "" when payment_method is omitted
+          if (input.paymentIntentId) {
+            return { ...result, paymentMethodId: '' };
+          }
+          return result;
+        },
+      }),
+    });
+
+    const { sessionId } = await t.createAuthorizedRide(1414);
+
+    // Clear top-level context.paymentMethodId so COLLECT_PAYMENT_SHORTFALL must rely on the ledger entry
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (stored) {
+      const { paymentMethodId: _removed, ...restContext } = stored.context;
+      await t.storage.compareAndSaveSession(
+        TENANT,
+        { ...stored, revision: (stored.revision ?? 0) + 1, context: restContext },
+        stored.revision ?? 0,
+      );
+    }
+
+    const completed = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(completed.status).toBe(200);
+    expect(completed.body.data.session.context.capturedAmountMinor).toBe(3627);
+    expect(completed.body.data.session.context.paymentShortfallMinor).toBe(0);
+
+    const ledger = getLedger(completed.body.data.session.context);
+    expect(ledger).toHaveLength(2);
+    expect(ledger[0]?.paymentMethodId).toBe(CARD.paymentMethodId);
+    expect(ledger[1]?.paymentMethodId).toBe(CARD.paymentMethodId);
   });
 });

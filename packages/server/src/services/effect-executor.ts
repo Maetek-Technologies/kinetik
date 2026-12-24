@@ -166,7 +166,7 @@ function entryFromIntent(
   kind: SessionPaymentKind,
   existing?: SessionPaymentEntry,
 ): SessionPaymentEntry {
-  const paymentMethodId = intent.paymentMethodId ?? existing?.paymentMethodId;
+  const paymentMethodId = asString(intent.paymentMethodId) ?? asString(existing?.paymentMethodId);
   return {
     paymentIntentId: intent.id,
     kind: existing?.kind ?? kind,
@@ -948,8 +948,35 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
       case 'REFUND_PAYMENT': {
         const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
-        const requestedAmountMinor =
-          asNonNegativeInt(payloadRefundAmount) ?? asNonNegativeInt(effect.params?.amountMinor);
+        const paramRefundAmount = effect.params?.amountMinor;
+        let requestedAmountMinor: number | undefined;
+        if (payloadRefundAmount !== undefined) {
+          if (
+            typeof payloadRefundAmount !== 'number' ||
+            !Number.isInteger(payloadRefundAmount) ||
+            payloadRefundAmount <= 0
+          ) {
+            throw new KinetikError(
+              'PAYMENT_FAILED',
+              `Refund amount (${String(payloadRefundAmount)}) must be a positive integer`,
+              { refundAmountMinor: payloadRefundAmount },
+            );
+          }
+          requestedAmountMinor = payloadRefundAmount;
+        } else if (paramRefundAmount !== undefined) {
+          if (
+            typeof paramRefundAmount !== 'number' ||
+            !Number.isInteger(paramRefundAmount) ||
+            paramRefundAmount <= 0
+          ) {
+            throw new KinetikError(
+              'INVALID_EFFECT_PARAMS',
+              `REFUND_PAYMENT amountMinor (${String(paramRefundAmount)}) must be a positive integer`,
+              { amountMinor: paramRefundAmount },
+            );
+          }
+          requestedAmountMinor = paramRefundAmount;
+        }
         const reason = asString(payload.reason) ?? asString(effect.params?.reason);
 
         const ledgerEntries = readPaymentEntries(context);
@@ -1011,13 +1038,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             },
           });
           break;
-        }
-
-        if (requestedAmountMinor !== undefined && requestedAmountMinor <= 0) {
-          throw new KinetikError(
-            'PAYMENT_FAILED',
-            `Refund amount (${requestedAmountMinor}) must be a positive integer`,
-          );
         }
 
         const progressKey = input.transitionId
@@ -1175,6 +1195,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             status: intent.status,
           });
 
+          const hasMoreIntentsToRefund =
+            (remaining === undefined || remaining > 0) && idx + 1 < refundableEntries.length;
+          if (hasMoreIntentsToRefund && input.onContextProgress) {
+            await input.onContextProgress({ ...context });
+          }
+
           await eventBus.publish({
             id: generateId('evt'),
             type: 'payment.updated',
@@ -1188,12 +1214,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               currency: intent.currency,
             },
           });
-
-          const hasMoreIntentsToRefund =
-            (remaining === undefined || remaining > 0) && idx + 1 < refundableEntries.length;
-          if (hasMoreIntentsToRefund && input.onContextProgress) {
-            await input.onContextProgress({ ...context });
-          }
         }
 
         delete context[REFUND_PROGRESS_KEY];
