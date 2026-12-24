@@ -12,6 +12,11 @@ export {
   runInitCommand,
 } from './commands/init';
 export {
+  type ReconcileCommandOptions,
+  type ReconcileCommandResult,
+  runReconcileCommand,
+} from './commands/reconcile';
+export {
   type SimulateCommandOptions,
   type SimulateResult,
   SimulationInputSchema,

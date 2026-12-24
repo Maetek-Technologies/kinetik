@@ -202,7 +202,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     options: ListSessionsOptions = {},
   ): Promise<CheckoutSession[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
       if (options.state !== undefined && session.currentState !== options.state) {
         return false;
@@ -214,6 +214,18 @@ export class MemoryStorageAdapter implements StorageAdapter {
         return false;
       }
       if (options.operatorId !== undefined && session.context.operatorId !== options.operatorId) {
+        return false;
+      }
+      if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
+        return false;
+      }
+      if (options.hasPendingTransition === false && session.pendingTransition !== undefined) {
+        return false;
+      }
+      if (
+        options.paymentStatus !== undefined &&
+        session.context.paymentStatus !== options.paymentStatus
+      ) {
         return false;
       }
       return true;
@@ -276,6 +288,13 @@ export class MemoryStorageAdapter implements StorageAdapter {
 
   async setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void> {
     getOrCreateBucket(this.stock, tenantId).set(sku, onHand);
+  }
+
+  async ensureStockOnHand(tenantId: string, sku: string, initialOnHand: number): Promise<void> {
+    const bucket = getOrCreateBucket(this.stock, tenantId);
+    if (!bucket.has(sku)) {
+      bucket.set(sku, initialOnHand);
+    }
   }
 
   async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {

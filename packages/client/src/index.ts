@@ -33,6 +33,7 @@ export type {
   PendingPayment,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
+  ReconciliationResponse,
   RequestOptions,
   SessionSubscription,
   StreamConnectionState,

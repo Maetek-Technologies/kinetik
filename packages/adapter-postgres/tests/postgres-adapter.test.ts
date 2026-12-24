@@ -701,6 +701,163 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       await client.close();
     }
   });
+
+  it('filters listSessions by hasPendingTransition/paymentStatus and prevents concurrent time-slot overselling', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T12:00:00Z' });
+      const eventBus = new MemoryEventBusAdapter();
+
+      // ensureStockOnHand initializes once and never overwrites decremented stock
+      await storage.ensureStockOnHand('tnt_1', 'slot:room:10am', 2);
+      await storage.adjustStockOnHand('tnt_1', 'slot:room:10am', -1);
+      await storage.ensureStockOnHand('tnt_1', 'slot:room:10am', 99);
+      const level = await storage.getStockLevel('tnt_1', 'slot:room:10am', '2026-12-22T12:00:00Z');
+      expect(level?.onHand).toBe(1);
+
+      // Seed a session with pendingTransition and one authorized
+      const baseSession: CheckoutSession = {
+        id: 'sess_pending',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        currentState: 'Quote',
+        status: 'active',
+        context: { paymentStatus: 'processing' },
+        history: [],
+        processedIdempotencyKeys: [],
+        pendingTransition: {
+          id: 'sess_pending:1',
+          kind: 'event',
+          event: 'PAY',
+          payload: {},
+          actor: { id: 'u1', role: 'customer' },
+          startedAt: '2026-12-22T12:00:00.000Z',
+          leaseExpiresAt: '2026-12-22T12:02:00.000Z',
+          effects: [{ type: 'CAPTURE_PAYMENT' }],
+          nextEffectIndex: 0,
+          attempt: 1,
+          effectsExecuted: [],
+          outcome: {
+            currentState: 'Done',
+            status: 'completed',
+            context: {},
+            history: [],
+            processedIdempotencyKeys: [],
+            updatedAt: '2026-12-22T12:00:00.000Z',
+          },
+        },
+        createdAt: '2026-12-22T12:00:00.000Z',
+        updatedAt: '2026-12-22T12:00:00.000Z',
+      };
+      await storage.saveSession('tnt_1', baseSession);
+      await storage.saveSession('tnt_1', {
+        ...baseSession,
+        id: 'sess_auth',
+        pendingTransition: undefined,
+        context: { paymentStatus: 'authorized' },
+      });
+
+      const pendingList = await storage.listSessions('tnt_1', { hasPendingTransition: true });
+      expect(pendingList.map((s) => s.id)).toEqual(['sess_pending']);
+
+      const nonPendingList = await storage.listSessions('tnt_1', { hasPendingTransition: false });
+      expect(nonPendingList.map((s) => s.id)).toEqual(['sess_auth']);
+
+      const authList = await storage.listSessions('tnt_1', { paymentStatus: 'authorized' });
+      expect(authList.map((s) => s.id)).toEqual(['sess_auth']);
+
+      // Concurrent time-slot bookings on capacityPerSlot = 1: exactly one wins
+      await storage.saveProduct('tnt_1', {
+        id: 'room_1',
+        tenantId: 'tnt_1',
+        slug: 'room-1',
+        name: 'Room 1',
+        archetype: 'time_slot_resource',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_1',
+        defaultWorkflowId: 'wf_slot',
+        active: true,
+        inputSchema: { type: 'object', properties: { slotStart: { type: 'string' } } },
+        fulfillmentConfig: { slotDurationMinutes: 60, minBookingSlots: 1, capacityPerSlot: 1 },
+      });
+      await storage.saveRuleSet('tnt_1', sampleRuleSet);
+      await storage.saveWorkflow('tnt_1', {
+        id: 'wf_slot',
+        tenantId: 'tnt_1',
+        name: 'Slot Flow',
+        version: 1,
+        initialState: 'Draft',
+        states: {
+          Draft: {
+            id: 'Draft',
+            label: 'Draft',
+            terminal: false,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            onEnterEffects: [{ type: 'RESERVE_INVENTORY' }],
+            transitions: [
+              {
+                event: 'PAY',
+                target: 'Booked',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          Booked: {
+            id: 'Booked',
+            label: 'Booked',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      });
+
+      const server = createKinetikServer({
+        storage,
+        payments,
+        eventBus,
+        now: () => '2026-12-22T12:00:00Z',
+        auth: {
+          verifyRequest: () => ({ userId: 'usr_1', role: 'customer', tenantId: 'tnt_1' }),
+        },
+      });
+
+      const quote = async () => {
+        const res = await server.app.request('/v1/quotes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            productSlug: 'room-1',
+            inputs: { slotStart: '2026-12-26T09:00:00Z' },
+          }),
+        });
+        return ((await res.json()) as { data: { quote: { id: string } } }).data.quote.id;
+      };
+      const [q1, q2] = await Promise.all([quote(), quote()]);
+      const [s1, s2] = await Promise.all([
+        server.app.request('/v1/checkout/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quoteId: q1 }),
+        }),
+        server.app.request('/v1/checkout/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quoteId: q2 }),
+        }),
+      ]);
+      expect([s1.status, s2.status].sort()).toEqual([201, 409]);
+    } finally {
+      await client.close();
+    }
+  });
 });
 
 describe('PostGIS SQL helpers', () => {

@@ -236,6 +236,7 @@ export async function setup(
   };
 
   return {
+    server,
     storage,
     payments,
     call,

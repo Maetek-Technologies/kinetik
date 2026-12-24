@@ -404,14 +404,14 @@ A checkout finishes on the workflow version it started with (`session.workflowVe
 - **A fix does not reach checkouts that have already started.** They follow the old version until they end.
 - **Products are not versioned.** If your pricing rules have conditions on `product` fields, changing the product can still change a final price. Conditions on the time use the time of the recalculation.
 
-### Transitions Run Payments at Most Once
+### Resuming Interrupted Payments Safely
 
 Before running effects, the server claims the session with a compare-and-swap write and journals the transition. Concurrent requests get `409`. If a transition is interrupted:
 
 - **Certain failure** (for example a declined card) with nothing else done: the session returns to its previous state and accepts any event.
 - **Unknown outcome** (timeout, provider error, crash) or a failure after an earlier payment effect succeeded: the session only accepts a retry of the same event, which continues from the unfinished effect. Other events return `409 TRANSITION_PENDING`. After a crash, the retry is possible once `transitionLeaseSeconds` has passed.
 
-Nothing retries in the background, so clients must resend the event. Payment webhooks also resume unfinished transitions. Provider idempotency keys expire (Stripe keeps them for at least 24 hours), so reconcile older unfinished transitions by hand.
+To recover stuck transitions across a tenant without waiting for a client retry, run `kinetik.reconcile(tenantId, { dryRun: false })`, hit `POST /v1/admin/reconciliation/run` (or `GET /v1/admin/reconciliation` for a dry-run report), or schedule `kinetik reconcile --url <api> --token <admin>`. Payment webhooks also resume unfinished transitions. Because provider idempotency keys expire (Stripe keeps them for at least 24 hours), the reconciler only auto-resumes pending transitions younger than `maxAutoResumeAgeHours` (default `20` hours) and flags older ones as `requires_manual_reconciliation`. It also reports active payment holds approaching expiry (`holdWarningHours`, default `120` hours) and captured sessions with a positive `paymentShortfallMinor`.
 
 Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetikError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 

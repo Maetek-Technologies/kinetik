@@ -12,7 +12,7 @@ import {
   evaluatePricing,
 } from '@maetek/kinetik-core';
 import type { CustomEffectHandler, ExecutedEffectRecord } from '../types';
-import { SessionInventory, trackedSku } from './inventory';
+import { SessionInventory, resolveInventoryTarget } from './inventory';
 
 export interface ExecuteEffectsInput {
   tenantId: string;
@@ -658,8 +658,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
       case 'RESERVE_INVENTORY': {
         const product = await storage.getProductById(tenantId, input.session.productId);
-        const sku = trackedSku(product);
-        if (!sku) {
+        const quote = input.session.quoteId
+          ? await storage.getQuoteById(tenantId, input.session.quoteId)
+          : null;
+        const target = resolveInventoryTarget(product, quote, effect.params);
+        if (!target) {
           effectsExecuted.push({
             type: effect.type,
             status: 'skipped',
@@ -667,12 +670,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           });
           break;
         }
-        const quote = input.session.quoteId
-          ? await storage.getQuoteById(tenantId, input.session.quoteId)
-          : null;
+        if (target.kind === 'time_slot') {
+          await storage.ensureStockOnHand(tenantId, target.sku, target.initialCapacity);
+        }
         const reservation = await inventory.reserve(
-          sku,
-          quote?.cartContext.quantity ?? 1,
+          target.sku,
+          target.quantity,
           asNonNegativeInt(effect.params?.ttlSeconds) || undefined,
         );
 
@@ -687,6 +690,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             quantity: reservation.quantity,
             expiresAt: reservation.expiresAt,
             isNew,
+            ...(target.kind === 'time_slot'
+              ? { slotStart: target.slotStart, capacityPerSlot: target.initialCapacity }
+              : {}),
           },
         });
         break;

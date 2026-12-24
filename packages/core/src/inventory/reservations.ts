@@ -28,6 +28,22 @@ export interface StockLevel {
   available: number;
 }
 
+/**
+ * Builds the canonical inventory SKU used for atomic capacity enforcement of a
+ * `time_slot_resource` booking slot.
+ */
+export function formatSlotSku(productId: string, slotStart: string): string {
+  const trimmedProductId = productId.trim();
+  const trimmedSlotStart = slotStart.trim();
+  if (!trimmedProductId || !trimmedSlotStart) {
+    throw new KinetikError(
+      'INVALID_SLOT_BOOKING',
+      'Both productId and slotStart are required to build a slot SKU',
+    );
+  }
+  return `slot:${trimmedProductId}:${trimmedSlotStart}`;
+}
+
 /** True while the reservation keeps its units from being reserved by others. */
 export function isReservationActive(
   reservation: Pick<InventoryReservation, 'status' | 'expiresAt'>,

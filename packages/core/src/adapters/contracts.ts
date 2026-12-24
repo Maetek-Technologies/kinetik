@@ -42,6 +42,8 @@ export interface ListSessionsOptions {
   status?: 'active' | 'completed';
   customerId?: string;
   operatorId?: string;
+  hasPendingTransition?: boolean;
+  paymentStatus?: PaymentIntentStatus;
   limit?: number;
 }
 
@@ -117,6 +119,8 @@ export interface StorageAdapter {
   getStockLevel(tenantId: string, sku: string, now: string): Promise<StockLevel | null>;
   listStockLevels(tenantId: string, now: string): Promise<StockLevel[]>;
   setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void>;
+  /** Atomically initializes on-hand stock for a SKU only if no stock row exists yet. */
+  ensureStockOnHand(tenantId: string, sku: string, initialOnHand: number): Promise<void>;
   /** Atomically adds to on-hand stock. Returns false without writing if it would drop below 0. */
   adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean>;
 

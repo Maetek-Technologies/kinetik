@@ -1,6 +1,7 @@
 import { type KinetikUiTarget, renderAnsiBadge } from '@maetek/kinetik-tokens';
 import { runGenerateScreenCommand } from './commands/generate';
 import { runInitCommand } from './commands/init';
+import { runReconcileCommand } from './commands/reconcile';
 import { runSimulateCommand } from './commands/simulate';
 import {
   DEFAULT_TOKEN_TARGETS,
@@ -14,6 +15,7 @@ export interface CliIo {
   cwd?: string;
   stdout?: (chunk: string) => void;
   stderr?: (chunk: string) => void;
+  fetch?: typeof globalThis.fetch;
   startMcp?: () => Promise<void>;
 }
 
@@ -22,7 +24,21 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
-const VALUE_FLAGS = new Set(['name', 'out', 'targets', 'config', 'file', 'kind', 'input']);
+const VALUE_FLAGS = new Set([
+  'name',
+  'out',
+  'targets',
+  'config',
+  'file',
+  'kind',
+  'input',
+  'url',
+  'token',
+  'tenant',
+  'max-age-hours',
+  'hold-warning-hours',
+  'limit',
+]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
@@ -119,6 +135,7 @@ function formatHelp(): string {
     '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]',
     '  kinetik validate [--config <path>] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
     '  kinetik simulate --input <path> [--json]',
+    '  kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] [--json]',
     '  kinetik mcp',
     '',
     'Global flags:',
@@ -274,6 +291,48 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         stderr(
           `${result.error?.message ?? result.workflowRun?.error?.message ?? 'Simulation failed'}\n`,
         );
+      }
+      return result.ok ? 0 : 1;
+    }
+
+    if (command === 'reconcile') {
+      const url = getStringFlag(flags, 'url');
+      const token = getStringFlag(flags, 'token');
+      if (!url || !token) {
+        throw new Error(
+          'Missing required flags. Usage: kinetik reconcile --url <api> --token <admin> [--dry-run] [--json]',
+        );
+      }
+      const parsePosFlag = (key: string): number | undefined => {
+        const raw = getStringFlag(flags, key);
+        if (raw === undefined) {
+          return undefined;
+        }
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) {
+          throw new Error(`Flag --${key} must be a positive finite number.`);
+        }
+        return n;
+      };
+      const result = await runReconcileCommand({
+        url,
+        token,
+        tenantId: getStringFlag(flags, 'tenant'),
+        dryRun: flags['dry-run'] === true,
+        maxAutoResumeAgeHours: parsePosFlag('max-age-hours'),
+        holdWarningHours: parsePosFlag('hold-warning-hours'),
+        limit: parsePosFlag('limit'),
+        fetch: io.fetch,
+      });
+      if (jsonMode) {
+        writeJson(stdout, result);
+      } else if (result.ok && result.report) {
+        const s = result.report.summary;
+        stdout(
+          `${renderAnsiBadge('agent', result.report.dryRun ? 'Reconcile (dry-run)' : 'Reconcile')} pending=${s.scannedPendingCount} resumed=${s.resumedCount} manual=${s.manualInterventionCount} expiringHolds=${s.expiringHoldCount} shortfalls=${s.shortfallCount}\n`,
+        );
+      } else {
+        stderr(`${result.error?.message ?? 'Reconciliation failed'}\n`);
       }
       return result.ok ? 0 : 1;
     }

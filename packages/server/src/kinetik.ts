@@ -14,6 +14,8 @@ import {
   KinetikValidationError,
   KinetikWorkflowError,
   type PendingTransition,
+  type ReconciliationOptions,
+  type ReconciliationReport,
   SavedAddressSchema,
   type StockLevel,
   type StoredQuote,
@@ -22,6 +24,7 @@ import {
   createCheckoutSession,
   evaluatePricing,
   findReservedContextKeys,
+  formatSlotSku,
   getAvailableTransitions,
   transitionSession,
   validateCustomer,
@@ -34,6 +37,7 @@ import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
 import { trackedSku } from './services/inventory';
 import { resolveQuoteContext } from './services/quote-context';
+import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
 import { TransitionRunner, withoutPending } from './services/transition-runner';
 import type {
@@ -171,6 +175,27 @@ export class Kinetik {
     this.registerErrorHandling();
     this.registerRoutes();
     this.fetch = (request: Request) => this.app.fetch(request);
+  }
+
+  /**
+   * Scans a tenant for stuck pending transitions, expiring payment holds, and captured shortfalls.
+   * By default runs in dry-run mode; pass `{ dryRun: false }` to safely resume eligible transitions.
+   */
+  async reconcile(
+    tenantId: string,
+    options?: ReconciliationOptions,
+  ): Promise<ReconciliationReport> {
+    return reconcileTenantSessions(
+      {
+        storage: this.config.storage,
+        payments: this.config.payments,
+        now: this.now,
+        isLeased: (pending) => this.runner.isLeased(pending),
+        finishPending: (session, pending) => this.finishPending(session, pending),
+      },
+      tenantId,
+      options,
+    );
   }
 
   /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
@@ -705,6 +730,64 @@ export class Kinetik {
       return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
     });
 
+    // Reconciliation
+    this.app.get('/v1/admin/reconciliation', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const parseOptionalNum = (name: string): number | undefined => {
+        const raw = c.req.query(name);
+        if (raw === undefined || raw === '') {
+          return undefined;
+        }
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new HttpError(
+            400,
+            'INVALID_RECONCILIATION_OPTIONS',
+            `Query parameter "${name}" must be a positive finite number`,
+          );
+        }
+        return parsed;
+      };
+      const report = await this.reconcile(auth.tenantId, {
+        dryRun: true,
+        maxAutoResumeAgeHours: parseOptionalNum('maxAutoResumeAgeHours'),
+        holdWarningHours: parseOptionalNum('holdWarningHours'),
+        limit: parseOptionalNum('limit'),
+      });
+      return c.json(success({ report }));
+    });
+
+    this.app.post('/v1/admin/reconciliation/run', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      let body: Record<string, unknown> = {};
+      const rawText = await c.req.text();
+      if (rawText.trim().length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+        }
+        if (!isPlainRecord(parsed)) {
+          throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
+        }
+        body = parsed;
+      }
+      const report = await this.reconcile(auth.tenantId, {
+        dryRun: body.dryRun === true,
+        maxAutoResumeAgeHours:
+          body.maxAutoResumeAgeHours !== undefined
+            ? (body.maxAutoResumeAgeHours as number)
+            : undefined,
+        holdWarningHours:
+          body.holdWarningHours !== undefined ? (body.holdWarningHours as number) : undefined,
+        limit: body.limit !== undefined ? (body.limit as number) : undefined,
+      });
+      return c.json(success({ report }));
+    });
+
     // Catalog lookup
     this.app.get('/v1/catalog/products/:slug', async (c) => {
       const auth = c.get('auth');
@@ -718,11 +801,26 @@ export class Kinetik {
         ? await this.config.storage.getWorkflowById(auth.tenantId, product.defaultWorkflowId)
         : null;
 
+      let inventory: {
+        inStock: boolean;
+        available?: number;
+        capacity?: number;
+        sku?: string;
+      } | null = null;
       const sku = trackedSku(product);
-      const stock = sku
-        ? await this.config.storage.getStockLevel(auth.tenantId, sku, this.now())
-        : null;
-      const inventory = sku ? { inStock: (stock?.available ?? 0) > 0 } : null;
+      if (sku) {
+        const stock = await this.config.storage.getStockLevel(auth.tenantId, sku, this.now());
+        inventory = { inStock: (stock?.available ?? 0) > 0 };
+      } else if (product.archetype === 'time_slot_resource') {
+        const slotStart = c.req.query('slotStart')?.trim();
+        if (slotStart) {
+          const slotSku = formatSlotSku(product.id, slotStart);
+          const stock = await this.config.storage.getStockLevel(auth.tenantId, slotSku, this.now());
+          const capacity = product.fulfillmentConfig.capacityPerSlot;
+          const available = stock ? stock.available : capacity;
+          inventory = { inStock: available > 0, available, capacity, sku: slotSku };
+        }
+      }
 
       return c.json(success({ product, workflow, inventory }));
     });

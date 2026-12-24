@@ -209,8 +209,18 @@ export {
   type InventoryReservation,
   type ReservationStatus,
   type StockLevel,
+  formatSlotSku,
   isReservationActive,
   planReservation,
 } from './inventory/reservations';
+export type {
+  ExpiringHoldItem,
+  ReconciledTransitionItem,
+  ReconciliationOptions,
+  ReconciliationReport,
+  ReconciliationStuckOutcome,
+  ReconciliationSummary,
+  ShortfallItem,
+} from './reconciliation/types';
 export { canonicalJson } from './primitives/canonical-json';
 export { planRuleSetVersion, planWorkflowVersion } from './primitives/versioning';

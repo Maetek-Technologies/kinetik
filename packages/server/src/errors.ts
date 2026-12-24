@@ -136,7 +136,11 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       status = 503;
     } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {
       status = 403;
-    } else if (err.code === 'INVALID_QUOTE_TOTAL' || err.code === 'MISSING_PAYMENT_AMOUNT') {
+    } else if (
+      err.code === 'INVALID_QUOTE_TOTAL' ||
+      err.code === 'MISSING_PAYMENT_AMOUNT' ||
+      err.code === 'INVALID_SLOT_BOOKING'
+    ) {
       status = 422;
     } else if (
       err.code === 'PAYMENT_NOT_FOUND' ||

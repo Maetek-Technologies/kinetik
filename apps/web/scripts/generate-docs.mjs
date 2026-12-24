@@ -51,7 +51,7 @@ const PAGE_SPECS = [
     sources: [
       { level: 3, match: 'Trust Model' },
       { level: 3, match: 'Workflow & Ruleset Versions' },
-      { level: 3, match: 'Transitions Run Payments at Most Once' },
+      { level: 3, match: 'Resuming Interrupted Payments Safely' },
     ],
   },
   {

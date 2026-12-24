@@ -4,6 +4,8 @@ import type {
   ListCustomersOptions,
   ListSessionsOptions,
   Product,
+  ReconciliationOptions,
+  ReconciliationReport,
   RuleSet,
   StockLevel,
   ValidationIssue,
@@ -29,6 +31,7 @@ import type {
   ListSessionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
+  ReconciliationResponse,
   RequestOptions,
   SessionSubscription,
   StreamSessionOptions,
@@ -102,6 +105,12 @@ export interface KinetikAdminClient {
     subject: string,
     options?: RequestOptions,
   ): Promise<Customer>;
+  getReconciliationReport(
+    options?: Omit<ReconciliationOptions, 'dryRun'> & RequestOptions,
+  ): Promise<ReconciliationReport>;
+  runReconciliation(
+    options?: ReconciliationOptions & RequestOptions,
+  ): Promise<ReconciliationReport>;
 }
 
 export class KinetikClient {
@@ -230,6 +239,45 @@ export class KinetikClient {
           { options },
         );
         return res.customer;
+      },
+      getReconciliationReport: async (options) => {
+        const query = new URLSearchParams();
+        if (options?.maxAutoResumeAgeHours !== undefined) {
+          query.set('maxAutoResumeAgeHours', String(options.maxAutoResumeAgeHours));
+        }
+        if (options?.holdWarningHours !== undefined) {
+          query.set('holdWarningHours', String(options.holdWarningHours));
+        }
+        if (options?.limit !== undefined) {
+          query.set('limit', String(options.limit));
+        }
+        const qs = query.toString();
+        const res = await this.request<ReconciliationResponse>(
+          'GET',
+          `/v1/admin/reconciliation${qs ? `?${qs}` : ''}`,
+          { options },
+        );
+        return res.report;
+      },
+      runReconciliation: async (options) => {
+        const res = await this.request<ReconciliationResponse>(
+          'POST',
+          '/v1/admin/reconciliation/run',
+          {
+            body: {
+              dryRun: options?.dryRun ?? false,
+              ...(options?.maxAutoResumeAgeHours !== undefined
+                ? { maxAutoResumeAgeHours: options.maxAutoResumeAgeHours }
+                : {}),
+              ...(options?.holdWarningHours !== undefined
+                ? { holdWarningHours: options.holdWarningHours }
+                : {}),
+              ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+            },
+            options,
+          },
+        );
+        return res.report;
       },
     };
   }

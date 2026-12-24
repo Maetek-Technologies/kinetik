@@ -433,7 +433,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     tenantId: string,
     options: ListSessionsOptions = {},
   ): Promise<CheckoutSession[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const conditions = [eq(kinetikSessions.tenantId, tenantId)];
 
     if (options.state !== undefined) {
@@ -448,6 +448,17 @@ export class PostgresStorageAdapter implements StorageAdapter {
     if (options.operatorId !== undefined) {
       conditions.push(
         sql`${kinetikSessions.payload}->'context'->>'operatorId' = ${options.operatorId}`,
+      );
+    }
+    if (options.hasPendingTransition === true) {
+      conditions.push(sql`${kinetikSessions.payload}->'pendingTransition' IS NOT NULL`);
+    }
+    if (options.hasPendingTransition === false) {
+      conditions.push(sql`${kinetikSessions.payload}->'pendingTransition' IS NULL`);
+    }
+    if (options.paymentStatus !== undefined) {
+      conditions.push(
+        sql`${kinetikSessions.payload}->'context'->>'paymentStatus' = ${options.paymentStatus}`,
       );
     }
 
@@ -590,6 +601,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
       .insert(kinetikStock)
       .values({ tenantId, sku, ...values })
       .onConflictDoUpdate({ target: [kinetikStock.tenantId, kinetikStock.sku], set: values });
+  }
+
+  async ensureStockOnHand(tenantId: string, sku: string, initialOnHand: number): Promise<void> {
+    await this.db
+      .insert(kinetikStock)
+      .values({ tenantId, sku, onHand: initialOnHand, updatedAt: new Date() })
+      .onConflictDoNothing();
   }
 
   async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {

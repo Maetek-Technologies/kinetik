@@ -9,6 +9,7 @@ import type {
   KinetikStreamEvent,
   PaymentIntentStatus,
   Product,
+  ReconciliationReport,
   RuleSet,
   SavedAddress,
   StoredQuote,
@@ -48,8 +49,12 @@ export interface HealthResponse {
 export interface CatalogProductResponse {
   product: Product;
   workflow: CheckoutWorkflow | null;
-  /** Null when the product's stock is not tracked. */
-  inventory: { inStock: boolean } | null;
+  /** Null when the product's stock is not tracked (or `slotStart` was omitted for a time-slot resource). */
+  inventory: { inStock: boolean; available?: number; capacity?: number; sku?: string } | null;
+}
+
+export interface ReconciliationResponse {
+  report: ReconciliationReport;
 }
 
 export interface CreateQuoteRequest {

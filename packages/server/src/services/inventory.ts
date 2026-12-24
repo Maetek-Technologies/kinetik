@@ -3,6 +3,8 @@ import {
   KinetikError,
   type Product,
   type StorageAdapter,
+  type StoredQuote,
+  formatSlotSku,
   isReservationActive,
 } from '@maetek/kinetik-core';
 
@@ -15,12 +17,92 @@ export class OutOfStockError extends KinetikError {
   }
 }
 
+export type ResolvedInventoryTarget =
+  | {
+      kind: 'physical';
+      sku: string;
+      quantity: number;
+    }
+  | {
+      kind: 'time_slot';
+      sku: string;
+      quantity: number;
+      initialCapacity: number;
+      slotStart: string;
+    };
+
+function firstNonEmptyString(...candidates: unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
 /** The SKU whose stock is tracked for this product, or null if its stock is not tracked. */
 export function trackedSku(product: Product | null): string | null {
   if (product?.archetype !== 'physical' || !product.fulfillmentConfig.inventoryTracking) {
     return null;
   }
   return product.fulfillmentConfig.sku ?? product.id;
+}
+
+/**
+ * Resolves the atomic inventory SKU, quantity, and (for time-slot resources) initial capacity
+ * to reserve for a checkout session.
+ */
+export function resolveInventoryTarget(
+  product: Product | null,
+  quote: StoredQuote | null,
+  effectParams?: Record<string, unknown>,
+): ResolvedInventoryTarget | null {
+  if (!product) {
+    return null;
+  }
+  if (product.archetype === 'physical' && product.fulfillmentConfig.inventoryTracking) {
+    return {
+      kind: 'physical',
+      sku: product.fulfillmentConfig.sku ?? product.id,
+      quantity: quote?.cartContext.quantity ?? 1,
+    };
+  }
+  if (product.archetype === 'time_slot_resource') {
+    const inputs = quote?.cartContext.inputs;
+    const slotStart = firstNonEmptyString(
+      effectParams?.slotStart,
+      inputs?.slotStart,
+      inputs?.slotId,
+      inputs?.startTime,
+    );
+    if (!slotStart) {
+      throw new KinetikError(
+        'INVALID_SLOT_BOOKING',
+        'time_slot_resource reservation requires inputs.slotStart (or inputs.slotId)',
+        { productId: product.id },
+      );
+    }
+    const quantity = quote?.cartContext.quantity ?? 1;
+    const { minBookingSlots, maxBookingSlots, capacityPerSlot } = product.fulfillmentConfig;
+    if (
+      quantity < minBookingSlots ||
+      (maxBookingSlots !== undefined && quantity > maxBookingSlots)
+    ) {
+      throw new KinetikError(
+        'INVALID_SLOT_BOOKING',
+        `Slot booking quantity (${quantity}) is outside allowed range [${minBookingSlots}, ${maxBookingSlots ?? 'unlimited'}]`,
+        { minBookingSlots, maxBookingSlots, quantity, slotStart },
+      );
+    }
+    return {
+      kind: 'time_slot',
+      sku: formatSlotSku(product.id, slotStart),
+      quantity,
+      initialCapacity: capacityPerSlot,
+      slotStart,
+    };
+  }
+  return null;
 }
 
 /** Moves the stock of one checkout session through its reservation statuses. */
