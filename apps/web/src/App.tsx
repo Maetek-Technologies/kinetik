@@ -314,11 +314,12 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
                   height={84}
                   data-testid="hero-logo"
                 />
+                <div className="hero-eyebrow">The order-to-fulfillment framework</div>
                 <h1>Checkout for when the price isn&apos;t final yet.</h1>
                 <p>
-                  Quote by rules, hold the payment, do the work, charge the right amount. An
-                  open-source MIT TypeScript library for rides, deliveries, and on-demand services —
-                  embedded in your own app and Postgres.
+                  Quote by rules, hold the payment, do the work, charge the right amount. Kinetik is
+                  an open-source TypeScript framework for rides, deliveries and bookings that runs
+                  in your own app and Postgres.
                 </p>
                 <div className="install-bar">
                   <code data-testid="install-cmd">{INSTALL_CMD}</code>

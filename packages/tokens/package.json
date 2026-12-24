@@ -1,7 +1,7 @@
 {
   "name": "@maetek/kinetik-tokens",
   "version": "0.1.0",
-  "description": "Multi-platform W3C design tokens, brand marks, and CSS/SwiftUI/Compose/ANSI emitters for Kinetik Web, Desktop, Mobile, and Agent surfaces.",
+  "description": "Kinetik design tokens in W3C format, with output for CSS, SwiftUI, Jetpack Compose and terminals.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",

@@ -19,7 +19,9 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     render(<App />);
     expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
     expect(screen.getByTestId('hero-logo')).toBeTruthy();
+    expect(screen.getByText('The order-to-fulfillment framework')).toBeTruthy();
     expect(screen.getByText("Checkout for when the price isn't final yet.")).toBeTruthy();
+    expect(screen.getByText(/rides, deliveries and bookings/i)).toBeTruthy();
     expect(screen.getByTestId('first-run-snippet')).toBeTruthy();
     expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');
     expect(screen.getByTestId('install-cmd').textContent).toContain(

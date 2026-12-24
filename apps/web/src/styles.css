@@ -116,6 +116,16 @@ button.active {
   filter: drop-shadow(0 10px 28px rgba(56, 189, 248, 0.22));
 }
 
+.hero-eyebrow {
+  display: inline-block;
+  margin: 0 0 0.6rem;
+  color: #38bdf8;
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 .hero h1 {
   font-size: clamp(2rem, 4.5vw, 3.25rem);
   letter-spacing: -0.03em;
@@ -384,6 +394,10 @@ select {
   font-size: 0.8rem;
   color: #e2e8f0;
   margin: 0;
+}
+
+[data-kinetik-theme="light"] .hero-eyebrow {
+  color: #0369a1;
 }
 
 [data-kinetik-theme="light"] .hero-snippet pre,

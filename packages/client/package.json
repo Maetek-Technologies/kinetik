@@ -1,7 +1,7 @@
 {
   "name": "@maetek/kinetik-client",
   "version": "0.4.0",
-  "description": "Isomorphic typed fetch and auto-reconnecting SSE SDK for Kinetik, built for Tauri v2 desktop/mobile and web apps.",
+  "description": "Typed TypeScript client for the Kinetik API, with live updates and automatic reconnection. For web, Tauri and server apps.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",

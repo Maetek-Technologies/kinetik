@@ -6,18 +6,29 @@
   </picture>
 </p>
 
-# Kinetik (`@maetek/kinetik-*`)
+# Kinetik
 
-**Kinetik** is a modular, schema-driven commerce and fulfillment framework for dynamic, stateful, and service-based e-commerce — covering ride-sharing, on-demand delivery, time-slotted bookings, equipment rentals, and traditional retail.
+**The order-to-fulfillment framework.** Checkout for when the price isn't final yet.
+
+Kinetik is an open-source TypeScript framework for apps where the sale is only the start, such as rides, deliveries and bookings. It quotes by rules, holds the payment, tracks the work, and charges the final amount.
 
 **Website & Domain:** [`kinetik.build`](https://kinetik.build) · Docs (`docs.kinetik.build`) · Studio (`studio.kinetik.build`) · Demo API (`api.kinetik.build`)  
 **Documentation:** Read the **[Developer's Guide](./docs/DEVELOPERS_GUIDE.md)** · Track progress in **[docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md)**.
 
-Unlike static SKU + linear cart engines, Kinetik models commerce as:
-1. **Configurable Products & Resources** (`physical`, `on_demand_service`, `time_slot_resource`, `digital`) with tenant-defined JSON Schema inputs.
-2. **Deterministic Rules & Pricing Engine** (`eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`) producing auditable itemized quote traces in integer minor units.
-3. **Stateful Checkout Routines** modeled as declarative directed state graphs supporting both linear retail flows and multi-stage service fulfillment workflows.
-4. **Customer Profiles & Multi-IdP Identity Linking** mapping multiple OIDC Identity Providers (`RS256`/`ES256` JWKS or static tokens) to one canonical tenant-scoped customer with saved addresses, loyalty attributes, and PSP customer IDs (`cus_...`).
+- **Pricing you can explain.** Rules run in a fixed order and produce an itemized quote showing what changed the price.
+- **Workflows with clear roles.** Define each step from quote to receipt, and who can trigger it: customer, operator, admin or system.
+- **Payments that recover.** Interrupted steps resume from where they stopped, through a retry, a webhook or a scheduled reconcile run. Cases that are unsafe to resume are left for review.
+- **Your stack.** It runs in your app, with adapters for PostgreSQL, Stripe and Redis. In-memory adapters let you start without any accounts.
+
+**Not the right fit?** For a standard online store, use Shopify or Medusa. For one fixed price and one charge, Stripe alone is enough.
+
+Kinetik is pre-1.0, so APIs may change between releases.
+
+| Part | What it is |
+| --- | --- |
+| **Kinetik Framework** | The `@maetek/kinetik-*` npm packages |
+| **[Kinetik Studio](https://studio.kinetik.build)** | A visual editor for products, pricing rules and workflows |
+| **Kinetik CLI** | Scaffolding, validation, simulation and an MCP server for coding agents |
 
 ## Workspace Structure
 

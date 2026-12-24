@@ -1,7 +1,7 @@
 {
   "name": "@maetek/kinetik-server",
   "version": "0.4.0",
-  "description": "Web-Standard Hono HTTP and SSE server orchestrating @maetek/kinetik-core engines and pluggable storage, payment, and event bus adapters.",
+  "description": "HTTP and live-update server for Kinetik: quotes, checkout sessions, payments and customer accounts. Built on Hono.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",

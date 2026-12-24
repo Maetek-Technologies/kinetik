@@ -1,7 +1,7 @@
 {
   "name": "@maetek/kinetik-ui",
   "version": "0.3.3",
-  "description": "Schema-driven and target-adaptive React UI primitives, commerce components, and layout archetype contracts for Kinetik Web, Desktop, and Mobile apps.",
+  "description": "React components for Kinetik product forms, quotes and checkout, with layouts for web, desktop and mobile.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://kinetik.build",
