@@ -2,8 +2,10 @@ import {
   type CapturePaymentInput,
   type CreatePaymentHoldInput,
   type CurrencyCode,
+  type EnsurePaymentCustomerInput,
   KinetikError,
   type PaymentAdapter,
+  type PaymentCustomerRecord,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
   type PaymentWebhookEvent,
@@ -23,6 +25,7 @@ import type {
 
 const TENANT_META_KEY = 'kinetik_tenant_id';
 const SESSION_META_KEY = 'kinetik_session_id';
+const CUSTOMER_META_KEY = 'kinetik_customer_id';
 
 /** Events after which a payment that waited for the customer can be completed or abandoned. */
 const SETTLED_EVENTS: ReadonlySet<string> = new Set([
@@ -49,6 +52,24 @@ function serializeMetadata(
       result[key] = typeof value === 'string' ? value : JSON.stringify(value);
     }
   }
+  return result;
+}
+
+function serializeCustomerMetadata(
+  tenantId: string,
+  customerId: string,
+  extra?: Record<string, unknown>,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      if (value !== undefined && value !== null) {
+        result[key] = typeof value === 'string' ? value : JSON.stringify(value);
+      }
+    }
+  }
+  result[TENANT_META_KEY] = tenantId;
+  result[CUSTOMER_META_KEY] = customerId;
   return result;
 }
 
@@ -99,6 +120,14 @@ function mapStripeError(operation: string, error: unknown): KinetikError {
     return new KinetikError('PAYMENT_NOT_FOUND', message, {
       operation,
       stripeCode: code,
+    });
+  }
+
+  if (statusCode === 400 && /not eligible for the requested card features/i.test(message)) {
+    return new KinetikError('PAYMENT_CONFIGURATION_ERROR', message, {
+      operation,
+      stripeCode: code,
+      statusCode,
     });
   }
 
@@ -219,10 +248,9 @@ export class StripePaymentAdapter implements PaymentAdapter {
       );
     }
 
-    this.autoIncrementAuthorization = config.autoIncrementAuthorization ?? true;
-    this.allowOvercapture = config.allowOvercapture ?? this.autoIncrementAuthorization;
-    this.onExceededHold =
-      config.onExceededHold ?? (this.autoIncrementAuthorization ? 'capture_authorized' : 'fail');
+    this.autoIncrementAuthorization = config.autoIncrementAuthorization ?? false;
+    this.allowOvercapture = config.allowOvercapture ?? false;
+    this.onExceededHold = config.onExceededHold ?? 'capture_authorized';
     this.webhookSecret = config.webhookSecret;
     this.now = config.now ?? (() => new Date().toISOString());
   }
@@ -394,8 +422,11 @@ export class StripePaymentAdapter implements PaymentAdapter {
             return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
           } catch (incrementErr) {
             const mapped = mapStripeError('incrementAuthorization', incrementErr);
-            // Never fall back when the outcome of the increment or capture is unknown.
-            if (mapped.code === 'PAYMENT_INDETERMINATE') {
+            // Never fall back when the outcome of the increment or capture is unknown or misconfigured.
+            if (
+              mapped.code === 'PAYMENT_INDETERMINATE' ||
+              mapped.code === 'PAYMENT_CONFIGURATION_ERROR'
+            ) {
               throw mapped;
             }
             incrementDeclinedError = mapped;
@@ -419,7 +450,10 @@ export class StripePaymentAdapter implements PaymentAdapter {
             return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
           } catch (overcapErr) {
             const mapped = mapStripeError('capture', overcapErr);
-            if (mapped.code === 'PAYMENT_INDETERMINATE') {
+            if (
+              mapped.code === 'PAYMENT_INDETERMINATE' ||
+              mapped.code === 'PAYMENT_CONFIGURATION_ERROR'
+            ) {
               throw mapped;
             }
             overcaptureError = mapped;
@@ -570,6 +604,32 @@ export class StripePaymentAdapter implements PaymentAdapter {
         return null;
       }
       throw mapStripeError('getPaymentIntent', error);
+    }
+  }
+
+  async ensureCustomer(input: EnsurePaymentCustomerInput): Promise<PaymentCustomerRecord> {
+    try {
+      if (!this.client.customers) {
+        throw new KinetikError(
+          'INVALID_STRIPE_CONFIG',
+          'StripePaymentAdapter client does not implement customers.create',
+        );
+      }
+      const customer = await this.client.customers.create(
+        {
+          ...(input.email ? { email: input.email } : {}),
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.phone ? { phone: input.phone } : {}),
+          metadata: serializeCustomerMetadata(input.tenantId, input.customerId, input.metadata),
+        },
+        buildRequestOptions(input.idempotencyKey),
+      );
+      return {
+        provider: 'stripe',
+        paymentCustomerId: customer.id,
+      };
+    } catch (error) {
+      throw mapStripeError('ensureCustomer', error);
     }
   }
 

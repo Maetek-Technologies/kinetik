@@ -36,6 +36,11 @@ export interface StripeRefundLike {
   status: string | null;
 }
 
+export interface StripeCustomerLike {
+  id: string;
+  metadata?: Record<string, string>;
+}
+
 export interface StripeRequestOptionsLike {
   idempotencyKey?: string;
 }
@@ -76,15 +81,22 @@ export interface StripeClientLike {
   webhooks: {
     constructEvent(payload: string | Uint8Array, header: string, secret: string): Stripe.Event;
   };
+  customers?: {
+    create(
+      params: Stripe.CustomerCreateParams,
+      options?: StripeRequestOptionsLike,
+    ): Promise<StripeCustomerLike>;
+  };
 }
 
 export type StripeExceededHoldPolicy = 'capture_authorized' | 'fail';
 
 export interface StripePaymentAdapterBaseOptions {
+  /** Request and use Stripe card incremental authorization when capturing above a hold (opt-in; requires Stripe IC+ eligibility). Defaults to false. */
   autoIncrementAuthorization?: boolean;
-  /** Request and use Stripe card overcapture when incremental authorization is unavailable or declined. Defaults to autoIncrementAuthorization. */
+  /** Request and use Stripe card overcapture when incremental authorization is unavailable or declined (opt-in; requires Stripe IC+ eligibility). Defaults to false. */
   allowOvercapture?: boolean;
-  /** Behavior when a final charge exceeds the hold and neither incremental auth nor overcapture can cover it. Defaults to 'capture_authorized' when autoIncrementAuthorization is enabled, else 'fail'. */
+  /** Behavior when a final charge exceeds the hold and neither incremental auth nor overcapture can cover it. Defaults to 'capture_authorized'. */
   onExceededHold?: StripeExceededHoldPolicy;
   /** Signing secret (whsec_...) of the Stripe webhook endpoint for /v1/webhooks/payments. */
   webhookSecret?: string;

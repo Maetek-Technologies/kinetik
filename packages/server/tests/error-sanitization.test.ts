@@ -3,8 +3,9 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
+import { KinetikError } from '@maetek/kinetik-core';
 import { describe, expect, it, vi } from 'vitest';
-import { createKinetikServer } from '../src';
+import { createKinetikServer, mapErrorToHttp } from '../src';
 import { TENANT, setup } from './harness';
 
 describe('500 error sanitization', () => {
@@ -71,5 +72,17 @@ describe('500 error sanitization', () => {
       path: '/v1/checkout/sessions',
       tenantId: undefined,
     });
+  });
+
+  it('maps KinetikError PAYMENT_CONFIGURATION_ERROR to HTTP 502', () => {
+    const mapped = mapErrorToHttp(
+      new KinetikError(
+        'PAYMENT_CONFIGURATION_ERROR',
+        'This account is not eligible for the requested card features',
+      ),
+    );
+    expect(mapped.status).toBe(502);
+    expect(mapped.body.ok).toBe(false);
+    expect(mapped.body.error.code).toBe('PAYMENT_CONFIGURATION_ERROR');
   });
 });

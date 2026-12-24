@@ -47,6 +47,7 @@ describe('MemoryPaymentAdapter', () => {
   it('supports pre-auth hold, adjusted capture, partial/full refund, and idempotency', async () => {
     let clock = 0;
     const payments = new MemoryPaymentAdapter({
+      autoIncrementAuthorization: true,
       now: () => `2026-12-22T12:00:0${clock++}Z`,
     });
 
@@ -146,6 +147,79 @@ describe('MemoryPaymentAdapter', () => {
         currency: 'USD',
       }),
     ).rejects.toThrow('Card declined');
+  });
+
+  it('caps capture at authorized hold and reports shortfallMinor by default', async () => {
+    const payments = new MemoryPaymentAdapter({
+      now: () => '2026-12-24T12:00:00Z',
+    });
+
+    const hold = await payments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_shortfall_default',
+      amountMinor: 1000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+    });
+
+    const captured = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_shortfall_default',
+      paymentIntentId: hold.id,
+      amountMinor: 1500,
+      currency: 'USD',
+    });
+
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(1000);
+    expect(captured.shortfallMinor).toBe(500);
+
+    const strictPayments = new MemoryPaymentAdapter({
+      onExceededHold: 'fail',
+      now: () => '2026-12-24T12:00:00Z',
+    });
+    const holdStrict = await strictPayments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_strict_default',
+      amountMinor: 1000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+    });
+    await expect(
+      strictPayments.capture({
+        tenantId: 'tnt_a',
+        sessionId: 'sess_strict_default',
+        paymentIntentId: holdStrict.id,
+        amountMinor: 1500,
+        currency: 'USD',
+      }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INCREMENT_UNAVAILABLE' });
+  });
+
+  it('provisions deterministic payment customer id via ensureCustomer', async () => {
+    const payments = new MemoryPaymentAdapter();
+    const first = await payments.ensureCustomer({
+      tenantId: 'tnt_a',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+      name: 'Demo Rider',
+      idempotencyKey: 'idem_cus_1',
+    });
+    const second = await payments.ensureCustomer({
+      tenantId: 'tnt_a',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+    });
+    const otherTenant = await payments.ensureCustomer({
+      tenantId: 'tnt_b',
+      customerId: 'cust_1',
+    });
+
+    expect(first.provider).toBe('memory');
+    expect(first.paymentCustomerId).toMatch(/^cus_mem_/);
+    expect(second).toEqual(first);
+    expect(otherTenant.paymentCustomerId).toMatch(/^cus_mem_/);
+    expect(otherTenant.paymentCustomerId).not.toBe(first.paymentCustomerId);
   });
 });
 

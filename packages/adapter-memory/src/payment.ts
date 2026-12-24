@@ -1,8 +1,10 @@
 import {
   type CapturePaymentInput,
   type CreatePaymentHoldInput,
+  type EnsurePaymentCustomerInput,
   KinetikError,
   type PaymentAdapter,
+  type PaymentCustomerRecord,
   type PaymentIntentRecord,
   type RefundPaymentInput,
   type ReleasePaymentHoldInput,
@@ -41,8 +43,14 @@ export interface MemoryPaymentOperationLogEntry {
   faultInjected?: MemoryPaymentFaultMode;
 }
 
+export type MemoryExceededHoldPolicy = 'capture_authorized' | 'fail';
+
 export interface MemoryPaymentAdapterOptions {
   now?: () => string;
+  /** Allow capturing above an authorized hold without capping (simulates Stripe IC+ incremental authorization). Defaults to false. */
+  autoIncrementAuthorization?: boolean;
+  /** Behavior when a capture exceeds the authorized hold and autoIncrementAuthorization is false. Defaults to 'capture_authorized'. */
+  onExceededHold?: MemoryExceededHoldPolicy;
   shouldFail?: (operation: MemoryPaymentOperation, input: unknown) => string | null;
   /** Simulates cards that need 3-D Secure. Finish the payment with completeCustomerAction(). */
   requiresAction?: (input: CreatePaymentHoldInput | CapturePaymentInput) => boolean;
@@ -56,12 +64,17 @@ interface ActiveFault extends MemoryPaymentFault {
 
 export class MemoryPaymentAdapter implements PaymentAdapter {
   private readonly now: () => string;
+  private readonly autoIncrementAuthorization: boolean;
+  private readonly onExceededHold: MemoryExceededHoldPolicy;
   private readonly shouldFail?: (
     operation: MemoryPaymentOperation,
     input: unknown,
   ) => string | null;
   private readonly intents = new Map<string, Map<string, PaymentIntentRecord>>();
   private readonly idempotencyCache = new Map<string, PaymentIntentRecord>();
+  private readonly customers = new Map<string, PaymentCustomerRecord>();
+  private readonly customerIdempotencyCache = new Map<string, PaymentCustomerRecord>();
+  private readonly usedCustomerIds = new Set<string>();
   private readonly requiresAction: NonNullable<MemoryPaymentAdapterOptions['requiresAction']>;
   /** What each payment waiting for the customer becomes once they authenticate. */
   private readonly awaitingAction = new Map<string, Partial<PaymentIntentRecord>>();
@@ -71,6 +84,8 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
 
   constructor(options: MemoryPaymentAdapterOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
+    this.autoIncrementAuthorization = options.autoIncrementAuthorization ?? false;
+    this.onExceededHold = options.onExceededHold ?? 'capture_authorized';
     this.shouldFail = options.shouldFail;
     this.requiresAction = options.requiresAction ?? (() => false);
     for (const fault of options.faults ?? []) {
@@ -389,6 +404,30 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
           exceededFault = incFault.mode;
           capturedAmountMinor = existing.authorizedAmountMinor;
           shortfallMinor = input.amountMinor - existing.authorizedAmountMinor;
+        } else if (!this.autoIncrementAuthorization) {
+          if (this.onExceededHold === 'fail') {
+            this.logOperation({
+              operation: 'capture',
+              tenantId: input.tenantId,
+              sessionId: input.sessionId,
+              idempotencyKey: input.idempotencyKey,
+              amountMinor: input.amountMinor,
+              paymentIntentId: existing.id,
+              replayedFromCache: false,
+            });
+            throw new KinetikError(
+              'PAYMENT_INCREMENT_UNAVAILABLE',
+              `Cannot capture ${input.amountMinor} above authorized hold ${existing.authorizedAmountMinor}; incremental authorization is disabled`,
+              {
+                operation: 'capture',
+                paymentIntentId: existing.id,
+                authorizedAmountMinor: existing.authorizedAmountMinor,
+                requestedAmountMinor: input.amountMinor,
+              },
+            );
+          }
+          capturedAmountMinor = existing.authorizedAmountMinor;
+          shortfallMinor = input.amountMinor - existing.authorizedAmountMinor;
         }
       }
 
@@ -684,6 +723,39 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     return found ? deepClone(found) : null;
   }
 
+  async ensureCustomer(input: EnsurePaymentCustomerInput): Promise<PaymentCustomerRecord> {
+    const cacheKey = input.idempotencyKey
+      ? `${input.tenantId}:ensureCustomer:${input.idempotencyKey}`
+      : null;
+    if (cacheKey) {
+      const cached = this.customerIdempotencyCache.get(cacheKey);
+      if (cached) {
+        return deepClone(cached);
+      }
+    }
+
+    const customerKey = `${input.tenantId}\0${input.customerId}`;
+    let record = this.customers.get(customerKey);
+    if (!record) {
+      let paymentCustomerId = `cus_mem_${input.tenantId}_${input.customerId}`;
+      if (this.usedCustomerIds.has(paymentCustomerId)) {
+        this.counter += 1;
+        paymentCustomerId = `${paymentCustomerId}_${this.counter}`;
+      }
+      this.usedCustomerIds.add(paymentCustomerId);
+      record = {
+        provider: 'memory',
+        paymentCustomerId,
+      };
+      this.customers.set(customerKey, record);
+    }
+
+    if (cacheKey) {
+      this.customerIdempotencyCache.set(cacheKey, deepClone(record));
+    }
+    return deepClone(record);
+  }
+
   listIntents(tenantId: string): PaymentIntentRecord[] {
     const bucket = this.intents.get(tenantId);
     if (!bucket) {
@@ -696,6 +768,9 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     this.intents.clear();
     this.awaitingAction.clear();
     this.idempotencyCache.clear();
+    this.customers.clear();
+    this.customerIdempotencyCache.clear();
+    this.usedCustomerIds.clear();
     this.counter = 0;
   }
 }

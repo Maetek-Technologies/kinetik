@@ -132,6 +132,8 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'PAYMENT_INCREMENT_DECLINED'
     ) {
       status = 402;
+    } else if (err.code === 'PAYMENT_CONFIGURATION_ERROR') {
+      status = 502;
     } else if (err.code === 'PAYMENT_INDETERMINATE') {
       status = 503;
     } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {

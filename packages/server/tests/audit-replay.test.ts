@@ -11,6 +11,7 @@ import { TENANT, setup } from './harness';
 describe('pricing audit and time-travel replay HTTP endpoints', () => {
   it('returns signed audit records, enforces ownership, and replays pinned vs candidate rulesets', async () => {
     const t = await setup({
+      paymentOptions: { autoIncrementAuthorization: true },
       config: {
         allowClientPricingContext: true,
         auditSigningSecret: 'audit-hmac-secret',

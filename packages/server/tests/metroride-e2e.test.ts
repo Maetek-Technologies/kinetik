@@ -284,7 +284,10 @@ const metrorideWorkflow: CheckoutWorkflow = {
 function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
   let currentNow = initialNow;
   const storage = new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: () => currentNow });
+  const payments = new MemoryPaymentAdapter({
+    now: () => currentNow,
+    autoIncrementAuthorization: true,
+  });
   const eventBus = new MemoryEventBusAdapter();
 
   const users: Record<string, KinetikAuthContext> = {
