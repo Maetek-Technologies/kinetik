@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-react",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Headless React provider and hooks for Kinetik commerce schemas, live quotes, and real-time checkout state machines.",
   "type": "module",
   "license": "MIT",

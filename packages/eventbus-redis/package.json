@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-eventbus-redis",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Redis Pub/Sub EventBusAdapter for horizontally scaled multi-instance Kinetik SSE fan-out.",
   "type": "module",
   "license": "MIT",
