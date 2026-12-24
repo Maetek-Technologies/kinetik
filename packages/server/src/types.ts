@@ -152,6 +152,11 @@ export interface KinetikServerConfig {
   auditSigningSecret?: string;
   /** Optional key identifier included in signed pricing audit records. */
   auditSigningKeyId?: string;
+  /**
+   * Optional callback invoked when a request fails with an unhandled 500 error.
+   * Receives the raw error and request context before a sanitized response is sent.
+   */
+  onError?: (error: unknown, context: { method: string; path: string; tenantId?: string }) => void;
 }
 
 export interface ApiSuccessEnvelope<T> {

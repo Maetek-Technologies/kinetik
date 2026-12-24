@@ -597,6 +597,13 @@ export class Kinetik {
   private registerErrorHandling(): void {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
+      if (mapped.status === 500) {
+        this.config.onError?.(err, {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: c.get('auth')?.tenantId,
+        });
+      }
       return c.json(mapped.body, mapped.status as 400);
     });
 

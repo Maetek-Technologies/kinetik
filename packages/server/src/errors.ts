@@ -173,14 +173,13 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  const message = err instanceof Error ? err.message : 'An unexpected internal error occurred';
   return {
     status: 500,
     body: {
       ok: false,
       error: {
         code: 'INTERNAL_ERROR',
-        message,
+        message: 'An unexpected internal error occurred',
       },
     },
   };
