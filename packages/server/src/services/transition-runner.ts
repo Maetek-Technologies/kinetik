@@ -7,7 +7,13 @@ import {
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
 import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
-import { CustomerActionRequiredError, executeEffects } from './effect-executor';
+import {
+  CustomerActionRequiredError,
+  executeEffects,
+  hasInFlightExternalProgress,
+  preserveInFlightExternalProgress,
+  stripInFlightExternalProgress,
+} from './effect-executor';
 import { OutOfStockError, SessionInventory } from './inventory';
 
 /**
@@ -17,6 +23,7 @@ import { OutOfStockError, SessionInventory } from './inventory';
 const EXTERNAL_EFFECTS: ReadonlySet<WorkflowEffect['type']> = new Set([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
+  'COLLECT_PAYMENT_SHORTFALL',
   'RELEASE_PAYMENT_HOLD',
   'REFUND_PAYMENT',
   'COMMIT_INVENTORY',
@@ -75,8 +82,10 @@ export function withoutPending(session: CheckoutSession): CheckoutSession {
 }
 
 function hasExternalProgress(pending: PendingTransition): boolean {
-  return pending.effectsExecuted.some(
-    (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
+  return (
+    pending.effectsExecuted.some(
+      (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
+    ) || hasInFlightExternalProgress(pending.outcome.context)
   );
 }
 
@@ -127,8 +136,13 @@ export class TransitionRunner {
     const expectedRevision = isNew ? null : (base.revision ?? 0);
     const revision = isNew ? 0 : (base.revision ?? 0) + 1;
 
+    const sanitizedOutcome = {
+      ...transition.outcome,
+      context: stripInFlightExternalProgress(transition.outcome.context),
+    };
+
     if (transition.effects.length === 0) {
-      const session = { ...withoutPending(base), ...transition.outcome, revision };
+      const session = { ...withoutPending(base), ...sanitizedOutcome, revision };
       await this.write(tenantId, session, expectedRevision);
       return { session, effectsExecuted: [] };
     }
@@ -138,6 +152,7 @@ export class TransitionRunner {
       revision,
       pendingTransition: {
         ...transition,
+        outcome: sanitizedOutcome,
         // The revision never repeats, so a later attempt can never reuse this attempt's keys.
         id: `${base.id}:${revision}`,
         leaseExpiresAt: this.leaseExpiry(),
@@ -188,7 +203,17 @@ export class TransitionRunner {
     session: CheckoutSession,
     pending: PendingTransition,
   ): Promise<TransitionRunResult> {
-    return this.run(tenantId, await this.claim(tenantId, session, pending));
+    const sanitizedPending: PendingTransition = {
+      ...pending,
+      outcome: {
+        ...pending.outcome,
+        context: preserveInFlightExternalProgress(
+          pending.outcome.context,
+          session.pendingTransition?.outcome.context,
+        ),
+      },
+    };
+    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending));
   }
 
   /**
@@ -269,7 +294,25 @@ export class TransitionRunner {
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
             payload: pending.payload,
             actor: pending.actor,
+            transitionId: pending.id,
             idempotencyKey: `${pending.id}:a${pending.attempt}`,
+            onContextProgress: async (progressContext) => {
+              pending = {
+                ...pending,
+                leaseExpiresAt: this.leaseExpiry(),
+                outcome: {
+                  ...pending.outcome,
+                  context: progressContext,
+                },
+              };
+              const next: CheckoutSession = {
+                ...current,
+                revision: (current.revision ?? 0) + 1,
+                pendingTransition: pending,
+              };
+              await this.write(tenantId, next, current.revision ?? 0);
+              current = next;
+            },
             timestamp: pending.startedAt,
             now: this.config.now,
             inventoryTtlSeconds: this.config.inventoryTtlSeconds,
