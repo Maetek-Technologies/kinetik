@@ -457,7 +457,10 @@ export const metrorideCheckoutWorkflow: CheckoutWorkflow = {
               operatorId: { type: 'string', minLength: 1 },
             },
           },
-          effects: [{ type: 'SEND_NOTIFICATION', params: { template: 'driver_matched' } }],
+          effects: [
+            { type: 'ASSIGN_OPERATOR' },
+            { type: 'SEND_NOTIFICATION', params: { template: 'driver_matched' } },
+          ],
         },
         {
           event: 'CANCEL',

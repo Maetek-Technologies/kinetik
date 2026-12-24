@@ -18,11 +18,26 @@ export const ConditionOperatorSchema = z.enum([
 
 export type ConditionOperator = z.infer<typeof ConditionOperatorSchema>;
 
-export const RuleConditionSchema = z.object({
-  fact: z.string().min(1, 'Condition fact path must be non-empty'),
-  operator: ConditionOperatorSchema,
-  value: z.unknown().optional(),
-});
+export const RuleConditionSchema = z
+  .object({
+    fact: z.string().min(1, 'Condition fact path must be non-empty'),
+    operator: ConditionOperatorSchema,
+    value: z.unknown().optional(),
+    valueFromFact: z.string().min(1, 'Condition valueFromFact path must be non-empty').optional(),
+  })
+  .superRefine((condition, ctx) => {
+    if (
+      condition.operator !== 'exists' &&
+      condition.value === undefined &&
+      condition.valueFromFact === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['value'],
+        message: `Condition for operator "${condition.operator}" must provide either "value" or "valueFromFact"`,
+      });
+    }
+  });
 
 export type RuleCondition = z.infer<typeof RuleConditionSchema>;
 

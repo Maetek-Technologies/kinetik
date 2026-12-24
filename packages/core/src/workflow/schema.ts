@@ -12,6 +12,7 @@ export const WorkflowEffectTypeSchema = z.enum([
   'RELEASE_PAYMENT_HOLD',
   'REFUND_PAYMENT',
   'EMIT_DISPATCH_EVENT',
+  'ASSIGN_OPERATOR',
   'RECALCULATE_FINAL_QUOTE',
   'RESERVE_INVENTORY',
   'RELEASE_INVENTORY',
@@ -247,6 +248,7 @@ export const CheckoutWorkflowSchema = z
     name: z.string().min(1),
     version: z.number().int().positive().default(1),
     initialState: z.string().min(1),
+    initialContextSchema: JsonSchemaObjectSchema.optional(),
     states: z.record(z.string(), WorkflowStateNodeSchema),
     metadata: z.record(z.string(), z.unknown()).optional(),
   })
@@ -306,6 +308,9 @@ export const RESERVED_CONTEXT_KEYS = [
   'finalChargeMinor',
   'inventoryReserved',
   'inventoryReservedUntil',
+  'paymentCustomerId',
+  'paymentIntents',
+  'operatorId',
 ] as const;
 
 export function findReservedContextKeys(input: Record<string, unknown>): string[] {
@@ -345,6 +350,7 @@ export const PendingTransitionSchema = z.object({
   outcome: z.object({
     currentState: z.string().min(1),
     status: z.enum(['active', 'completed']),
+    operatorId: z.string().min(1).optional(),
     context: z.record(z.string(), z.unknown()),
     history: z.array(TransitionHistoryEntrySchema),
     processedIdempotencyKeys: z.array(z.string()),
@@ -363,6 +369,8 @@ export const CheckoutSessionSchema = z.object({
   quoteId: z.string().min(1).optional(),
   /** User who owns this session. Customers can only access sessions they own. */
   customerId: z.string().min(1).optional(),
+  /** Assigned operator (e.g. driver or courier) fulfilling this session. */
+  operatorId: z.string().min(1).optional(),
   /** Incremented on every write; used for compare-and-swap. Absent means 0. */
   revision: z.number().int().min(0).optional(),
   pendingTransition: PendingTransitionSchema.optional(),

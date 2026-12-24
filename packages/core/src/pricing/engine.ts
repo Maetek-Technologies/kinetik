@@ -129,15 +129,23 @@ function evaluateSingleCondition(
   context: Record<string, unknown>,
 ): ConditionEvalDetail {
   const actual = resolveFact(context, condition.fact);
-  const expected = condition.value;
+  const expected = condition.valueFromFact
+    ? resolveFact(context, condition.valueFromFact)
+    : condition.value;
   let matched = false;
 
   switch (condition.operator) {
     case 'eq':
-      matched = actual === expected;
+      matched =
+        condition.valueFromFact && actual === undefined && expected === undefined
+          ? false
+          : actual === expected;
       break;
     case 'neq':
-      matched = actual !== expected;
+      matched =
+        condition.valueFromFact && actual === undefined && expected === undefined
+          ? false
+          : actual !== expected;
       break;
     case 'gt':
       matched =

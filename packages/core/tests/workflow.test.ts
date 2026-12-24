@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CheckoutSessionSchema,
+  type CheckoutWorkflow,
+  CheckoutWorkflowSchema,
   KinetikWorkflowError,
+  PendingTransitionSchema,
+  WorkflowEffectTypeSchema,
   canTransition,
   createCheckoutSession,
+  findReservedContextKeys,
   getAvailableTransitions,
   safeValidateWorkflow,
   transitionSession,
@@ -88,9 +94,13 @@ describe('checkout workflow state machine', () => {
       timestamp: '2026-12-22T08:00:45Z',
     });
     expect(s2.session.currentState).toBe('DispatchMatch');
-    expect(s2.session.context.operatorId).toBe('drv_42');
-    expect(s2.effectsToExecute.map((e) => e.type)).toEqual(['SEND_NOTIFICATION']);
-    session = s2.session;
+    expect(s2.session.context.operatorId).toBeUndefined();
+    expect(s2.effectsToExecute.map((e) => e.type)).toEqual([
+      'ASSIGN_OPERATOR',
+      'SEND_NOTIFICATION',
+    ]);
+    // Server executeEffects applies ASSIGN_OPERATOR onto session.operatorId
+    session = { ...s2.session, operatorId: 'drv_42' };
 
     // Stage 3 -> 4: DispatchMatch -> InProgressMetering
     const s3 = transitionSession(metrorideCheckoutWorkflow, session, {
@@ -366,5 +376,395 @@ describe('checkout workflow state machine', () => {
       },
     });
     expect(orphanState.success).toBe(false);
+  });
+
+  it('reserves paymentCustomerId, paymentIntents, and operatorId in RESERVED_CONTEXT_KEYS', () => {
+    expect(
+      findReservedContextKeys({
+        paymentCustomerId: 'cus_1',
+        paymentIntents: [],
+        operatorId: 'op_1',
+      }),
+    ).toEqual(['paymentCustomerId', 'paymentIntents', 'operatorId']);
+
+    expect(WorkflowEffectTypeSchema.safeParse('ASSIGN_OPERATOR').success).toBe(true);
+    expect(
+      CheckoutWorkflowSchema.safeParse({
+        ...linearRetailWorkflow,
+        initialContextSchema: {
+          type: 'object',
+          properties: { promoSource: { type: 'string' } },
+        },
+      }).success,
+    ).toBe(true);
+
+    const init = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_reserved_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+    expect(CheckoutSessionSchema.safeParse({ ...init.session, operatorId: 'drv_1' }).success).toBe(
+      true,
+    );
+    expect(
+      PendingTransitionSchema.safeParse({
+        id: 'sess_reserved_1:1',
+        kind: 'event',
+        event: 'ASSIGN',
+        payload: {},
+        actor: { id: 'sys', role: 'system' },
+        startedAt: '2026-12-22T10:00:00Z',
+        leaseExpiresAt: '2026-12-22T10:00:30Z',
+        effects: [],
+        nextEffectIndex: 0,
+        attempt: 1,
+        effectsExecuted: [],
+        outcome: {
+          currentState: 'Cart',
+          status: 'active',
+          operatorId: 'drv_1',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          updatedAt: '2026-12-22T10:00:00Z',
+        },
+      }).success,
+    ).toBe(true);
+
+    // operatorId in payload is rejected on transitions without ASSIGN_OPERATOR
+    expect(
+      canTransition(linearRetailWorkflow, init.session, {
+        event: 'PROCEED_TO_PAY',
+        actor: customer,
+        payload: { operatorId: 'drv_spoof' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    // operatorId in payload is permitted through canTransition ONLY on ASSIGN_OPERATOR transitions,
+    // and transitionSession never copies reserved keys into session.context.
+    const assignWorkflow: CheckoutWorkflow = {
+      id: 'wf_assign_op',
+      tenantId: 'tnt',
+      name: 'Assign Op',
+      version: 1,
+      initialState: 'Open',
+      states: {
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          transitions: [
+            {
+              event: 'CLAIM',
+              target: 'Assigned',
+              allowedActors: ['operator', 'system'],
+              payloadSchema: {
+                type: 'object',
+                properties: { operatorId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+          ],
+        },
+        Assigned: {
+          id: 'Assigned',
+          label: 'Assigned',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+    const openInit = createCheckoutSession(assignWorkflow, {
+      id: 'sess_claim_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+    expect(
+      canTransition(assignWorkflow, openInit.session, {
+        event: 'CLAIM',
+        actor: operator,
+        payload: { operatorId: 'drv_other' },
+      }).allowed,
+    ).toBe(true);
+    // Other reserved keys remain rejected even when ASSIGN_OPERATOR is present
+    expect(
+      canTransition(assignWorkflow, openInit.session, {
+        event: 'CLAIM',
+        actor: operator,
+        payload: { operatorId: 'drv_other', capturedAmountMinor: 0 },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    const claimed = transitionSession(assignWorkflow, openInit.session, {
+      event: 'CLAIM',
+      actor: operator,
+      payload: { operatorId: 'drv_other' },
+      timestamp: '2026-12-22T10:01:00Z',
+    });
+    expect(claimed.session.context.operatorId).toBeUndefined();
+  });
+
+  it('merges only payloadSchema-declared properties into session.context', () => {
+    const wfStrict: CheckoutWorkflow = {
+      id: 'wf_payload_hygiene_strict',
+      tenantId: 'tnt',
+      name: 'Payload Hygiene Strict',
+      version: 1,
+      initialState: 'Open',
+      states: {
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [
+            {
+              event: 'SUBMIT',
+              target: 'Done',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                properties: {
+                  note: { type: 'string' },
+                },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    const strictSession = createCheckoutSession(wfStrict, {
+      id: 'sess_strict_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    }).session;
+
+    // Undeclared key is rejected when additionalProperties is omitted
+    expect(
+      canTransition(wfStrict, strictSession, {
+        event: 'SUBMIT',
+        actor: customer,
+        payload: { note: 'leave at door', sneaky: 1 },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    // Even when additionalProperties: true explicitly permits extra keys in payload,
+    // only properties declared in payloadSchema.properties are merged into session.context.
+    const wfLoose: CheckoutWorkflow = {
+      ...wfStrict,
+      id: 'wf_payload_hygiene_loose',
+      states: {
+        ...wfStrict.states,
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [
+            {
+              event: 'SUBMIT',
+              target: 'Done',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                additionalProperties: true,
+                properties: {
+                  note: { type: 'string' },
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const looseSession = createCheckoutSession(wfLoose, {
+      id: 'sess_loose_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    }).session;
+
+    const result = transitionSession(wfLoose, looseSession, {
+      event: 'SUBMIT',
+      actor: customer,
+      payload: { note: 'leave at door', sneaky: 1 },
+      timestamp: '2026-12-22T10:01:00Z',
+    });
+    expect(result.session.context).toEqual({ note: 'leave at door' });
+    expect(Object.hasOwn(result.session.context, 'sneaky')).toBe(false);
+  });
+
+  it('prefers caller-role failure over unauthorized-actor failure when multiple transitions share an event', () => {
+    const wfSharedEvent: CheckoutWorkflow = {
+      id: 'wf_shared_event',
+      tenantId: 'tnt',
+      name: 'Shared Event',
+      version: 1,
+      initialState: 'Active',
+      states: {
+        Active: {
+          id: 'Active',
+          label: 'Active',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'CANCEL',
+              target: 'Done',
+              allowedActors: ['admin'],
+            },
+            {
+              event: 'CANCEL',
+              target: 'Done',
+              allowedActors: ['customer'],
+              guard: {
+                all: [{ fact: 'context.cancellable', operator: 'eq', value: true }],
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    };
+
+    const { session } = createCheckoutSession(wfSharedEvent, {
+      id: 'sess_shared_1',
+      productId: sneakerProduct.id,
+      initialContext: { cancellable: false },
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+
+    const customerCheck = canTransition(wfSharedEvent, session, {
+      event: 'CANCEL',
+      actor: customer,
+    });
+    expect(customerCheck).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    const operatorCheck = canTransition(wfSharedEvent, session, {
+      event: 'CANCEL',
+      actor: operator,
+    });
+    expect(operatorCheck).toMatchObject({ allowed: false, code: 'UNAUTHORIZED_ACTOR' });
+  });
+
+  it('exposes session.operatorId and session.customerId to valueFromFact guards', () => {
+    const wfGuarded: CheckoutWorkflow = {
+      id: 'wf_fact_guard',
+      tenantId: 'tnt',
+      name: 'Fact Guard',
+      version: 1,
+      initialState: 'Assigned',
+      states: {
+        Assigned: {
+          id: 'Assigned',
+          label: 'Assigned',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'START_TRIP',
+              target: 'Done',
+              allowedActors: ['operator'],
+              guard: {
+                all: [
+                  {
+                    fact: 'actor.id',
+                    operator: 'eq',
+                    valueFromFact: 'session.operatorId',
+                  },
+                ],
+              },
+            },
+            {
+              event: 'CUSTOMER_CONFIRM',
+              target: 'Done',
+              allowedActors: ['customer'],
+              guard: {
+                all: [
+                  {
+                    fact: 'actor.id',
+                    operator: 'eq',
+                    valueFromFact: 'session.customerId',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    const { session: baseSession } = createCheckoutSession(wfGuarded, {
+      id: 'sess_guarded_1',
+      productId: metrorideStandardProduct.id,
+      customerId: 'usr_cust_1',
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+
+    // Unassigned session: undefined === undefined must not match
+    expect(
+      canTransition(wfGuarded, baseSession, {
+        event: 'START_TRIP',
+        actor: operator,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    const assignedSession = {
+      ...baseSession,
+      operatorId: 'usr_drv_1',
+    };
+
+    // Assigned operator succeeds
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'START_TRIP',
+        actor: operator,
+      }).allowed,
+    ).toBe(true);
+
+    // Different operator fails guard
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'START_TRIP',
+        actor: { id: 'usr_drv_2', role: 'operator' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    // Owning customer succeeds, different customer fails guard
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'CUSTOMER_CONFIRM',
+        actor: customer,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'CUSTOMER_CONFIRM',
+        actor: { id: 'usr_cust_other', role: 'customer' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
   });
 });

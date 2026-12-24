@@ -1,16 +1,19 @@
 import { KinetikValidationError, KinetikWorkflowError, type WorkflowErrorCode } from '../errors';
 import { evaluateConditionGroup } from '../pricing/engine';
-import { validateAgainstJsonSchema } from '../primitives/json-schema';
+import { type JsonSchemaObject, validateAgainstJsonSchema } from '../primitives/json-schema';
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
+  RESERVED_CONTEXT_KEYS,
   type TransitionHistoryEntry,
   type WorkflowActor,
   type WorkflowEffect,
   type WorkflowTransition,
   findReservedContextKeys,
 } from './schema';
+
+const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
 
 export interface CreateCheckoutSessionParams {
   id: string;
@@ -122,6 +125,7 @@ function buildGuardContext(
   actor: WorkflowActor,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
+  const contextOperatorId = session.operatorId ?? session.context.operatorId;
   return {
     session: {
       id: session.id,
@@ -129,11 +133,53 @@ function buildGuardContext(
       status: session.status,
       productId: session.productId,
       quoteId: session.quoteId,
+      customerId: session.customerId,
+      operatorId: session.operatorId,
     },
-    context: session.context,
+    context:
+      contextOperatorId !== undefined
+        ? { ...session.context, operatorId: contextOperatorId }
+        : session.context,
     payload,
     actor,
   };
+}
+
+function transitionHasAssignOperator(
+  workflow: CheckoutWorkflow,
+  transition: WorkflowTransition,
+): boolean {
+  if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+    return true;
+  }
+  const targetNode = workflow.states[transition.target];
+  return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
+}
+
+function normalizePayloadSchema(schema: JsonSchemaObject): JsonSchemaObject {
+  if (schema.properties && schema.additionalProperties === undefined) {
+    return { ...schema, additionalProperties: false };
+  }
+  return schema;
+}
+
+function pickContextPayload(
+  payload: Record<string, unknown>,
+  transition: WorkflowTransition,
+): Record<string, unknown> {
+  const allowedKeys = transition.payloadSchema?.properties
+    ? Object.keys(transition.payloadSchema.properties)
+    : Object.keys(payload);
+  const picked: Record<string, unknown> = {};
+  for (const key of allowedKeys) {
+    if (RESERVED_CONTEXT_KEY_SET.has(key)) {
+      continue;
+    }
+    if (Object.hasOwn(payload, key)) {
+      picked[key] = payload[key];
+    }
+  }
+  return picked;
 }
 
 export function canTransition(
@@ -169,7 +215,13 @@ export function canTransition(
 
   const payload = request.payload ?? {};
   const reservedKeys = findReservedContextKeys(payload);
-  if (reservedKeys.length > 0) {
+  const nonOperatorReservedKeys = reservedKeys.filter((key) => key !== 'operatorId');
+  const hasOperatorIdInPayload = reservedKeys.includes('operatorId');
+  if (
+    nonOperatorReservedKeys.length > 0 ||
+    (hasOperatorIdInPayload &&
+      !matchingTransitions.some((candidate) => transitionHasAssignOperator(workflow, candidate)))
+  ) {
     return {
       allowed: false,
       code: 'INVALID_TRANSITION_PAYLOAD',
@@ -179,6 +231,7 @@ export function canTransition(
   const guardContext = buildGuardContext(session, request.actor, payload);
 
   let firstFailure: { code: WorkflowErrorCode; reason: string } | null = null;
+  let roleMatchedFailure: { code: WorkflowErrorCode; reason: string } | null = null;
 
   for (const candidate of matchingTransitions) {
     if (!candidate.allowedActors.includes(request.actor.role)) {
@@ -191,18 +244,31 @@ export function canTransition(
       continue;
     }
 
+    if (hasOperatorIdInPayload && !transitionHasAssignOperator(workflow, candidate)) {
+      const failure = {
+        code: 'INVALID_TRANSITION_PAYLOAD' as const,
+        reason: `Payload for event "${request.event}" contains server-managed fields: operatorId`,
+      };
+      roleMatchedFailure ??= failure;
+      firstFailure ??= failure;
+      continue;
+    }
+
     if (candidate.payloadSchema) {
-      const validation = validateAgainstJsonSchema(candidate.payloadSchema, payload);
+      const validation = validateAgainstJsonSchema(
+        normalizePayloadSchema(candidate.payloadSchema),
+        payload,
+      );
       if (!validation.valid) {
-        if (!firstFailure) {
-          const summary = validation.errors
-            .map((e) => `${e.path || 'payload'}: ${e.message}`)
-            .join('; ');
-          firstFailure = {
-            code: 'INVALID_TRANSITION_PAYLOAD',
-            reason: `Invalid payload for event "${request.event}": ${summary}`,
-          };
-        }
+        const summary = validation.errors
+          .map((e) => `${e.path || 'payload'}: ${e.message}`)
+          .join('; ');
+        const failure = {
+          code: 'INVALID_TRANSITION_PAYLOAD' as const,
+          reason: `Invalid payload for event "${request.event}": ${summary}`,
+        };
+        roleMatchedFailure ??= failure;
+        firstFailure ??= failure;
         continue;
       }
     }
@@ -210,12 +276,12 @@ export function canTransition(
     if (candidate.guard) {
       const guardResult = evaluateConditionGroup(candidate.guard, guardContext);
       if (!guardResult.matched) {
-        if (!firstFailure) {
-          firstFailure = {
-            code: 'GUARD_FAILED',
-            reason: `Guard condition failed for event "${request.event}" from state "${session.currentState}"`,
-          };
-        }
+        const failure = {
+          code: 'GUARD_FAILED' as const,
+          reason: `Guard condition failed for event "${request.event}" from state "${session.currentState}"`,
+        };
+        roleMatchedFailure ??= failure;
+        firstFailure ??= failure;
         continue;
       }
     }
@@ -223,11 +289,12 @@ export function canTransition(
     return { allowed: true, transition: candidate };
   }
 
+  const chosenFailure = roleMatchedFailure ?? firstFailure;
   return {
     allowed: false,
-    code: firstFailure?.code ?? 'ILLEGAL_TRANSITION',
+    code: chosenFailure?.code ?? 'ILLEGAL_TRANSITION',
     reason:
-      firstFailure?.reason ??
+      chosenFailure?.reason ??
       `No transition matched event "${request.event}" from state "${session.currentState}"`,
   };
 }
@@ -243,14 +310,28 @@ export function getAvailableTransitions(
     return [];
   }
 
+  if (payload !== undefined) {
+    const reservedKeys = findReservedContextKeys(payload);
+    if (reservedKeys.some((key) => key !== 'operatorId')) {
+      return [];
+    }
+  }
+
+  const hasOperatorIdInPayload = payload !== undefined && Object.hasOwn(payload, 'operatorId');
   const guardContext = buildGuardContext(session, actor, payload ?? {});
 
   return currentNode.transitions.filter((transition) => {
     if (!transition.allowedActors.includes(actor.role)) {
       return false;
     }
+    if (hasOperatorIdInPayload && !transitionHasAssignOperator(workflow, transition)) {
+      return false;
+    }
     if (transition.payloadSchema && payload !== undefined) {
-      const validPayload = validateAgainstJsonSchema(transition.payloadSchema, payload);
+      const validPayload = validateAgainstJsonSchema(
+        normalizePayloadSchema(transition.payloadSchema),
+        payload,
+      );
       if (!validPayload.valid) {
         return false;
       }
@@ -331,7 +412,7 @@ export function transitionSession(
   const payload = request.payload ?? {};
   const nextContext: Record<string, unknown> = {
     ...session.context,
-    ...payload,
+    ...pickContextPayload(payload, transition),
   };
 
   const historyEntry: TransitionHistoryEntry = {

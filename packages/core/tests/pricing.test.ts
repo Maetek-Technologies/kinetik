@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   KinetikRuleError,
   KinetikValidationError,
+  RuleConditionSchema,
+  evaluateConditionGroup,
   evaluatePricing,
   resolveFact,
   safeValidateRuleSet,
@@ -302,5 +304,62 @@ describe('pricing & rules engine (MetroRide)', () => {
     expect(resolveFact(obj, '__proto__.polluted')).toBeUndefined();
     expect(resolveFact(obj, 'constructor.prototype')).toBeUndefined();
     expect(resolveFact(obj, 'nested.prototype')).toBeUndefined();
+  });
+
+  it('evaluates valueFromFact comparisons and rejects undefined-vs-undefined equality or prototype paths', () => {
+    const leaf = {
+      fact: 'actor.id',
+      operator: 'eq' as const,
+      valueFromFact: 'session.operatorId',
+    };
+    expect(
+      evaluateConditionGroup(
+        { all: [leaf] },
+        { actor: { id: 'drv_1' }, session: { operatorId: 'drv_1' } },
+      ).matched,
+    ).toBe(true);
+    expect(
+      evaluateConditionGroup(
+        { all: [leaf] },
+        { actor: { id: 'drv_2' }, session: { operatorId: 'drv_1' } },
+      ).matched,
+    ).toBe(false);
+    expect(evaluateConditionGroup({ all: [leaf] }, { actor: {}, session: {} }).matched).toBe(false);
+    expect(
+      evaluateConditionGroup(
+        {
+          all: [
+            {
+              fact: 'actor.id',
+              operator: 'neq' as const,
+              valueFromFact: 'session.operatorId',
+            },
+          ],
+        },
+        { actor: {}, session: {} },
+      ).matched,
+    ).toBe(false);
+    expect(
+      evaluateConditionGroup(
+        {
+          all: [
+            {
+              fact: 'actor.id',
+              operator: 'eq' as const,
+              valueFromFact: '__proto__.polluted',
+            },
+          ],
+        },
+        { actor: { id: undefined } },
+      ).matched,
+    ).toBe(false);
+
+    // Schema validation: valueFromFact accepted, exists works without value/valueFromFact,
+    // other operators require at least one of value or valueFromFact.
+    expect(RuleConditionSchema.safeParse(leaf).success).toBe(true);
+    expect(RuleConditionSchema.safeParse({ fact: 'actor.id', operator: 'exists' }).success).toBe(
+      true,
+    );
+    expect(RuleConditionSchema.safeParse({ fact: 'actor.id', operator: 'eq' }).success).toBe(false);
   });
 });
