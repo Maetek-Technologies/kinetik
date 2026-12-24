@@ -10,6 +10,7 @@ import type {
   PaymentIntentStatus,
   PricingAuditRecord,
   Product,
+  QuoteResult,
   ReconciliationReport,
   RuleSet,
   SavedAddress,
@@ -89,6 +90,28 @@ export interface CreateQuoteRequest {
 
 export interface CreateQuoteResponse {
   quote: StoredQuote;
+}
+
+export interface EstimateQuoteRequest {
+  tenantId?: string;
+  productSlug?: string;
+  productId?: string;
+  ruleSetId?: string;
+  quantity?: number;
+  inputs?: Record<string, unknown>;
+  metrics?: Record<string, unknown>;
+  promoCodes?: string[];
+  customer?: Record<string, unknown>;
+  environment?: Partial<EnvironmentContext>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EstimateQuoteResponse {
+  estimate: QuoteResult;
+  productId: string;
+  productSlug: string;
+  ruleSetId: string;
+  ruleSetVersion: number;
 }
 
 export interface CreateSessionRequest {

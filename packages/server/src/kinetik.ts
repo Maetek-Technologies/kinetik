@@ -94,6 +94,9 @@ function success<T>(data: T): ApiSuccessEnvelope<T> {
 /** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
 const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
 
+/** Stateless anonymous price estimates when `config.publicEstimates !== false`. */
+const PUBLIC_ESTIMATE_PATH = '/v1/quotes/estimate';
+
 const DEFAULT_CORS_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
 const DEFAULT_CORS_HEADERS = [
   'Authorization',
@@ -316,6 +319,140 @@ export class Kinetik {
       // Sessions from before versions were kept can only continue on the current one.
       (await this.loadWorkflow(tenantId, workflowId))
     );
+  }
+
+  private async evaluateQuoteRequest(
+    auth: KinetikAuthContext,
+    body: Record<string, unknown>,
+    options: { lookupStoredCustomer: boolean },
+  ) {
+    const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
+    const productId = typeof body.productId === 'string' ? body.productId : undefined;
+    if (!productSlug && !productId) {
+      throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
+    }
+
+    const product = productId
+      ? await this.config.storage.getProductById(auth.tenantId, productId)
+      : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
+
+    if (!product || !product.active) {
+      throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
+    }
+
+    const ruleSetId =
+      typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
+    if (!ruleSetId) {
+      throw new HttpError(
+        400,
+        'MISSING_RULESET',
+        `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
+      );
+    }
+
+    if (!isBackOfficeRole(auth.role) && ruleSetId !== product.defaultRuleSetId) {
+      throw new HttpError(
+        403,
+        'RULESET_NOT_ALLOWED',
+        "Customers and operators can only be quoted with the product's default ruleset",
+      );
+    }
+
+    const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
+    if (!ruleSet) {
+      throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
+    }
+
+    const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
+    const inputCheck = validateProductInputs(product, inputs);
+    if (!inputCheck.success) {
+      throw inputCheck.error;
+    }
+
+    const timestamp = this.now();
+    let storedCustomer: Customer | null = null;
+    if (options.lookupStoredCustomer) {
+      const requestedCustomerId =
+        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
+          ? body.customer.id
+          : undefined;
+      const targetCustomerId = isBackOfficeRole(auth.role)
+        ? (requestedCustomerId ?? auth.customerId)
+        : (auth.customerId ?? auth.userId);
+      storedCustomer = targetCustomerId
+        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
+        : null;
+    }
+
+    const quoteContext = await resolveQuoteContext({
+      auth,
+      body,
+      product,
+      inputs,
+      timestamp,
+      config: this.config,
+      storedCustomer,
+    });
+
+    const cartParsed = CartContextSchema.safeParse({
+      quantity: body.quantity ?? 1,
+      inputs,
+      metrics: quoteContext.metrics,
+      promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
+      customer: quoteContext.customer,
+      metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
+    });
+    if (!cartParsed.success) {
+      throw new KinetikValidationError(
+        'Invalid cart context',
+        cartParsed.error.issues.map((i) => ({
+          path: i.path.join('.'),
+          message: i.message,
+          code: i.code,
+        })),
+      );
+    }
+    const cartContext: CartContext = cartParsed.data;
+
+    const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
+    if (!envParsed.success) {
+      throw new KinetikValidationError(
+        'Invalid environment context',
+        envParsed.error.issues.map((i) => ({
+          path: i.path.join('.'),
+          message: i.message,
+          code: i.code,
+        })),
+      );
+    }
+    const environmentContext: EnvironmentContext = envParsed.data;
+
+    const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
+    if (!result.eligible) {
+      throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
+        details: {
+          rejections: result.rejections,
+          trace: result.trace,
+        },
+      });
+    }
+
+    if (result.totalMinor < 0) {
+      throw new HttpError(
+        422,
+        'INVALID_QUOTE_TOTAL',
+        `Quote total cannot be negative (${result.totalMinor})`,
+      );
+    }
+
+    return {
+      product,
+      ruleSet,
+      cartContext,
+      environmentContext,
+      result,
+      timestamp,
+    };
   }
 
   private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
@@ -686,7 +823,11 @@ export class Kinetik {
 
     // Authentication & tenant boundary middleware for all remaining /v1/* routes
     this.app.use('/v1/*', async (c, next) => {
-      if (c.req.path === '/v1/health' || c.req.path === PAYMENT_WEBHOOK_PATH) {
+      if (
+        c.req.path === '/v1/health' ||
+        c.req.path === PAYMENT_WEBHOOK_PATH ||
+        c.req.path === PUBLIC_ESTIMATE_PATH
+      ) {
         await next();
         return;
       }
@@ -924,126 +1065,63 @@ export class Kinetik {
       return c.json(success({ product, workflow, inventory }));
     });
 
+    // Stateless anonymous pricing estimate
+    this.app.post(PUBLIC_ESTIMATE_PATH, async (c) => {
+      if (this.config.publicEstimates === false) {
+        throw new HttpError(404, 'NOT_FOUND', `Route ${c.req.method} ${c.req.path} not found`);
+      }
+
+      const body = await readJsonBody(c);
+      const headerTenant = c.req.header('X-Kinetik-Tenant')?.trim();
+      const bodyTenant = typeof body.tenantId === 'string' ? body.tenantId.trim() : undefined;
+      const defaultTenant =
+        typeof this.config.publicEstimates === 'object' &&
+        this.config.publicEstimates !== null &&
+        typeof this.config.publicEstimates.defaultTenantId === 'string'
+          ? this.config.publicEstimates.defaultTenantId.trim()
+          : undefined;
+      const tenantId =
+        (headerTenant && headerTenant.length > 0 ? headerTenant : undefined) ??
+        (bodyTenant && bodyTenant.length > 0 ? bodyTenant : undefined) ??
+        (defaultTenant && defaultTenant.length > 0 ? defaultTenant : undefined);
+
+      if (!tenantId) {
+        throw new HttpError(
+          400,
+          'MISSING_TENANT',
+          'Tenant ID is required via X-Kinetik-Tenant header, body.tenantId, or publicEstimates.defaultTenantId',
+        );
+      }
+
+      const auth: KinetikAuthContext = {
+        userId: 'anonymous',
+        role: 'customer',
+        tenantId,
+      };
+      c.set('auth', auth);
+
+      const { product, ruleSet, result } = await this.evaluateQuoteRequest(auth, body, {
+        lookupStoredCustomer: false,
+      });
+
+      return c.json(
+        success({
+          estimate: result,
+          productId: product.id,
+          productSlug: product.slug,
+          ruleSetId: ruleSet.id,
+          ruleSetVersion: ruleSet.version,
+        }),
+      );
+    });
+
     // Pricing quote evaluation
     this.app.post('/v1/quotes', async (c) => {
       const auth = c.get('auth');
       const body = await readJsonBody(c);
 
-      const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
-      const productId = typeof body.productId === 'string' ? body.productId : undefined;
-      if (!productSlug && !productId) {
-        throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
-      }
-
-      const product = productId
-        ? await this.config.storage.getProductById(auth.tenantId, productId)
-        : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
-
-      if (!product || !product.active) {
-        throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
-      }
-
-      const ruleSetId =
-        typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
-      if (!ruleSetId) {
-        throw new HttpError(
-          400,
-          'MISSING_RULESET',
-          `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
-        );
-      }
-
-      if (!isBackOfficeRole(auth.role) && ruleSetId !== product.defaultRuleSetId) {
-        throw new HttpError(
-          403,
-          'RULESET_NOT_ALLOWED',
-          "Customers and operators can only be quoted with the product's default ruleset",
-        );
-      }
-
-      const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
-      if (!ruleSet) {
-        throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
-      }
-
-      const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
-      const inputCheck = validateProductInputs(product, inputs);
-      if (!inputCheck.success) {
-        throw inputCheck.error;
-      }
-
-      const timestamp = this.now();
-      const requestedCustomerId =
-        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
-          ? body.customer.id
-          : undefined;
-      const targetCustomerId = isBackOfficeRole(auth.role)
-        ? (requestedCustomerId ?? auth.customerId)
-        : (auth.customerId ?? auth.userId);
-      const storedCustomer = targetCustomerId
-        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
-        : null;
-
-      const quoteContext = await resolveQuoteContext({
-        auth,
-        body,
-        product,
-        inputs,
-        timestamp,
-        config: this.config,
-        storedCustomer,
-      });
-
-      const cartParsed = CartContextSchema.safeParse({
-        quantity: body.quantity ?? 1,
-        inputs,
-        metrics: quoteContext.metrics,
-        promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
-        customer: quoteContext.customer,
-        metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
-      });
-      if (!cartParsed.success) {
-        throw new KinetikValidationError(
-          'Invalid cart context',
-          cartParsed.error.issues.map((i) => ({
-            path: i.path.join('.'),
-            message: i.message,
-            code: i.code,
-          })),
-        );
-      }
-      const cartContext: CartContext = cartParsed.data;
-
-      const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
-      if (!envParsed.success) {
-        throw new KinetikValidationError(
-          'Invalid environment context',
-          envParsed.error.issues.map((i) => ({
-            path: i.path.join('.'),
-            message: i.message,
-            code: i.code,
-          })),
-        );
-      }
-      const environmentContext: EnvironmentContext = envParsed.data;
-
-      const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
-      if (!result.eligible) {
-        throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
-          details: {
-            rejections: result.rejections,
-            trace: result.trace,
-          },
-        });
-      }
-
-      if (result.totalMinor < 0) {
-        throw new HttpError(
-          422,
-          'INVALID_QUOTE_TOTAL',
-          `Quote total cannot be negative (${result.totalMinor})`,
-        );
-      }
+      const { product, ruleSet, cartContext, environmentContext, result, timestamp } =
+        await this.evaluateQuoteRequest(auth, body, { lookupStoredCustomer: true });
 
       const requestedTtlSeconds =
         typeof body.ttlSeconds === 'number' &&

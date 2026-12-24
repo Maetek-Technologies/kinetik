@@ -14,7 +14,7 @@ import type {
 import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KinetikProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
 
 afterEach(() => {
@@ -129,7 +129,7 @@ const workflow: CheckoutWorkflow = {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator', 'system'],
-          effects: [{ type: 'CAPTURE_PAYMENT' }],
+          effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
         },
       ],
     },
@@ -191,6 +191,11 @@ async function createTestEnv() {
     getAuthToken: () => 'op',
     fetch: serverFetch,
   });
+  const anonymousClient = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
+    tenantId: TENANT_ID,
+    fetch: serverFetch,
+  });
 
   const wrapper = ({ children }: { children: ReactNode }) => (
     <KinetikProvider client={customerClient} tenantId={TENANT_ID}>
@@ -198,7 +203,7 @@ async function createTestEnv() {
     </KinetikProvider>
   );
 
-  return { customerClient, operatorClient, payments, wrapper };
+  return { anonymousClient, customerClient, operatorClient, payments, storage, wrapper };
 }
 
 describe('@maetek/kinetik-react hooks', () => {
@@ -237,6 +242,50 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(result.current.rejections).toHaveLength(1);
     });
     expect(result.current.rejections[0]?.code).toBe('OUT_OF_ZONE');
+    expect(result.current.quote).toBeNull();
+  });
+
+  it('useQuote with estimateOnly calls client.estimateQuote and populates breakdown', async () => {
+    const { anonymousClient, storage } = await createTestEnv();
+    const estimateSpy = vi.spyOn(anonymousClient, 'estimateQuote');
+    const createQuoteSpy = vi.spyOn(anonymousClient, 'createQuote');
+    const saveQuoteSpy = vi.spyOn(storage, 'saveQuote');
+
+    const anonWrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={anonymousClient} tenantId={TENANT_ID}>
+        {children}
+      </KinetikProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ origin }: { origin: GeoPoint }) =>
+        useQuote(
+          'metroride-standard',
+          { origin, destination: DROPOFF, vehicleTier: 'standard' },
+          {
+            estimateOnly: true,
+            debounceMs: 10,
+            environment: { geofences: { downtown: GEOFENCE } },
+          },
+        ),
+      { initialProps: { origin: PICKUP }, wrapper: anonWrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.breakdown?.totalMinor).toBe(1500);
+    });
+    expect(result.current.quote).toBeNull();
+    expect(result.current.rejections).toHaveLength(0);
+    expect(estimateSpy).toHaveBeenCalledTimes(1);
+    expect(createQuoteSpy).not.toHaveBeenCalled();
+    expect(saveQuoteSpy).not.toHaveBeenCalled();
+
+    rerender({ origin: OUTSIDE });
+    await waitFor(() => {
+      expect(result.current.rejections).toHaveLength(1);
+    });
+    expect(result.current.rejections[0]?.code).toBe('OUT_OF_ZONE');
+    expect(result.current.breakdown).toBeNull();
     expect(result.current.quote).toBeNull();
   });
 

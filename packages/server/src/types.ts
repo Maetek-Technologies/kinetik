@@ -101,6 +101,11 @@ export interface KinetikCorsConfig {
   maxAge?: number;
 }
 
+export interface KinetikPublicEstimatesConfig {
+  /** Fallback tenant ID when neither `X-Kinetik-Tenant` nor `body.tenantId` is supplied. */
+  defaultTenantId?: string;
+}
+
 export interface KinetikServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
@@ -108,6 +113,12 @@ export interface KinetikServerConfig {
   auth: KinetikAuthConfig;
   /** Enables CORS headers and preflight `OPTIONS` handling before auth middleware. */
   cors?: boolean | KinetikCorsConfig;
+  /**
+   * Enables stateless anonymous price estimates at `POST /v1/quotes/estimate`.
+   * Pass `false` to disable (`404`), or `{ defaultTenantId }` to provide a fallback tenant.
+   * Default: `true`.
+   */
+  publicEstimates?: boolean | KinetikPublicEstimatesConfig;
   now?: () => string;
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;

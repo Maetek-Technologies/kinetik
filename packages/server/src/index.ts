@@ -30,6 +30,7 @@ export {
   type KinetikAuthConfig,
   type KinetikAuthContext,
   type KinetikCorsConfig,
+  type KinetikPublicEstimatesConfig,
   type KinetikServerConfig,
   type PendingPayment,
   type PricingContextRequest,

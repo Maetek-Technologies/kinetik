@@ -21,6 +21,8 @@ export type {
   CreateSessionResponse,
   DispatchEventRequest,
   DispatchEventResponse,
+  EstimateQuoteRequest,
+  EstimateQuoteResponse,
   ExecutedEffectSummary,
   FetchLike,
   GetCustomerResponse,

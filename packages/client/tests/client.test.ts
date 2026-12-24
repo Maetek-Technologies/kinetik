@@ -139,7 +139,11 @@ const workflow: CheckoutWorkflow = {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator'],
-          effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+          effects: [
+            { type: 'ASSIGN_OPERATOR' },
+            { type: 'RECALCULATE_FINAL_QUOTE' },
+            { type: 'CAPTURE_PAYMENT' },
+          ],
         },
       ],
     },
@@ -189,7 +193,7 @@ function createHarness() {
       fetch: serverFetch,
     });
 
-  return { makeClient, payments };
+  return { makeClient, payments, serverFetch };
 }
 
 describe('@maetek/kinetik-client', () => {
@@ -469,5 +473,44 @@ describe('@maetek/kinetik-client', () => {
 
     const unlinked = await adminClient.admin.unlinkCustomerIdentity('u_cust', 'clerk', 'clerk_123');
     expect(unlinked.identities.some((id) => id.provider === 'clerk')).toBe(false);
+  });
+
+  it('estimates quotes without auth token or when getAuthToken returns null', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+
+    const noTokenClient = createKinetikClient({
+      baseUrl: 'https://kinetik.test/',
+      tenantId: TENANT_ID,
+      fetch: harness.serverFetch,
+    });
+    const nullTokenClient = createKinetikClient({
+      baseUrl: 'https://kinetik.test/',
+      tenantId: TENANT_ID,
+      getAuthToken: () => null,
+      fetch: harness.serverFetch,
+    });
+
+    const first = await noTokenClient.estimateQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    expect(first.estimate.totalMinor).toBe(1000);
+    expect(first.productId).toBe('prod_ride');
+    expect(first.productSlug).toBe('city-ride');
+    expect(first.ruleSetId).toBe('rs_ride');
+    expect(first.ruleSetVersion).toBe(1);
+
+    const second = await nullTokenClient.estimateQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    expect(second.estimate.totalMinor).toBe(1200);
   });
 });

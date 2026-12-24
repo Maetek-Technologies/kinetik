@@ -23,6 +23,8 @@ import type {
   CreateSessionResponse,
   DispatchEventRequest,
   DispatchEventResponse,
+  EstimateQuoteRequest,
+  EstimateQuoteResponse,
   FetchLike,
   GetCustomerResponse,
   GetSessionResponse,
@@ -318,6 +320,7 @@ export class KinetikClient {
   private async buildHeaders(
     options?: RequestOptions,
     includeJson = false,
+    includeAuth = true,
   ): Promise<Record<string, string>> {
     const headers: Record<string, string> = { ...this.defaultHeaders };
 
@@ -329,7 +332,7 @@ export class KinetikClient {
       headers['X-Kinetik-Tenant'] = this.tenantId;
     }
 
-    if (this.getAuthToken) {
+    if (includeAuth && this.getAuthToken) {
       const token = await this.getAuthToken();
       if (token) {
         headers.Authorization = `Bearer ${token}`;
@@ -350,11 +353,11 @@ export class KinetikClient {
   private async request<T>(
     method: string,
     path: string,
-    params: { body?: unknown; options?: RequestOptions } = {},
+    params: { body?: unknown; options?: RequestOptions; includeAuth?: boolean } = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const hasBody = params.body !== undefined;
-    const headers = await this.buildHeaders(params.options, hasBody);
+    const headers = await this.buildHeaders(params.options, hasBody, params.includeAuth ?? true);
 
     const response = await this.fetchImpl(url, {
       method,
@@ -413,6 +416,17 @@ export class KinetikClient {
     return this.request<CreateQuoteResponse>('POST', '/v1/quotes', {
       body: input,
       options,
+    });
+  }
+
+  async estimateQuote(
+    input: EstimateQuoteRequest,
+    options?: RequestOptions,
+  ): Promise<EstimateQuoteResponse> {
+    return this.request<EstimateQuoteResponse>('POST', '/v1/quotes/estimate', {
+      body: input,
+      options,
+      includeAuth: false,
     });
   }
 
