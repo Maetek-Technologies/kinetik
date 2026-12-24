@@ -3,8 +3,13 @@ import {
   CheckoutSessionSchema,
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
+  type EnsurePaymentCustomerInput,
   KinetikWorkflowError,
+  type PaymentAdapter,
+  type PaymentCustomerRecord,
   PendingTransitionSchema,
+  type SessionPaymentEntry,
+  SessionPaymentEntrySchema,
   WorkflowEffectTypeSchema,
   canTransition,
   createCheckoutSession,
@@ -13,6 +18,7 @@ import {
   safeValidateWorkflow,
   transitionSession,
   validateWorkflow,
+  validateWorkflowGraph,
 } from '../src/index';
 import {
   linearRetailWorkflow,
@@ -23,6 +29,7 @@ import {
 
 const customer = { id: 'usr_cust_1', role: 'customer' as const };
 const operator = { id: 'usr_drv_1', role: 'operator' as const };
+const admin = { id: 'usr_admin_1', role: 'admin' as const };
 
 describe('checkout workflow state machine', () => {
   it('executes linear retail flow (Cart -> Pay -> Receipt)', () => {
@@ -293,22 +300,29 @@ describe('checkout workflow state machine', () => {
     });
     expect(danglingTarget.success).toBe(false);
 
-    const terminalWithOutgoing = safeValidateWorkflow({
+    const terminalToNonTerminal = safeValidateWorkflow({
       id: 'wf_bad_term',
       tenantId: 'tnt',
       name: 'Bad Terminal',
-      initialState: 'Done',
+      initialState: 'Active',
       states: {
+        Active: {
+          id: 'Active',
+          label: 'Active',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [{ event: 'FINISH', target: 'Done', allowedActors: ['customer'] }],
+        },
         Done: {
           id: 'Done',
           label: 'Done',
           terminal: true,
           uiStepSchema: { stepType: 'receipt' },
-          transitions: [{ event: 'RESTART', target: 'Done', allowedActors: ['system'] }],
+          transitions: [{ event: 'REOPEN', target: 'Active', allowedActors: ['system'] }],
         },
       },
     });
-    expect(terminalWithOutgoing.success).toBe(false);
+    expect(terminalToNonTerminal.success).toBe(false);
 
     const inescapableLoop = safeValidateWorkflow({
       id: 'wf_loop',
@@ -766,5 +780,227 @@ describe('checkout workflow state machine', () => {
         actor: { id: 'usr_cust_other', role: 'customer' },
       }),
     ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+  });
+
+  it('allows declared terminal-to-terminal transitions (e.g. Paid -> Refunded) while setting status completed', () => {
+    const wfPostCompletion: CheckoutWorkflow = {
+      id: 'wf_post_completion_refund',
+      tenantId: 'tnt',
+      name: 'Post-Completion Refund Workflow',
+      version: 1,
+      initialState: 'Checkout',
+      states: {
+        Checkout: {
+          id: 'Checkout',
+          label: 'Checkout',
+          terminal: false,
+          uiStepSchema: { stepType: 'payment_authorization' },
+          transitions: [
+            {
+              event: 'PAY',
+              target: 'Paid',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CAPTURE_PAYMENT' }, { type: 'COLLECT_PAYMENT_SHORTFALL' }],
+            },
+          ],
+        },
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'REFUND',
+              target: 'Refunded',
+              allowedActors: ['admin'],
+              effects: [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Refunded: {
+          id: 'Refunded',
+          label: 'Refunded',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    expect(validateWorkflowGraph(wfPostCompletion)).toEqual([]);
+    expect(validateWorkflow(wfPostCompletion).id).toBe('wf_post_completion_refund');
+
+    const { session: initial } = createCheckoutSession(wfPostCompletion, {
+      id: 'sess_post_refund_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-24T10:00:00Z',
+    });
+
+    const paid = transitionSession(wfPostCompletion, initial, {
+      event: 'PAY',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00Z',
+    });
+    expect(paid.session.currentState).toBe('Paid');
+    expect(paid.session.status).toBe('completed');
+    expect(paid.effectsToExecute.map((e) => e.type)).toEqual([
+      'CAPTURE_PAYMENT',
+      'COLLECT_PAYMENT_SHORTFALL',
+    ]);
+
+    expect(
+      getAvailableTransitions(wfPostCompletion, paid.session, admin).map((t) => t.event),
+    ).toEqual(['REFUND']);
+    expect(getAvailableTransitions(wfPostCompletion, paid.session, customer)).toEqual([]);
+
+    const refunded = transitionSession(wfPostCompletion, paid.session, {
+      event: 'REFUND',
+      actor: admin,
+      timestamp: '2026-12-24T10:05:00Z',
+    });
+    expect(refunded.session.currentState).toBe('Refunded');
+    expect(refunded.session.status).toBe('completed');
+    expect(refunded.effectsToExecute.map((e) => e.type)).toEqual(['REFUND_PAYMENT']);
+    expect(getAvailableTransitions(wfPostCompletion, refunded.session, admin)).toEqual([]);
+  });
+
+  it('rejects terminal state transitioning to a non-terminal state in validateWorkflowGraph', () => {
+    const issues = validateWorkflowGraph({
+      initialState: 'InProgress',
+      states: {
+        InProgress: {
+          id: 'InProgress',
+          label: 'In Progress',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'COMPLETE',
+              target: 'Paid',
+              allowedActors: ['operator'],
+            },
+          ],
+        },
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'REOPEN',
+              target: 'InProgress',
+              allowedActors: ['admin'],
+            },
+          ],
+        },
+      },
+    });
+
+    expect(issues.map((i) => i.code)).toContain('TERMINAL_TO_NON_TERMINAL');
+    expect(
+      safeValidateWorkflow({
+        id: 'wf_term_to_non_term',
+        tenantId: 'tnt',
+        name: 'Invalid Terminal To Non-Terminal',
+        version: 1,
+        initialState: 'InProgress',
+        states: {
+          InProgress: {
+            id: 'InProgress',
+            label: 'In Progress',
+            terminal: false,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [{ event: 'COMPLETE', target: 'Paid', allowedActors: ['operator'] }],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [{ event: 'REOPEN', target: 'InProgress', allowedActors: ['admin'] }],
+          },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('still rejects events on terminal states with no declared transitions', () => {
+    const { session: initial } = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_terminal_leaf_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-24T10:00:00Z',
+    });
+    const pay = transitionSession(linearRetailWorkflow, initial, {
+      event: 'PROCEED_TO_PAY',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00Z',
+    });
+    const receipt = transitionSession(linearRetailWorkflow, pay.session, {
+      event: 'SUBMIT_PAYMENT',
+      actor: customer,
+      payload: { paymentMethodId: 'pm_card_visa' },
+      timestamp: '2026-12-24T10:02:00Z',
+    });
+
+    expect(receipt.session.currentState).toBe('Receipt');
+    expect(receipt.session.status).toBe('completed');
+    expect(getAvailableTransitions(linearRetailWorkflow, receipt.session, admin)).toEqual([]);
+    expect(
+      canTransition(linearRetailWorkflow, receipt.session, {
+        event: 'REFUND',
+        actor: admin,
+      }),
+    ).toMatchObject({ allowed: false, code: 'TRANSITION_FROM_TERMINAL_STATE' });
+    expect(() =>
+      transitionSession(linearRetailWorkflow, receipt.session, {
+        event: 'REFUND',
+        actor: admin,
+        timestamp: '2026-12-24T10:03:00Z',
+      }),
+    ).toThrow(KinetikWorkflowError);
+  });
+
+  it('validates SessionPaymentEntrySchema, COLLECT_PAYMENT_SHORTFALL, and PaymentAdapter.ensureCustomer contract', async () => {
+    expect(WorkflowEffectTypeSchema.safeParse('COLLECT_PAYMENT_SHORTFALL').success).toBe(true);
+
+    const validEntry: SessionPaymentEntry = {
+      paymentIntentId: 'pi_shortfall_1',
+      kind: 'shortfall',
+      status: 'captured',
+      currency: 'USD',
+      authorizedAmountMinor: 500,
+      capturedAmountMinor: 500,
+      refundedAmountMinor: 0,
+      paymentMethodId: 'pm_card_visa',
+      createdAt: '2026-12-24T10:00:00Z',
+      updatedAt: '2026-12-24T10:00:05Z',
+    };
+    expect(SessionPaymentEntrySchema.parse(validEntry)).toEqual(validEntry);
+    expect(
+      SessionPaymentEntrySchema.safeParse({
+        ...validEntry,
+        kind: 'invalid_kind',
+      }).success,
+    ).toBe(false);
+
+    const ensureCustomerFn: NonNullable<PaymentAdapter['ensureCustomer']> = async (
+      input: EnsurePaymentCustomerInput,
+    ): Promise<PaymentCustomerRecord> => ({
+      provider: 'memory',
+      paymentCustomerId: `cus_${input.tenantId}_${input.customerId}`,
+    });
+    const provisioned = await ensureCustomerFn({
+      tenantId: 'tnt_1',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+      name: 'Demo Rider',
+      idempotencyKey: 'idem_cus_1',
+    });
+    expect(provisioned).toEqual({
+      provider: 'memory',
+      paymentCustomerId: 'cus_tnt_1_cust_1',
+    });
   });
 });

@@ -250,6 +250,21 @@ export interface RefundPaymentInput {
   reason?: string;
 }
 
+export interface EnsurePaymentCustomerInput {
+  tenantId: string;
+  customerId: string;
+  email?: string;
+  name?: string;
+  phone?: string;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface PaymentCustomerRecord {
+  provider: string;
+  paymentCustomerId: string;
+}
+
 /**
  * Implementations must be idempotent per idempotencyKey, and must throw:
  * - KinetikError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
@@ -267,6 +282,11 @@ export interface PaymentAdapter {
   releaseHold(input: ReleasePaymentHoldInput): Promise<PaymentIntentRecord>;
   refund(input: RefundPaymentInput): Promise<PaymentIntentRecord>;
   getPaymentIntent(tenantId: string, paymentIntentId: string): Promise<PaymentIntentRecord | null>;
+  /**
+   * Provisions or returns a provider-side customer record (e.g. Stripe `cus_*`) for the given
+   * Kinetik customer. Implementations must be idempotent per idempotencyKey.
+   */
+  ensureCustomer?(input: EnsurePaymentCustomerInput): Promise<PaymentCustomerRecord>;
   /**
    * Verifies a webhook and returns the payment it is about, or null for irrelevant events. Must
    * throw a KinetikError when the signature is invalid.

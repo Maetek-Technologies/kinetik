@@ -362,4 +362,53 @@ describe('pricing & rules engine (MetroRide)', () => {
     );
     expect(RuleConditionSchema.safeParse({ fact: 'actor.id', operator: 'eq' }).success).toBe(false);
   });
+
+  it('skips eligibility phase when skipEligibility is true', () => {
+    const ruleSetWith30MileMax = {
+      ...metrorideRuleSet,
+      rules: metrorideRuleSet.rules.map((rule) =>
+        rule.id === 'elig_max_distance'
+          ? {
+              ...rule,
+              conditions: {
+                all: [{ fact: 'metrics.distanceMiles', operator: 'gt' as const, value: 30 }],
+              },
+            }
+          : rule,
+      ),
+    };
+    const cart = {
+      quantity: 1,
+      inputs: {
+        origin: DOWNTOWN_PICKUP,
+        destination: DOWNTOWN_DROPOFF,
+        vehicleTier: 'standard',
+        passengerCount: 2,
+      },
+      metrics: { distanceMiles: 50, durationMinutes: 60 },
+    };
+    const env = {
+      timestamp: '2026-12-22T14:00:00Z',
+      hourOfDay: 14,
+      geofences: { downtown: METRORIDE_GEOFENCE },
+    };
+
+    const defaultQuote = evaluatePricing(metrorideStandardProduct, cart, env, ruleSetWith30MileMax);
+    expect(defaultQuote.eligible).toBe(false);
+    expect(defaultQuote.rejections.map((r) => r.code)).toEqual(['MAX_DISTANCE_EXCEEDED']);
+    expect(defaultQuote.totalMinor).toBe(0);
+
+    const meteredQuote = evaluatePricing(
+      metrorideStandardProduct,
+      cart,
+      env,
+      ruleSetWith30MileMax,
+      { skipEligibility: true },
+    );
+    expect(meteredQuote.eligible).toBe(true);
+    expect(meteredQuote.rejections).toEqual([]);
+    expect(meteredQuote.totalMinor).toBeGreaterThan(0);
+    expect(meteredQuote.trace.some((entry) => entry.phase === 'eligibility')).toBe(false);
+    assertQuoteInvariants(meteredQuote);
+  });
 });

@@ -196,7 +196,7 @@ export function canTransition(
     };
   }
 
-  if (currentNode.terminal || session.status === 'completed') {
+  if (currentNode.terminal && currentNode.transitions.length === 0) {
     return {
       allowed: false,
       code: 'TRANSITION_FROM_TERMINAL_STATE',
@@ -306,7 +306,7 @@ export function getAvailableTransitions(
   payload?: Record<string, unknown>,
 ): WorkflowTransition[] {
   const currentNode = workflow.states[session.currentState];
-  if (!currentNode || currentNode.terminal || session.status === 'completed') {
+  if (!currentNode || (currentNode.terminal && currentNode.transitions.length === 0)) {
     return [];
   }
 

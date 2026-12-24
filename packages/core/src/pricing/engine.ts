@@ -504,11 +504,16 @@ function applyPricingAction(
   }
 }
 
+export interface EvaluatePricingOptions {
+  skipEligibility?: boolean;
+}
+
 export function evaluatePricing(
   productInput: Product,
   cartContextInput: CartContext,
   environmentContextInput: EnvironmentContext,
   ruleSetInput: RuleSet,
+  options?: EvaluatePricingOptions,
 ): QuoteResult {
   const productParsed = ProductSchema.safeParse(productInput);
   if (!productParsed.success) {
@@ -558,58 +563,60 @@ export function evaluatePricing(
   let runningTotalMinor = 0;
 
   // Phase 1: Eligibility — evaluate all enabled eligibility rules to capture every rejection.
-  const eligibilityRules = sortRulesDeterministically(
-    ruleSet.rules.filter((rule) => rule.phase === 'eligibility'),
-  );
+  if (options?.skipEligibility !== true) {
+    const eligibilityRules = sortRulesDeterministically(
+      ruleSet.rules.filter((rule) => rule.phase === 'eligibility'),
+    );
 
-  for (const rule of eligibilityRules) {
-    const condResult = evaluateConditionGroup(rule.conditions, evaluationContext);
-    const ruleRejections: EligibilityRejection[] = [];
+    for (const rule of eligibilityRules) {
+      const condResult = evaluateConditionGroup(rule.conditions, evaluationContext);
+      const ruleRejections: EligibilityRejection[] = [];
 
-    if (condResult.matched) {
-      for (const action of rule.actions) {
-        if (action.type === 'reject') {
-          const rejection: EligibilityRejection = {
-            code: action.code,
-            message: action.message,
-            ruleId: rule.id,
-            ruleName: rule.name,
-          };
-          ruleRejections.push(rejection);
-          rejections.push(rejection);
+      if (condResult.matched) {
+        for (const action of rule.actions) {
+          if (action.type === 'reject') {
+            const rejection: EligibilityRejection = {
+              code: action.code,
+              message: action.message,
+              ruleId: rule.id,
+              ruleName: rule.name,
+            };
+            ruleRejections.push(rejection);
+            rejections.push(rejection);
+          }
         }
       }
+
+      trace.push({
+        ruleId: rule.id,
+        ruleName: rule.name,
+        phase: 'eligibility',
+        priority: rule.priority,
+        matched: condResult.matched,
+        conditionResults: condResult.details,
+        lineItemsAdded: [],
+        rejections: ruleRejections,
+        subtotalBeforeMinor: 0,
+        subtotalAfterMinor: 0,
+      });
     }
 
-    trace.push({
-      ruleId: rule.id,
-      ruleName: rule.name,
-      phase: 'eligibility',
-      priority: rule.priority,
-      matched: condResult.matched,
-      conditionResults: condResult.details,
-      lineItemsAdded: [],
-      rejections: ruleRejections,
-      subtotalBeforeMinor: 0,
-      subtotalAfterMinor: 0,
-    });
-  }
-
-  if (rejections.length > 0) {
-    return {
-      eligible: false,
-      currency: ruleSet.currency,
-      rejections,
-      lineItems: [],
-      subtotalMinor: 0,
-      totalMinor: 0,
-      phaseTotals: { base_rate: 0, modifiers: 0, fees_and_taxes: 0 },
-      trace,
-      ruleSetId: ruleSet.id,
-      ruleSetVersion: ruleSet.version,
-      productId: product.id,
-      evaluatedAt: environmentContext.timestamp,
-    };
+    if (rejections.length > 0) {
+      return {
+        eligible: false,
+        currency: ruleSet.currency,
+        rejections,
+        lineItems: [],
+        subtotalMinor: 0,
+        totalMinor: 0,
+        phaseTotals: { base_rate: 0, modifiers: 0, fees_and_taxes: 0 },
+        trace,
+        ruleSetId: ruleSet.id,
+        ruleSetVersion: ruleSet.version,
+        productId: product.id,
+        evaluatedAt: environmentContext.timestamp,
+      };
+    }
   }
 
   // Phases 2–4: base_rate -> modifiers -> fees_and_taxes

@@ -477,6 +477,27 @@ function resolveMeteredReplayInputs(
   };
 }
 
+function didFinalQuoteSkipEligibility(
+  session: CheckoutSession,
+  baselineFinal: QuoteResult,
+  pinnedRuleSet: RuleSet,
+): boolean {
+  if (pinnedRuleSet.rules.some((rule) => rule.enabled && rule.phase === 'eligibility')) {
+    return !baselineFinal.trace.some((entry) => entry.phase === 'eligibility');
+  }
+  for (let i = session.history.length - 1; i >= 0; i -= 1) {
+    const entry = session.history[i];
+    if (!entry) {
+      continue;
+    }
+    const recalc = entry.effectsEmitted.find((effect) => effect.type === 'RECALCULATE_FINAL_QUOTE');
+    if (recalc) {
+      return recalc.params?.enforceEligibility !== true;
+    }
+  }
+  return false;
+}
+
 /**
  * Re-evaluates a session's stored quote (and optional metered final quote) against its pinned
  * ruleset version to prove zero drift, and optionally diffs the same inputs against a candidate ruleset.
@@ -498,6 +519,9 @@ export function replaySessionPricing(input: ReplaySessionPricingInput): SessionR
 
   const baselineFinal = extractFinalQuote(session.context.finalQuote);
   const meteredInputs = baselineFinal ? resolveMeteredReplayInputs(session, quote) : null;
+  const finalOptions = baselineFinal
+    ? { skipEligibility: didFinalQuoteSkipEligibility(session, baselineFinal, pinnedRuleSet) }
+    : undefined;
 
   const finalMetered =
     baselineFinal && meteredInputs
@@ -509,6 +533,7 @@ export function replaySessionPricing(input: ReplaySessionPricingInput): SessionR
             { ...quote.cartContext, metrics: meteredInputs.metrics },
             { ...quote.environmentContext, timestamp: meteredInputs.timestamp },
             pinnedRuleSet,
+            finalOptions,
           ),
           { id: pinnedRuleSet.id, version: pinnedRuleSet.version },
         )
@@ -533,6 +558,7 @@ export function replaySessionPricing(input: ReplaySessionPricingInput): SessionR
               { ...quote.cartContext, metrics: meteredInputs.metrics },
               { ...quote.environmentContext, timestamp: meteredInputs.timestamp },
               candidateRuleSet,
+              finalOptions,
             ),
             candidateRef,
           )

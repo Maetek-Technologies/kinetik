@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ConditionGroupSchema } from '../pricing/schema';
 import { JsonSchemaObjectSchema } from '../primitives/json-schema';
+import { CurrencyCodeSchema } from '../primitives/money';
 
 export const WorkflowActorRoleSchema = z.enum(['customer', 'operator', 'system', 'admin']);
 
@@ -9,6 +10,7 @@ export type WorkflowActorRole = z.infer<typeof WorkflowActorRoleSchema>;
 export const WorkflowEffectTypeSchema = z.enum([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
+  'COLLECT_PAYMENT_SHORTFALL',
   'RELEASE_PAYMENT_HOLD',
   'REFUND_PAYMENT',
   'EMIT_DISPATCH_EVENT',
@@ -89,7 +91,7 @@ export interface WorkflowGraphIssue {
  * 2. each states record key matches its node.id
  * 3. every transition target exists in states
  * 4. at least one terminal state exists
- * 5. terminal states have zero outgoing transitions
+ * 5. terminal states may only transition to other terminal states
  * 6. non-terminal states have at least one outgoing transition
  * 7. all states are reachable from initialState (forward BFS)
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
@@ -131,13 +133,6 @@ export function validateWorkflowGraph(workflow: {
 
     if (node.terminal) {
       terminalStates.push(key);
-      if (node.transitions.length > 0) {
-        issues.push({
-          path: `states.${key}.transitions`,
-          code: 'TERMINAL_HAS_TRANSITIONS',
-          message: `Terminal state "${key}" cannot have outgoing transitions`,
-        });
-      }
     } else if (node.transitions.length === 0) {
       issues.push({
         path: `states.${key}.transitions`,
@@ -159,6 +154,14 @@ export function validateWorkflowGraph(workflow: {
         });
       } else {
         reverseAdj.get(transition.target)?.push(key);
+        const targetNode = workflow.states[transition.target];
+        if (node.terminal && targetNode && !targetNode.terminal) {
+          issues.push({
+            path: `states.${key}.transitions.${i}.target`,
+            code: 'TERMINAL_TO_NON_TERMINAL',
+            message: `Terminal state "${key}" cannot transition to non-terminal state "${transition.target}"`,
+          });
+        }
       }
     }
   }
@@ -316,6 +319,35 @@ export const RESERVED_CONTEXT_KEYS = [
 export function findReservedContextKeys(input: Record<string, unknown>): string[] {
   return RESERVED_CONTEXT_KEYS.filter((key) => Object.hasOwn(input, key));
 }
+
+export const SessionPaymentKindSchema = z.enum(['hold', 'direct', 'shortfall']);
+
+export type SessionPaymentKind = z.infer<typeof SessionPaymentKindSchema>;
+
+export const SessionPaymentStatusSchema = z.enum([
+  'requires_action',
+  'processing',
+  'authorized',
+  'captured',
+  'released',
+  'refunded',
+  'failed',
+]);
+
+export const SessionPaymentEntrySchema = z.object({
+  paymentIntentId: z.string().min(1),
+  kind: SessionPaymentKindSchema,
+  status: SessionPaymentStatusSchema,
+  currency: CurrencyCodeSchema,
+  authorizedAmountMinor: z.number().int().min(0),
+  capturedAmountMinor: z.number().int().min(0),
+  refundedAmountMinor: z.number().int().min(0),
+  paymentMethodId: z.string().min(1).optional(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+
+export type SessionPaymentEntry = z.infer<typeof SessionPaymentEntrySchema>;
 
 /**
  * Journal of a transition whose side effects have started but whose outcome is not committed yet.
