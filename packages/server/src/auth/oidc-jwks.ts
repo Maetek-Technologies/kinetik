@@ -37,6 +37,8 @@ export interface OidcJwksVerifierConfig {
   jwksCacheTtlMs?: number;
   /** Allowed clock skew in seconds for `exp` / `nbf`. Default: 60. */
   clockToleranceSeconds?: number;
+  /** Require a finite numeric `exp` claim on verified JWTs. Default: true. */
+  requireExpiration?: boolean;
   /** Custom `fetch` implementation for JWKS retrieval. */
   fetch?: typeof globalThis.fetch;
   /** Clock override for testing. */
@@ -107,6 +109,7 @@ export function createOidcJwksVerifier(config: OidcJwksVerifierConfig): Identity
 
   const cacheTtlMs = config.jwksCacheTtlMs ?? 300_000;
   const clockToleranceSeconds = config.clockToleranceSeconds ?? 60;
+  const requireExpiration = config.requireExpiration ?? true;
   const fetchFn = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const nowMs = config.nowMs ?? (() => Date.now());
 
@@ -241,7 +244,15 @@ export function createOidcJwksVerifier(config: OidcJwksVerifierConfig): Identity
       }
 
       const nowSeconds = Math.floor(nowMs() / 1000);
-      if (typeof claims.exp === 'number' && nowSeconds > claims.exp + clockToleranceSeconds) {
+      if (claims.exp === undefined) {
+        if (requireExpiration) {
+          return null;
+        }
+      } else if (
+        typeof claims.exp !== 'number' ||
+        !Number.isFinite(claims.exp) ||
+        nowSeconds > claims.exp + clockToleranceSeconds
+      ) {
         return null;
       }
       if (typeof claims.nbf === 'number' && nowSeconds + clockToleranceSeconds < claims.nbf) {

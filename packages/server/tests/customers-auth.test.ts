@@ -385,4 +385,129 @@ describe('Customer profiles & multi-IdP OIDC/JWKS auth', () => {
     });
     expect(suspendedRes.status).toBe(403);
   });
+
+  async function createRsaVerifierSetup(options?: { requireExpiration?: boolean }) {
+    const nowSeconds = Math.floor(Date.parse('2026-12-23T12:00:00Z') / 1000);
+    const nowMs = () => nowSeconds * 1000;
+    const nowIso = () => '2026-12-23T12:00:00Z';
+
+    const rsaPair = await globalThis.crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify'],
+    );
+    const rsaJwk = {
+      ...(await globalThis.crypto.subtle.exportKey('jwk', rsaPair.publicKey)),
+      kid: 'clerk-1',
+      use: 'sig',
+      alg: 'RS256',
+    };
+
+    const verifier = createOidcJwksVerifier({
+      provider: 'clerk',
+      issuer: 'https://clerk.example.com',
+      audience: 'kinetik-api',
+      jwks: { keys: [rsaJwk] },
+      defaultTenantId: 'tnt_1',
+      requireExpiration: options?.requireExpiration,
+      nowMs,
+    });
+
+    return { nowSeconds, nowIso, rsaPair, verifier };
+  }
+
+  it('rejects OIDC tokens without an exp claim by default', async () => {
+    const { nowIso, rsaPair, verifier } = await createRsaVerifierSetup();
+
+    const tokenWithoutExp = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_no_exp',
+    });
+
+    const req = new Request('https://api.example.com/v1/customers/me', {
+      headers: { Authorization: `Bearer ${tokenWithoutExp}` },
+    });
+    expect(await verifier.verify(req)).toBeNull();
+
+    const storage = new MemoryStorageAdapter();
+    const server = createKinetikServer({
+      storage,
+      payments: {
+        createHold: vi.fn(),
+        capture: vi.fn(),
+        releaseHold: vi.fn(),
+        refund: vi.fn(),
+        getPaymentIntent: vi.fn(async () => null),
+      },
+      eventBus: new MemoryEventBusAdapter(),
+      now: nowIso,
+      auth: createMultiIdpAuth({
+        storage,
+        now: nowIso,
+        providers: [verifier],
+      }),
+    });
+
+    const res = await server.app.request('/v1/customers/me', {
+      headers: { Authorization: `Bearer ${tokenWithoutExp}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects OIDC tokens with non-finite or string exp', async () => {
+    const { nowSeconds, rsaPair, verifier } = await createRsaVerifierSetup();
+    const { verifier: verifierRelaxed } = await createRsaVerifierSetup({
+      requireExpiration: false,
+    });
+
+    const stringExpToken = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_str_exp',
+      exp: String(nowSeconds + 3600),
+    });
+    const nullExpToken = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_null_exp',
+      exp: null,
+    });
+
+    for (const badToken of [stringExpToken, nullExpToken]) {
+      const req = new Request('https://api.example.com/v1/customers/me', {
+        headers: { Authorization: `Bearer ${badToken}` },
+      });
+      expect(await verifier.verify(req)).toBeNull();
+      // Even when requireExpiration is false, a present but invalid exp must be rejected
+      expect(await verifierRelaxed.verify(req)).toBeNull();
+    }
+  });
+
+  it('allows missing exp only when requireExpiration is explicitly false', async () => {
+    const { rsaPair, verifier } = await createRsaVerifierSetup({ requireExpiration: false });
+
+    const tokenWithoutExp = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_no_exp',
+    });
+
+    const req = new Request('https://api.example.com/v1/customers/me', {
+      headers: { Authorization: `Bearer ${tokenWithoutExp}` },
+    });
+    expect(await verifier.verify(req)).toEqual(
+      expect.objectContaining({
+        provider: 'clerk',
+        subject: 'clerk_user_no_exp',
+        tenantId: 'tnt_1',
+        role: 'customer',
+      }),
+    );
+  });
 });
