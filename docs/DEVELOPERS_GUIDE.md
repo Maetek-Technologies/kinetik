@@ -1052,8 +1052,9 @@ const sneakerProduct: PhysicalGood = {
   defaultWorkflowId: 'wf_retail',
   active: true,
   inputSchema: { type: 'object', properties: {} },
-  inventoryTracking: {
-    enabled: true,
+  fulfillmentConfig: {
+    requiresShipping: true,
+    inventoryTracking: true,
     sku: 'AERO-RUN-001',
   },
 };

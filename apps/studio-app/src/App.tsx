@@ -7,19 +7,22 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import {
-  DEMO_TOKENS,
-  METRORIDE_TENANT_ID,
-  metrorideRuleSet,
-  metrorideStandardProduct,
-  metrorideWorkflow,
-} from '@maetek/kinetik-example-rideshare';
+import { DEMO_TOKENS } from '@maetek/kinetik-example-rideshare';
 import { KinetikTargetProvider } from '@maetek/kinetik-ui';
 import { useEffect, useState } from 'react';
 import { MobileSimulator } from './components/MobileSimulator';
 import { ProductBuilder } from './components/ProductBuilder';
 import { RuleSandbox } from './components/RuleSandbox';
+import { TemplatePickerBar } from './components/TemplatePickerBar';
+import { UseInMyAppDrawer } from './components/UseInMyAppDrawer';
 import { WorkflowEditor } from './components/WorkflowEditor';
+import {
+  STUDIO_TEMPLATES,
+  type StudioTemplate,
+  type StudioTemplateId,
+  cloneTemplateWorkspace,
+  getStudioTemplate,
+} from './data/templates';
 
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
 
@@ -34,17 +37,21 @@ interface StudioWorkspace {
   product: Product;
   ruleSet: RuleSet;
   workflow: CheckoutWorkflow;
+  templateId: StudioTemplateId | null;
 }
 
 function defaultWorkspace(): StudioWorkspace {
+  const rideshare = STUDIO_TEMPLATES[0] as StudioTemplate;
   return {
-    product: { ...metrorideStandardProduct },
-    ruleSet: { ...metrorideRuleSet },
-    workflow: { ...metrorideWorkflow },
+    ...cloneTemplateWorkspace(rideshare),
+    templateId: rideshare.id,
   };
 }
 
-function validateWorkspaceBundle(raw: unknown): StudioWorkspace {
+function validateWorkspaceBundle(
+  raw: unknown,
+  templateId: StudioTemplateId | null = null,
+): StudioWorkspace {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('Workspace JSON must be an object containing product, ruleSet, and workflow.');
   }
@@ -53,10 +60,13 @@ function validateWorkspaceBundle(raw: unknown): StudioWorkspace {
     product: validateProduct(bundle.product),
     ruleSet: validateRuleSet(bundle.ruleSet),
     workflow: validateWorkflow(bundle.workflow),
+    templateId,
   };
 }
 
-function encodeShareState(workspace: StudioWorkspace): string {
+function encodeShareState(
+  workspace: Pick<StudioWorkspace, 'product' | 'ruleSet' | 'workflow'>,
+): string {
   const bytes = new TextEncoder().encode(JSON.stringify(workspace));
   let binary = '';
   for (const byte of bytes) {
@@ -75,13 +85,14 @@ function decodeShareState(encoded: string): StudioWorkspace | null {
       bytes[i] = binary.charCodeAt(i);
     }
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
-    return validateWorkspaceBundle(parsed);
+    return validateWorkspaceBundle(parsed, null);
   } catch {
     return null;
   }
 }
 
 function loadInitialWorkspace(): StudioWorkspace {
+  // 1. Share link hash
   try {
     const hash = globalThis.window?.location?.hash ?? '';
     if (hash.startsWith('#state=')) {
@@ -94,11 +105,29 @@ function loadInitialWorkspace(): StudioWorkspace {
     // Ignore malformed share links
   }
 
+  // 2. ?template=<id> query parameter (used by "Open in Studio" links from docs)
+  try {
+    const search = globalThis.window?.location?.search ?? '';
+    const templateParam = new URLSearchParams(search).get('template');
+    const matchedTemplate = getStudioTemplate(templateParam);
+    if (matchedTemplate) {
+      return {
+        ...cloneTemplateWorkspace(matchedTemplate),
+        templateId: matchedTemplate.id,
+      };
+    }
+  } catch {
+    // Ignore invalid URL query params
+  }
+
+  // 3. Persisted localStorage workspace
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(STUDIO_STORAGE_KEY);
       if (raw) {
-        return validateWorkspaceBundle(JSON.parse(raw));
+        const parsed = JSON.parse(raw) as Partial<StudioWorkspace>;
+        const tplId = getStudioTemplate(parsed.templateId ?? undefined)?.id ?? null;
+        return validateWorkspaceBundle(parsed, tplId);
       }
     }
   } catch {
@@ -111,13 +140,14 @@ function loadInitialWorkspace(): StudioWorkspace {
 export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [tab, setTab] = useState<StudioTab>(initialTab);
   const [initial] = useState<StudioWorkspace>(() => loadInitialWorkspace());
+  const [templateId, setTemplateId] = useState<StudioTemplateId | null>(initial.templateId);
   const [product, setProduct] = useState<Product>(initial.product);
   const [ruleSet, setRuleSet] = useState<RuleSet>(initial.ruleSet);
   const [workflow, setWorkflow] = useState<CheckoutWorkflow>(initial.workflow);
 
   const [targetUrl, setTargetUrl] = useState('http://localhost:4000');
   const [adminToken, setAdminToken] = useState<string>(DEMO_TOKENS.admin);
-  const [showJson, setShowJson] = useState(false);
+  const [showUseInApp, setShowUseInApp] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [importText, setImportText] = useState('');
   const [publishStatus, setPublishStatus] = useState<string | null>(null);
@@ -127,12 +157,33 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   useEffect(() => {
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(STUDIO_STORAGE_KEY, JSON.stringify({ product, ruleSet, workflow }));
+        localStorage.setItem(
+          STUDIO_STORAGE_KEY,
+          JSON.stringify({ product, ruleSet, workflow, templateId }),
+        );
       }
     } catch {
       // Ignore storage quota or restricted environments
     }
-  }, [product, ruleSet, workflow]);
+  }, [product, ruleSet, workflow, templateId]);
+
+  const handleSelectTemplate = (id: StudioTemplateId) => {
+    const tpl = getStudioTemplate(id);
+    if (!tpl) return;
+    const next = cloneTemplateWorkspace(tpl);
+    setTemplateId(tpl.id);
+    setProduct(next.product);
+    setRuleSet(next.ruleSet);
+    setWorkflow(next.workflow);
+    setPublishError(null);
+    setPublishStatus(`Loaded ${tpl.name} template (${tpl.product.slug}).`);
+    try {
+      const basePath = globalThis.window?.location?.pathname ?? '/';
+      globalThis.window?.history?.replaceState(null, '', `${basePath}?template=${tpl.id}`);
+    } catch {
+      // Ignore history errors in restricted environments
+    }
+  };
 
   const handlePublish = async () => {
     setPublishing(true);
@@ -143,7 +194,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         publishClient ??
         createKinetikClient({
           baseUrl: targetUrl,
-          tenantId: METRORIDE_TENANT_ID,
+          tenantId: product.tenantId,
           getAuthToken: () => adminToken,
         });
 
@@ -163,7 +214,8 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setPublishStatus(null);
     try {
       const parsed = JSON.parse(importText) as unknown;
-      const loaded = validateWorkspaceBundle(parsed);
+      const loaded = validateWorkspaceBundle(parsed, null);
+      setTemplateId(null);
       setProduct(loaded.product);
       setRuleSet(loaded.ruleSet);
       setWorkflow(loaded.workflow);
@@ -194,6 +246,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
 
   const handleResetWorkspace = () => {
     const next = defaultWorkspace();
+    setTemplateId(next.templateId);
     setProduct(next.product);
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
@@ -276,8 +329,8 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             <button type="button" onClick={() => setShowImport((prev) => !prev)}>
               {showImport ? 'Cancel Import' : 'Import JSON'}
             </button>
-            <button type="button" onClick={() => setShowJson((prev) => !prev)}>
-              {showJson ? 'Hide JSON' : 'Export JSON'}
+            <button type="button" onClick={() => setShowUseInApp((prev) => !prev)}>
+              {showUseInApp ? 'Hide Code' : 'Use this in my app'}
             </button>
             <button type="button" onClick={() => void handleShareLink()}>
               Share Link
@@ -297,12 +350,31 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         </header>
 
         <main className="studio-main">
+          <TemplatePickerBar
+            activeTemplateId={templateId}
+            onSelectTemplate={handleSelectTemplate}
+            onJumpToTab={setTab}
+          />
+
           {publishStatus ? (
-            <p className="badge ok" data-testid="publish-status">
+            <p
+              className="badge ok"
+              data-testid="publish-status"
+              style={{ marginBottom: '0.75rem' }}
+            >
               {publishStatus}
             </p>
           ) : null}
           {publishError ? <p role="alert">{publishError}</p> : null}
+
+          {showUseInApp ? (
+            <UseInMyAppDrawer
+              product={product}
+              ruleSet={ruleSet}
+              workflow={workflow}
+              onClose={() => setShowUseInApp(false)}
+            />
+          ) : null}
 
           {showImport ? (
             <section className="panel import-drawer" data-testid="import-drawer">
@@ -332,12 +404,6 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           ) : null}
           {tab === 'simulator' ? (
             <MobileSimulator product={product} ruleSet={ruleSet} workflow={workflow} />
-          ) : null}
-
-          {showJson ? (
-            <pre className="json-drawer" data-testid="export-json">
-              {JSON.stringify({ product, ruleSet, workflow }, null, 2)}
-            </pre>
           ) : null}
         </main>
       </div>

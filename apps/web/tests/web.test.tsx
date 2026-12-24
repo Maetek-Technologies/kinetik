@@ -29,6 +29,9 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Try Live Playground' }));
     expect(screen.getByTestId('live-playground')).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Open in Studio/i }).getAttribute('href')).toBe(
+      'https://studio.kinetik.build/?template=rideshare',
+    );
 
     // Off-peak hour 14 Standard: $18.13
     expect(screen.getByText('$18.13')).toBeTruthy();
@@ -110,9 +113,12 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
       expect(screen.getByRole('link', { name: recipeTitle })).toBeTruthy();
     }
 
-    // Navigate to a recipe and verify syntax-highlighted CodeBlock + Copy button
+    // Navigate to a recipe and verify syntax-highlighted CodeBlock, Copy button, and Open in Studio link
     fireEvent.click(screen.getByRole('link', { name: 'Surge Pricing' }));
     expect(screen.getByTestId('doc-page-recipes/surge-pricing')).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Open in Studio/i }).getAttribute('href')).toBe(
+      'https://studio.kinetik.build/?template=rideshare',
+    );
     const codeBlock = screen.getByTestId('code-block');
     expect(codeBlock.querySelector('.tok-kw')).not.toBeNull();
     const copyBtn = screen.getByRole('button', { name: 'Copy code' });

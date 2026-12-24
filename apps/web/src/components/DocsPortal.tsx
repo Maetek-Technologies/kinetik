@@ -13,6 +13,18 @@ export interface DocsPortalProps {
   onSelectSlug: (slug: string) => void;
 }
 
+const DOC_STUDIO_TEMPLATE_MAP: Record<string, string> = {
+  'recipes/surge-pricing': 'rideshare',
+  'recipes/deposits-and-holds': 'rental',
+  'recipes/limited-stock': 'retail',
+  'concepts/domain-modeling': 'coworking',
+};
+
+function studioUrlForDoc(slug: string): string {
+  const tpl = DOC_STUDIO_TEMPLATE_MAP[slug];
+  return tpl ? `https://studio.kinetik.build/?template=${tpl}` : 'https://studio.kinetik.build/';
+}
+
 export function DocsPortal({ activeSlug, onSelectSlug }: DocsPortalProps) {
   const [query, setQuery] = useState('');
 
@@ -124,7 +136,17 @@ export function DocsPortal({ activeSlug, onSelectSlug }: DocsPortalProps) {
 
       <article className="docs-article panel" data-testid={`doc-page-${activePage.slug}`}>
         <header className="docs-article-head">
-          <span className="tag">{activeGroupLabel}</span>
+          <div className="docs-article-head-top">
+            <span className="tag">{activeGroupLabel}</span>
+            <a
+              className="studio-jump-link"
+              href={studioUrlForDoc(activePage.slug)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open in Studio ↗
+            </a>
+          </div>
           <h1>{activePage.title}</h1>
           <p className="muted">{activePage.summary}</p>
         </header>

@@ -263,6 +263,13 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
       await storage.saveProduct(product.tenantId, product);
       await storage.saveRuleSet(product.tenantId, ruleSet);
       await storage.saveWorkflow(product.tenantId, workflow);
+      if (
+        product.archetype === 'physical' &&
+        product.fulfillmentConfig.inventoryTracking &&
+        product.fulfillmentConfig.sku
+      ) {
+        await storage.setStockOnHand(product.tenantId, product.fulfillmentConfig.sku, 12);
+      }
 
       const server = createKinetikServer({
         storage,
@@ -298,7 +305,7 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
       const { quote } = await simClient.createQuote({
         productSlug: product.slug,
         inputs: inputCheck.data,
-        metrics: { distanceMiles: 4, durationMinutes: 12 },
+        metrics: { distanceMiles: 4, durationMinutes: 12, rentalHours: 2 },
         environment: { hourOfDay: 18, geofences: { downtown: METRORIDE_GEOFENCE } },
       });
       const { session } = await simClient.createSession({ quoteId: quote.id });
@@ -340,7 +347,17 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
 
       <section className="panel simulator-stage">
         <div className="panel-header">
-          <h2>Mobile Checkout Simulator</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0 }}>Mobile Checkout Simulator</h2>
+            <a
+              className="learn-more-link"
+              href="https://docs.kinetik.build/docs/tutorials/studio-and-demo"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Learn more ↗
+            </a>
+          </div>
           <button
             type="button"
             className="primary"

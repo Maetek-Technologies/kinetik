@@ -59,11 +59,11 @@ The docs are 14 cards on a single page, with no links to individual topics. The 
 
 Studio opens on a ride-share form with no introduction, and everything in it is MetroRide.
 
-- [ ] **Start with a template picker:** ride-share, coworking pass, equipment rental, and retail with stock. Include a 60-second tour.
-- [ ] **Make rules editable.** Today rules can only be toggled, plus one field for the surge factor, so nobody can build their own pricing.
-- [ ] **Make the workflow graph readable.** Transition labels are cut off and overlap. Clicking a state should show its transitions, actors, guards and effects.
-- [ ] **Replace "Export JSON" with "Use this in my app":** config files plus a runnable server snippet.
-- [ ] **Link both ways:** "Open in Studio" on docs examples, and "Learn more" in each Studio panel.
+- [x] **Start with a template picker:** ride-share, coworking pass, equipment rental, and retail with stock. Include a 60-second tour.
+- [x] **Make rules editable.** Today rules can only be toggled, plus one field for the surge factor, so nobody can build their own pricing.
+- [x] **Make the workflow graph readable.** Transition labels are cut off and overlap. Clicking a state should show its transitions, actors, guards and effects.
+- [x] **Replace "Export JSON" with "Use this in my app":** config files plus a runnable server snippet.
+- [x] **Link both ways:** "Open in Studio" on docs examples, and "Learn more" in each Studio panel.
 
 ## Suggested order
 

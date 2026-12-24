@@ -176,7 +176,17 @@ export function LivePlayground() {
     <section className="playground-layout" data-testid="live-playground">
       <div className="playground">
         <div className="panel">
-          <h2>Interactive Pricing Sandbox</h2>
+          <div className="rules-header">
+            <h2 style={{ margin: 0 }}>Interactive Pricing Sandbox</h2>
+            <a
+              className="studio-jump-link"
+              href="https://studio.kinetik.build/?template=rideshare"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open in Studio ↗
+            </a>
+          </div>
           <p className="muted">
             Running <code>@maetek/kinetik-core</code>&apos;s pure <code>evaluatePricing()</code>{' '}
             directly in your browser — zero server round-trips.

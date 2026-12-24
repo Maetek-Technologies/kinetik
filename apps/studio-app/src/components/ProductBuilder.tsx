@@ -67,7 +67,17 @@ export function ProductBuilder({ product, onChange }: ProductBuilderProps) {
   return (
     <div className="split-grid" data-testid="product-builder">
       <section className="panel">
-        <h2>Product Definition</h2>
+        <div className="panel-header">
+          <h2 style={{ margin: 0 }}>Product Definition</h2>
+          <a
+            className="learn-more-link"
+            href="https://docs.kinetik.build/docs/concepts/domain-modeling"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Learn more ↗
+          </a>
+        </div>
         <div className="field-grid">
           <label>
             Name
