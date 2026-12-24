@@ -51,7 +51,7 @@ Three monitors are registered in Uptime Kuma (`status.maetek.com`, 60s interval,
 
 ## Auto-Deploy & Rollback (`.github/workflows/deploy.yml`)
 
-Every push to `main` touching `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `packages/**`, `deploy/**`, or `pnpm-lock.yaml` builds and pushes `:latest` and `:sha-<short>` images to GHCR, syncs `docker-compose.prod.yml` to `/opt/docker/sites/kinetik/` over SSH (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`), pulls/restarts containers, and smoke-checks all live HTTPS endpoints.
+Every push to `main` triggers `.github/workflows/deploy.yml` **only after `CI` passes** (`workflow_run`), checks whether `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `packages/**`, `deploy/**`, `.github/workflows/deploy.yml`, or `pnpm-lock.yaml` changed, builds and pushes `:latest` and `:sha-<short>` images to GHCR, syncs `docker-compose.prod.yml` to `/opt/docker/sites/kinetik/` over SSH (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`), pulls/restarts containers, and smoke-checks all live HTTPS endpoints (including `www.kinetik.build` 301 → `kinetik.build`). Manual runs via `workflow_dispatch` bypass the path filter.
 
 To roll back to a previous commit on the VPS:
 

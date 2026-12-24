@@ -15,7 +15,8 @@ import {
   type StoredQuote,
 } from '@maetek/kinetik-core';
 import { createKinetikServer } from '@maetek/kinetik-server';
-import { PgDialect } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { PgDialect, getTableConfig } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/pglite';
 import { describe, expect, it } from 'vitest';
 import {
@@ -557,6 +558,85 @@ describe('bootstrapKinetikSchema', () => {
       expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual(old);
       expect((await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' })).version).toBe(6);
       expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual(oldRules);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('keeps migrations.ts in exact 1:1 parity with Drizzle schema.ts (tables, columns, nullability, PKs, and indexes)', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+
+      const expectedTables = Object.values(kinetikSchema)
+        .map((table) => getTableConfig(table))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const tablesRes = await db.execute<{ table_name: string }>(
+        sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`,
+      );
+      expect(tablesRes.rows.map((r) => r.table_name)).toEqual(expectedTables.map((t) => t.name));
+
+      const colsRes = await db.execute<{
+        table_name: string;
+        column_name: string;
+        is_nullable: string;
+      }>(
+        sql`SELECT table_name, column_name, is_nullable FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, column_name`,
+      );
+      const pkRes = await db.execute<{ table_name: string; column_name: string }>(
+        sql`SELECT t.relname AS table_name, a.attname AS column_name
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
+            WHERE n.nspname = 'public' AND c.contype = 'p'
+            ORDER BY t.relname, a.attname`,
+      );
+      const idxRes = await db.execute<{
+        table_name: string;
+        index_name: string;
+        is_unique: boolean;
+      }>(
+        sql`SELECT t.relname AS table_name, ic.relname AS index_name, ix.indisunique AS is_unique
+            FROM pg_index ix
+            JOIN pg_class t ON t.oid = ix.indrelid
+            JOIN pg_class ic ON ic.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'public' AND NOT ix.indisprimary
+            ORDER BY t.relname, ic.relname`,
+      );
+
+      for (const table of expectedTables) {
+        const expectedCols = table.columns
+          .map((col) => ({ name: col.name, notNull: col.notNull }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const actualCols = colsRes.rows
+          .filter((r) => r.table_name === table.name)
+          .map((r) => ({ name: r.column_name, notNull: r.is_nullable === 'NO' }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        expect(actualCols, `columns mismatch for ${table.name}`).toEqual(expectedCols);
+
+        const expectedPk = [
+          ...table.columns.filter((c) => c.primary).map((c) => c.name),
+          ...table.primaryKeys.flatMap((pk) => pk.columns.map((c) => c.name)),
+        ].sort();
+        const actualPk = pkRes.rows
+          .filter((r) => r.table_name === table.name)
+          .map((r) => r.column_name)
+          .sort();
+        expect(actualPk, `primary key mismatch for ${table.name}`).toEqual(expectedPk);
+
+        const expectedIndexes = table.indexes
+          .map((idx) => ({ name: idx.config.name ?? '', unique: idx.config.unique }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const actualIndexes = idxRes.rows
+          .filter((r) => r.table_name === table.name)
+          .map((r) => ({ name: r.index_name, unique: r.is_unique }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        expect(actualIndexes, `indexes mismatch for ${table.name}`).toEqual(expectedIndexes);
+      }
     } finally {
       await client.close();
     }

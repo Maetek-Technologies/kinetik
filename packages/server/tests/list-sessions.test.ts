@@ -4,8 +4,8 @@ import {
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
 import type { CheckoutSession } from '@maetek/kinetik-core';
-import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { describe, expect, it } from 'vitest';
+import { type KinetikAuthContext, createKinetikServer } from '../src';
 
 const TENANT = 'tnt_list';
 

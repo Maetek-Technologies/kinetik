@@ -1,0 +1,94 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Kinetik is a schema-driven commerce and fulfillment framework (ride-share, bookings, delivery, retail) published as `@maetek/kinetik-*` npm packages, with Tauri v2 reference apps. It is a pnpm + Turborepo monorepo using Biome, Vitest and Changesets; CI runs Node 22.
+
+## Commands
+
+```bash
+pnpm install
+pnpm build          # tsup (packages) / vite (apps) through Turborepo
+pnpm typecheck      # source and test tsconfigs
+pnpm lint           # biome check: lint, formatting and import order
+pnpm format         # biome format --write (does not fix lint or import order)
+pnpm test
+
+# One package / one file / one test
+pnpm --filter @maetek/kinetik-server test
+pnpm --filter @maetek/kinetik-server exec vitest run tests/inventory.test.ts -t "name substring"
+
+# Rust
+cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml
+cargo check --manifest-path apps/<app>/src-tauri/Cargo.toml   # not covered by ci.yml
+
+# Run things
+pnpm --filter @maetek/kinetik-example-rideshare demo    # in-process two-sided walkthrough
+pnpm --filter @maetek/kinetik-example-rideshare start   # API on :4000 (run from dist, build first)
+pnpm --filter @maetek/kinetik-<customer-app|operator-app|studio-app|web> dev   # :1420-:1423
+pnpm --filter @maetek/kinetik-<customer-app|operator-app|studio-app> tauri dev
+```
+
+**Vitest resolves workspace `@maetek/kinetik-*` packages directly from `src/` via `vitest.aliases.ts`,** so single-package `pnpm --filter <pkg> test` never executes stale `dist/` artifacts. `typecheck`, `build`, `start`, and `demo` still use built `dist/` outputs; run `pnpm --filter <pkg>... build` after editing a dependency before running `typecheck`, `start`, or `demo` directly. Root `pnpm test` and `pnpm typecheck` build upstream packages first.
+
+Tests need no external services: Postgres tests run on in-process PGlite, and server tests use the memory adapters (`packages/server/tests/harness.ts`).
+
+## Architecture
+
+Dependencies flow in one direction:
+
+- `core`: zero-IO domain engine (Zod schemas, pricing, workflow state machine) and the `StorageAdapter`, `PaymentAdapter` and `EventBusAdapter` contracts in `src/adapters/contracts.ts`.
+- `adapter-memory`, `adapter-postgres`, `payment-stripe`, `eventbus-redis`: implementations of those contracts.
+- `server`: Hono app over Web-standard Request/Response. All routes are in `src/kinetik.ts`; adapters and auth are injected through `createKinetikServer(config)`.
+- `client` (fetch + SSE) → `react` (headless hooks) → `ui` (commerce components and `Kinetik.*` primitives that adapt to web, desktop or mobile, styled by `tokens`).
+- `cli`: validation, simulation, scaffolding and the `kinetik mcp` server. It imports `@maetek/kinetik-ui/archetypes`, which must stay free of React.
+- `examples/rideshare-reference` (MetroRide): both the production API deployed at `api.kinetik.build` and the in-process backend for the apps' Demo Mode. Changing it affects both.
+
+Library packages do not read `process.env`; configuration is passed in. Only the example server reads environment variables.
+
+### Core is pure
+
+Timestamps and IDs are passed in as arguments. The workflow engine does not perform side effects: `transitionSession` returns the next session plus `effectsToExecute`, ordered as exit effects, transition effects, enter effects. The server runs them.
+
+Pricing runs in fixed phases: `eligibility` → `base_rate` → `modifiers` → `fees_and_taxes`. Money is always integer minor units (`amountMinor`), and line items must sum exactly to `totalMinor`.
+
+### Transitions and payment safety
+
+`packages/server/src/services/transition-runner.ts` is what prevents double charges. Read it before changing sessions, effects or payments:
+
+1. Claim the session with `compareAndSaveSession` (a compare-and-swap on `revision`), journaling the work as `pendingTransition`.
+2. Run effects through `effect-executor.ts`, with idempotency keys derived from the journal.
+3. Commit with another compare-and-swap.
+
+Consequences:
+
+- Error types carry meaning. A `KinetikError` means the effect definitely did not happen. `PAYMENT_INDETERMINATE`, or any error that is not a `KinetikError`, means the outcome is unknown, and the transition stays pending until the same event is retried.
+- Nothing retries in the background; a client retry or a payment webhook resumes a pending transition.
+- An effect type that cannot be undone must be listed in `EXTERNAL_EFFECTS`.
+- `compareAndSaveSession`, `claimIdempotencyRecord` and `applyReservation` must be atomic across processes in every storage adapter.
+
+### Versioned definitions
+
+Stored workflow and ruleset versions are immutable. Sessions finish on the workflow version they started with, and final quotes use the ruleset version the customer was quoted under. Adapters decide what to store with `planWorkflowVersion` and `planRuleSetVersion`. Products are not versioned.
+
+### Trust model
+
+- Everything is tenant-scoped. Customers get a `404` for other customers' sessions and quotes.
+- Customers cannot supply pricing facts (`metrics`, `environment`, `customer`); those come from `resolvePricingContext` and stored customer attributes. `allowClientPricingContext` is for simulators and tests only.
+- `RESERVED_CONTEXT_KEYS` in `core/src/workflow/schema.ts` lists context fields only the server may write. Add any new server-managed payment or inventory field there.
+- A payment `clientSecret` goes only to the customer who owns the session, and is never stored or logged.
+
+## Changes that span files
+
+- **Storage contract:** update `core/src/adapters/contracts.ts` and both the memory and Postgres adapters. Postgres tables are defined in both `schema.ts` (Drizzle) and `migrations.ts` (idempotent bootstrap SQL, with no separate migration tool); exact 1:1 parity (tables, columns, nullability, primary keys, and indexes) is enforced by `packages/adapter-postgres/tests/postgres-adapter.test.ts`.
+- **API endpoint:** usually touches `server/src/kinetik.ts`, `client`, a `react` hook, and the endpoint table in `docs/DEVELOPERS_GUIDE.md`.
+- **Docs:** the docs portal content is hand-written in `apps/web/src/data/docs.ts`, separate from `docs/`. `docs/PROJECT_PLAN.md` tracks phase status.
+- **Published packages:** add a changeset with `pnpm changeset`.
+
+## Deployment
+
+Pushing to `main` triggers `.github/workflows/deploy.yml` only **after `CI` passes** (`workflow_run`), and only deploys when it touches `packages/**`, `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `deploy/**`, `.github/workflows/deploy.yml`, or `pnpm-lock.yaml`. Manual runs via `workflow_dispatch` bypass the path filter. npm releases are triggered manually; `desktop-v*` tags build the Tauri installers. Rollback steps are in `deploy/README.md`.
+
+## Further reading
+
+`docs/DEVELOPERS_GUIDE.md` is the detailed reference for the API, trust model, 3-D Secure, inventory and adapters. `docs/AGENT_FIRST_ARCHITECTURE.md` covers tokens, adaptive primitives and layout archetypes.
