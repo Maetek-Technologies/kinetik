@@ -67,8 +67,11 @@ a {
   flex-wrap: wrap;
 }
 
-button {
+button,
+.nav-links a {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
   border: 1px solid #334155;
   background: #0f172a;
   color: #e2e8f0;
@@ -76,7 +79,15 @@ button {
   padding: 0.45rem 0.85rem;
   font-size: 0.875rem;
   font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+button:hover,
+.nav-links a:hover {
+  border-color: #475569;
+  background: #1e293b;
 }
 
 button.primary,
@@ -325,10 +336,17 @@ select {
   color: var(--kinetik-color-text-muted, #64748b);
 }
 
-[data-kinetik-theme="light"] button {
+[data-kinetik-theme="light"] button,
+[data-kinetik-theme="light"] .nav-links a {
   background: var(--kinetik-color-surface-elevated, #ffffff);
   color: var(--kinetik-color-text-primary, #0f172a);
   border-color: var(--kinetik-color-border-default, #cbd5e1);
+}
+
+[data-kinetik-theme="light"] button:hover,
+[data-kinetik-theme="light"] .nav-links a:hover {
+  border-color: var(--kinetik-color-text-muted, #64748b);
+  background: var(--kinetik-color-surface-canvas, #f1f5f9);
 }
 
 [data-kinetik-theme="light"] button.primary,
