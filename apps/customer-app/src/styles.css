@@ -226,6 +226,42 @@ button.primary {
   font-size: 0.9rem;
 }
 
+[data-kinetik-component="quote-receipt-card"] dl {
+  margin: 0.75rem 0 0;
+  padding-top: 0.65rem;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.9rem;
+}
+
+[data-kinetik-component="quote-receipt-card"] dt {
+  color: #475569;
+}
+
+[data-kinetik-component="quote-receipt-card"] dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div:last-child {
+  font-weight: 700;
+  font-size: 1rem;
+  padding-top: 0.35rem;
+  border-top: 1px dashed #cbd5e1;
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div:last-child dt {
+  color: inherit;
+}
+
 [data-kinetik-badge="surge"] {
   background: #fef3c7;
   color: #92400e;

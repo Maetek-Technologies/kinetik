@@ -7,12 +7,29 @@ import {
 import { Kinetik, KinetikTargetProvider, type KinetikTheme } from '@maetek/kinetik-ui';
 import { useMemo, useState } from 'react';
 import { LivePlayground } from './components/LivePlayground';
+import { PaymentSafetyDemo } from './components/PaymentSafetyDemo';
+import { RideLifecycleWalkthrough } from './components/RideLifecycleWalkthrough';
 import { DOC_SECTIONS } from './data/docs';
 
 type View = 'overview' | 'playground' | 'docs';
 
 const INSTALL_CMD =
   'pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client @hono/node-server';
+const FIRST_RUN_SNIPPET = `import { serve } from '@hono/node-server';
+import { MemoryEventBusAdapter, MemoryPaymentAdapter, MemoryStorageAdapter } from '@maetek/kinetik-adapter-memory';
+import { createKinetikServer } from '@maetek/kinetik-server';
+
+// Zero accounts, zero Postgres, zero Stripe keys required for local testing.
+const server = createKinetikServer({
+  storage: new MemoryStorageAdapter(),
+  payments: new MemoryPaymentAdapter(),
+  eventBus: new MemoryEventBusAdapter(),
+  cors: true,
+  auth: { verifyRequest: () => ({ userId: 'dev_1', role: 'admin', tenantId: 'demo' }) },
+});
+
+serve({ fetch: server.fetch, port: 4000 });`;
+
 const MCP_CMD = 'npx @maetek/kinetik-cli mcp';
 const MCP_SNIPPET = `{
   "mcpServers": {
@@ -23,47 +40,95 @@ const MCP_SNIPPET = `{
   }
 }`;
 
-const PACKAGES = [
+interface PackageItem {
+  name: string;
+  desc: string;
+}
+
+const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageItem[] }> = [
   {
-    name: '@maetek/kinetik-core',
-    desc: 'Zero-IO schemas, pricing pipeline & workflow state machine.',
+    label: 'Start Here',
+    subtitle: 'Run a full quote → hold → capture flow locally with zero accounts.',
+    items: [
+      {
+        name: '@maetek/kinetik-core',
+        desc: 'Zero-IO schemas, pricing pipeline & workflow state machine.',
+      },
+      {
+        name: '@maetek/kinetik-server',
+        desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.',
+      },
+      {
+        name: '@maetek/kinetik-adapter-memory',
+        desc: 'In-memory storage, payment & event bus adapters.',
+      },
+      { name: '@maetek/kinetik-client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
+    ],
   },
   {
-    name: '@maetek/kinetik-server',
-    desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.',
-  },
-  { name: '@maetek/kinetik-client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
-  {
-    name: '@maetek/kinetik-adapter-memory',
-    desc: 'In-memory storage, payment & event bus adapters.',
-  },
-  {
-    name: '@maetek/kinetik-adapter-postgres',
-    desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.',
-  },
-  {
-    name: '@maetek/kinetik-payment-stripe',
-    desc: 'Stripe PaymentIntents holds, increments & refunds.',
-  },
-  {
-    name: '@maetek/kinetik-eventbus-redis',
-    desc: 'Distributed multi-instance SSE fan-out via Redis pub/sub.',
+    label: 'Production',
+    subtitle: 'Swap in PostgreSQL, Stripe PaymentIntents, and Redis without changing domain rules.',
+    items: [
+      {
+        name: '@maetek/kinetik-adapter-postgres',
+        desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.',
+      },
+      {
+        name: '@maetek/kinetik-payment-stripe',
+        desc: 'Stripe PaymentIntents holds, eligibility-checked increments, overcapture & refunds.',
+      },
+      {
+        name: '@maetek/kinetik-eventbus-redis',
+        desc: 'Distributed multi-instance SSE fan-out via Redis pub/sub.',
+      },
+    ],
   },
   {
-    name: '@maetek/kinetik-react',
-    desc: 'Headless hooks: useCustomer, useProduct, useQuote, useCheckoutSession, useCheckoutSessions.',
+    label: 'UI & Tooling',
+    subtitle: 'Shared hooks, adaptive primitives, W3C tokens, and CLI/MCP validators.',
+    items: [
+      {
+        name: '@maetek/kinetik-react',
+        desc: 'Headless hooks: useCustomer, useProduct, useQuote, useCheckoutSession, useCheckoutSessions.',
+      },
+      {
+        name: '@maetek/kinetik-ui',
+        desc: 'Adaptive Kinetik.* primitives, commerce components & layout archetypes.',
+      },
+      {
+        name: '@maetek/kinetik-tokens',
+        desc: 'W3C design tokens, brand sub-marks, CSS/SwiftUI/Compose/ANSI emitters.',
+      },
+      {
+        name: '@maetek/kinetik-cli',
+        desc: 'Scaffolding CLI, --json validator/simulator & built-in kinetik mcp server.',
+      },
+    ],
+  },
+];
+
+const COMPARISON_ROWS = [
+  {
+    alternative: 'Stripe + Postgres (DIY)',
+    betterFor: 'One fixed price, one hold, and one capture.',
+    leftToYou: 'Pricing rules, traces, quote expiry, role-gated states, version pinning, SSE.',
   },
   {
-    name: '@maetek/kinetik-ui',
-    desc: 'Adaptive Kinetik.* primitives, commerce components & layout archetypes.',
+    alternative: 'Medusa / Vendure / Shopify',
+    betterFor: 'Standard stores with carts, promotions, and an admin UI.',
+    leftToYou:
+      'Dynamic metered quotes, rule traces, and multi-actor post-authorization adjustments.',
   },
   {
-    name: '@maetek/kinetik-tokens',
-    desc: 'W3C design tokens, brand sub-marks, CSS/SwiftUI/Compose/ANSI emitters.',
+    alternative: 'Sharetribe / Fleetbase',
+    betterFor: 'Hosted marketplaces, provider payouts, dispatch & route optimization.',
+    leftToYou:
+      'Embedding an MIT TypeScript library inside your own backend, schema, and Postgres DB.',
   },
   {
-    name: '@maetek/kinetik-cli',
-    desc: 'Scaffolding CLI, --json validator/simulator & built-in kinetik mcp server.',
+    alternative: 'Temporal / DBOS',
+    betterFor: 'Unattended background workflows running for days or weeks.',
+    leftToYou: 'Domain pricing, money rounding, quotes, role checks, and payment idempotency keys.',
   },
 ];
 
@@ -193,10 +258,11 @@ export function App({ initialView }: WebAppProps) {
                   height={84}
                   data-testid="hero-logo"
                 />
-                <h1>Commerce in Motion.</h1>
+                <h1>Checkout for when the price isn&apos;t final yet.</h1>
                 <p>
-                  A modular, agent-first TypeScript &amp; Tauri v2 framework for dynamic pricing,
-                  geofenced eligibility, adaptive multi-platform UI, and stateful checkout flows.
+                  Quote by rules, hold the payment, do the work, charge the right amount. An
+                  open-source MIT TypeScript library for rides, deliveries, and on-demand services —
+                  embedded in your own app and Postgres.
                 </p>
                 <div className="install-bar">
                   <code data-testid="install-cmd">{INSTALL_CMD}</code>
@@ -212,24 +278,122 @@ export function App({ initialView }: WebAppProps) {
                     Read the Docs
                   </button>
                 </div>
-              </section>
 
-              <section>
-                <h2>11 Publishable Packages</h2>
-                <div className="grid">
-                  {PACKAGES.map((pkg) => (
-                    <article className="panel" key={pkg.name}>
-                      <h3>
-                        <code>{pkg.name}</code>
-                      </h3>
-                      <p className="muted">{pkg.desc}</p>
-                    </article>
-                  ))}
+                <div className="panel hero-snippet" data-testid="first-run-snippet">
+                  <div className="hero-snippet-head">
+                    <span className="tag">First Run · Zero Accounts</span>
+                    <span className="muted">Runs on Node 22 with memory adapters</span>
+                  </div>
+                  <pre>
+                    <code>{FIRST_RUN_SNIPPET}</code>
+                  </pre>
                 </div>
               </section>
 
-              <section style={{ marginTop: '2.5rem' }}>
-                <h2>Agent-First Platform Ecosystem</h2>
+              <RideLifecycleWalkthrough />
+
+              <PaymentSafetyDemo />
+
+              <section className="section-block" data-testid="when-to-use">
+                <div className="section-head">
+                  <span className="tag">Fit Check</span>
+                  <h2>When to Use Kinetik (and When Not To)</h2>
+                  <p className="muted">
+                    Pricing, workflow, and payments in one embeddable library — honest about where
+                    other tools are a better choice.
+                  </p>
+                </div>
+
+                <div className="panel fit-panel">
+                  <h3>Kinetik fits well when:</h3>
+                  <ul className="fit-list">
+                    <li>
+                      The price depends on rules like distance, time, zone, or tier, and you need a
+                      rule-by-rule trace explaining every cent.
+                    </li>
+                    <li>
+                      The final charge is known only after the work finishes, starting from a quote
+                      and a pre-authorization hold.
+                    </li>
+                    <li>
+                      Customers, operators, and your backend all act on the same order with strict
+                      role gates and pinned rule versions.
+                    </li>
+                    <li>
+                      You want this inside your own TypeScript server and PostgreSQL database.
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="panel comparison-wrap">
+                  <table className="comparison-table">
+                    <thead>
+                      <tr>
+                        <th>Alternative</th>
+                        <th>Choose it instead when you need…</th>
+                        <th>What it leaves you to build</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {COMPARISON_ROWS.map((row) => (
+                        <tr key={row.alternative}>
+                          <td>
+                            <strong>{row.alternative}</strong>
+                          </td>
+                          <td>{row.betterFor}</td>
+                          <td className="muted">{row.leftToYou}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className="muted comparison-footnote">
+                    Note: Kinetik is pre-1.0, does not enforce bookable slot availability yet, and
+                    does not ship an automatic background sweeper or full operations console.
+                  </p>
+                </div>
+              </section>
+
+              <section className="section-block">
+                <div className="section-head">
+                  <span className="tag">Modular Architecture</span>
+                  <h2>11 Publishable Packages</h2>
+                  <p className="muted">
+                    Install only the layers you need. Every package stays decoupled through core
+                    contracts.
+                  </p>
+                </div>
+
+                {PACKAGE_GROUPS.map((group) => (
+                  <div className="package-group" key={group.label}>
+                    <div className="package-group-head">
+                      <h3>{group.label}</h3>
+                      <span className="muted">{group.subtitle}</span>
+                    </div>
+                    <div className="grid">
+                      {group.items.map((pkg) => (
+                        <article className="panel" key={pkg.name}>
+                          <h4>
+                            <code>{pkg.name}</code>
+                          </h4>
+                          <p className="muted" style={{ marginBottom: 0 }}>
+                            {pkg.desc}
+                          </p>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </section>
+
+              <section className="section-block">
+                <div className="section-head">
+                  <span className="tag">Multi-Platform &amp; Tooling</span>
+                  <h2>Design Tokens, Adaptive Primitives &amp; CLI/MCP</h2>
+                  <p className="muted">
+                    Optional UI layers and local tooling so your app — or coding agent — can edit
+                    rules, validate graphs, and simulate rides before anything goes live.
+                  </p>
+                </div>
                 <div className="grid submark-grid">
                   {KINETIK_TARGETS.map((targetId) => {
                     const mark = BRAND_SUBMARKS[targetId];
@@ -316,11 +480,13 @@ export function App({ initialView }: WebAppProps) {
 
                 <div className="panel mcp-card" data-testid="mcp-quickstart">
                   <span className="tag">@maetek/kinetik-cli · kinetik mcp</span>
-                  <h3 style={{ margin: '0.35rem 0 0.35rem' }}>Build with AI Coding Agents</h3>
+                  <h3 style={{ margin: '0.35rem 0 0.35rem' }}>
+                    Validate &amp; Simulate with Coding Agents
+                  </h3>
                   <p className="muted" style={{ margin: '0 0 0.75rem' }}>
-                    Expose live tokens, UI taxonomy, layout archetype validators, and in-process
-                    pricing/workflow simulation directly over stdio MCP or <code>--json</code> CLI
-                    commands.
+                    Help coding agents <em>build</em> and test checkouts locally: expose tokens, UI
+                    taxonomy, archetype validators, and in-process pricing/workflow simulation over
+                    stdio MCP or <code>--json</code> CLI commands.
                   </p>
                   <div className="install-bar mcp-bar">
                     <code>{MCP_CMD}</code>
@@ -334,7 +500,7 @@ export function App({ initialView }: WebAppProps) {
                 </div>
               </section>
 
-              <section style={{ marginTop: '2.5rem' }}>
+              <section className="section-block">
                 <h2>kinetik.build Ecosystem</h2>
                 <div className="grid">
                   <article className="panel">

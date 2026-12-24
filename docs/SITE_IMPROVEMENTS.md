@@ -29,15 +29,15 @@ Reviewed 2026-12-24 from the perspective of a developer seeing Kinetik for the f
 
 The homepage goes from "Commerce in Motion" straight to 11 package names and brand hex codes. It never says what problem Kinetik solves.
 
-- [ ] **Lead with the problem.** Suggested copy:
+- [x] **Lead with the problem.** Suggested copy:
 
   > Checkout for things that aren't just a cart. Rides, rentals, bookings and deliveries have prices that change, payments held before work starts, and a final charge that differs from the quote. Kinetik handles that as rules and workflows you define.
 
-- [ ] **Follow one ride through the system:** quote → payment hold → driver matched → trip runs long → final charge. Show the JSON behind each step.
-- [ ] **Demonstrate payment safety.** This is Kinetik's strongest feature, and today it is one dense docs entry. Show a timeout during capture, a retry, and a single charge.
-- [ ] **Add "When to use Kinetik, and when not to".** Compare it with Stripe alone, Medusa, and a hand-built state machine.
-- [ ] **Move packages, tokens and brand sub-marks down the page.** Group packages as "start here", "production" and "UI".
-- [ ] **Show the code in the Playground.** Put editable rules beside the receipt and explain why each rule fired.
+- [x] **Follow one ride through the system:** quote → payment hold → driver matched → trip runs long → final charge. Show the JSON behind each step.
+- [x] **Demonstrate payment safety.** This is Kinetik's strongest feature, and today it is one dense docs entry. Show a timeout during capture, a retry, and a single charge.
+- [x] **Add "When to use Kinetik, and when not to".** Compare it with Stripe alone, Medusa, and a hand-built state machine.
+- [x] **Move packages, tokens and brand sub-marks down the page.** Group packages as "start here", "production" and "UI".
+- [x] **Show the code in the Playground.** Put editable rules beside the receipt and explain why each rule fired.
 
 ## 3. Docs: teach, then reference
 

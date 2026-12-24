@@ -7,11 +7,12 @@ afterEach(() => {
 });
 
 describe('@maetek/kinetik-web (kinetik.build)', () => {
-  it('renders the hero, install command, and navigates to Live Playground', () => {
+  it('renders the problem-first hero, install command, and navigates to Live Playground', () => {
     render(<App />);
     expect(screen.getByAltText('Kinetik logo')).toBeTruthy();
     expect(screen.getByTestId('hero-logo')).toBeTruthy();
-    expect(screen.getByText('Commerce in Motion.')).toBeTruthy();
+    expect(screen.getByText("Checkout for when the price isn't final yet.")).toBeTruthy();
+    expect(screen.getByTestId('first-run-snippet')).toBeTruthy();
     expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');
     expect(screen.getByTestId('install-cmd').textContent).toContain(
       '@maetek/kinetik-adapter-memory',
@@ -27,6 +28,52 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     // Switch to peak hour 18 -> 1.35x surge ($23.68)
     fireEvent.change(screen.getByLabelText('Playground Hour'), { target: { value: '18' } });
     expect(screen.getByText('$23.68')).toBeTruthy();
+
+    // Rule trace panel displays matched surge rule
+    const tracePanel = screen.getByTestId('rule-trace-panel');
+    expect(tracePanel.textContent).toContain('Peak-hour 1.35x surge');
+
+    // Editing surge multiplier updates the computed quote total immediately
+    fireEvent.change(screen.getByLabelText('Playground Surge Multiplier'), {
+      target: { value: '2' },
+    });
+    expect(screen.queryByText('$23.68')).toBeNull();
+    expect(tracePanel.textContent).toContain('2.00x');
+
+    // Toggling off Peak-Hour Surge restores off-peak total ($18.13)
+    fireEvent.click(screen.getByLabelText('Peak-Hour Surge (hours 7–9, 17–19)'));
+    expect(screen.getByText('$18.13')).toBeTruthy();
+  });
+
+  it('switches ride lifecycle walkthrough stages and simulates payment timeout recovery', () => {
+    render(<App />);
+
+    // Ride Lifecycle Walkthrough starts at Quote ($23.68 -> totalMinor: 2368)
+    const walkthrough = screen.getByTestId('ride-lifecycle-walkthrough');
+    expect(screen.getByTestId('lifecycle-stage-quote')).toBeTruthy();
+    expect(walkthrough.textContent).toContain('2368');
+
+    fireEvent.click(screen.getByRole('tab', { name: /Final Capture/i }));
+    expect(screen.getByTestId('lifecycle-stage-capture')).toBeTruthy();
+    expect(walkthrough.textContent).toContain('RECALCULATE_FINAL_QUOTE');
+    expect(walkthrough.textContent).toContain('3484');
+
+    // Payment Safety Demo: timeout -> retry produces exactly 1 charge
+    expect(screen.getByTestId('safety-charges').textContent).toBe('0');
+    fireEvent.click(screen.getByRole('button', { name: 'Run Capture (Simulate Timeout)' }));
+    expect(screen.getByTestId('safety-status').textContent).toContain('PAYMENT_INDETERMINATE');
+    expect(screen.getByTestId('safety-charges').textContent).toBe('1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry / Resume via Webhook' }));
+    expect(screen.getByTestId('safety-status').textContent).toContain('200 OK');
+    expect(screen.getByTestId('safety-charges').textContent).toBe('1');
+    expect(screen.getByTestId('safety-journal').textContent).toBe('cleared');
+
+    // When to use Kinetik comparison table
+    const fitSection = screen.getByTestId('when-to-use');
+    expect(fitSection.textContent).toContain('Stripe + Postgres (DIY)');
+    expect(fitSection.textContent).toContain('Medusa / Vendure / Shopify');
+    expect(fitSection.textContent).toContain('Temporal / DBOS');
   });
 
   it('filters documentation sections via search', () => {
@@ -60,9 +107,12 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(screen.getByText('Docker, PostgreSQL & Auto-Deploy')).toBeTruthy();
   });
 
-  it('showcases all 11 packages, switches adaptive preview targets, and toggles theme', () => {
+  it('showcases all 11 grouped packages, switches adaptive preview targets, and toggles theme', () => {
     const { container } = render(<App />);
     expect(screen.getByText('11 Publishable Packages')).toBeTruthy();
+    expect(screen.getByText('Start Here')).toBeTruthy();
+    expect(screen.getByText('Production')).toBeTruthy();
+    expect(screen.getByText('UI & Tooling')).toBeTruthy();
     expect(screen.getByText('@maetek/kinetik-tokens')).toBeTruthy();
     expect(screen.getByText('@maetek/kinetik-cli')).toBeTruthy();
     expect(screen.getByText('@maetek/kinetik-eventbus-redis')).toBeTruthy();
