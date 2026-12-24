@@ -375,7 +375,11 @@ function createMeteredServerFixture(options: {
             event: 'COMPLETE',
             target: 'FinalCaptureAndTip',
             allowedActors: ['operator'],
-            effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+            effects: [
+              { type: 'ASSIGN_OPERATOR' },
+              { type: 'RECALCULATE_FINAL_QUOTE' },
+              { type: 'CAPTURE_PAYMENT' },
+            ],
           },
         ],
       },

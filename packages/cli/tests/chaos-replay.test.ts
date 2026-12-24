@@ -121,7 +121,7 @@ const WORKFLOW = validateWorkflow({
           event: 'FINISH',
           target: 'Done',
           allowedActors: ['operator'],
-          effects: [{ type: 'CAPTURE_PAYMENT' }],
+          effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
         },
       ],
     },

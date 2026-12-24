@@ -335,6 +335,7 @@ describe('@maetek/kinetik-eventbus-redis', () => {
       payments,
       eventBus: busA,
       auth,
+      operatorSessionAccess: 'tenant_wide',
       now: () => '2026-12-22T12:00:00Z',
     });
     const serverB = createKinetikServer({
@@ -342,6 +343,7 @@ describe('@maetek/kinetik-eventbus-redis', () => {
       payments,
       eventBus: busB,
       auth,
+      operatorSessionAccess: 'tenant_wide',
       now: () => '2026-12-22T12:00:01Z',
     });
 
