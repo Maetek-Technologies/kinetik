@@ -1,0 +1,56 @@
+# Kinetik
+
+> An open-source MIT TypeScript framework for checkout when the price is not final yet: quote by rules, hold the payment, do the work, charge the right amount.
+
+- Website: https://kinetik.build
+- Docs: https://docs.kinetik.build/docs/quickstart
+- Studio: https://studio.kinetik.build
+- Config JSON Schema: https://kinetik.build/schemas/kinetik.config.v1.json
+- Repository: https://github.com/Maetek-Technologies/kinetik
+
+## Install
+
+```bash
+pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client @hono/node-server
+```
+
+## Quickstart
+
+- [5-Minute Quickstart](https://docs.kinetik.build/docs/quickstart): Install the core packages, boot a local Node 22 server, and run a $25 checkout.
+
+## Concepts
+
+- [Overview & Architecture](https://docs.kinetik.build/docs/concepts/architecture): How Kinetik separates products, rules, workflows, and pluggable adapters.
+- [Domain Modeling (@maetek/kinetik-core)](https://docs.kinetik.build/docs/concepts/domain-modeling): Product schemas, 4-phase deterministic pricing, state machines, and money/geo helpers.
+- [Transitions & Payment Safety](https://docs.kinetik.build/docs/concepts/payment-safety): Compare-and-swap claims, pending journals, derived idempotency keys, and versions.
+- [Customers & Multi-IdP Auth](https://docs.kinetik.build/docs/concepts/customers-and-auth): Link Clerk, Auth0, Entra ID, Cognito, or custom OIDC tokens to one canonical customer.
+
+## Tutorials
+
+- [Building a Backend Server](https://docs.kinetik.build/docs/tutorials/backend-server): Configure @maetek/kinetik-server, auth, inventory, 3-D Secure, and error envelopes.
+- [Production & Custom Adapters](https://docs.kinetik.build/docs/tutorials/production-adapters): Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub SSE fan-out.
+- [Frontend & Tauri v2 Clients](https://docs.kinetik.build/docs/tutorials/frontend-and-tauri): Build web, desktop, and mobile apps with client SDK, React hooks, UI, and offline queue.
+- [Local Apps, Studio & Reference Demo](https://docs.kinetik.build/docs/tutorials/studio-and-demo): Run MetroRide, Customer/Operator apps, Studio, and the local docs portal.
+
+## Recipes
+
+- [Surge Pricing](https://docs.kinetik.build/docs/recipes/surge-pricing): Add peak-hour multipliers with deterministic rounding and rule-by-rule quote traces.
+- [Deposits & Payment Holds](https://docs.kinetik.build/docs/recipes/deposits-and-holds): Hold buffered pre-auth amounts, handle Stripe limits, and track shortfallMinor.
+- [Cancellation Fees](https://docs.kinetik.build/docs/recipes/cancellation-fees): Release holds within the free grace window and charge a fee afterward via CUSTOM effects.
+- [3-D Secure Authentication](https://docs.kinetik.build/docs/recipes/3d-secure): Resume SCA challenges via clientSecret, Stripe.js, webhooks, or safe abandonment.
+- [Limited Stock & Inventory Holds](https://docs.kinetik.build/docs/recipes/limited-stock): Reserve, commit, and release SKU quantities atomically to prevent overselling.
+- [Adding Kinetik to a Next.js App](https://docs.kinetik.build/docs/recipes/nextjs): Mount kinetik.fetch in an App Router route handler and consume quotes with React hooks.
+
+## API Reference
+
+- [REST & SSE API Reference](https://docs.kinetik.build/docs/reference/rest-and-sse): HTTP routes, Server-Sent Events streams, and idempotency semantics.
+- [Built-in & Custom Effects](https://docs.kinetik.build/docs/reference/effects): Declarative workflow side effects executed atomically by the transition runner.
+- [CLI & MCP Reference (@maetek/kinetik-cli)](https://docs.kinetik.build/docs/reference/cli-and-mcp): Machine-readable --json CLI commands and stdio MCP server tools for coding agents.
+
+## MCP Server
+
+Expose tokens, UI taxonomy, layout archetype validators, and in-process pricing/workflow simulation over stdio JSON-RPC 2.0:
+
+```bash
+npx @maetek/kinetik-cli mcp
+```

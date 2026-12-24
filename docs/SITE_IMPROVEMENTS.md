@@ -43,17 +43,17 @@ The homepage goes from "Commerce in Motion" straight to 11 package names and bra
 
 The docs are 14 cards on a single page, with no links to individual topics. The [Developer's Guide](./DEVELOPERS_GUIDE.md) is much more complete, but the site does not link to it.
 
-- [ ] **Give each topic its own URL,** generated from the Developer's Guide so there is one source of truth.
-- [ ] **Add the basics:** syntax highlighting, copy buttons, and `llms.txt` for coding agents.
-- [ ] **Restructure as** Quickstart → Concepts → Tutorials → Recipes → API reference.
-- [ ] **Write recipes around real tasks:**
+- [x] **Give each topic its own URL,** generated from the Developer's Guide so there is one source of truth.
+- [x] **Add the basics:** syntax highlighting, copy buttons, and `llms.txt` for coding agents.
+- [x] **Restructure as** Quickstart → Concepts → Tutorials → Recipes → API reference.
+- [x] **Write recipes around real tasks:**
   - Surge pricing
   - Deposits and payment holds
   - Cancellation fees
   - 3-D Secure
   - Limited stock
   - Adding Kinetik to a Next.js app
-- [ ] **Move the VPS rollback steps out of the public docs.** They describe this project's own hosting and already live in [`deploy/README.md`](../deploy/README.md).
+- [x] **Move the VPS rollback steps out of the public docs.** They describe this project's own hosting and already live in [`deploy/README.md`](../deploy/README.md).
 
 ## 4. Studio: make it the best demo
 

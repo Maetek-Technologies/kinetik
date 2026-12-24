@@ -27,8 +27,9 @@ Welcome to **Kinetik** (`@maetek/kinetik-*`) — a modular, schema-driven commer
 4. [Building a Backend with `@maetek/kinetik-server`](#4-building-a-backend-with-maetekkinetik-server)
 5. [Production & Custom Adapters](#5-production--custom-adapters)
 6. [Frontend & Tauri v2 Client Development](#6-frontend--tauri-v2-client-development)
-7. [Local Apps, Studio & Reference Demo](#7-local-apps-studio--reference-demo)
-8. [Contributing, Testing & Releasing](#8-contributing-testing--releasing)
+7. [Recipes](#7-recipes)
+8. [Local Apps, Studio & Reference Demo](#8-local-apps-studio--reference-demo)
+9. [Contributing, Testing & Releasing](#9-contributing-testing--releasing)
 
 ---
 
@@ -108,12 +109,13 @@ flowchart LR
 ### Install Packages
 
 ```bash
-pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client
+pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client @hono/node-server
 ```
 
 ### Boot a Kinetik Server
 
 ```ts
+import { serve } from '@hono/node-server';
 import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
@@ -129,6 +131,7 @@ const kinetik = createKinetikServer({
   storage,
   payments,
   eventBus,
+  cors: true, // Enables browser/Studio preflight requests before auth middleware
   auth: {
     verifyRequest: async (request) => {
       const token = request.headers.get('Authorization')?.replace('Bearer ', '');
@@ -144,11 +147,11 @@ const kinetik = createKinetikServer({
   },
 });
 
-// Works directly with Bun, Deno, Cloudflare Workers, or @hono/node-server:
-export default {
-  port: 4000,
-  fetch: kinetik.fetch,
-};
+// Node.js 22: start an HTTP listener with @hono/node-server
+// (Bun/Deno/Cloudflare Workers can export { port: 4000, fetch: kinetik.fetch } directly)
+serve({ fetch: kinetik.fetch, port: 4000 }, (info) => {
+  console.log(`Kinetik listening on http://localhost:${info.port}`);
+});
 ```
 
 ### Seed a Product, Quote & Complete Checkout via `@maetek/kinetik-client`
@@ -828,7 +831,315 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
 
 ---
 
-## 7. Local Apps, Studio & Reference Demo
+## 7. Recipes
+
+Task-focused guides built with `@maetek/kinetik-*` packages. Every snippet uses integer minor units (`amountMinor`) and pure domain contracts.
+
+### Recipe: Surge Pricing
+
+Apply a peak-hour multiplier during rush hours and inspect `quote.trace` to explain why the final price changed.
+
+```ts
+import { evaluatePricing, type RuleSet } from '@maetek/kinetik-core';
+
+const ruleSet: RuleSet = {
+  id: 'rs_surge_demo',
+  tenantId: 'tnt_demo',
+  name: 'City Surge Pricing',
+  version: 1,
+  currency: 'USD',
+  roundingMode: 'half_even',
+  rules: [
+    {
+      id: 'base_rate',
+      name: 'Base + Distance',
+      phase: 'base_rate',
+      priority: 10,
+      enabled: true,
+      conditions: {},
+      actions: [
+        { type: 'add_fixed', code: 'BASE', label: 'Base fare', amountMinor: 350 },
+        {
+          type: 'add_per_unit',
+          code: 'DIST',
+          label: 'Distance ($1.75/mi)',
+          fact: 'metrics.distanceMiles',
+          rateMinor: 175,
+        },
+      ],
+    },
+    {
+      id: 'mod_peak_surge',
+      name: 'Peak-hour 1.35x surge',
+      phase: 'modifiers',
+      priority: 10,
+      enabled: true,
+      conditions: {
+        any: [
+          { fact: 'env.hourOfDay', operator: 'between', value: [7, 9] },
+          { fact: 'env.hourOfDay', operator: 'between', value: [17, 19] },
+        ],
+      },
+      actions: [
+        {
+          type: 'multiply_subtotal',
+          code: 'PEAK_SURGE',
+          label: 'Peak-hour surge (1.35x)',
+          factor: 1.35,
+        },
+      ],
+    },
+  ],
+};
+
+const quote = evaluatePricing(
+  product,
+  { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } },
+  { timestamp: '2026-12-24T18:00:00Z', hourOfDay: 18 },
+  ruleSet,
+);
+
+// Inspect which rules fired and the exact subtotal delta:
+for (const entry of quote.trace) {
+  console.log(entry.phase, entry.ruleName, entry.matched, entry.subtotalAfterMinor - entry.subtotalBeforeMinor);
+}
+```
+
+- Using `roundingMode: 'half_even'` (banker's rounding) keeps fractional minor-unit multipliers deterministic across runtimes.
+- Every rule in `modifiers` and `fees_and_taxes` records `subtotalBeforeMinor`, `subtotalAfterMinor`, and `lineItemsAdded` inside `quote.trace`.
+
+### Recipe: Deposits & Payment Holds
+
+Hold a quoted estimate (with an optional buffer) before work begins, then capture the actual final amount after fulfillment.
+
+```ts
+import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
+
+const payments = new StripePaymentAdapter({
+  apiKey: process.env.STRIPE_SECRET_KEY!,
+  // Requests request_incremental_authorization: 'if_available' on holds
+  autoIncrementAuthorization: true,
+  // Defaults to autoIncrementAuthorization; requests request_overcapture: 'if_available'
+  allowOvercapture: true,
+  // 'capture_authorized' captures the hold & records paymentShortfallMinor;
+  // 'fail' returns HTTP 402 (PAYMENT_INCREMENT_UNAVAILABLE / PAYMENT_INCREMENT_DECLINED)
+  onExceededHold: 'capture_authorized',
+});
+```
+
+On your workflow's authorization transition, configure `holdBufferPercent` on `CREATE_PAYMENT_HOLD` so small overruns capture without requiring an authorization increase:
+
+```ts
+const authorizeTransition = {
+  event: 'AUTHORIZE_PAYMENT',
+  target: 'PreAuthHold',
+  allowedActors: ['customer'],
+  effects: [
+    {
+      type: 'CREATE_PAYMENT_HOLD',
+      params: { holdBufferPercent: 20 }, // Ceiling-rounded: $23.68 quote -> $28.42 hold
+    },
+  ],
+};
+```
+
+> **Stripe limits:** Incremental authorization and overcapture depend on your Stripe pricing plan (typically IC+), card network, and MCC. Increases do not extend the standard ~7-day card hold window. Disclose temporary hold buffers to customers, and monitor `session.context.paymentShortfallMinor` (also emitted as `shortfallMinor` on `payment.updated` SSE events) whenever `onExceededHold: 'capture_authorized'` caps a capture. An indeterminate error (`PAYMENT_INDETERMINATE`) never falls back to a lower capture amount.
+
+### Recipe: Cancellation Fees
+
+Charge a fee only when a customer cancels after a free grace window — otherwise release the full payment hold. Register a `CUSTOM` effect handler on `createKinetikServer`:
+
+```ts
+import { createKinetikServer } from '@maetek/kinetik-server';
+
+const server = createKinetikServer({
+  storage,
+  payments,
+  eventBus,
+  auth,
+  customEffectHandlers: {
+    cancel_with_policy: async ({ tenantId, session, payments: pmt, timestamp, idempotencyKey }) => {
+      const paymentIntentId = String(session.context.paymentIntentId ?? '');
+      const holdEntry = session.history.find((entry) => entry.toState === 'PreAuthHold');
+      const elapsedSeconds = holdEntry
+        ? (Date.parse(timestamp) - Date.parse(holdEntry.timestamp)) / 1000
+        : 0;
+
+      const freeWindowSeconds = 120;
+      const cancellationFeeMinor = 500; // $5.00
+
+      if (!paymentIntentId) {
+        return { action: 'skipped', reason: 'no_payment_intent' };
+      }
+
+      if (elapsedSeconds <= freeWindowSeconds) {
+        await pmt.releaseHold({
+          tenantId,
+          sessionId: session.id,
+          paymentIntentId,
+          idempotencyKey: idempotencyKey ? `${idempotencyKey}:release` : undefined,
+          reason: 'cancelled_within_free_window',
+        });
+        return { action: 'released', feeMinor: 0 };
+      }
+
+      await pmt.capture({
+        tenantId,
+        sessionId: session.id,
+        paymentIntentId,
+        amountMinor: cancellationFeeMinor,
+        currency: 'USD',
+        idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_fee` : undefined,
+      });
+      return { action: 'charged_fee', feeMinor: cancellationFeeMinor };
+    },
+  },
+});
+```
+
+Reference the handler inside your workflow's `CANCEL` transition with `effects: [{ type: 'CUSTOM', params: { name: 'cancel_with_policy' } }]`. Because `CUSTOM` is classified as an external effect, Kinetik journals and executes it with a deterministic `idempotencyKey`.
+
+### Recipe: 3-D Secure Authentication
+
+Handle cards that require strong customer authentication (SCA / 3-D Secure) without losing session state or duplicating charges.
+
+1. Configure `webhookSecret` on `StripePaymentAdapter` so Stripe can notify `/v1/webhooks/payments` once the customer finishes authenticating.
+2. When `dispatchEvent('AUTHORIZE_PAYMENT', ...)` returns HTTP `402` with `code: 'PAYMENT_ACTION_REQUIRED'`, read `pendingPayment.clientSecret` from `GET /v1/checkout/sessions/:id` (only the owning customer ever receives `clientSecret`; it is never persisted or logged).
+3. Complete the challenge client-side with Stripe.js, or abandon it to let the customer try another card:
+
+```ts
+import { loadStripe } from '@stripe/stripe-js';
+
+async function authorizeWith3ds(client: KinetikClient, sessionId: string, paymentMethodId: string) {
+  try {
+    return await client.dispatchEvent(sessionId, 'AUTHORIZE_PAYMENT', { paymentMethodId });
+  } catch (err) {
+    if (err.code !== 'PAYMENT_ACTION_REQUIRED') throw err;
+
+    const { pendingPayment } = await client.getSession(sessionId);
+    if (!pendingPayment?.clientSecret) throw err;
+
+    const stripe = await loadStripe(publishableKey);
+    const result = await stripe!.handleNextAction({ clientSecret: pendingPayment.clientSecret });
+
+    if (result.error) {
+      // Cancels the unauthenticated PaymentIntent and clears the pending journal
+      await client.abandonPendingPayment(sessionId);
+      throw result.error;
+    }
+
+    // Re-read or wait for the /v1/webhooks/payments webhook to resume the transition
+    return client.getSession(sessionId);
+  }
+}
+```
+
+### Recipe: Limited Stock & Inventory Holds
+
+Prevent overselling physical goods or limited-quantity SKUs using atomic reservations backed by `compareAndSave` semantics.
+
+```ts
+import type { PhysicalGood } from '@maetek/kinetik-core';
+
+const sneakerProduct: PhysicalGood = {
+  id: 'prod_sneaker',
+  tenantId: 'tnt_demo',
+  slug: 'aero-run-001',
+  name: 'Aero Run Sneaker',
+  archetype: 'physical',
+  baseCurrency: 'USD',
+  defaultRuleSetId: 'rs_retail',
+  defaultWorkflowId: 'wf_retail',
+  active: true,
+  inputSchema: { type: 'object', properties: {} },
+  inventoryTracking: {
+    enabled: true,
+    sku: 'AERO-RUN-001',
+  },
+};
+
+// Seed on-hand inventory via the admin SDK:
+await admin.admin.setStock('AERO-RUN-001', 50);
+```
+
+Wire the three inventory effects into your checkout workflow:
+- `RESERVE_INVENTORY` (optional `params: { ttlSeconds: 600 }`) on entering checkout — fails atomically with HTTP `409 OUT_OF_STOCK` when available stock is insufficient.
+- `COMMIT_INVENTORY` on payment capture — deducts permanently from on-hand stock.
+- `RELEASE_INVENTORY` on cancellation — returns reserved units immediately.
+
+### Recipe: Adding Kinetik to a Next.js App
+
+Mount `@maetek/kinetik-server` inside a single Next.js App Router catch-all route handler — `kinetik.fetch` uses standard Web `Request` and `Response`, so no Express/Node adapter is needed.
+
+**1. `app/api/kinetik/[...route]/route.ts`**
+
+```ts
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@maetek/kinetik-adapter-memory';
+import { createKinetikServer } from '@maetek/kinetik-server';
+
+const kinetik = createKinetikServer({
+  storage: new MemoryStorageAdapter(), // Swap for PostgresStorageAdapter in prod
+  payments: new MemoryPaymentAdapter(), // Swap for StripePaymentAdapter in prod
+  eventBus: new MemoryEventBusAdapter(),
+  auth: {
+    verifyRequest: async (request) => {
+      const token = request.headers.get('Authorization')?.replace('Bearer ', '');
+      if (!token) return null;
+      return { userId: 'usr_1', role: 'customer', tenantId: 'tnt_demo' };
+    },
+  },
+});
+
+async function handle(request: Request) {
+  const url = new URL(request.url);
+  // Rewrite /api/kinetik/v1/... -> /v1/...
+  url.pathname = url.pathname.replace(/^\/api\/kinetik/, '') || '/';
+  return kinetik.fetch(new Request(url, request));
+}
+
+export const GET = handle;
+export const POST = handle;
+export const PUT = handle;
+export const PATCH = handle;
+export const DELETE = handle;
+export const OPTIONS = handle;
+```
+
+**2. `app/checkout/page.tsx`**
+
+```tsx
+'use client';
+
+import { createKinetikClient } from '@maetek/kinetik-client';
+import { KinetikProvider, useQuote } from '@maetek/kinetik-react';
+
+const client = createKinetikClient({
+  baseUrl: '/api/kinetik',
+  tenantId: 'tnt_demo',
+  getAuthToken: () => 'demo_customer_token',
+});
+
+export default function CheckoutPage() {
+  return (
+    <KinetikProvider client={client} tenantId="tnt_demo">
+      <QuoteSummary />
+    </KinetikProvider>
+  );
+}
+
+function QuoteSummary() {
+  const { quote } = useQuote({ productSlug: 'day-pass', quantity: 1 });
+  return <pre>{JSON.stringify(quote, null, 2)}</pre>;
+}
+```
+
+---
+
+## 8. Local Apps, Studio & Reference Demo
 
 | App / Example | Command | Port / Output |
 | --- | --- | --- |
@@ -843,7 +1154,7 @@ To launch any Tauri desktop window, run `pnpm --filter @maetek/kinetik-<app-name
 
 ---
 
-## 8. Contributing, Testing & Releasing
+## 9. Contributing, Testing & Releasing
 
 ### Workspace Verification Gates
 
@@ -852,7 +1163,7 @@ pnpm install      # Install and link all workspace packages
 pnpm build        # Build all 16 JS/TS projects via Turborepo
 pnpm typecheck    # Strict TypeScript checks across source and test configs
 pnpm lint         # Biome formatting & lint checks
-pnpm test         # Vitest unit, contract, E2E & RTL suites (193+ tests)
+pnpm test         # Vitest unit, contract, E2E & RTL suites (220+ tests)
 
 # Rust checks
 cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml
@@ -873,19 +1184,10 @@ pnpm release           # Build all packages & publish to npm
 
 On GitHub:
 - `.github/workflows/ci.yml` verifies every push/PR to `main`.
-- `.github/workflows/release.yml` automates version PRs and npm publishing when `NPM_TOKEN` is configured.
-- `.github/workflows/deploy.yml` builds and pushes `linux/amd64` GHCR images (`web`, `studio`, `api`), rolls out `deploy/docker-compose.prod.yml` on `maetek-vps-1` over SSH, and smoke-checks all live HTTPS endpoints.
+- `.github/workflows/release.yml` automates version bumps and npm publishing when `NPM_TOKEN` is configured.
 - `.github/workflows/tauri-release.yml` builds macOS, Linux, and Windows Tauri v2 desktop installers for `customer-app`, `operator-app`, and `studio-app` on `desktop-v*` tags (creating a draft GitHub Release) or manual `workflow_dispatch`.
 
-### `kinetik.build` Deployment Topology
-
-| Hostname | Source Artifact |
-| --- | --- |
-| `kinetik.build` / `www.kinetik.build` / `docs.kinetik.build` | `deploy/Dockerfile.web` (`apps/web/dist` behind Nginx + Traefik 2.11, Cloudflare proxied) |
-| `studio.kinetik.build` | `deploy/Dockerfile.studio` (`apps/studio-app/dist` behind Nginx + Traefik 2.11, Cloudflare proxied) |
-| `api.kinetik.build` | `deploy/Dockerfile.api` (`examples/rideshare-reference/dist/server.js`, `PORT=4000`, `/v1/health`, dedicated `kinetik` PostgreSQL DB, Cloudflare DNS-only for unbuffered SSE) |
-
-See [deploy/README.md](../deploy/README.md) for environment variables, Traefik labels, and SHA rollback commands.
+For self-hosting Docker images, environment variables, Traefik routing, and operational runbooks, see [deploy/README.md](../deploy/README.md).
 
 ### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
 

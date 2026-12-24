@@ -4,6 +4,7 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json turbo.json ./
+COPY docs/DEVELOPERS_GUIDE.md ./docs/DEVELOPERS_GUIDE.md
 COPY packages ./packages
 COPY examples/rideshare-reference ./examples/rideshare-reference
 COPY apps/web ./apps/web

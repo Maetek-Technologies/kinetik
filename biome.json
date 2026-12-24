@@ -10,6 +10,7 @@
       "*.tsbuildinfo",
       "target",
       "src-tauri/gen",
+      "apps/web/src/data/generated-docs.ts",
       "docs/kinetik_backend_npm_framework_context.md",
       "docs/kinetik_tauri_v2_client_ui_sdk_context.md"
     ]

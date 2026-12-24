@@ -5,8 +5,9 @@
   "description": "Official kinetik.build landing page, live pricing playground, and searchable documentation portal.",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
+    "dev": "node scripts/generate-docs.mjs && vite",
+    "generate:docs": "node scripts/generate-docs.mjs",
+    "build": "node scripts/generate-docs.mjs && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "clean": "rm -rf dist"

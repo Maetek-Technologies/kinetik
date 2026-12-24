@@ -1,9 +1,17 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
-import { App, resolveInitialView } from '../src/App';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { App, resolveInitialDocSlug, resolveInitialView } from '../src/App';
+import { DOC_GROUPS, DOC_PAGES } from '../src/data/generated-docs';
+
+beforeAll(() => {
+  window.scrollTo = () => {};
+});
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, '', '/');
 });
 
 describe('@maetek/kinetik-web (kinetik.build)', () => {
@@ -76,35 +84,69 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(fitSection.textContent).toContain('Temporal / DBOS');
   });
 
-  it('filters documentation sections via search', () => {
+  it('renders multi-page docs with all 5 groups, 6 recipes, syntax highlighting, copy buttons, and search', async () => {
     render(<App initialView="docs" />);
-    expect(screen.getByText('Quickstart')).toBeTruthy();
+    expect(screen.getByTestId('docs-view')).toBeTruthy();
+    expect(screen.getByTestId('doc-page-quickstart')).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText('Search documentation'), {
-      target: { value: 'PostGIS' },
-    });
-    expect(screen.getByText('Postgres & Stripe Adapters')).toBeTruthy();
-    expect(screen.queryByText('Quickstart')).toBeNull();
+    // Verify all 5 groups appear in order
+    expect(DOC_GROUPS.map((g) => g.label)).toEqual([
+      'Quickstart',
+      'Concepts',
+      'Tutorials',
+      'Recipes',
+      'API Reference',
+    ]);
 
-    fireEvent.change(screen.getByLabelText('Search documentation'), {
-      target: { value: 'MCP' },
-    });
-    expect(screen.getByText('Agent-First CLI & MCP Server (@maetek/kinetik-cli)')).toBeTruthy();
+    // Verify all 6 recipes are listed in sidebar
+    for (const recipeTitle of [
+      'Surge Pricing',
+      'Deposits & Payment Holds',
+      'Cancellation Fees',
+      '3-D Secure Authentication',
+      'Limited Stock & Inventory Holds',
+      'Adding Kinetik to a Next.js App',
+    ]) {
+      expect(screen.getByRole('link', { name: recipeTitle })).toBeTruthy();
+    }
 
-    fireEvent.change(screen.getByLabelText('Search documentation'), {
-      target: { value: '3-D Secure' },
+    // Navigate to a recipe and verify syntax-highlighted CodeBlock + Copy button
+    fireEvent.click(screen.getByRole('link', { name: 'Surge Pricing' }));
+    expect(screen.getByTestId('doc-page-recipes/surge-pricing')).toBeTruthy();
+    const codeBlock = screen.getByTestId('code-block');
+    expect(codeBlock.querySelector('.tok-kw')).not.toBeNull();
+    const copyBtn = screen.getByRole('button', { name: 'Copy code' });
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(copyBtn.textContent).toBe('Copied');
     });
-    expect(screen.getByText('3-D Secure, Webhooks, Inventory & Versioning')).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText('Search documentation'), {
-      target: { value: 'listSessions' },
-    });
-    expect(screen.getByText('REST & SSE API Reference')).toBeTruthy();
+    // Search filters pages cleanly
+    const search = screen.getByLabelText('Search documentation');
+    fireEvent.change(search, { target: { value: 'PostGIS' } });
+    expect(screen.getByRole('link', { name: 'Production & Custom Adapters' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: '5-Minute Quickstart' })).toBeNull();
 
-    fireEvent.change(screen.getByLabelText('Search documentation'), {
-      target: { value: 'Docker' },
-    });
-    expect(screen.getByText('Docker, PostgreSQL & Auto-Deploy')).toBeTruthy();
+    fireEvent.change(search, { target: { value: 'MCP' } });
+    expect(
+      screen.getByRole('link', { name: 'CLI & MCP Reference (@maetek/kinetik-cli)' }),
+    ).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: 'Next.js' } });
+    expect(screen.getByRole('link', { name: 'Adding Kinetik to a Next.js App' })).toBeTruthy();
+  });
+
+  it('generates llms.txt with all 18 canonical URLs and zero internal VPS details', () => {
+    const llms = readFileSync(resolve(process.cwd(), 'public/llms.txt'), 'utf8');
+    expect(llms).toContain('# Kinetik');
+    expect(llms).toContain('https://kinetik.build/schemas/kinetik.config.v1.json');
+    expect(llms).not.toContain('maetek-vps-1');
+
+    expect(DOC_PAGES).toHaveLength(18);
+    for (const page of DOC_PAGES) {
+      expect(llms).toContain(`https://docs.kinetik.build/docs/${page.slug}`);
+      expect(page.markdown).not.toContain('maetek-vps-1');
+    }
   });
 
   it('showcases all 11 grouped packages, switches adaptive preview targets, and toggles theme', () => {
@@ -136,7 +178,7 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(preview.querySelector('[data-kinetik-queue-count="2"]')?.textContent).toBe('2 queued');
   });
 
-  it('opens docs automatically for docs.kinetik.build and /docs', () => {
+  it('resolves initial views and doc slugs for kinetik.build and docs.kinetik.build', () => {
     expect(resolveInitialView(undefined, { hostname: 'docs.kinetik.build', pathname: '/' })).toBe(
       'docs',
     );
@@ -152,5 +194,30 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(
       resolveInitialView('overview', { hostname: 'docs.kinetik.build', pathname: '/docs' }),
     ).toBe('overview');
+
+    expect(
+      resolveInitialDocSlug(undefined, {
+        hostname: 'kinetik.build',
+        pathname: '/docs/recipes/surge-pricing',
+      }),
+    ).toBe('recipes/surge-pricing');
+    expect(
+      resolveInitialDocSlug(undefined, {
+        hostname: 'docs.kinetik.build',
+        pathname: '/recipes/nextjs',
+      }),
+    ).toBe('recipes/nextjs');
+    expect(
+      resolveInitialDocSlug(undefined, {
+        hostname: 'docs.kinetik.build',
+        pathname: '/docs/does-not-exist',
+      }),
+    ).toBe('quickstart');
+    expect(
+      resolveInitialDocSlug(undefined, {
+        hostname: 'kinetik.build',
+        pathname: '/docs',
+      }),
+    ).toBe('quickstart');
   });
 });

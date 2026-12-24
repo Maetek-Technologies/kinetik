@@ -5,11 +5,12 @@ import {
   type KinetikUiTarget,
 } from '@maetek/kinetik-tokens';
 import { Kinetik, KinetikTargetProvider, type KinetikTheme } from '@maetek/kinetik-ui';
-import { useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { DocsPortal } from './components/DocsPortal';
 import { LivePlayground } from './components/LivePlayground';
 import { PaymentSafetyDemo } from './components/PaymentSafetyDemo';
 import { RideLifecycleWalkthrough } from './components/RideLifecycleWalkthrough';
-import { DOC_SECTIONS } from './data/docs';
+import { DEFAULT_DOC_SLUG, getDocBySlug } from './data/generated-docs';
 
 type View = 'overview' | 'playground' | 'docs';
 
@@ -136,6 +137,7 @@ const UI_TARGETS: readonly KinetikUiTarget[] = ['web', 'desktop', 'mobile'];
 
 export interface WebAppProps {
   initialView?: View;
+  initialDocSlug?: string;
 }
 
 export function resolveInitialView(
@@ -158,28 +160,82 @@ export function resolveInitialView(
   return 'overview';
 }
 
-export function App({ initialView }: WebAppProps) {
+export function resolveInitialDocSlug(
+  explicitSlug?: string,
+  locationLike?: Pick<Location, 'hostname' | 'pathname'>,
+): string {
+  if (explicitSlug && getDocBySlug(explicitSlug)) {
+    return explicitSlug;
+  }
+  const loc = locationLike ?? globalThis.window?.location;
+  if (!loc) {
+    return DEFAULT_DOC_SLUG;
+  }
+  const cleanPath = loc.pathname.replace(/\/+$/, '');
+  const docsMatch = /^\/docs\/([a-z0-9/-]+)$/.exec(cleanPath);
+  if (docsMatch?.[1] && getDocBySlug(docsMatch[1])) {
+    return docsMatch[1];
+  }
+  if (loc.hostname === 'docs.kinetik.build') {
+    const bareSlug = cleanPath.replace(/^\/+/, '');
+    if (bareSlug && getDocBySlug(bareSlug)) {
+      return bareSlug;
+    }
+  }
+  return DEFAULT_DOC_SLUG;
+}
+
+function safePushPath(pathname: string): void {
+  try {
+    if (globalThis.window?.location && globalThis.window.location.pathname !== pathname) {
+      globalThis.window.history?.pushState(null, '', pathname);
+    }
+  } catch {
+    // Ignore history errors in restricted test environments
+  }
+}
+
+export function App({ initialView, initialDocSlug }: WebAppProps) {
   const [view, setView] = useState<View>(() => resolveInitialView(initialView));
+  const [docSlug, setDocSlug] = useState<string>(() => resolveInitialDocSlug(initialDocSlug));
   const [theme, setTheme] = useState<KinetikTheme>('dark');
   const [previewTarget, setPreviewTarget] = useState<KinetikUiTarget>('web');
   const [copied, setCopied] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
-  const [docQuery, setDocQuery] = useState('');
 
-  const filteredDocs = useMemo(() => {
-    const q = docQuery.trim().toLowerCase();
-    if (!q) {
-      return DOC_SECTIONS;
+  useEffect(() => {
+    const onPopState = () => {
+      setView(resolveInitialView());
+      setDocSlug(resolveInitialDocSlug());
+    };
+    globalThis.window?.addEventListener('popstate', onPopState);
+    return () => {
+      globalThis.window?.removeEventListener('popstate', onPopState);
+    };
+  }, []);
+
+  const navigateToView = (nextView: View) => {
+    setView(nextView);
+    if (nextView === 'docs') {
+      safePushPath(`/docs/${docSlug}`);
+    } else if (nextView === 'playground') {
+      safePushPath('/playground');
+    } else {
+      safePushPath('/');
     }
-    return DOC_SECTIONS.filter(
-      (section) =>
-        section.title.toLowerCase().includes(q) ||
-        section.category.toLowerCase().includes(q) ||
-        section.summary.toLowerCase().includes(q) ||
-        section.bullets.some((bullet) => bullet.toLowerCase().includes(q)) ||
-        section.code.toLowerCase().includes(q),
-    );
-  }, [docQuery]);
+  };
+
+  const navigateToDoc = (slug: string) => {
+    const validSlug = getDocBySlug(slug) ? slug : DEFAULT_DOC_SLUG;
+    setDocSlug(validSlug);
+    setView('docs');
+    safePushPath(`/docs/${validSlug}`);
+    try {
+      globalThis.window?.scrollTo?.({ top: 0, behavior: 'smooth' });
+    } catch {
+      // Ignore scrollTo errors in JSDOM/restricted environments
+    }
+  };
 
   const handleCopy = async (text: string, onDone: (state: boolean) => void) => {
     try {
@@ -212,21 +268,21 @@ export function App({ initialView }: WebAppProps) {
             <button
               type="button"
               className={view === 'overview' ? 'active' : undefined}
-              onClick={() => setView('overview')}
+              onClick={() => navigateToView('overview')}
             >
               Overview
             </button>
             <button
               type="button"
               className={view === 'playground' ? 'active' : undefined}
-              onClick={() => setView('playground')}
+              onClick={() => navigateToView('playground')}
             >
               Live Playground
             </button>
             <button
               type="button"
               className={view === 'docs' ? 'active' : undefined}
-              onClick={() => setView('docs')}
+              onClick={() => navigateToView('docs')}
             >
               Docs
             </button>
@@ -271,10 +327,14 @@ export function App({ initialView }: WebAppProps) {
                   </button>
                 </div>
                 <div className="cta-row">
-                  <button type="button" className="primary" onClick={() => setView('playground')}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => navigateToView('playground')}
+                  >
                     Try Live Playground
                   </button>
-                  <button type="button" onClick={() => setView('docs')}>
+                  <button type="button" onClick={() => navigateToView('docs')}>
                     Read the Docs
                   </button>
                 </div>
@@ -535,52 +595,7 @@ export function App({ initialView }: WebAppProps) {
           {view === 'playground' ? <LivePlayground /> : null}
 
           {view === 'docs' ? (
-            <section data-testid="docs-view">
-              <div className="docs-header">
-                <img
-                  src="/logo-mark.png"
-                  alt=""
-                  aria-hidden="true"
-                  className="docs-logo"
-                  width={36}
-                  height={36}
-                />
-                <div>
-                  <h1>Kinetik Documentation</h1>
-                  <p className="muted">
-                    Reference guides for <code>@maetek/kinetik-*</code> packages, adapters, CLI/MCP,
-                    and Tauri v2 apps.
-                  </p>
-                </div>
-              </div>
-              <div className="docs-toolbar">
-                <input
-                  type="search"
-                  aria-label="Search documentation"
-                  placeholder="Search docs (e.g. Stripe, MCP, tokens, Tauri)..."
-                  value={docQuery}
-                  onChange={(e) => setDocQuery(e.target.value)}
-                />
-              </div>
-              {filteredDocs.map((doc) => (
-                <article className="panel doc-card" key={doc.id}>
-                  <span className="tag">{doc.category}</span>
-                  <h2>{doc.title}</h2>
-                  <p className="muted">{doc.summary}</p>
-                  <ul>
-                    {doc.bullets.map((bullet) => (
-                      <li key={bullet}>{bullet}</li>
-                    ))}
-                  </ul>
-                  <pre>
-                    <code>{doc.code}</code>
-                  </pre>
-                </article>
-              ))}
-              {filteredDocs.length === 0 ? (
-                <p className="muted">No documentation sections matched &ldquo;{docQuery}&rdquo;.</p>
-              ) : null}
-            </section>
+            <DocsPortal activeSlug={docSlug} onSelectSlug={navigateToDoc} />
           ) : null}
         </main>
 
