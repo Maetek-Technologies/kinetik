@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent-first scaffolding CLI, domain/archetype validator, in-process simulator, token compiler, and stdio MCP server for Kinetik.",
   "type": "module",
   "license": "MIT",

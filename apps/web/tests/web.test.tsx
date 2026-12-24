@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { App } from '../src/App';
+import { App, resolveInitialView } from '../src/App';
 
 afterEach(() => {
   cleanup();
@@ -13,6 +13,10 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(screen.getByTestId('hero-logo')).toBeTruthy();
     expect(screen.getByText('Commerce in Motion.')).toBeTruthy();
     expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');
+    expect(screen.getByTestId('install-cmd').textContent).toContain(
+      '@maetek/kinetik-adapter-memory',
+    );
+    expect(screen.getByTestId('install-cmd').textContent).toContain('@hono/node-server');
 
     fireEvent.click(screen.getByRole('button', { name: 'Try Live Playground' }));
     expect(screen.getByTestId('live-playground')).toBeTruthy();
@@ -80,5 +84,23 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(preview.querySelector('[data-kinetik-target="mobile"]')).not.toBeNull();
     expect(preview.querySelector('[data-kinetik-action-mode="fab"]')).not.toBeNull();
     expect(preview.querySelector('[data-kinetik-queue-count="2"]')?.textContent).toBe('2 queued');
+  });
+
+  it('opens docs automatically for docs.kinetik.build and /docs', () => {
+    expect(resolveInitialView(undefined, { hostname: 'docs.kinetik.build', pathname: '/' })).toBe(
+      'docs',
+    );
+    expect(resolveInitialView(undefined, { hostname: 'kinetik.build', pathname: '/docs' })).toBe(
+      'docs',
+    );
+    expect(
+      resolveInitialView(undefined, { hostname: 'kinetik.build', pathname: '/playground' }),
+    ).toBe('playground');
+    expect(resolveInitialView(undefined, { hostname: 'kinetik.build', pathname: '/' })).toBe(
+      'overview',
+    );
+    expect(
+      resolveInitialView('overview', { hostname: 'docs.kinetik.build', pathname: '/docs' }),
+    ).toBe('overview');
   });
 });

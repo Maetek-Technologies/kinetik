@@ -83,6 +83,15 @@ function success<T>(data: T): ApiSuccessEnvelope<T> {
 /** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
 const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
 
+const DEFAULT_CORS_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
+const DEFAULT_CORS_HEADERS = [
+  'Authorization',
+  'Content-Type',
+  'X-Kinetik-Tenant',
+  'Idempotency-Key',
+  'Last-Event-ID',
+] as const;
+
 function requireAdmin(auth: KinetikAuthContext): void {
   if (auth.role !== 'admin') {
     throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
@@ -489,6 +498,58 @@ export class Kinetik {
   }
 
   private registerRoutes(): void {
+    if (this.config.cors) {
+      const corsCfg = this.config.cors === true ? {} : this.config.cors;
+      const allowAll = !corsCfg.origins || corsCfg.origins === '*';
+      const allowSet =
+        corsCfg.origins && Array.isArray(corsCfg.origins)
+          ? new Set(corsCfg.origins.map((origin) => origin.trim()).filter(Boolean))
+          : null;
+      const allowMethods = (corsCfg.allowMethods ?? DEFAULT_CORS_METHODS).join(', ');
+      const allowHeaders = (corsCfg.allowHeaders ?? DEFAULT_CORS_HEADERS).join(', ');
+      const maxAge = String(corsCfg.maxAge ?? 86_400);
+
+      this.app.use('*', async (c, next) => {
+        const origin = c.req.header('Origin') ?? null;
+        const allowedOrigin = allowAll
+          ? (origin ?? '*')
+          : origin !== null && allowSet?.has(origin)
+            ? origin
+            : null;
+
+        if (c.req.method === 'OPTIONS') {
+          const headers = new Headers();
+          if (allowedOrigin !== null) {
+            headers.set('Access-Control-Allow-Origin', allowedOrigin);
+            headers.set('Access-Control-Allow-Methods', allowMethods);
+            headers.set('Access-Control-Allow-Headers', allowHeaders);
+            headers.set('Access-Control-Max-Age', maxAge);
+            if (origin !== null) {
+              headers.set('Vary', 'Origin');
+            }
+          }
+          return new Response(null, { status: allowedOrigin !== null ? 204 : 403, headers });
+        }
+
+        await next();
+
+        if (allowedOrigin !== null) {
+          c.res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+          if (origin !== null) {
+            const existingVary = c.res.headers.get('Vary');
+            if (!existingVary) {
+              c.res.headers.set('Vary', 'Origin');
+            } else if (!existingVary.split(',').some((v) => v.trim().toLowerCase() === 'origin')) {
+              c.res.headers.set('Vary', `${existingVary}, Origin`);
+            }
+          }
+        }
+        if ((c.res.headers.get('Content-Type') ?? '').includes('text/event-stream')) {
+          c.res.headers.set('X-Accel-Buffering', 'no');
+        }
+      });
+    }
+
     // Public health endpoint
     this.app.get('/v1/health', (c) => {
       return c.json(

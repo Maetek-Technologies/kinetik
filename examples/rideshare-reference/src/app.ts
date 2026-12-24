@@ -56,62 +56,6 @@ export interface MetroRideApp {
   eventBus: MemoryEventBusAdapter;
 }
 
-const CORS_ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
-const CORS_ALLOW_HEADERS =
-  'Authorization, Content-Type, X-Kinetik-Tenant, Idempotency-Key, Last-Event-ID';
-
-function createCorsFetch(
-  innerFetch: (request: Request) => Promise<Response> | Response,
-  allowedOrigins: readonly string[],
-): (request: Request) => Promise<Response> {
-  const allowSet = new Set(allowedOrigins.map((origin) => origin.trim()).filter(Boolean));
-
-  return async (request: Request): Promise<Response> => {
-    const origin = request.headers.get('Origin');
-    const isAllowed = origin !== null && allowSet.has(origin);
-
-    if (request.method === 'OPTIONS') {
-      const headers = new Headers();
-      if (isAllowed) {
-        headers.set('Access-Control-Allow-Origin', origin);
-        headers.set('Access-Control-Allow-Methods', CORS_ALLOW_METHODS);
-        headers.set('Access-Control-Allow-Headers', CORS_ALLOW_HEADERS);
-        headers.set('Access-Control-Max-Age', '86400');
-        headers.set('Vary', 'Origin');
-      }
-      return new Response(null, { status: isAllowed ? 204 : 403, headers });
-    }
-
-    const response = await innerFetch(request);
-    const contentType = response.headers.get('Content-Type') ?? '';
-    const isSse = contentType.includes('text/event-stream');
-
-    if (!isAllowed && !isSse) {
-      return response;
-    }
-
-    const headers = new Headers(response.headers);
-    if (isAllowed) {
-      headers.set('Access-Control-Allow-Origin', origin);
-      const existingVary = headers.get('Vary');
-      if (!existingVary) {
-        headers.set('Vary', 'Origin');
-      } else if (!existingVary.split(',').some((v) => v.trim().toLowerCase() === 'origin')) {
-        headers.set('Vary', `${existingVary}, Origin`);
-      }
-    }
-    if (isSse) {
-      headers.set('X-Accel-Buffering', 'no');
-    }
-
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    });
-  };
-}
-
 function buildTokenDirectory(tokens?: MetroRideTokenSet): Record<string, KinetikAuthContext> {
   const effective: MetroRideTokenSet = tokens ?? DEMO_TOKENS;
   const directory: Record<string, KinetikAuthContext> = {};
@@ -194,6 +138,10 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     storage,
     payments,
     eventBus,
+    cors:
+      options.corsOrigins && options.corsOrigins.length > 0
+        ? { origins: options.corsOrigins }
+        : undefined,
     now: options.now,
     generateId: options.generateId,
     resolvePricingContext: resolveMetroRidePricing,
@@ -276,11 +224,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
     auth,
   });
 
-  const baseFetch = (request: Request) => kinetik.fetch(request);
-  const fetch =
-    options.corsOrigins && options.corsOrigins.length > 0
-      ? createCorsFetch(baseFetch, options.corsOrigins)
-      : baseFetch;
+  const fetch = (request: Request) => kinetik.fetch(request);
 
   return { kinetik, fetch, storage, payments, eventBus };
 }

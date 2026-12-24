@@ -28,6 +28,7 @@ export type {
   ExecutedEffectRecord,
   KinetikAuthConfig,
   KinetikAuthContext,
+  KinetikCorsConfig,
   KinetikServerConfig,
   PendingPayment,
   PricingContextRequest,

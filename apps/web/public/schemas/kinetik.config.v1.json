@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://kinetik.build/schemas/kinetik.config.v1.json",
+  "title": "Kinetik Workspace Configuration",
+  "type": "object",
+  "required": ["name"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1,
+      "default": "@maetek/kinetik"
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "web": {
+          "type": "string",
+          "minLength": 1
+        },
+        "desktop": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mobile": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "shared": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "core": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tokens": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ui": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "domain": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "productsDir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "config/products"
+        },
+        "ruleSetsDir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "config/rulesets"
+        },
+        "workflowsDir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "config/workflows"
+        },
+        "screensDir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "config/screens"
+        }
+      }
+    }
+  }
+}

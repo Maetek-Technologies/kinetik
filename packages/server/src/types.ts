@@ -93,11 +93,21 @@ export interface SessionAuthorizationRequest {
   action: SessionAction;
 }
 
+export interface KinetikCorsConfig {
+  /** Allowed browser origins, or `'*'` to allow any origin. Default: `'*'`. */
+  origins?: '*' | readonly string[];
+  allowMethods?: readonly string[];
+  allowHeaders?: readonly string[];
+  maxAge?: number;
+}
+
 export interface KinetikServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
   eventBus: EventBusAdapter;
   auth: KinetikAuthConfig;
+  /** Enables CORS headers and preflight `OPTIONS` handling before auth middleware. */
+  cors?: boolean | KinetikCorsConfig;
   now?: () => string;
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;

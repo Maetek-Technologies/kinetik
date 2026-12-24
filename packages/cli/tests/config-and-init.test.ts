@@ -71,5 +71,15 @@ describe('kinetik.config.json & init', () => {
 
     const jsonSchema = getKinetikConfigJsonSchema();
     expect(jsonSchema.$schema).toBe('http://json-schema.org/draft-07/schema#');
+
+    const publishedSchemaPath = path.join(
+      repoRoot,
+      'apps/web/public/schemas/kinetik.config.v1.json',
+    );
+    const publishedSchema = JSON.parse(readFileSync(publishedSchemaPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(publishedSchema).toEqual(jsonSchema);
   });
 });

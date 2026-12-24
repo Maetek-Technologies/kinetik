@@ -11,7 +11,8 @@ import { DOC_SECTIONS } from './data/docs';
 
 type View = 'overview' | 'playground' | 'docs';
 
-const INSTALL_CMD = 'pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-client';
+const INSTALL_CMD =
+  'pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client @hono/node-server';
 const MCP_CMD = 'npx @maetek/kinetik-cli mcp';
 const MCP_SNIPPET = `{
   "mcpServers": {
@@ -50,7 +51,7 @@ const PACKAGES = [
   },
   {
     name: '@maetek/kinetik-react',
-    desc: 'Headless hooks: useProduct, useQuote, useCheckoutSession.',
+    desc: 'Headless hooks: useCustomer, useProduct, useQuote, useCheckoutSession, useCheckoutSessions.',
   },
   {
     name: '@maetek/kinetik-ui',
@@ -72,8 +73,28 @@ export interface WebAppProps {
   initialView?: View;
 }
 
-export function App({ initialView = 'overview' }: WebAppProps) {
-  const [view, setView] = useState<View>(initialView);
+export function resolveInitialView(
+  explicitView?: View,
+  locationLike?: Pick<Location, 'hostname' | 'pathname'>,
+): View {
+  if (explicitView) {
+    return explicitView;
+  }
+  const loc = locationLike ?? globalThis.window?.location;
+  if (!loc) {
+    return 'overview';
+  }
+  if (loc.hostname === 'docs.kinetik.build' || loc.pathname.startsWith('/docs')) {
+    return 'docs';
+  }
+  if (loc.pathname.startsWith('/playground')) {
+    return 'playground';
+  }
+  return 'overview';
+}
+
+export function App({ initialView }: WebAppProps) {
+  const [view, setView] = useState<View>(() => resolveInitialView(initialView));
   const [theme, setTheme] = useState<KinetikTheme>('dark');
   const [previewTarget, setPreviewTarget] = useState<KinetikUiTarget>('web');
   const [copied, setCopied] = useState(false);

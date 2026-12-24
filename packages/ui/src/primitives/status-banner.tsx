@@ -69,9 +69,11 @@ export function KinetikStatusBanner({
         flexWrap: 'wrap',
         gap: KINETIK_TOKENS.spacing.sm,
         padding: `${KINETIK_TOKENS.spacing.sm} ${KINETIK_TOKENS.spacing.md}`,
+        border: '1px solid var(--kinetik-color-border-subtle, #e2e8f0)',
         borderLeft: `4px solid ${accentColor}`,
         borderRadius: KINETIK_TOKENS.radius.sm,
-        backgroundColor: KINETIK_TOKENS.color.surface.subtle,
+        backgroundColor: 'var(--kinetik-color-surface-subtle, #f1f5f9)',
+        color: 'var(--kinetik-color-text-primary, #0f172a)',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: KINETIK_TOKENS.spacing.sm }}>

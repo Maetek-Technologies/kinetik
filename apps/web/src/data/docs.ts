@@ -13,33 +13,90 @@ export const DOC_SECTIONS: DocSection[] = [
     title: 'Quickstart',
     category: 'Getting Started',
     summary:
-      'Spin up a Web-Standard Kinetik server in minutes using in-memory adapters and swap in Postgres/Stripe when ready for production.',
+      'Spin up a runnable Node.js Kinetik server in 5 minutes with in-memory adapters, built-in CORS for Studio, and a complete $25 checkout.',
     bullets: [
-      'Zero process.env coupling — pass adapters and auth hooks explicitly.',
-      'Runs on Node.js, Bun, Deno, and Cloudflare Workers via standard Request/Response.',
-      'Built-in Idempotency-Key replay and Server-Sent Events streaming.',
+      'Install: pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @maetek/kinetik-client @hono/node-server',
+      'Pass cors: true during development so studio.kinetik.build can publish to http://localhost:4000.',
+      'Swap in @maetek/kinetik-adapter-postgres and @maetek/kinetik-payment-stripe for production.',
     ],
-    code: `import {
+    code: `import { serve } from '@hono/node-server';
+import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
+import { createKinetikClient } from '@maetek/kinetik-client';
 import { createKinetikServer } from '@maetek/kinetik-server';
 
 const kinetik = createKinetikServer({
   storage: new MemoryStorageAdapter(),
   payments: new MemoryPaymentAdapter(),
   eventBus: new MemoryEventBusAdapter(),
+  cors: true, // Allows Kinetik Studio to publish to http://localhost:4000
   auth: {
-    verifyRequest: async () => ({
-      userId: 'usr_1',
-      role: 'customer',
-      tenantId: 'tnt_default',
-    }),
+    verifyRequest: (req) => {
+      const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+      if (token === 'admin_token') return { userId: 'usr_admin', role: 'admin', tenantId: 'tnt_demo' };
+      if (token === 'customer_token') return { userId: 'usr_cust', role: 'customer', tenantId: 'tnt_demo' };
+      return null;
+    },
   },
 });
 
-export default { port: 4000, fetch: kinetik.fetch };`,
+serve({ fetch: kinetik.fetch, port: 4000 }, async () => {
+  const admin = createKinetikClient({
+    baseUrl: 'http://localhost:4000',
+    tenantId: 'tnt_demo',
+    getAuthToken: () => 'admin_token',
+  });
+  await admin.admin.upsertProduct({
+    id: 'prod_pass',
+    tenantId: 'tnt_demo',
+    slug: 'day-pass',
+    name: 'Coworking Day Pass',
+    archetype: 'digital',
+    baseCurrency: 'USD',
+    defaultRuleSetId: 'rs_pass',
+    defaultWorkflowId: 'wf_retail',
+    active: true,
+    inputSchema: { type: 'object', required: ['email'], properties: { email: { type: 'string', format: 'email' } } },
+    fulfillmentConfig: { deliveryMethod: 'email' },
+  });
+  await admin.admin.upsertRuleSet({
+    id: 'rs_pass',
+    tenantId: 'tnt_demo',
+    name: 'Flat $25 Pass',
+    version: 1,
+    currency: 'USD',
+    roundingMode: 'half_even',
+    rules: [{ id: 'base', name: 'Base', phase: 'base_rate', priority: 1, enabled: true, conditions: {}, actions: [{ type: 'add_fixed', code: 'BASE', label: 'Day Pass', amountMinor: 2500 }] }],
+  });
+  await admin.admin.upsertWorkflow({
+    id: 'wf_retail',
+    tenantId: 'tnt_demo',
+    name: 'Linear Checkout',
+    version: 1,
+    initialState: 'Quote',
+    states: {
+      Quote: {
+        id: 'Quote', label: 'Quote', terminal: false,
+        uiStepSchema: { stepType: 'payment_authorization' },
+        transitions: [{ event: 'SUBMIT_PAYMENT', target: 'Receipt', allowedActors: ['customer'], effects: [{ type: 'CAPTURE_PAYMENT' }] }],
+      },
+      Receipt: { id: 'Receipt', label: 'Receipt', terminal: true, uiStepSchema: { stepType: 'receipt' }, transitions: [] },
+    },
+  });
+
+  const customer = createKinetikClient({
+    baseUrl: 'http://localhost:4000',
+    tenantId: 'tnt_demo',
+    getAuthToken: () => 'customer_token',
+  });
+  const { quote } = await customer.createQuote({ productSlug: 'day-pass', inputs: { email: 'dev@kinetik.build' } });
+  const { session } = await customer.createSession({ quoteId: quote.id });
+  const done = await customer.dispatchEvent(session.id, { event: 'SUBMIT_PAYMENT', payload: { paymentMethodId: 'pm_card_visa' } });
+  console.log(done.toState, done.session.context.capturedAmountMinor); // Receipt 2500
+});`,
   },
   {
     id: 'core-schemas',
