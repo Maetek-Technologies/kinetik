@@ -137,6 +137,24 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(
       screen.getByRole('link', { name: 'CLI & MCP Reference (@maetek/kinetik-cli)' }),
     ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole('link', { name: 'CLI & MCP Reference (@maetek/kinetik-cli)' }),
+    );
+    const mcpArticle = screen.getByTestId('doc-page-reference/cli-and-mcp').textContent ?? '';
+    for (const token of [
+      'kinetik_list_tokens',
+      'kinetik_list_components',
+      'kinetik_get_archetype_rules',
+      'kinetik_validate_screen',
+      'kinetik_validate_domain',
+      'kinetik_simulate_pricing',
+      'kinetik_simulate_workflow',
+      'kinetik://tokens/w3c',
+      'kinetik://archetypes/rules',
+      'kinetik://ui/taxonomy',
+    ]) {
+      expect(mcpArticle).toContain(token);
+    }
 
     fireEvent.change(search, { target: { value: 'Next.js' } });
     expect(screen.getByRole('link', { name: 'Adding Kinetik to a Next.js App' })).toBeTruthy();

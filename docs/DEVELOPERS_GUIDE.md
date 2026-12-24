@@ -1192,7 +1192,7 @@ For self-hosting Docker images, environment variables, Traefik routing, and oper
 
 ### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
 
-Every command supports `--json` so coding agents can consume pure structured JSON without scraping terminal ANSI output:
+`@maetek/kinetik-cli` helps coding agents **build, validate, and simulate** Kinetik checkouts locally before anything ships. Every CLI command supports `--json` so agents receive pure structured JSON on stdout without ANSI noise:
 
 ```bash
 kinetik init --json
@@ -1200,8 +1200,88 @@ kinetik tokens build --out generated/tokens --json
 kinetik generate screen trip-history --targets web,desktop,mobile --json
 kinetik validate --json
 kinetik simulate --input sim.json --json
-kinetik mcp   # Stdio JSON-RPC 2.0 server exposing tokens, taxonomy, archetypes, validate & simulate
+kinetik mcp   # Stdio JSON-RPC 2.0 MCP server
 ```
+
+#### Connecting an MCP Client
+
+Add Kinetik directly to Claude Code:
+
+```bash
+claude mcp add kinetik -- npx @maetek/kinetik-cli mcp
+```
+
+Or configure `.mcp.json` / Cursor / Antigravity / any stdio MCP client:
+
+```json
+{
+  "mcpServers": {
+    "kinetik": {
+      "command": "npx",
+      "args": ["@maetek/kinetik-cli", "mcp"]
+    }
+  }
+}
+```
+
+#### MCP Tools (7)
+
+All tool arguments are validated with Zod before execution. Invalid arguments return a tool result with `isError: true` and a clear error listing offending fields so agents can self-correct.
+
+| Tool | Arguments | Purpose |
+| --- | --- | --- |
+| `kinetik_list_tokens` | `prefix?` | Lists W3C design tokens, CSS custom properties, brand palette, and target presets. |
+| `kinetik_list_components` | `category?` (`provider` \| `adaptive_primitive` \| `commerce_component`) | Returns verified `@maetek/kinetik-ui` component names and real prop keys (compile-time checked against exported component `Props`). |
+| `kinetik_get_archetype_rules` | `target?` (`web` \| `desktop` \| `mobile`) | Returns layout archetype constraints and reference screens. |
+| `kinetik_validate_screen` | `screen` (object) | Validates a screen definition against `@maetek/kinetik-ui/archetypes`. |
+| `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` | Validates any Kinetik JSON document and returns structured error paths. |
+| `kinetik_simulate_pricing` | `product`, `ruleSet`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
+| `kinetik_simulate_workflow` | `product`, `ruleSet`, `cart`, `workflow`, `environment?`, `session?`, `events?` | Runs pricing plus checkout workflow state machine transitions (`workflow` is required). |
+
+**Simulation input shape example:**
+
+```json
+{
+  "product": { "...": "ProductSchema" },
+  "ruleSet": { "...": "RuleSetSchema" },
+  "cart": {
+    "quantity": 1,
+    "inputs": { "vehicleTier": "standard" },
+    "metrics": { "distanceMiles": 4, "durationMinutes": 12 }
+  },
+  "environment": {
+    "timestamp": "2026-12-24T18:00:00Z",
+    "hourOfDay": 18,
+    "geofences": {
+      "downtown": [{ "lat": 37.7, "lng": -122.5 }, { "lat": 37.8, "lng": -122.4 }]
+    }
+  },
+  "workflow": { "...": "CheckoutWorkflowSchema (required for kinetik_simulate_workflow)" },
+  "events": [
+    {
+      "event": "AUTHORIZE_PAYMENT",
+      "actor": { "id": "u1", "role": "customer" },
+      "payload": { "paymentMethodId": "pm_card_visa" }
+    }
+  ]
+}
+```
+
+#### MCP Resources (3)
+
+| URI | MIME Type | Contents |
+| --- | --- | --- |
+| `kinetik://tokens/w3c` | `application/json` | Canonical W3C design token tree and brand palette. |
+| `kinetik://archetypes/rules` | `application/json` | Layout archetype rules and reference definitions for `web`, `desktop`, and `mobile`. |
+| `kinetik://ui/taxonomy` | `application/json` | Verified `@maetek/kinetik-ui` component catalog and real prop names. |
+
+#### Protocol Behavior
+
+- Implements newline-delimited JSON-RPC 2.0 over stdio (`protocolVersion: "2024-11-05"`).
+- `serverInfo.version` and `kinetik --version` are sourced directly from `@maetek/kinetik-cli/package.json`.
+- Any JSON-RPC notification (message without an `id` member, including `notifications/initialized` and `notifications/cancelled`) receives **no reply**.
+- Malformed JSON returns `-32700` (Parse error) and non-object JSON values (`null`, numbers, strings, arrays) return `-32600` (Invalid Request) without terminating the server.
+- Zero React runtime dependency: component prop verification runs at compile time using `import type` only.
 
 ---
 

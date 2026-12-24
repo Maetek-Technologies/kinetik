@@ -10,13 +10,15 @@ import {
   REFERENCE_SCREEN_ARCHETYPES,
   safeValidateScreenArchetype,
 } from '@maetek/kinetik-ui/archetypes';
+import { z } from 'zod';
 import { runSimulateInProcess } from './commands/simulate';
 import { type ValidationKind, validateDomainDocument } from './commands/validate';
 import { KINETIK_UI_TAXONOMY } from './taxonomy';
+import { CLI_VERSION } from './version';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_SERVER_NAME = '@maetek/kinetik-cli';
-export const MCP_SERVER_VERSION = '0.1.0';
+export const MCP_SERVER_VERSION = CLI_VERSION;
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -41,6 +43,75 @@ export interface McpToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+
+const CART_INPUT_SCHEMA = {
+  type: 'object',
+  description: 'Cart context passed to evaluatePricing().',
+  properties: {
+    quantity: { type: 'integer', minimum: 1, default: 1 },
+    inputs: {
+      type: 'object',
+      description: 'Customer input fields matching product.inputSchema (e.g. origin, vehicleTier).',
+    },
+    metrics: {
+      type: 'object',
+      description: 'Metered numeric facts (e.g. { distanceMiles: 4, durationMinutes: 12 }).',
+    },
+    promoCodes: { type: 'array', items: { type: 'string' } },
+    customer: { type: 'object', description: 'Optional trusted customer attributes.' },
+    metadata: { type: 'object' },
+  },
+} as const;
+
+const ENVIRONMENT_INPUT_SCHEMA = {
+  type: 'object',
+  description:
+    'Optional environment context. When provided, `timestamp` is required and `geofences` is an object keyed by fence name (not an array).',
+  required: ['timestamp'],
+  properties: {
+    timestamp: { type: 'string', description: 'ISO-8601 timestamp string.' },
+    hourOfDay: { type: 'integer', minimum: 0, maximum: 23 },
+    dayOfWeek: { type: 'integer', minimum: 0, maximum: 6 },
+    demandRatio: { type: 'number', minimum: 0 },
+    region: { type: 'string' },
+    geofences: {
+      type: 'object',
+      description: 'Map of geofence name -> polygon array of { lat, lng } points.',
+    },
+    metadata: { type: 'object' },
+  },
+} as const;
+
+const SIMULATION_EVENT_INPUT_SCHEMA = {
+  type: 'object',
+  required: ['event', 'actor'],
+  properties: {
+    event: { type: 'string', description: 'Workflow transition event name (e.g. "TRIP_STARTED").' },
+    actor: {
+      type: 'object',
+      required: ['id', 'role'],
+      properties: {
+        id: { type: 'string' },
+        role: { type: 'string', enum: ['customer', 'operator', 'admin', 'system'] },
+      },
+    },
+    payload: { type: 'object' },
+    idempotencyKey: { type: 'string' },
+    timestamp: { type: 'string' },
+  },
+} as const;
+
+const SIMULATION_SESSION_INPUT_SCHEMA = {
+  type: 'object',
+  description: 'Optional starting session overrides for workflow simulation.',
+  properties: {
+    id: { type: 'string' },
+    productId: { type: 'string' },
+    quoteId: { type: 'string' },
+    timestamp: { type: 'string' },
+    initialContext: { type: 'object' },
+  },
+} as const;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -106,33 +177,41 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'kinetik_simulate_pricing',
-    description: 'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core.',
+    description:
+      'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core. Example cart: { inputs: { vehicleTier: "standard" }, metrics: { distanceMiles: 4 }, quantity: 1 }. Example environment: { timestamp: "2026-12-24T18:00:00Z", hourOfDay: 18, geofences: { downtown: [{ lat: 37.7, lng: -122.5 }] } }.',
     inputSchema: {
       type: 'object',
       required: ['product', 'ruleSet', 'cart'],
       properties: {
-        product: { type: 'object' },
-        ruleSet: { type: 'object' },
-        cart: { type: 'object' },
-        environment: { type: 'object' },
+        product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        cart: CART_INPUT_SCHEMA,
+        environment: ENVIRONMENT_INPUT_SCHEMA,
       },
     },
   },
   {
     name: 'kinetik_simulate_workflow',
     description:
-      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core.',
+      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core. Example events: [{ event: "AUTHORIZE_PAYMENT", actor: { id: "u1", role: "customer" }, payload: { paymentMethodId: "pm_card" } }].',
     inputSchema: {
       type: 'object',
       required: ['product', 'ruleSet', 'cart', 'workflow'],
       properties: {
-        product: { type: 'object' },
-        ruleSet: { type: 'object' },
-        cart: { type: 'object' },
-        environment: { type: 'object' },
-        workflow: { type: 'object' },
-        session: { type: 'object' },
-        events: { type: 'array', items: { type: 'object' } },
+        product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        cart: CART_INPUT_SCHEMA,
+        environment: ENVIRONMENT_INPUT_SCHEMA,
+        workflow: {
+          type: 'object',
+          description: 'CheckoutWorkflow definition matching CheckoutWorkflowSchema.',
+        },
+        session: SIMULATION_SESSION_INPUT_SCHEMA,
+        events: {
+          type: 'array',
+          description: 'Ordered sequence of transition events to simulate.',
+          items: SIMULATION_EVENT_INPUT_SCHEMA,
+        },
       },
     },
   },
@@ -159,6 +238,40 @@ export const MCP_RESOURCES = [
   },
 ] as const;
 
+const ListTokensArgsSchema = z.object({ prefix: z.string().optional() }).strict();
+const ListComponentsArgsSchema = z
+  .object({
+    category: z.enum(['provider', 'adaptive_primitive', 'commerce_component']).optional(),
+  })
+  .strict();
+const GetArchetypeRulesArgsSchema = z
+  .object({
+    target: z.enum(['web', 'desktop', 'mobile']).optional(),
+  })
+  .strict();
+const ValidateScreenArgsSchema = z.object({
+  screen: z.record(z.unknown()),
+});
+const ValidateDomainArgsSchema = z.object({
+  kind: z.enum(['config', 'product', 'ruleset', 'workflow', 'screen']),
+  document: z.unknown().refine((v) => v !== undefined, { message: 'document is required' }),
+});
+const SimulatePricingArgsSchema = z.object({
+  product: z.record(z.unknown()),
+  ruleSet: z.record(z.unknown()),
+  cart: z.record(z.unknown()),
+  environment: z.record(z.unknown()).optional(),
+});
+const SimulateWorkflowArgsSchema = z.object({
+  product: z.record(z.unknown()),
+  ruleSet: z.record(z.unknown()),
+  cart: z.record(z.unknown()),
+  environment: z.record(z.unknown()).optional(),
+  workflow: z.record(z.unknown()),
+  session: z.record(z.unknown()).optional(),
+  events: z.array(z.record(z.unknown())).optional(),
+});
+
 function toolTextResult(payload: unknown, isError = false) {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -166,10 +279,34 @@ function toolTextResult(payload: unknown, isError = false) {
   };
 }
 
+function invalidArgsResult(toolName: string, error: z.ZodError) {
+  const issues = error.issues.map((issue) => ({
+    path: issue.path.join('.') || 'arguments',
+    message: issue.message,
+  }));
+  const summary = issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ');
+  return toolTextResult(
+    {
+      ok: false,
+      error: `Invalid arguments for "${toolName}": ${summary}`,
+      issues,
+    },
+    true,
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function callTool(name: string, args: Record<string, unknown>) {
   switch (name) {
     case 'kinetik_list_tokens': {
-      const prefix = typeof args.prefix === 'string' ? args.prefix : undefined;
+      const parsed = ListTokensArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const { prefix } = parsed.data;
       const tokens = flattenTokens(KINETIK_W3C_TOKENS).filter((token) =>
         prefix ? token.path.startsWith(prefix) : true,
       );
@@ -180,17 +317,22 @@ function callTool(name: string, args: Record<string, unknown>) {
       });
     }
     case 'kinetik_list_components': {
-      const category = typeof args.category === 'string' ? args.category : undefined;
+      const parsed = ListComponentsArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const { category } = parsed.data;
       const components = KINETIK_UI_TAXONOMY.filter((entry) =>
         category ? entry.category === category : true,
       );
       return toolTextResult({ components });
     }
     case 'kinetik_get_archetype_rules': {
-      const target =
-        args.target === 'web' || args.target === 'desktop' || args.target === 'mobile'
-          ? args.target
-          : undefined;
+      const parsed = GetArchetypeRulesArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const { target } = parsed.data;
       return toolTextResult({
         rules: target ? { [target]: LAYOUT_ARCHETYPE_RULES[target] } : LAYOUT_ARCHETYPE_RULES,
         references: target
@@ -199,44 +341,50 @@ function callTool(name: string, args: Record<string, unknown>) {
       });
     }
     case 'kinetik_validate_screen': {
-      const result = safeValidateScreenArchetype(args.screen);
+      const parsed = ValidateScreenArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const result = safeValidateScreenArchetype(parsed.data.screen);
       return toolTextResult(result, !result.valid);
     }
     case 'kinetik_validate_domain': {
-      const kind = args.kind;
-      if (
-        kind !== 'config' &&
-        kind !== 'product' &&
-        kind !== 'ruleset' &&
-        kind !== 'workflow' &&
-        kind !== 'screen'
-      ) {
-        return toolTextResult(
-          { valid: false, error: `Unsupported validation kind "${String(kind)}".` },
-          true,
-        );
+      const parsed = ValidateDomainArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
       }
-      const result = validateDomainDocument(kind as ValidationKind, args.document);
+      const result = validateDomainDocument(
+        parsed.data.kind as ValidationKind,
+        parsed.data.document,
+      );
       return toolTextResult(result, !result.valid);
     }
     case 'kinetik_simulate_pricing': {
+      const parsed = SimulatePricingArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
       const result = runSimulateInProcess({
-        product: args.product,
-        ruleSet: args.ruleSet,
-        cart: args.cart,
-        environment: args.environment,
+        product: parsed.data.product,
+        ruleSet: parsed.data.ruleSet,
+        cart: parsed.data.cart,
+        environment: parsed.data.environment,
       });
       return toolTextResult(result, !result.ok);
     }
     case 'kinetik_simulate_workflow': {
+      const parsed = SimulateWorkflowArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
       const result = runSimulateInProcess({
-        product: args.product,
-        ruleSet: args.ruleSet,
-        cart: args.cart,
-        environment: args.environment,
-        workflow: args.workflow,
-        session: args.session,
-        events: args.events,
+        product: parsed.data.product,
+        ruleSet: parsed.data.ruleSet,
+        cart: parsed.data.cart,
+        environment: parsed.data.environment,
+        workflow: parsed.data.workflow,
+        session: parsed.data.session,
+        events: parsed.data.events,
       });
       return toolTextResult(result, !result.ok);
     }
@@ -246,14 +394,34 @@ function callTool(name: string, args: Record<string, unknown>) {
 }
 
 /** Pure JSON-RPC 2.0 request handler for the built-in Kinetik MCP server. */
-export function handleMcpRequest(request: JsonRpcRequest): JsonRpcResponse | null {
-  const id = request.id ?? null;
+export function handleMcpRequest(raw: unknown): JsonRpcResponse | null {
+  if (!isPlainRecord(raw) || raw.jsonrpc !== '2.0' || typeof raw.method !== 'string') {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request' },
+    };
+  }
 
-  if (request.method === 'notifications/initialized') {
+  // Per JSON-RPC 2.0, any message without an `id` member is a notification and gets no reply.
+  if (!Object.hasOwn(raw, 'id') || raw.id === undefined) {
     return null;
   }
 
-  switch (request.method) {
+  const rawId = raw.id;
+  if (rawId !== null && typeof rawId !== 'string' && typeof rawId !== 'number') {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request' },
+    };
+  }
+
+  const id = rawId;
+  const method = raw.method;
+  const params = isPlainRecord(raw.params) ? raw.params : undefined;
+
+  switch (method) {
     case 'initialize':
       return {
         jsonrpc: '2.0',
@@ -275,13 +443,16 @@ export function handleMcpRequest(request: JsonRpcRequest): JsonRpcResponse | nul
     case 'tools/list':
       return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
     case 'tools/call': {
-      const name = typeof request.params?.name === 'string' ? request.params.name : '';
-      const rawArgs = request.params?.arguments;
-      const args =
-        rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {};
-      const result = callTool(name, args);
+      const name = typeof params?.name === 'string' ? params.name : '';
+      const rawArgs = params?.arguments;
+      if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params: arguments must be an object' },
+        };
+      }
+      const result = callTool(name, rawArgs ?? {});
       if (!result) {
         return {
           jsonrpc: '2.0',
@@ -294,7 +465,7 @@ export function handleMcpRequest(request: JsonRpcRequest): JsonRpcResponse | nul
     case 'resources/list':
       return { jsonrpc: '2.0', id, result: { resources: MCP_RESOURCES } };
     case 'resources/read': {
-      const uri = typeof request.params?.uri === 'string' ? request.params.uri : '';
+      const uri = typeof params?.uri === 'string' ? params.uri : '';
       let payload: unknown;
       if (uri === 'kinetik://tokens/w3c') {
         payload = { brandPalette: BRAND_PALETTE, tokens: KINETIK_W3C_TOKENS };
@@ -327,7 +498,7 @@ export function handleMcpRequest(request: JsonRpcRequest): JsonRpcResponse | nul
       return {
         jsonrpc: '2.0',
         id,
-        error: { code: -32601, message: `Method not found: ${request.method}` },
+        error: { code: -32601, message: `Method not found: ${method}` },
       };
   }
 }
@@ -349,9 +520,9 @@ export async function startMcpStdioServer(options: McpStdioOptions = {}): Promis
       continue;
     }
 
-    let parsed: JsonRpcRequest;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = JSON.parse(trimmed) as unknown;
     } catch {
       const errorResponse: JsonRpcResponse = {
         jsonrpc: '2.0',
@@ -362,7 +533,17 @@ export async function startMcpStdioServer(options: McpStdioOptions = {}): Promis
       continue;
     }
 
-    const response = handleMcpRequest(parsed);
+    let response: JsonRpcResponse | null;
+    try {
+      response = handleMcpRequest(parsed);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Internal error';
+      response = {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32603, message },
+      };
+    }
     if (response !== null) {
       output.write(`${JSON.stringify(response)}\n`);
     }
