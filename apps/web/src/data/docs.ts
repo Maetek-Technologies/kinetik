@@ -219,17 +219,23 @@ await admin.admin.setStock('AERO-RUN-001', 50);`,
     title: 'Postgres & Stripe Adapters',
     category: 'Production',
     summary:
-      'Swap in Drizzle ORM + PostgreSQL (with PostGIS helpers) and Stripe PaymentIntents (manual holds + automatic incremental authorization) without changing domain logic.',
+      'Swap in Drizzle ORM + PostgreSQL (with PostGIS helpers) and Stripe PaymentIntents (manual holds with incremental auth, overcapture, hold buffers, and shortfall tracking) without changing domain logic.',
     bullets: [
       '@maetek/kinetik-adapter-postgres: composite tenant keys, idempotency table, WKT/PostGIS helpers.',
-      '@maetek/kinetik-payment-stripe: manual-capture holds, auto incrementAuthorization, refunds, webhooks.',
+      '@maetek/kinetik-payment-stripe: requests incremental auth & overcapture if_available, checks eligibility on latest_charge, and falls back via onExceededHold.',
+      'Pair metered flows with holdBufferPercent (e.g. 20) — Stripe limits incremental auth/overcapture by plan (IC+), card network, and MCC, and increases do not extend the ~7-day hold window.',
       'Shared contract tests verify parity with @maetek/kinetik-adapter-memory.',
     ],
     code: `import { PostgresStorageAdapter } from '@maetek/kinetik-adapter-postgres';
 import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 
 const storage = new PostgresStorageAdapter({ db });
-const payments = new StripePaymentAdapter({ apiKey: stripeSecretKey });`,
+const payments = new StripePaymentAdapter({
+  apiKey: stripeSecretKey,
+  autoIncrementAuthorization: true,
+  allowOvercapture: true,
+  onExceededHold: 'capture_authorized', // or 'fail' (HTTP 402)
+});`,
   },
   {
     id: 'tauri-ecosystem',

@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-payment-stripe",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stripe PaymentIntents payment adapter for Kinetik supporting manual-capture holds, incremental authorizations, captures, releases, refunds, and webhook verification.",
   "type": "module",
   "license": "MIT",

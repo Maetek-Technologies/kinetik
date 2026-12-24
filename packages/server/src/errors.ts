@@ -125,7 +125,12 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
 
   if (err instanceof KinetikError) {
     let status = 400;
-    if (err.code === 'PAYMENT_FAILED' || err.code === 'PAYMENT_ACTION_REQUIRED') {
+    if (
+      err.code === 'PAYMENT_FAILED' ||
+      err.code === 'PAYMENT_ACTION_REQUIRED' ||
+      err.code === 'PAYMENT_INCREMENT_UNAVAILABLE' ||
+      err.code === 'PAYMENT_INCREMENT_DECLINED'
+    ) {
       status = 402;
     } else if (err.code === 'PAYMENT_INDETERMINATE') {
       status = 503;

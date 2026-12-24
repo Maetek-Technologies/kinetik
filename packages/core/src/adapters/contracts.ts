@@ -176,6 +176,12 @@ export interface PaymentIntentRecord {
   authorizedAmountMinor: number;
   capturedAmountMinor: number;
   refundedAmountMinor: number;
+  /**
+   * Uncollected amount (requested minus captured) when a capture had to be capped at the
+   * authorized hold because incremental authorization and overcapture were unavailable or declined.
+   * Present and > 0 only when the capture was short.
+   */
+  shortfallMinor?: number;
   paymentMethodId: string;
   /**
    * Lets the customer's device complete a "requires_action" payment. Never store or log it, or show

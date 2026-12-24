@@ -1,7 +1,20 @@
 import type Stripe from 'stripe';
 
+export interface StripeChargeCardDetailsLike {
+  incremental_authorization?: {
+    status: 'available' | 'unavailable';
+  } | null;
+  overcapture?: {
+    status: 'available' | 'unavailable';
+    maximum_amount_capturable: number;
+  } | null;
+}
+
 export interface StripeChargeLike {
   amount_refunded?: number;
+  payment_method_details?: {
+    card?: StripeChargeCardDetailsLike | null;
+  } | null;
 }
 
 export interface StripePaymentIntentLike {
@@ -65,8 +78,14 @@ export interface StripeClientLike {
   };
 }
 
+export type StripeExceededHoldPolicy = 'capture_authorized' | 'fail';
+
 export interface StripePaymentAdapterBaseOptions {
   autoIncrementAuthorization?: boolean;
+  /** Request and use Stripe card overcapture when incremental authorization is unavailable or declined. Defaults to autoIncrementAuthorization. */
+  allowOvercapture?: boolean;
+  /** Behavior when a final charge exceeds the hold and neither incremental auth nor overcapture can cover it. Defaults to 'capture_authorized' when autoIncrementAuthorization is enabled, else 'fail'. */
+  onExceededHold?: StripeExceededHoldPolicy;
   /** Signing secret (whsec_...) of the Stripe webhook endpoint for /v1/webhooks/payments. */
   webhookSecret?: string;
   now?: () => string;

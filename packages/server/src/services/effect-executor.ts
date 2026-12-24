@@ -50,6 +50,13 @@ function asNonNegativeInt(value: unknown): number | undefined {
   return undefined;
 }
 
+function asNonNegativeFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return undefined;
+}
+
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
@@ -231,11 +238,28 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             Object.values(customer?.paymentCustomers ?? {})[0];
         }
 
+        let holdBufferPercent = 0;
+        if (effect.params?.holdBufferPercent !== undefined) {
+          const parsedBuffer = asNonNegativeFiniteNumber(effect.params.holdBufferPercent);
+          if (parsedBuffer === undefined || parsedBuffer > 500) {
+            throw new KinetikError(
+              'INVALID_EFFECT_PARAMS',
+              'CREATE_PAYMENT_HOLD holdBufferPercent must be a finite number between 0 and 500',
+              { holdBufferPercent: effect.params.holdBufferPercent },
+            );
+          }
+          holdBufferPercent = parsedBuffer;
+        }
+        const holdAmountMinor =
+          holdBufferPercent > 0
+            ? Math.ceil((amountMinor * (100 + holdBufferPercent)) / 100)
+            : amountMinor;
+
         const createHold = () =>
           payments.createHold({
             tenantId,
             sessionId: input.session.id,
-            amountMinor,
+            amountMinor: holdAmountMinor,
             currency,
             paymentMethodId,
             ...(paymentCustomerId ? { paymentCustomerId } : {}),
@@ -243,6 +267,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             metadata: {
               quoteId: input.session.quoteId,
               effectIndex: i,
+              ...(holdBufferPercent > 0
+                ? { quotedAmountMinor: amountMinor, holdBufferPercent }
+                : {}),
             },
           });
         // A payment that already waits for the customer keeps its lock, and its deadline.
@@ -285,6 +312,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           details: {
             paymentIntentId: intent.id,
             authorizedAmountMinor: intent.authorizedAmountMinor,
+            ...(holdBufferPercent > 0 ? { quotedAmountMinor: amountMinor, holdBufferPercent } : {}),
           },
         });
         break;
@@ -451,6 +479,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         context.paymentIntentId = intent.id;
         context.paymentStatus = intent.status;
         context.capturedAmountMinor = intent.capturedAmountMinor;
+        const shortfallMinor = intent.shortfallMinor ?? 0;
+        if (shortfallMinor > 0) {
+          context.paymentShortfallMinor = shortfallMinor;
+        } else {
+          context.paymentShortfallMinor = undefined;
+        }
         if (hasReservation()) {
           await inventory.commit();
           context.inventoryReservedUntil = undefined;
@@ -467,13 +501,18 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             status: intent.status,
             capturedAmountMinor: intent.capturedAmountMinor,
             currency: intent.currency,
+            ...(shortfallMinor > 0 ? { shortfallMinor, requestedAmountMinor: amountMinor } : {}),
           },
         });
 
         effectsExecuted.push({
           type: effect.type,
           status: 'executed',
-          details: { paymentIntentId: intent.id, capturedAmountMinor: intent.capturedAmountMinor },
+          details: {
+            paymentIntentId: intent.id,
+            capturedAmountMinor: intent.capturedAmountMinor,
+            ...(shortfallMinor > 0 ? { shortfallMinor, requestedAmountMinor: amountMinor } : {}),
+          },
         });
         break;
       }

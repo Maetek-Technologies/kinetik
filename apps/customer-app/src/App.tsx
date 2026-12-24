@@ -374,6 +374,10 @@ function BookingWorkspace({
                       Number(session.context.authorizedAmountMinor ?? 0),
                       String(session.context.currency ?? 'USD'),
                     )}
+                    {Number(session.context.authorizedAmountMinor ?? 0) >
+                    Number(session.context.quotedTotalMinor ?? 0)
+                      ? ' (includes temporary hold buffer)'
+                      : ''}
                   </p>
                   <button
                     type="button"

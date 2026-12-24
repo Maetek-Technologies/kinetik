@@ -1,7 +1,9 @@
 export { StripePaymentAdapter } from './adapter';
 export type {
+  StripeChargeCardDetailsLike,
   StripeChargeLike,
   StripeClientLike,
+  StripeExceededHoldPolicy,
   StripePaymentAdapterBaseOptions,
   StripePaymentAdapterConfig,
   StripePaymentIntentLike,

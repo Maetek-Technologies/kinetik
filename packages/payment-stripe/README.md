@@ -2,9 +2,11 @@
 
 Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdapter` interface:
 
-- Manual-capture pre-authorization holds (`createHold`).
+- Manual-capture pre-authorization holds (`createHold`), requesting `request_incremental_authorization: 'if_available'` and `request_overcapture: 'if_available'` when enabled.
 - Forwards optional `paymentCustomerId` to Stripe `paymentIntents.create({ customer })` on manual holds and direct captures.
-- Final & adjusted captures with automatic `incrementAuthorization` when final amount exceeds the hold (`capture`).
+- Final & adjusted captures (`capture`): checks `latest_charge.payment_method_details.card.incremental_authorization.status` before calling `incrementAuthorization`, falls back to Stripe overcapture when eligible (`:overcapture`), and handles amounts exceeding the hold according to `onExceededHold`:
+  - `'capture_authorized'` (default when `autoIncrementAuthorization` is enabled): captures the authorized hold (`:capture_held`) and records `shortfallMinor`.
+  - `'fail'`: throws `PAYMENT_INCREMENT_UNAVAILABLE` or `PAYMENT_INCREMENT_DECLINED` (mapped to HTTP `402` by `@maetek/kinetik-server`) and leaves the original hold intact.
 - Immediate capture for linear retail checkout flows.
 - Hold cancellation/release (`releaseHold`).
 - Partial and full refunds (`refund`).
@@ -12,6 +14,20 @@ Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdap
 - 3-D Secure: payments that need authentication return status `requires_action` with a `clientSecret` for `stripe.handleNextAction`.
 - Webhooks for the server's `/v1/webhooks/payments` route (`parseWebhook`; requires the `webhookSecret` option).
 - Webhook signature verification helper (`verifyWebhookEvent`) for your own routes.
+
+## Stripe Limits & Recommended Setup
+
+Incremental authorization and overcapture are subject to Stripe pricing plan and card-network eligibility (typically IC+ accounts, up to 10 increments per payment capped at \$500 or 500% over the previous amount, and ~15–30% overcapture depending on network and MCC). Increases do **not** extend the authorization hold window (usually 7 days for online cards).
+
+To avoid failed or short captures on cards that do not support incremental authorization or overcapture, configure a hold buffer on `CREATE_PAYMENT_HOLD` (for example, `params: { holdBufferPercent: 20 }`) and disclose the temporary buffer to customers.
+
+## Live Test-Mode Verification
+
+Live Stripe tests in `tests/stripe-live.test.ts` are skipped unless `STRIPE_TEST_SECRET_KEY` (an `sk_test_...` key) is set in the environment:
+
+```bash
+STRIPE_TEST_SECRET_KEY=sk_test_... pnpm --filter @maetek/kinetik-payment-stripe test
+```
 
 ## License
 

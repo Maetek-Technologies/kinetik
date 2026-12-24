@@ -86,7 +86,7 @@ flowchart LR
 | `@maetek/kinetik-core` | `packages/core` | Zero-IO domain schemas (Zod), pricing & rules engine, checkout state machine, money/geo primitives, and adapter contracts. |
 | `@maetek/kinetik-adapter-memory` | `packages/adapter-memory` | Zero-setup in-memory storage, simulated payment provider, and per-session pub/sub event bus. |
 | `@maetek/kinetik-adapter-postgres` | `packages/adapter-postgres` | Drizzle ORM + PostgreSQL storage adapter, idempotent schema bootstrap, and PostGIS SQL helpers. |
-| `@maetek/kinetik-payment-stripe` | `packages/payment-stripe` | Stripe PaymentIntents adapter (manual holds, auto `incrementAuthorization`, captures, releases, refunds, webhooks). |
+| `@maetek/kinetik-payment-stripe` | `packages/payment-stripe` | Stripe PaymentIntents adapter (manual holds with opt-in incremental auth & overcapture, shortfall fallback, releases, refunds, webhooks). |
 | `@maetek/kinetik-eventbus-redis` | `packages/eventbus-redis` | Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance SSE fan-out (`ioredis` & `node-redis`). |
 | `@maetek/kinetik-server` | `packages/server` | Web-Standard Hono HTTP/SSE server, multi-IdP OIDC/JWKS auth, customer profiles, idempotency replay, and declarative side-effect executor. |
 | `@maetek/kinetik-client` | `packages/client` | Isomorphic `fetch` + auto-reconnecting SSE SDK with customer self-service, admin APIs, and automatic UUID `Idempotency-Key` generation. |
@@ -642,7 +642,9 @@ import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 
 const payments = new StripePaymentAdapter({
   apiKey: process.env.STRIPE_SECRET_KEY!,
-  autoIncrementAuthorization: true, // Default: auto-expands manual holds when metered fare + tip exceeds hold
+  autoIncrementAuthorization: true, // Requests request_incremental_authorization: 'if_available'
+  allowOvercapture: true, // Defaults to autoIncrementAuthorization; requests request_overcapture: 'if_available'
+  onExceededHold: 'capture_authorized', // Default: capture hold & record paymentShortfallMinor; or 'fail' (HTTP 402)
 });
 
 // Verify Stripe webhook signatures cleanly:
@@ -652,6 +654,8 @@ const stripeEvent = payments.verifyWebhookEvent(
   process.env.STRIPE_WEBHOOK_SECRET!,
 );
 ```
+
+> **Stripe limits:** Incremental authorization and overcapture depend on your Stripe pricing plan (typically IC+) and card-network/MCC eligibility. Increases do **not** extend the standard hold window (~7 days for online cards), and some cards decline increases outright. For metered workflows, pair `StripePaymentAdapter` with a hold buffer on `CREATE_PAYMENT_HOLD` (e.g., `params: { holdBufferPercent: 20 }`) and disclose the temporary buffer to customers. When `onExceededHold: 'capture_authorized'` caps a capture at the authorized amount, Kinetik persists `session.context.paymentShortfallMinor` and emits `shortfallMinor` on `payment.updated` SSE events so shortfalls are never silent. When `onExceededHold: 'fail'`, the server returns HTTP `402` with `PAYMENT_INCREMENT_UNAVAILABLE` or `PAYMENT_INCREMENT_DECLINED` and leaves the original hold intact. An indeterminate error (`PAYMENT_INDETERMINATE`) never triggers a lower-amount fallback.
 
 ### Implementing Custom Adapters
 

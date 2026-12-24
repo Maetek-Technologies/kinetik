@@ -13,7 +13,9 @@ import {
 } from '@maetek/kinetik-core';
 import Stripe from 'stripe';
 import type {
+  StripeChargeCardDetailsLike,
   StripeClientLike,
+  StripeExceededHoldPolicy,
   StripePaymentAdapterConfig,
   StripePaymentIntentLike,
   StripeRequestOptionsLike,
@@ -150,12 +152,20 @@ function mapStripeStatus(
   }
 }
 
+function extractCardDetails(intent: StripePaymentIntentLike): StripeChargeCardDetailsLike | null {
+  if (intent.latest_charge && typeof intent.latest_charge === 'object') {
+    return intent.latest_charge.payment_method_details?.card ?? null;
+  }
+  return null;
+}
+
 function toPaymentIntentRecord(
   intent: StripePaymentIntentLike,
   fallbackTenantId: string,
   fallbackSessionId: string,
   updatedAtIso: string,
   refundedFallback = 0,
+  shortfallMinor?: number,
 ): PaymentIntentRecord {
   const metadata = intent.metadata ?? {};
   const capturedAmountMinor = intent.amount_received;
@@ -174,6 +184,7 @@ function toPaymentIntentRecord(
     authorizedAmountMinor: intent.amount,
     capturedAmountMinor,
     refundedAmountMinor,
+    ...(shortfallMinor && shortfallMinor > 0 ? { shortfallMinor } : {}),
     paymentMethodId,
     ...(intent.status === 'requires_action' && intent.client_secret
       ? { clientSecret: intent.client_secret }
@@ -191,6 +202,8 @@ function buildRequestOptions(idempotencyKey?: string): StripeRequestOptionsLike 
 export class StripePaymentAdapter implements PaymentAdapter {
   private readonly client: StripeClientLike;
   private readonly autoIncrementAuthorization: boolean;
+  private readonly allowOvercapture: boolean;
+  private readonly onExceededHold: StripeExceededHoldPolicy;
   private readonly webhookSecret?: string;
   private readonly now: () => string;
 
@@ -207,6 +220,9 @@ export class StripePaymentAdapter implements PaymentAdapter {
     }
 
     this.autoIncrementAuthorization = config.autoIncrementAuthorization ?? true;
+    this.allowOvercapture = config.allowOvercapture ?? this.autoIncrementAuthorization;
+    this.onExceededHold =
+      config.onExceededHold ?? (this.autoIncrementAuthorization ? 'capture_authorized' : 'fail');
     this.webhookSecret = config.webhookSecret;
     this.now = config.now ?? (() => new Date().toISOString());
   }
@@ -261,6 +277,15 @@ export class StripePaymentAdapter implements PaymentAdapter {
 
   async createHold(input: CreatePaymentHoldInput): Promise<PaymentIntentRecord> {
     try {
+      const cardOptions: Stripe.PaymentIntentCreateParams.PaymentMethodOptions.Card = {};
+      if (this.autoIncrementAuthorization) {
+        cardOptions.request_incremental_authorization = 'if_available';
+      }
+      if (this.allowOvercapture) {
+        cardOptions.request_overcapture = 'if_available';
+      }
+      const hasCardOptions = Object.keys(cardOptions).length > 0;
+
       const intent = await this.client.paymentIntents.create(
         {
           amount: input.amountMinor,
@@ -274,6 +299,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
             enabled: true,
             allow_redirects: 'never',
           },
+          ...(hasCardOptions ? { payment_method_options: { card: cardOptions } } : {}),
           metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata),
         },
         buildRequestOptions(input.idempotencyKey),
@@ -288,43 +314,168 @@ export class StripePaymentAdapter implements PaymentAdapter {
   async capture(input: CapturePaymentInput): Promise<PaymentIntentRecord> {
     try {
       if (input.paymentIntentId) {
-        if (this.autoIncrementAuthorization) {
-          const current = await this.client.paymentIntents.retrieve(input.paymentIntentId);
-          const intentTenantId = current.metadata?.[TENANT_META_KEY];
-          if (intentTenantId && intentTenantId !== input.tenantId) {
-            throw new KinetikError(
-              'PAYMENT_NOT_FOUND',
-              `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
-            );
-          }
-          if (current.status === 'requires_capture' && input.amountMinor > current.amount) {
+        const current = await this.client.paymentIntents.retrieve(input.paymentIntentId, {
+          expand: ['latest_charge'],
+        });
+        const intentTenantId = current.metadata?.[TENANT_META_KEY];
+        if (intentTenantId && intentTenantId !== input.tenantId) {
+          throw new KinetikError(
+            'PAYMENT_NOT_FOUND',
+            `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
+          );
+        }
+
+        // Already captured on an earlier interrupted attempt (e.g. response lost before commit).
+        if (current.status === 'succeeded') {
+          const shortfallMinor =
+            input.amountMinor > current.amount_received
+              ? input.amountMinor - current.amount_received
+              : undefined;
+          return toPaymentIntentRecord(
+            current,
+            input.tenantId,
+            input.sessionId,
+            this.now(),
+            0,
+            shortfallMinor,
+          );
+        }
+
+        const captureMetadata = input.metadata
+          ? { metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata) }
+          : {};
+
+        if (current.status !== 'requires_capture' || input.amountMinor <= current.amount) {
+          const captured = await this.client.paymentIntents.capture(
+            input.paymentIntentId,
+            {
+              amount_to_capture: input.amountMinor,
+              ...captureMetadata,
+            },
+            buildRequestOptions(input.idempotencyKey),
+          );
+          const settled = await this.settle('capture', captured);
+          return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
+        }
+
+        const cardDetails = extractCardDetails(current);
+        const canIncrement =
+          this.autoIncrementAuthorization &&
+          cardDetails?.incremental_authorization?.status === 'available';
+        const maxOvercapture =
+          this.allowOvercapture && cardDetails?.overcapture?.status === 'available'
+            ? cardDetails.overcapture.maximum_amount_capturable
+            : undefined;
+        const canOvercaptureFull =
+          maxOvercapture !== undefined && input.amountMinor <= maxOvercapture;
+
+        let incrementDeclinedError: KinetikError | undefined;
+        if (canIncrement) {
+          try {
             await this.client.paymentIntents.incrementAuthorization(
               input.paymentIntentId,
               {
                 amount: input.amountMinor,
-                metadata: input.metadata
-                  ? serializeMetadata(input.tenantId, input.sessionId, input.metadata)
-                  : undefined,
+                ...captureMetadata,
               },
               buildRequestOptions(
                 input.idempotencyKey ? `${input.idempotencyKey}:increment` : undefined,
               ),
             );
+            const captured = await this.client.paymentIntents.capture(
+              input.paymentIntentId,
+              {
+                amount_to_capture: input.amountMinor,
+                ...captureMetadata,
+              },
+              buildRequestOptions(input.idempotencyKey),
+            );
+            const settled = await this.settle('capture', captured);
+            return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
+          } catch (incrementErr) {
+            const mapped = mapStripeError('incrementAuthorization', incrementErr);
+            // Never fall back when the outcome of the increment or capture is unknown.
+            if (mapped.code === 'PAYMENT_INDETERMINATE') {
+              throw mapped;
+            }
+            incrementDeclinedError = mapped;
           }
         }
 
-        const captured = await this.client.paymentIntents.capture(
-          input.paymentIntentId,
+        let overcaptureError: KinetikError | undefined;
+        if (canOvercaptureFull) {
+          try {
+            const captured = await this.client.paymentIntents.capture(
+              input.paymentIntentId,
+              {
+                amount_to_capture: input.amountMinor,
+                ...captureMetadata,
+              },
+              buildRequestOptions(
+                input.idempotencyKey ? `${input.idempotencyKey}:overcapture` : undefined,
+              ),
+            );
+            const settled = await this.settle('capture', captured);
+            return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
+          } catch (overcapErr) {
+            const mapped = mapStripeError('capture', overcapErr);
+            if (mapped.code === 'PAYMENT_INDETERMINATE') {
+              throw mapped;
+            }
+            overcaptureError = mapped;
+          }
+        }
+
+        if (this.onExceededHold === 'capture_authorized') {
+          const captured = await this.client.paymentIntents.capture(
+            input.paymentIntentId,
+            {
+              amount_to_capture: current.amount,
+              ...captureMetadata,
+            },
+            buildRequestOptions(
+              input.idempotencyKey ? `${input.idempotencyKey}:capture_held` : undefined,
+            ),
+          );
+          const settled = await this.settle('capture', captured);
+          const shortfallMinor = input.amountMinor - settled.amount_received;
+          return toPaymentIntentRecord(
+            settled,
+            input.tenantId,
+            input.sessionId,
+            this.now(),
+            0,
+            shortfallMinor > 0 ? shortfallMinor : undefined,
+          );
+        }
+
+        if (incrementDeclinedError) {
+          throw new KinetikError(
+            'PAYMENT_INCREMENT_DECLINED',
+            `Incremental authorization declined for ${input.amountMinor} (authorized ${current.amount}): ${incrementDeclinedError.message}`,
+            {
+              operation: 'incrementAuthorization',
+              paymentIntentId: input.paymentIntentId,
+              authorizedAmountMinor: current.amount,
+              requestedAmountMinor: input.amountMinor,
+              stripeCode: incrementDeclinedError.details?.stripeCode,
+            },
+          );
+        }
+
+        throw new KinetikError(
+          'PAYMENT_INCREMENT_UNAVAILABLE',
+          `Cannot capture ${input.amountMinor} above authorized hold ${current.amount}; incremental authorization and overcapture are unavailable`,
           {
-            amount_to_capture: input.amountMinor,
-            ...(input.metadata
-              ? { metadata: serializeMetadata(input.tenantId, input.sessionId, input.metadata) }
+            operation: 'capture',
+            paymentIntentId: input.paymentIntentId,
+            authorizedAmountMinor: current.amount,
+            requestedAmountMinor: input.amountMinor,
+            ...(overcaptureError?.details?.stripeCode
+              ? { stripeCode: overcaptureError.details.stripeCode }
               : {}),
           },
-          buildRequestOptions(input.idempotencyKey),
         );
-        const settled = await this.settle('capture', captured);
-        return toPaymentIntentRecord(settled, input.tenantId, input.sessionId, this.now());
       }
 
       if (!input.paymentMethodId) {

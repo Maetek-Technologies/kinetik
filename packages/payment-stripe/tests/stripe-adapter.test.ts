@@ -9,87 +9,244 @@ import { createKinetikServer } from '@maetek/kinetik-server';
 import Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  type StripeChargeCardDetailsLike,
   type StripeClientLike,
   StripePaymentAdapter,
   type StripePaymentIntentLike,
 } from '../src/index';
 
-function createMockStripeClient() {
-  const intents = new Map<string, StripePaymentIntentLike & { refunded: number }>();
+interface MockCardProfile {
+  supportsIncrement?: boolean;
+  declineIncrement?: boolean;
+  overcaptureMultiplier?: number;
+}
+
+interface MockStripeOptions {
+  defaultCard?: MockCardProfile;
+  cardProfiles?: Record<string, MockCardProfile>;
+}
+
+interface MockIntentRecord extends StripePaymentIntentLike {
+  refunded: number;
+  cardProfile: MockCardProfile;
+  requestedIncrement: boolean;
+  requestedOvercapture: boolean;
+}
+
+function resolveCardDetails(record: MockIntentRecord): StripeChargeCardDetailsLike {
+  const incAvailable = record.requestedIncrement && record.cardProfile.supportsIncrement !== false;
+  const overcapMult = record.cardProfile.overcaptureMultiplier;
+  const overcapAvailable =
+    record.requestedOvercapture && typeof overcapMult === 'number' && overcapMult > 1;
+  return {
+    incremental_authorization: {
+      status: incAvailable ? 'available' : 'unavailable',
+    },
+    overcapture: {
+      status: overcapAvailable ? 'available' : 'unavailable',
+      maximum_amount_capturable: overcapAvailable
+        ? Math.floor(record.amount * overcapMult)
+        : record.amount,
+    },
+  };
+}
+
+function stripeHttpError(
+  message: string,
+  fields: { type: string; code: string; statusCode: number },
+): Error & { type: string; code: string; statusCode: number } {
+  return Object.assign(new Error(message), fields);
+}
+
+function createMockStripeClient(options: MockStripeOptions = {}) {
+  const intents = new Map<string, MockIntentRecord>();
+  const idempotencyRecords = new Map<string, { payload: string; result: unknown }>();
   let seq = 0;
+
+  const builtInProfiles: Record<string, MockCardProfile> = {
+    pm_card_debit_incrementalAuthAuthorized: {
+      supportsIncrement: true,
+      declineIncrement: false,
+    },
+    pm_card_credit_disableEnterpriseCardFeatures: {
+      supportsIncrement: false,
+    },
+    ...options.cardProfiles,
+  };
+
+  function resolveProfile(paymentMethodId: string): MockCardProfile {
+    return (
+      builtInProfiles[paymentMethodId] ??
+      options.defaultCard ?? {
+        supportsIncrement: true,
+        declineIncrement: false,
+      }
+    );
+  }
+
+  function withIdempotency<T>(
+    key: string | undefined,
+    op: string,
+    params: unknown,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!key) {
+      return run();
+    }
+    const payload = JSON.stringify({ op, params });
+    const existing = idempotencyRecords.get(key);
+    if (existing) {
+      if (existing.payload !== payload) {
+        return Promise.reject(
+          stripeHttpError(
+            `Keys for idempotent requests can only be used with the same parameters they were first used with (${key})`,
+            { type: 'StripeIdempotencyError', code: 'idempotency_error', statusCode: 400 },
+          ),
+        );
+      }
+      return Promise.resolve(structuredClone(existing.result) as T);
+    }
+    return run().then((result) => {
+      idempotencyRecords.set(key, { payload, result: structuredClone(result) });
+      return result;
+    });
+  }
+
+  function toPublicIntent(record: MockIntentRecord): StripePaymentIntentLike {
+    const {
+      refunded,
+      cardProfile: _profile,
+      requestedIncrement: _reqInc,
+      requestedOvercapture: _reqOver,
+      ...rest
+    } = record;
+    return {
+      ...rest,
+      latest_charge: {
+        amount_refunded: refunded,
+        payment_method_details: {
+          card: resolveCardDetails(record),
+        },
+      },
+    };
+  }
 
   const client: StripeClientLike = {
     paymentIntents: {
-      create: vi.fn(async (params) => {
-        const id = `pi_stripe_${++seq}`;
-        const isManual = params.capture_method === 'manual';
-        const record: StripePaymentIntentLike & { refunded: number } = {
-          id,
-          amount: params.amount,
-          amount_received: isManual ? 0 : params.amount,
-          currency: params.currency,
-          status: isManual ? 'requires_capture' : 'succeeded',
-          payment_method:
-            typeof params.payment_method === 'string' ? params.payment_method : 'pm_default',
-          metadata: (params.metadata as Record<string, string>) ?? {},
-          latest_charge: { amount_refunded: 0 },
-          created: 1766390400,
-          refunded: 0,
-        };
-        intents.set(id, record);
-        return { ...record };
-      }),
+      create: vi.fn(async (params, reqOptions) =>
+        withIdempotency(reqOptions?.idempotencyKey, 'create', params, async () => {
+          const id = `pi_stripe_${++seq}`;
+          const isManual = params.capture_method === 'manual';
+          const pmId =
+            typeof params.payment_method === 'string' ? params.payment_method : 'pm_default';
+          const cardOpts = params.payment_method_options?.card;
+          const record: MockIntentRecord = {
+            id,
+            amount: params.amount,
+            amount_received: isManual ? 0 : params.amount,
+            currency: params.currency,
+            status: isManual ? 'requires_capture' : 'succeeded',
+            payment_method: pmId,
+            metadata: (params.metadata as Record<string, string>) ?? {},
+            created: 1766390400,
+            refunded: 0,
+            cardProfile: resolveProfile(pmId),
+            requestedIncrement: cardOpts?.request_incremental_authorization === 'if_available',
+            requestedOvercapture: cardOpts?.request_overcapture === 'if_available',
+          };
+          intents.set(id, record);
+          return toPublicIntent(record);
+        }),
+      ),
       retrieve: vi.fn(async (id) => {
         const found = intents.get(id);
         if (!found) {
-          const err = new Error(`No such payment_intent: ${id}`) as Error & {
-            code: string;
-            statusCode: number;
-          };
-          err.code = 'resource_missing';
-          err.statusCode = 404;
-          throw err;
+          throw stripeHttpError(`No such payment_intent: ${id}`, {
+            type: 'StripeInvalidRequestError',
+            code: 'resource_missing',
+            statusCode: 404,
+          });
         }
-        return {
-          ...found,
-          latest_charge: { amount_refunded: found.refunded },
-        };
+        return toPublicIntent(found);
       }),
-      incrementAuthorization: vi.fn(async (id, params) => {
-        const found = intents.get(id);
-        if (!found) {
-          throw new Error(`Missing intent ${id}`);
-        }
-        found.amount = params.amount;
-        if (params.metadata) {
-          found.metadata = { ...found.metadata, ...(params.metadata as Record<string, string>) };
-        }
-        return { ...found };
-      }),
-      capture: vi.fn(async (id, params) => {
-        const found = intents.get(id);
-        if (!found) {
-          throw new Error(`Missing intent ${id}`);
-        }
-        const captureAmount = params?.amount_to_capture ?? found.amount;
-        if (captureAmount > found.amount) {
-          const err = new Error('Capture amount exceeds authorized amount') as Error & {
-            code: string;
-          };
-          err.code = 'amount_too_large';
-          throw err;
-        }
-        found.amount_received = captureAmount;
-        found.status = 'succeeded';
-        return { ...found };
-      }),
+      incrementAuthorization: vi.fn(async (id, params, reqOptions) =>
+        withIdempotency(
+          reqOptions?.idempotencyKey,
+          'incrementAuthorization',
+          { id, params },
+          async () => {
+            const found = intents.get(id);
+            if (!found) {
+              throw stripeHttpError(`Missing intent ${id}`, {
+                type: 'StripeInvalidRequestError',
+                code: 'resource_missing',
+                statusCode: 404,
+              });
+            }
+            const details = resolveCardDetails(found);
+            if (details.incremental_authorization?.status !== 'available') {
+              throw stripeHttpError(
+                'This PaymentIntent is not eligible for incremental authorization',
+                {
+                  type: 'StripeInvalidRequestError',
+                  code: 'payment_intent_invalid_parameter',
+                  statusCode: 400,
+                },
+              );
+            }
+            if (found.cardProfile.declineIncrement) {
+              throw stripeHttpError('Your card was declined for the incremental authorization.', {
+                type: 'StripeCardError',
+                code: 'card_declined',
+                statusCode: 402,
+              });
+            }
+            found.amount = params.amount;
+            if (params.metadata) {
+              found.metadata = {
+                ...found.metadata,
+                ...(params.metadata as Record<string, string>),
+              };
+            }
+            return toPublicIntent(found);
+          },
+        ),
+      ),
+      capture: vi.fn(async (id, params, reqOptions) =>
+        withIdempotency(reqOptions?.idempotencyKey, 'capture', { id, params }, async () => {
+          const found = intents.get(id);
+          if (!found) {
+            throw stripeHttpError(`Missing intent ${id}`, {
+              type: 'StripeInvalidRequestError',
+              code: 'resource_missing',
+              statusCode: 404,
+            });
+          }
+          const captureAmount = params?.amount_to_capture ?? found.amount;
+          const details = resolveCardDetails(found);
+          const maxCapturable =
+            details.overcapture?.status === 'available'
+              ? details.overcapture.maximum_amount_capturable
+              : found.amount;
+          if (captureAmount > maxCapturable) {
+            throw stripeHttpError('Capture amount exceeds authorized amount', {
+              type: 'StripeInvalidRequestError',
+              code: 'amount_too_large',
+              statusCode: 400,
+            });
+          }
+          found.amount_received = captureAmount;
+          found.status = 'succeeded';
+          return toPublicIntent(found);
+        }),
+      ),
       cancel: vi.fn(async (id) => {
         const found = intents.get(id);
         if (!found) {
           throw new Error(`Missing intent ${id}`);
         }
         found.status = 'canceled';
-        return { ...found };
+        return toPublicIntent(found);
       }),
     },
     refunds: {
@@ -122,6 +279,144 @@ function createMockStripeClient() {
   return { client, intents };
 }
 
+function createMeteredServerFixture(options: {
+  client: StripeClientLike;
+  holdBufferPercent?: number;
+  onExceededHold?: 'capture_authorized' | 'fail';
+}) {
+  const storage = new MemoryStorageAdapter();
+  const payments = new StripePaymentAdapter({
+    client: options.client,
+    onExceededHold: options.onExceededHold,
+    now: () => '2026-12-22T08:00:00Z',
+  });
+  const eventBus = new MemoryEventBusAdapter();
+
+  const product: OnDemandService = {
+    id: 'prod_ride',
+    tenantId: 'tnt_metroride',
+    slug: 'ride-standard',
+    name: 'Ride Standard',
+    archetype: 'on_demand_service',
+    baseCurrency: 'USD',
+    defaultRuleSetId: 'rs_ride',
+    defaultWorkflowId: 'wf_ride',
+    active: true,
+    inputSchema: { type: 'object', properties: {} },
+    fulfillmentConfig: {
+      requiresOperatorMatch: true,
+      requiresOriginDestination: false,
+      supportsLiveMetering: true,
+    },
+  };
+  const ruleSet: RuleSet = {
+    id: 'rs_ride',
+    tenantId: 'tnt_metroride',
+    name: 'Ride Pricing',
+    version: 1,
+    currency: 'USD',
+    roundingMode: 'half_even',
+    rules: [
+      {
+        id: 'base',
+        name: 'Base + Distance',
+        phase: 'base_rate',
+        priority: 1,
+        enabled: true,
+        conditions: {},
+        actions: [
+          { type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 400 },
+          {
+            type: 'add_per_unit',
+            code: 'DIST',
+            label: 'Distance',
+            fact: 'metrics.distanceMiles',
+            rateMinor: 200,
+          },
+        ],
+      },
+    ],
+  };
+  const workflow: CheckoutWorkflow = {
+    id: 'wf_ride',
+    tenantId: 'tnt_metroride',
+    name: 'Ride Flow',
+    version: 1,
+    initialState: 'Quote',
+    states: {
+      Quote: {
+        id: 'Quote',
+        label: 'Quote',
+        terminal: false,
+        uiStepSchema: { stepType: 'payment_authorization' },
+        transitions: [
+          {
+            event: 'AUTHORIZE',
+            target: 'InProgress',
+            allowedActors: ['customer'],
+            effects: [
+              options.holdBufferPercent !== undefined
+                ? {
+                    type: 'CREATE_PAYMENT_HOLD',
+                    params: { holdBufferPercent: options.holdBufferPercent },
+                  }
+                : { type: 'CREATE_PAYMENT_HOLD' },
+            ],
+          },
+        ],
+      },
+      InProgress: {
+        id: 'InProgress',
+        label: 'In Progress',
+        terminal: false,
+        uiStepSchema: { stepType: 'live_fulfillment' },
+        transitions: [
+          {
+            event: 'COMPLETE',
+            target: 'FinalCaptureAndTip',
+            allowedActors: ['operator'],
+            effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+          },
+        ],
+      },
+      FinalCaptureAndTip: {
+        id: 'FinalCaptureAndTip',
+        label: 'Final Capture & Tip',
+        terminal: true,
+        uiStepSchema: { stepType: 'post_fulfillment' },
+        transitions: [],
+      },
+    },
+  };
+
+  let role: 'customer' | 'operator' = 'customer';
+
+  const setup = async () => {
+    await storage.saveProduct('tnt_metroride', product);
+    await storage.saveRuleSet('tnt_metroride', ruleSet);
+    await storage.saveWorkflow('tnt_metroride', workflow);
+    const server = createKinetikServer({
+      storage,
+      payments,
+      eventBus,
+      now: () => '2026-12-22T08:00:00Z',
+      allowClientPricingContext: true,
+      auth: {
+        verifyRequest: () => ({ userId: 'u_1', role, tenantId: 'tnt_metroride' }),
+      },
+    });
+    return {
+      server,
+      eventBus,
+      setRole: (next: 'customer' | 'operator') => {
+        role = next;
+      },
+    };
+  };
+
+  return { setup };
+}
+
 describe('StripePaymentAdapter', () => {
   it('supports pre-auth hold, auto incrementAuthorization, capture, partial/full refunds, and tenant isolation', async () => {
     const { client } = createMockStripeClient();
@@ -135,7 +430,7 @@ describe('StripePaymentAdapter', () => {
       sessionId: 'sess_1',
       amountMinor: 2368,
       currency: 'USD',
-      paymentMethodId: 'pm_card_visa',
+      paymentMethodId: 'pm_card_debit_incrementalAuthAuthorized',
       idempotencyKey: 'idem_hold_1',
     });
     expect(hold.status).toBe('authorized');
@@ -147,6 +442,12 @@ describe('StripePaymentAdapter', () => {
         currency: 'usd',
         capture_method: 'manual',
         confirm: true,
+        payment_method_options: {
+          card: {
+            request_incremental_authorization: 'if_available',
+            request_overcapture: 'if_available',
+          },
+        },
         metadata: expect.objectContaining({
           kinetik_tenant_id: 'tnt_metroride',
           kinetik_session_id: 'sess_1',
@@ -164,6 +465,9 @@ describe('StripePaymentAdapter', () => {
       currency: 'USD',
       idempotencyKey: 'idem_cap_1',
     });
+    expect(client.paymentIntents.retrieve).toHaveBeenCalledWith(hold.id, {
+      expand: ['latest_charge'],
+    });
     expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledWith(
       hold.id,
       expect.objectContaining({ amount: 3484 }),
@@ -171,6 +475,7 @@ describe('StripePaymentAdapter', () => {
     );
     expect(captured.status).toBe('captured');
     expect(captured.capturedAmountMinor).toBe(3484);
+    expect(captured.shortfallMinor).toBeUndefined();
 
     // Partial refund
     const partial = await adapter.refund({
@@ -198,7 +503,7 @@ describe('StripePaymentAdapter', () => {
     expect(await adapter.getPaymentIntent('tnt_metroride', 'pi_nonexistent')).toBeNull();
   });
 
-  it('supports immediate capture, hold release, error mapping, and webhook verification', async () => {
+  it('omits incremental/overcapture payment_method_options when disabled and throws PAYMENT_INCREMENT_UNAVAILABLE', async () => {
     const { client } = createMockStripeClient();
     const adapter = new StripePaymentAdapter({
       client,
@@ -223,8 +528,13 @@ describe('StripePaymentAdapter', () => {
       amountMinor: 1500,
       currency: 'USD',
     });
+    expect(client.paymentIntents.create).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({
+        payment_method_options: expect.anything(),
+      }),
+      undefined,
+    );
 
-    // With autoIncrementAuthorization: false, over-capture throws mapped PAYMENT_FAILED
     await expect(
       adapter.capture({
         tenantId: 'tnt_ride',
@@ -233,7 +543,14 @@ describe('StripePaymentAdapter', () => {
         amountMinor: 2000,
         currency: 'USD',
       }),
-    ).rejects.toMatchObject({ code: 'PAYMENT_FAILED' });
+    ).rejects.toMatchObject({
+      code: 'PAYMENT_INCREMENT_UNAVAILABLE',
+      details: expect.objectContaining({
+        authorizedAmountMinor: 1500,
+        requestedAmountMinor: 2000,
+      }),
+    });
+    expect(client.paymentIntents.incrementAuthorization).not.toHaveBeenCalled();
 
     const released = await adapter.releaseHold({
       tenantId: 'tnt_ride',
@@ -250,117 +567,318 @@ describe('StripePaymentAdapter', () => {
     );
   });
 
-  it('integrates cleanly with @maetek/kinetik-server for hold -> metered increment & capture', async () => {
-    const { client } = createMockStripeClient();
-    const storage = new MemoryStorageAdapter();
-    const payments = new StripePaymentAdapter({ client, now: () => '2026-12-22T08:00:00Z' });
-    const eventBus = new MemoryEventBusAdapter();
-
-    const product: OnDemandService = {
-      id: 'prod_ride',
-      tenantId: 'tnt_metroride',
-      slug: 'ride-standard',
-      name: 'Ride Standard',
-      archetype: 'on_demand_service',
-      baseCurrency: 'USD',
-      defaultRuleSetId: 'rs_ride',
-      defaultWorkflowId: 'wf_ride',
-      active: true,
-      inputSchema: { type: 'object', properties: {} },
-      fulfillmentConfig: {
-        requiresOperatorMatch: true,
-        requiresOriginDestination: false,
-        supportsLiveMetering: true,
-      },
-    };
-    const ruleSet: RuleSet = {
-      id: 'rs_ride',
-      tenantId: 'tnt_metroride',
-      name: 'Ride Pricing',
-      version: 1,
-      currency: 'USD',
-      roundingMode: 'half_even',
-      rules: [
-        {
-          id: 'base',
-          name: 'Base + Distance',
-          phase: 'base_rate',
-          priority: 1,
-          enabled: true,
-          conditions: {},
-          actions: [
-            { type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 400 },
-            {
-              type: 'add_per_unit',
-              code: 'DIST',
-              label: 'Distance',
-              fact: 'metrics.distanceMiles',
-              rateMinor: 200,
-            },
-          ],
+  it('uses overcapture via :overcapture key when incremental auth is unavailable but overcapture covers the amount', async () => {
+    const { client } = createMockStripeClient({
+      cardProfiles: {
+        pm_overcap_only: {
+          supportsIncrement: false,
+          overcaptureMultiplier: 1.2,
         },
-      ],
-    };
-    const workflow: CheckoutWorkflow = {
-      id: 'wf_ride',
-      tenantId: 'tnt_metroride',
-      name: 'Ride Flow',
-      version: 1,
-      initialState: 'Quote',
-      states: {
-        Quote: {
-          id: 'Quote',
-          label: 'Quote',
-          terminal: false,
-          uiStepSchema: { stepType: 'payment_authorization' },
-          transitions: [
-            {
-              event: 'AUTHORIZE',
-              target: 'InProgress',
-              allowedActors: ['customer'],
-              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
-            },
-          ],
-        },
-        InProgress: {
-          id: 'InProgress',
-          label: 'In Progress',
-          terminal: false,
-          uiStepSchema: { stepType: 'live_fulfillment' },
-          transitions: [
-            {
-              event: 'COMPLETE',
-              target: 'Done',
-              allowedActors: ['operator'],
-              effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
-            },
-          ],
-        },
-        Done: {
-          id: 'Done',
-          label: 'Done',
-          terminal: true,
-          uiStepSchema: { stepType: 'post_fulfillment' },
-          transitions: [],
-        },
-      },
-    };
-
-    await storage.saveProduct('tnt_metroride', product);
-    await storage.saveRuleSet('tnt_metroride', ruleSet);
-    await storage.saveWorkflow('tnt_metroride', workflow);
-
-    let role: 'customer' | 'operator' = 'customer';
-    const server = createKinetikServer({
-      storage,
-      payments,
-      eventBus,
-      now: () => '2026-12-22T08:00:00Z',
-      allowClientPricingContext: true,
-      auth: {
-        verifyRequest: () => ({ userId: 'u_1', role, tenantId: 'tnt_metroride' }),
       },
     });
+    const adapter = new StripePaymentAdapter({ client, now: () => '2026-12-22T12:00:00Z' });
+
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_oc',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_overcap_only',
+    });
+
+    const captured = await adapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_oc',
+      paymentIntentId: hold.id,
+      amountMinor: 2350, // <= 2400 (1.2x)
+      currency: 'USD',
+      idempotencyKey: 'idem_oc_1',
+    });
+    expect(client.paymentIntents.incrementAuthorization).not.toHaveBeenCalled();
+    expect(client.paymentIntents.capture).toHaveBeenCalledWith(
+      hold.id,
+      expect.objectContaining({ amount_to_capture: 2350 }),
+      { idempotencyKey: 'idem_oc_1:overcapture' },
+    );
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(2350);
+    expect(captured.shortfallMinor).toBeUndefined();
+  });
+
+  it('captures authorized hold with shortfallMinor when both increment and overcapture are unavailable', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({
+      client,
+      onExceededHold: 'capture_authorized',
+      now: () => '2026-12-22T12:00:00Z',
+    });
+
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_unavail',
+      amountMinor: 2368,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_credit_disableEnterpriseCardFeatures',
+    });
+
+    const captured = await adapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_unavail',
+      paymentIntentId: hold.id,
+      amountMinor: 3484,
+      currency: 'USD',
+      idempotencyKey: 'idem_unavail_1',
+    });
+    expect(client.paymentIntents.incrementAuthorization).not.toHaveBeenCalled();
+    expect(client.paymentIntents.capture).toHaveBeenCalledWith(
+      hold.id,
+      expect.objectContaining({ amount_to_capture: 2368 }),
+      { idempotencyKey: 'idem_unavail_1:capture_held' },
+    );
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(2368);
+    expect(captured.shortfallMinor).toBe(1116);
+  });
+
+  it('handles declined incremental auth: falls back to hold capture or throws PAYMENT_INCREMENT_DECLINED leaving hold intact', async () => {
+    const { client } = createMockStripeClient({
+      cardProfiles: {
+        pm_decline_inc: {
+          supportsIncrement: true,
+          declineIncrement: true,
+        },
+      },
+    });
+
+    // Mode 1: capture_authorized
+    const fallbackAdapter = new StripePaymentAdapter({
+      client,
+      onExceededHold: 'capture_authorized',
+      now: () => '2026-12-22T12:00:00Z',
+    });
+    const hold1 = await fallbackAdapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_dec_1',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_decline_inc',
+    });
+    const cap1 = await fallbackAdapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_dec_1',
+      paymentIntentId: hold1.id,
+      amountMinor: 3000,
+      currency: 'USD',
+      idempotencyKey: 'idem_dec_1',
+    });
+    expect(cap1.status).toBe('captured');
+    expect(cap1.capturedAmountMinor).toBe(2000);
+    expect(cap1.shortfallMinor).toBe(1000);
+
+    // Mode 2: fail (hold stays authorized & capturable at original amount)
+    const strictAdapter = new StripePaymentAdapter({
+      client,
+      onExceededHold: 'fail',
+      now: () => '2026-12-22T12:00:00Z',
+    });
+    const hold2 = await strictAdapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_dec_2',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_decline_inc',
+    });
+    await expect(
+      strictAdapter.capture({
+        tenantId: 'tnt_1',
+        sessionId: 'sess_dec_2',
+        paymentIntentId: hold2.id,
+        amountMinor: 3000,
+        currency: 'USD',
+        idempotencyKey: 'idem_dec_2',
+      }),
+    ).rejects.toMatchObject({
+      code: 'PAYMENT_INCREMENT_DECLINED',
+      details: expect.objectContaining({
+        authorizedAmountMinor: 2000,
+        requestedAmountMinor: 3000,
+        stripeCode: 'card_declined',
+      }),
+    });
+    const stillAuthorized = await strictAdapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_dec_2',
+      paymentIntentId: hold2.id,
+      amountMinor: 2000,
+      currency: 'USD',
+      idempotencyKey: 'idem_dec_2_retry',
+    });
+    expect(stillAuthorized.status).toBe('captured');
+    expect(stillAuthorized.capturedAmountMinor).toBe(2000);
+  });
+
+  it('rethrows PAYMENT_INDETERMINATE when incrementAuthorization hits a connection error without falling back', async () => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.incrementAuthorization = vi.fn(async () => {
+      throw Object.assign(new Error('network reset'), { type: 'StripeConnectionError' });
+    });
+    const adapter = new StripePaymentAdapter({
+      client,
+      onExceededHold: 'capture_authorized',
+      now: () => '2026-12-22T12:00:00Z',
+    });
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_indet',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_debit_incrementalAuthAuthorized',
+    });
+
+    await expect(
+      adapter.capture({
+        tenantId: 'tnt_1',
+        sessionId: 'sess_indet',
+        paymentIntentId: hold.id,
+        amountMinor: 3000,
+        currency: 'USD',
+        idempotencyKey: 'idem_indet_1',
+      }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    expect(client.paymentIntents.capture).not.toHaveBeenCalled();
+  });
+
+  it('does not increment twice when retrying after incrementAuthorization succeeded but capture timed out', async () => {
+    const { client } = createMockStripeClient();
+    const realCapture = client.paymentIntents.capture;
+    let firstAttempt = true;
+    client.paymentIntents.capture = vi.fn(async (id, params, reqOptions) => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        throw Object.assign(new Error('timeout'), { type: 'StripeConnectionError' });
+      }
+      return realCapture(id, params, reqOptions);
+    });
+
+    const adapter = new StripePaymentAdapter({
+      client,
+      now: () => '2026-12-22T12:00:00Z',
+    });
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_retry',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_debit_incrementalAuthAuthorized',
+    });
+
+    await expect(
+      adapter.capture({
+        tenantId: 'tnt_1',
+        sessionId: 'sess_retry',
+        paymentIntentId: hold.id,
+        amountMinor: 3000,
+        currency: 'USD',
+        idempotencyKey: 'idem_retry_1',
+      }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+
+    // Retry sees authorized amount is already 3000 -> skips incrementAuthorization and captures
+    const retried = await adapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_retry',
+      paymentIntentId: hold.id,
+      amountMinor: 3000,
+      currency: 'USD',
+      idempotencyKey: 'idem_retry_1',
+    });
+    expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+    expect(retried.status).toBe('captured');
+    expect(retried.capturedAmountMinor).toBe(3000);
+  });
+
+  it('never attempts incrementAuthorization when final amount is at or below hold', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({ client, now: () => '2026-12-22T12:00:00Z' });
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_eq',
+      amountMinor: 2500,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_debit_incrementalAuthAuthorized',
+    });
+
+    const captured = await adapter.capture({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_eq',
+      paymentIntentId: hold.id,
+      amountMinor: 2200,
+      currency: 'USD',
+    });
+    expect(client.paymentIntents.incrementAuthorization).not.toHaveBeenCalled();
+    expect(captured.capturedAmountMinor).toBe(2200);
+  });
+
+  it('integrates with @maetek/kinetik-server: hold buffer avoids increment for small overruns', async () => {
+    const { client } = createMockStripeClient();
+    const { server, setRole } = await createMeteredServerFixture({
+      client,
+      holdBufferPercent: 20,
+    }).setup();
+
+    // Quoted: 400 + 3*200 = 1000; 20% buffer -> held: 1200
+    const quoteRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productSlug: 'ride-standard', metrics: { distanceMiles: 3 } }),
+    });
+    const quoteId = ((await quoteRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+    const sessRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sessRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    const authRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_card_credit_disableEnterpriseCardFeatures' },
+      }),
+    });
+    const authJson = (await authRes.json()) as {
+      data: { session: { context: { authorizedAmountMinor: number } } };
+    };
+    expect(authJson.data.session.context.authorizedAmountMinor).toBe(1200);
+
+    // Final charge: 400 + 3.75*200 = 1150 (15% over quote, fits inside 20% buffer)
+    setRole('operator');
+    const doneRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE',
+        payload: { actualDistanceMiles: 3.75 },
+      }),
+    });
+    expect(doneRes.status).toBe(200);
+    const doneJson = (await doneRes.json()) as {
+      data: {
+        session: { context: { capturedAmountMinor: number; paymentShortfallMinor?: number } };
+      };
+    };
+    expect(doneJson.data.session.context.capturedAmountMinor).toBe(1150);
+    expect(doneJson.data.session.context.paymentShortfallMinor).toBeUndefined();
+    expect(client.paymentIntents.incrementAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('integrates with @maetek/kinetik-server: hold -> metered increment & capture reaches FinalCaptureAndTip', async () => {
+    const { client } = createMockStripeClient();
+    const { server, setRole } = await createMeteredServerFixture({ client }).setup();
 
     const quoteRes = await server.app.request('/v1/quotes', {
       method: 'POST',
@@ -377,15 +895,16 @@ describe('StripePaymentAdapter', () => {
     const sessionId = ((await sessRes.json()) as { data: { session: { id: string } } }).data.session
       .id;
 
-    // Customer holds 400 + 3*200 = 1000
     await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event: 'AUTHORIZE', payload: { paymentMethodId: 'pm_card' } }),
+      body: JSON.stringify({
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_card_debit_incrementalAuthAuthorized' },
+      }),
     });
 
-    // Operator completes 6 miles + 250 tip = 400 + 1200 + 250 = 1850
-    role = 'operator';
+    setRole('operator');
     const doneRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -396,11 +915,149 @@ describe('StripePaymentAdapter', () => {
     });
     expect(doneRes.status).toBe(200);
     const doneJson = (await doneRes.json()) as {
-      data: { session: { context: { capturedAmountMinor: number; paymentStatus: string } } };
+      data: {
+        toState: string;
+        session: { context: { capturedAmountMinor: number; paymentStatus: string } };
+      };
     };
+    expect(doneJson.data.toState).toBe('FinalCaptureAndTip');
     expect(doneJson.data.session.context.paymentStatus).toBe('captured');
     expect(doneJson.data.session.context.capturedAmountMinor).toBe(1850);
     expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+  });
+
+  it('integrates with @maetek/kinetik-server: non-supporting card records shortfall and emits SSE shortfallMinor', async () => {
+    const { client } = createMockStripeClient();
+    const { server, eventBus, setRole } = await createMeteredServerFixture({
+      client,
+      onExceededHold: 'capture_authorized',
+    }).setup();
+
+    const quoteRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productSlug: 'ride-standard', metrics: { distanceMiles: 3 } }),
+    });
+    const quoteId = ((await quoteRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+    const sessRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sessRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const unsubscribe = eventBus.subscribe('tnt_metroride', sessionId, (evt) => {
+      events.push({ type: evt.type, data: evt.data });
+    });
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_card_credit_disableEnterpriseCardFeatures' },
+      }),
+    });
+
+    setRole('operator');
+    const doneRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE',
+        payload: { actualDistanceMiles: 6, tipMinor: 250 },
+      }),
+    });
+    unsubscribe();
+
+    expect(doneRes.status).toBe(200);
+    const doneJson = (await doneRes.json()) as {
+      data: {
+        toState: string;
+        session: {
+          context: {
+            capturedAmountMinor: number;
+            paymentShortfallMinor: number;
+            paymentStatus: string;
+          };
+        };
+      };
+    };
+    expect(doneJson.data.toState).toBe('FinalCaptureAndTip');
+    expect(doneJson.data.session.context.paymentStatus).toBe('captured');
+    expect(doneJson.data.session.context.capturedAmountMinor).toBe(1000);
+    expect(doneJson.data.session.context.paymentShortfallMinor).toBe(850);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'payment.updated',
+        data: expect.objectContaining({
+          status: 'captured',
+          capturedAmountMinor: 1000,
+          shortfallMinor: 850,
+          requestedAmountMinor: 1850,
+        }),
+      }),
+    );
+  });
+
+  it('integrates with @maetek/kinetik-server: onExceededHold="fail" returns HTTP 402 PAYMENT_INCREMENT_UNAVAILABLE and rolls back', async () => {
+    const { client } = createMockStripeClient();
+    const { server, setRole } = await createMeteredServerFixture({
+      client,
+      onExceededHold: 'fail',
+    }).setup();
+
+    const quoteRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productSlug: 'ride-standard', metrics: { distanceMiles: 3 } }),
+    });
+    const quoteId = ((await quoteRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+    const sessRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sessRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_card_credit_disableEnterpriseCardFeatures' },
+      }),
+    });
+
+    setRole('operator');
+    const failRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE',
+        payload: { actualDistanceMiles: 6, tipMinor: 250 },
+      }),
+    });
+    expect(failRes.status).toBe(402);
+    const failJson = (await failRes.json()) as {
+      ok: false;
+      error: { code: string };
+    };
+    expect(failJson.error.code).toBe('PAYMENT_INCREMENT_UNAVAILABLE');
+
+    // Session rolled back to InProgress and can still complete at the authorized hold
+    const retryRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE',
+        payload: { actualDistanceMiles: 3, tipMinor: 0 },
+      }),
+    });
+    expect(retryRes.status).toBe(200);
   });
 });
 

@@ -558,6 +558,13 @@ export function App({
                   Final Captured: {formatMinorUnits(capturedMinor, currency)}
                 </p>
               ) : null}
+              {Number(session.context.paymentShortfallMinor ?? 0) > 0 ? (
+                <p data-testid="operator-shortfall" style={{ color: '#fbbf24', fontWeight: 600 }}>
+                  Uncollected Shortfall:{' '}
+                  {formatMinorUnits(Number(session.context.paymentShortfallMinor), currency)}{' '}
+                  (capped at authorized hold)
+                </p>
+              ) : null}
               {session.currentState === 'Cancelled' ? (
                 <p data-testid="operator-cancelled">
                   Cancellation Fee: {formatMinorUnits(cancellationFeeMinor, currency)}{' '}

@@ -409,7 +409,12 @@ export const metrorideWorkflow: CheckoutWorkflow = {
       id: 'Quote',
       label: 'Quote Review',
       terminal: false,
-      uiStepSchema: { stepType: 'payment_authorization', title: 'Confirm ride & payment method' },
+      uiStepSchema: {
+        stepType: 'payment_authorization',
+        title: 'Confirm ride & payment method',
+        description:
+          'Includes a 20% temporary authorization buffer; you are only charged the final metered fare plus tip.',
+      },
       transitions: [
         {
           event: 'AUTHORIZE_PAYMENT',
@@ -420,7 +425,7 @@ export const metrorideWorkflow: CheckoutWorkflow = {
             required: ['paymentMethodId'],
             properties: { paymentMethodId: { type: 'string', minLength: 1 } },
           },
-          effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+          effects: [{ type: 'CREATE_PAYMENT_HOLD', params: { holdBufferPercent: 20 } }],
         },
         { event: 'CANCEL', target: 'Cancelled', allowedActors: ['customer', 'system'] },
       ],

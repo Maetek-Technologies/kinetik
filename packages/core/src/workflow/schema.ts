@@ -294,6 +294,7 @@ export const RESERVED_CONTEXT_KEYS = [
   'authorizedAmountMinor',
   'capturedAmountMinor',
   'refundedAmountMinor',
+  'paymentShortfallMinor',
   'currency',
   'quotedSubtotalMinor',
   'quotedTotalMinor',
