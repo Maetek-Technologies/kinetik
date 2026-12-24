@@ -11,11 +11,47 @@ import { deepClone } from './clone';
 
 export type MemoryPaymentOperation = 'createHold' | 'capture' | 'releaseHold' | 'refund';
 
+export type MemoryPaymentFaultMode =
+  | 'indeterminate_before'
+  | 'indeterminate_after'
+  | 'declined'
+  | 'increment_unavailable'
+  | 'increment_declined'
+  | 'capture_authorized_shortfall';
+
+export interface MemoryPaymentFault {
+  operation: MemoryPaymentOperation;
+  mode: MemoryPaymentFaultMode;
+  /** Number of times this fault should fire before deactivating. Default: 1. */
+  times?: number;
+  /** Optional sessionId filter so a fault targets only one checkout session. */
+  matchSessionId?: string;
+  /** Optional error message override. */
+  message?: string;
+}
+
+export interface MemoryPaymentOperationLogEntry {
+  operation: MemoryPaymentOperation;
+  tenantId: string;
+  sessionId: string;
+  idempotencyKey?: string;
+  amountMinor?: number;
+  paymentIntentId?: string;
+  replayedFromCache: boolean;
+  faultInjected?: MemoryPaymentFaultMode;
+}
+
 export interface MemoryPaymentAdapterOptions {
   now?: () => string;
   shouldFail?: (operation: MemoryPaymentOperation, input: unknown) => string | null;
   /** Simulates cards that need 3-D Secure. Finish the payment with completeCustomerAction(). */
   requiresAction?: (input: CreatePaymentHoldInput | CapturePaymentInput) => boolean;
+  /** Structured chaos faults for testing timeouts, declines, and exceeded-hold shortfalls. */
+  faults?: MemoryPaymentFault[];
+}
+
+interface ActiveFault extends MemoryPaymentFault {
+  remaining: number;
 }
 
 export class MemoryPaymentAdapter implements PaymentAdapter {
@@ -29,12 +65,55 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
   private readonly requiresAction: NonNullable<MemoryPaymentAdapterOptions['requiresAction']>;
   /** What each payment waiting for the customer becomes once they authenticate. */
   private readonly awaitingAction = new Map<string, Partial<PaymentIntentRecord>>();
+  private readonly activeFaults: ActiveFault[] = [];
+  private readonly operationLog: MemoryPaymentOperationLogEntry[] = [];
   private counter = 0;
 
   constructor(options: MemoryPaymentAdapterOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.shouldFail = options.shouldFail;
     this.requiresAction = options.requiresAction ?? (() => false);
+    for (const fault of options.faults ?? []) {
+      this.injectFault(fault);
+    }
+  }
+
+  /** Queues a structured chaos fault to be triggered on matching payment operations. */
+  injectFault(fault: MemoryPaymentFault): void {
+    this.activeFaults.push({
+      ...fault,
+      remaining: fault.times ?? 1,
+    });
+  }
+
+  /** Returns a shallow snapshot of every payment operation handled by this adapter. */
+  getOperationLog(): MemoryPaymentOperationLogEntry[] {
+    return this.operationLog.map((entry) => ({ ...entry }));
+  }
+
+  private consumeFault(
+    operation: MemoryPaymentOperation,
+    sessionId: string,
+    allowedModes?: readonly MemoryPaymentFaultMode[],
+  ): ActiveFault | null {
+    for (const fault of this.activeFaults) {
+      if (fault.remaining <= 0 || fault.operation !== operation) {
+        continue;
+      }
+      if (fault.matchSessionId && fault.matchSessionId !== sessionId) {
+        continue;
+      }
+      if (allowedModes && !allowedModes.includes(fault.mode)) {
+        continue;
+      }
+      fault.remaining -= 1;
+      return fault;
+    }
+    return null;
+  }
+
+  private logOperation(entry: MemoryPaymentOperationLogEntry): void {
+    this.operationLog.push(entry);
   }
 
   private nextIntentId(): string {
@@ -108,8 +187,38 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       const cached = this.idempotencyCache.get(cacheKey);
       if (cached) {
+        this.logOperation({
+          operation: 'createHold',
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          idempotencyKey: input.idempotencyKey,
+          amountMinor: input.amountMinor,
+          paymentIntentId: cached.id,
+          replayedFromCache: true,
+        });
         return deepClone(cached);
       }
+    }
+
+    const preFault = this.consumeFault('createHold', input.sessionId, [
+      'indeterminate_before',
+      'declined',
+    ]);
+    if (preFault) {
+      this.logOperation({
+        operation: 'createHold',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        amountMinor: input.amountMinor,
+        replayedFromCache: false,
+        faultInjected: preFault.mode,
+      });
+      throw new KinetikError(
+        preFault.mode === 'indeterminate_before' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
+        preFault.message ?? `Simulated ${preFault.mode} on createHold`,
+        { operation: 'createHold', faultMode: preFault.mode },
+      );
     }
 
     this.checkFailure('createHold', input);
@@ -142,6 +251,24 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(record));
     }
+    const postFault = this.consumeFault('createHold', input.sessionId, ['indeterminate_after']);
+    this.logOperation({
+      operation: 'createHold',
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor: input.amountMinor,
+      paymentIntentId: record.id,
+      replayedFromCache: false,
+      ...(postFault ? { faultInjected: postFault.mode } : {}),
+    });
+    if (postFault) {
+      throw new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        postFault.message ?? 'Simulated timeout after createHold succeeded',
+        { operation: 'createHold', faultMode: postFault.mode },
+      );
+    }
     return deepClone(record);
   }
 
@@ -152,8 +279,39 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       const cached = this.idempotencyCache.get(cacheKey);
       if (cached) {
+        this.logOperation({
+          operation: 'capture',
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          idempotencyKey: input.idempotencyKey,
+          amountMinor: input.amountMinor,
+          paymentIntentId: cached.id,
+          replayedFromCache: true,
+        });
         return deepClone(cached);
       }
+    }
+
+    const preFault = this.consumeFault('capture', input.sessionId, [
+      'indeterminate_before',
+      'declined',
+    ]);
+    if (preFault) {
+      this.logOperation({
+        operation: 'capture',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        amountMinor: input.amountMinor,
+        paymentIntentId: input.paymentIntentId,
+        replayedFromCache: false,
+        faultInjected: preFault.mode,
+      });
+      throw new KinetikError(
+        preFault.mode === 'indeterminate_before' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
+        preFault.message ?? `Simulated ${preFault.mode} on capture`,
+        { operation: 'capture', faultMode: preFault.mode },
+      );
     }
 
     this.checkFailure('capture', input);
@@ -184,10 +342,61 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
         );
       }
 
+      let capturedAmountMinor = input.amountMinor;
+      let shortfallMinor: number | undefined;
+      let exceededFault: MemoryPaymentFaultMode | undefined;
+      if (input.amountMinor > existing.authorizedAmountMinor) {
+        const incFault = this.consumeFault('capture', input.sessionId, [
+          'increment_unavailable',
+          'increment_declined',
+          'capture_authorized_shortfall',
+        ]);
+        if (incFault?.mode === 'increment_unavailable') {
+          this.logOperation({
+            operation: 'capture',
+            tenantId: input.tenantId,
+            sessionId: input.sessionId,
+            idempotencyKey: input.idempotencyKey,
+            amountMinor: input.amountMinor,
+            paymentIntentId: existing.id,
+            replayedFromCache: false,
+            faultInjected: incFault.mode,
+          });
+          throw new KinetikError(
+            'PAYMENT_INCREMENT_UNAVAILABLE',
+            incFault.message ?? 'Simulated incremental authorization unavailable',
+            { operation: 'capture', faultMode: incFault.mode },
+          );
+        }
+        if (incFault?.mode === 'increment_declined') {
+          this.logOperation({
+            operation: 'capture',
+            tenantId: input.tenantId,
+            sessionId: input.sessionId,
+            idempotencyKey: input.idempotencyKey,
+            amountMinor: input.amountMinor,
+            paymentIntentId: existing.id,
+            replayedFromCache: false,
+            faultInjected: incFault.mode,
+          });
+          throw new KinetikError(
+            'PAYMENT_INCREMENT_DECLINED',
+            incFault.message ?? 'Simulated incremental authorization declined',
+            { operation: 'capture', faultMode: incFault.mode },
+          );
+        }
+        if (incFault?.mode === 'capture_authorized_shortfall') {
+          exceededFault = incFault.mode;
+          capturedAmountMinor = existing.authorizedAmountMinor;
+          shortfallMinor = input.amountMinor - existing.authorizedAmountMinor;
+        }
+      }
+
       const updated: PaymentIntentRecord = {
         ...existing,
         status: 'captured',
-        capturedAmountMinor: input.amountMinor,
+        capturedAmountMinor,
+        ...(shortfallMinor !== undefined && shortfallMinor > 0 ? { shortfallMinor } : {}),
         metadata: input.metadata
           ? { ...(existing.metadata ?? {}), ...deepClone(input.metadata) }
           : existing.metadata,
@@ -196,6 +405,28 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       bucket.set(updated.id, updated);
       if (cacheKey) {
         this.idempotencyCache.set(cacheKey, deepClone(updated));
+      }
+      const postFault = this.consumeFault('capture', input.sessionId, ['indeterminate_after']);
+      this.logOperation({
+        operation: 'capture',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        amountMinor: capturedAmountMinor,
+        paymentIntentId: updated.id,
+        replayedFromCache: false,
+        ...(postFault
+          ? { faultInjected: postFault.mode }
+          : exceededFault
+            ? { faultInjected: exceededFault }
+            : {}),
+      });
+      if (postFault) {
+        throw new KinetikError(
+          'PAYMENT_INDETERMINATE',
+          postFault.message ?? 'Simulated timeout after capture succeeded',
+          { operation: 'capture', faultMode: postFault.mode },
+        );
       }
       return deepClone(updated);
     }
@@ -227,6 +458,24 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(record));
     }
+    const postFault = this.consumeFault('capture', input.sessionId, ['indeterminate_after']);
+    this.logOperation({
+      operation: 'capture',
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor: input.amountMinor,
+      paymentIntentId: record.id,
+      replayedFromCache: false,
+      ...(postFault ? { faultInjected: postFault.mode } : {}),
+    });
+    if (postFault) {
+      throw new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        postFault.message ?? 'Simulated timeout after capture succeeded',
+        { operation: 'capture', faultMode: postFault.mode },
+      );
+    }
     return deepClone(record);
   }
 
@@ -237,8 +486,37 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       const cached = this.idempotencyCache.get(cacheKey);
       if (cached) {
+        this.logOperation({
+          operation: 'releaseHold',
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          idempotencyKey: input.idempotencyKey,
+          paymentIntentId: cached.id,
+          replayedFromCache: true,
+        });
         return deepClone(cached);
       }
+    }
+
+    const preFault = this.consumeFault('releaseHold', input.sessionId, [
+      'indeterminate_before',
+      'declined',
+    ]);
+    if (preFault) {
+      this.logOperation({
+        operation: 'releaseHold',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        paymentIntentId: input.paymentIntentId,
+        replayedFromCache: false,
+        faultInjected: preFault.mode,
+      });
+      throw new KinetikError(
+        preFault.mode === 'indeterminate_before' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
+        preFault.message ?? `Simulated ${preFault.mode} on releaseHold`,
+        { operation: 'releaseHold', faultMode: preFault.mode },
+      );
     }
 
     this.checkFailure('releaseHold', input);
@@ -272,6 +550,23 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(updated));
     }
+    const postFault = this.consumeFault('releaseHold', input.sessionId, ['indeterminate_after']);
+    this.logOperation({
+      operation: 'releaseHold',
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      idempotencyKey: input.idempotencyKey,
+      paymentIntentId: updated.id,
+      replayedFromCache: false,
+      ...(postFault ? { faultInjected: postFault.mode } : {}),
+    });
+    if (postFault) {
+      throw new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        postFault.message ?? 'Simulated timeout after releaseHold succeeded',
+        { operation: 'releaseHold', faultMode: postFault.mode },
+      );
+    }
     return deepClone(updated);
   }
 
@@ -282,8 +577,39 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     if (cacheKey) {
       const cached = this.idempotencyCache.get(cacheKey);
       if (cached) {
+        this.logOperation({
+          operation: 'refund',
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          idempotencyKey: input.idempotencyKey,
+          amountMinor: input.amountMinor,
+          paymentIntentId: cached.id,
+          replayedFromCache: true,
+        });
         return deepClone(cached);
       }
+    }
+
+    const preFault = this.consumeFault('refund', input.sessionId, [
+      'indeterminate_before',
+      'declined',
+    ]);
+    if (preFault) {
+      this.logOperation({
+        operation: 'refund',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        amountMinor: input.amountMinor,
+        paymentIntentId: input.paymentIntentId,
+        replayedFromCache: false,
+        faultInjected: preFault.mode,
+      });
+      throw new KinetikError(
+        preFault.mode === 'indeterminate_before' ? 'PAYMENT_INDETERMINATE' : 'PAYMENT_FAILED',
+        preFault.message ?? `Simulated ${preFault.mode} on refund`,
+        { operation: 'refund', faultMode: preFault.mode },
+      );
     }
 
     this.checkFailure('refund', input);
@@ -328,6 +654,24 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
     bucket.set(updated.id, updated);
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(updated));
+    }
+    const postFault = this.consumeFault('refund', input.sessionId, ['indeterminate_after']);
+    this.logOperation({
+      operation: 'refund',
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor: refundAmount,
+      paymentIntentId: updated.id,
+      replayedFromCache: false,
+      ...(postFault ? { faultInjected: postFault.mode } : {}),
+    });
+    if (postFault) {
+      throw new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        postFault.message ?? 'Simulated timeout after refund succeeded',
+        { operation: 'refund', faultMode: postFault.mode },
+      );
     }
     return deepClone(updated);
   }

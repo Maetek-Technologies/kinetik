@@ -531,9 +531,10 @@ Then reserve before paying in the workflow. For most shops this is enough:
 - **An authorized hold keeps its stock** until your workflow captures or releases it, even if the authorization expires at the provider.
 - **Only workflows with `RESERVE_INVENTORY` are protected.** Tracked products are not reserved automatically.
 - **Quantity comes from the quote.** Make sure your pricing rules multiply by it.
-- **Variants** such as sizes need a product and SKU each. Slot capacity of `time_slot_resource` products is not enforced yet.
+- **Variants** such as sizes need a product and SKU each.
+- **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` using canonical slot SKUs (`formatSlotSku(productId, slotStart)` = `slot:<productId>:<slotStart>`). Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
 
-`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers, without the count.
+`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }`.
 
 ### REST & SSE Endpoint Reference
 
@@ -552,6 +553,9 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `GET` | `/v1/admin/inventory/:sku` | `admin` | Get one stock level |
 | `PUT` | `/v1/admin/inventory/:sku` | `admin` | Set on-hand stock (`{ onHand }`) |
 | `POST` | `/v1/admin/inventory/:sku/adjust` | `admin` | Add or remove stock (`{ delta }`; not idempotent) |
+| `GET` | `/v1/admin/reconciliation` | `admin` | Dry-run reconciliation report (stuck pending transitions, expiring holds, shortfalls) |
+| `POST` | `/v1/admin/reconciliation/run` | `admin` | Safely resume eligible stuck transitions inside `maxAutoResumeAgeHours` and return report |
+| `POST` | `/v1/admin/sessions/:sessionId/replay` | `admin` | Deterministically replay a session's pinned quote/metered pricing and optionally diff against a candidate ruleset |
 | `GET` | `/v1/customers/me` | Any auth | Get authenticated customer profile (JIT-creates record for `customer` role if missing) |
 | `PATCH` | `/v1/customers/me` | Any auth | Update `profile` and `savedAddresses` (`403 FORBIDDEN_FIELD` for server-managed fields) |
 | `GET` | `/v1/admin/customers` | `admin` | List tenant customers (`?status=&email=&provider=&limit=`) |
@@ -565,6 +569,7 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
 | `GET` | `/v1/checkout/sessions` | Any auth | List tenant-scoped sessions (`?state=&status=&customerId=&operatorId=&limit=`; customers pinned to own `userId`) |
 | `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, `availableTransitions`, and `pendingPayment` |
+| `GET` | `/v1/checkout/sessions/:sessionId/audit` | Any auth | Export canonical quote-vs-charge audit record with SHA-256 digest and optional HMAC-SHA256 signature |
 | `POST` | `/v1/checkout/sessions/:sessionId/payment/confirm` | Any auth | Finish a payment after the customer authenticated it |
 | `POST` | `/v1/webhooks/payments` | Provider signature | Payment provider webhooks |
 | `POST` | `/v1/checkout/sessions/:sessionId/events` | Any auth | Dispatch transition event (supports `Idempotency-Key` with `X-Idempotency-Replayed: true`) |
@@ -577,11 +582,11 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 - **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
   - `400` invalid JSON / missing required field / `INVALID_QUERY`
   - `401` `UNAUTHORIZED`
-  - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED`
+  - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED` / `PAYMENT_INCREMENT_UNAVAILABLE` / `PAYMENT_INCREMENT_DECLINED`
   - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED` / `CUSTOMER_SUSPENDED` / `FORBIDDEN_FIELD`
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
   - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT`
-  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL`
+  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
 ### Built-in & Custom Effect Execution
@@ -1200,6 +1205,11 @@ kinetik tokens build --out generated/tokens --json
 kinetik generate screen trip-history --targets web,desktop,mobile --json
 kinetik validate --json
 kinetik simulate --input sim.json --json
+kinetik simulate --input chaos.json --chaos --json
+kinetik simulate --input scenarios.json --invariants --json
+kinetik simulate --input scenarios.json --candidate rules-v2.json --max-delta-minor 500 --json
+kinetik replay --input replay.json --candidate rules-v2.json --json
+kinetik reconcile --url https://api.example.com --token <admin-token> --dry-run --json
 kinetik mcp   # Stdio JSON-RPC 2.0 MCP server
 ```
 
@@ -1224,7 +1234,7 @@ Or configure `.mcp.json` / Cursor / Antigravity / any stdio MCP client:
 }
 ```
 
-#### MCP Tools (7)
+#### MCP Tools (9)
 
 All tool arguments are validated with Zod before execution. Invalid arguments return a tool result with `isError: true` and a clear error listing offending fields so agents can self-correct.
 
@@ -1237,6 +1247,8 @@ All tool arguments are validated with Zod before execution. Invalid arguments re
 | `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` | Validates any Kinetik JSON document and returns structured error paths. |
 | `kinetik_simulate_pricing` | `product`, `ruleSet`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
 | `kinetik_simulate_workflow` | `product`, `ruleSet`, `cart`, `workflow`, `environment?`, `session?`, `events?` | Runs pricing plus checkout workflow state machine transitions (`workflow` is required). |
+| `kinetik_replay_pricing` | `session`, `quote`, `product`, `pinnedRuleSet`, `candidateRuleSet?` | Re-evaluates a session's stored quote (and metered final quote) against its pinned ruleset to prove zero drift, and optionally diffs against a candidate ruleset. |
+| `kinetik_check_rule_invariants` | `product`, `ruleSet`, `scenarios`, `options?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix. |
 
 **Simulation input shape example:**
 

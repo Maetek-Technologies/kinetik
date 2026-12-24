@@ -11,7 +11,8 @@ import {
   safeValidateScreenArchetype,
 } from '@maetek/kinetik-ui/archetypes';
 import { z } from 'zod';
-import { runSimulateInProcess } from './commands/simulate';
+import { runReplayInProcess } from './commands/replay';
+import { runInvariantsInProcess, runSimulateInProcess } from './commands/simulate';
 import { type ValidationKind, validateDomainDocument } from './commands/validate';
 import { KINETIK_UI_TAXONOMY } from './taxonomy';
 import { CLI_VERSION } from './version';
@@ -215,6 +216,52 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'kinetik_replay_pricing',
+    description:
+      'Re-evaluates a checkout session quote (and optional metered final quote) against its pinned ruleset version to verify zero drift, and optionally diffs against a candidateRuleSet.',
+    inputSchema: {
+      type: 'object',
+      required: ['session', 'quote', 'product', 'pinnedRuleSet'],
+      properties: {
+        session: { type: 'object', description: 'CheckoutSession JSON object.' },
+        quote: { type: 'object', description: 'StoredQuote JSON object.' },
+        product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        pinnedRuleSet: {
+          type: 'object',
+          description: 'Original RuleSet version pinned when the quote was created.',
+        },
+        candidateRuleSet: {
+          type: 'object',
+          description: 'Optional candidate RuleSet to diff line items and totals against.',
+        },
+      },
+    },
+  },
+  {
+    name: 'kinetik_check_rule_invariants',
+    description:
+      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios.',
+    inputSchema: {
+      type: 'object',
+      required: ['product', 'ruleSet', 'scenarios'],
+      properties: {
+        product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        scenarios: {
+          type: 'array',
+          description:
+            'Array of { id, cart, environment?, expectEligible?, minTotalMinor?, maxTotalMinor? }.',
+          items: { type: 'object' },
+        },
+        options: {
+          type: 'object',
+          description:
+            'Optional { requireNonNegativeTotals, requireLineItemSumMatch, monotonicity }.',
+        },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCES = [
@@ -270,6 +317,19 @@ const SimulateWorkflowArgsSchema = z.object({
   workflow: z.record(z.unknown()),
   session: z.record(z.unknown()).optional(),
   events: z.array(z.record(z.unknown())).optional(),
+});
+const ReplayPricingArgsSchema = z.object({
+  session: z.record(z.unknown()),
+  quote: z.record(z.unknown()),
+  product: z.record(z.unknown()),
+  pinnedRuleSet: z.record(z.unknown()),
+  candidateRuleSet: z.record(z.unknown()).optional(),
+});
+const CheckRuleInvariantsArgsSchema = z.object({
+  product: z.record(z.unknown()),
+  ruleSet: z.record(z.unknown()),
+  scenarios: z.array(z.record(z.unknown())),
+  options: z.record(z.unknown()).optional(),
 });
 
 function toolTextResult(payload: unknown, isError = false) {
@@ -385,6 +445,33 @@ function callTool(name: string, args: Record<string, unknown>) {
         workflow: parsed.data.workflow,
         session: parsed.data.session,
         events: parsed.data.events,
+      });
+      return toolTextResult(result, !result.ok);
+    }
+    case 'kinetik_replay_pricing': {
+      const parsed = ReplayPricingArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const result = runReplayInProcess({
+        session: parsed.data.session,
+        quote: parsed.data.quote,
+        product: parsed.data.product,
+        pinnedRuleSet: parsed.data.pinnedRuleSet,
+        candidateRuleSet: parsed.data.candidateRuleSet,
+      });
+      return toolTextResult(result, !result.ok);
+    }
+    case 'kinetik_check_rule_invariants': {
+      const parsed = CheckRuleInvariantsArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return invalidArgsResult(name, parsed.error);
+      }
+      const result = runInvariantsInProcess({
+        product: parsed.data.product,
+        ruleSet: parsed.data.ruleSet,
+        scenarios: parsed.data.scenarios,
+        options: parsed.data.options,
       });
       return toolTextResult(result, !result.ok);
     }

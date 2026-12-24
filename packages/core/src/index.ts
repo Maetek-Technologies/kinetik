@@ -120,6 +120,30 @@ export {
   safeValidateRuleSet,
   validateRuleSet,
 } from './pricing/engine';
+export {
+  type BuildPricingAuditInput,
+  type LineItemDiff,
+  type PricingAuditRecord,
+  type PricingAuditSignature,
+  type PricingReplayDelta,
+  type ReplaySessionPricingInput,
+  type SessionReplayResult,
+  buildPricingAuditRecord,
+  replaySessionPricing,
+  verifyPricingAuditRecord,
+} from './pricing/audit';
+export {
+  type MonotonicityCheck,
+  type RuleInvariantOptions,
+  type RuleInvariantReport,
+  type RuleInvariantScenario,
+  type RuleInvariantViolation,
+  type RuleRegressionDiff,
+  type RuleRegressionOptions,
+  type RuleRegressionReport,
+  checkRuleInvariants,
+  compareRuleSetRegression,
+} from './pricing/invariants';
 
 // Checkout Workflow State Machine
 export {

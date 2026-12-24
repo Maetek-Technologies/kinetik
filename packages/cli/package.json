@@ -43,7 +43,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@maetek/kinetik-adapter-memory": "workspace:*",
     "@maetek/kinetik-core": "workspace:*",
+    "@maetek/kinetik-server": "workspace:*",
     "@maetek/kinetik-tokens": "workspace:*",
     "@maetek/kinetik-ui": "workspace:*",
     "zod": "^3.24.2"

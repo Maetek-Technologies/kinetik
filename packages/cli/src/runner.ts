@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { type KinetikUiTarget, renderAnsiBadge } from '@maetek/kinetik-tokens';
+import { runChaosSimulation } from './commands/chaos';
 import { runGenerateScreenCommand } from './commands/generate';
 import { runInitCommand } from './commands/init';
 import { runReconcileCommand } from './commands/reconcile';
+import { runReplayCommand } from './commands/replay';
 import { runSimulateCommand } from './commands/simulate';
 import {
   DEFAULT_TOKEN_TARGETS,
@@ -38,6 +42,10 @@ const VALUE_FLAGS = new Set([
   'max-age-hours',
   'hold-warning-hours',
   'limit',
+  'session',
+  'candidate',
+  'max-delta-minor',
+  'max-delta-percent',
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -134,7 +142,8 @@ function formatHelp(): string {
     '  kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]',
     '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]',
     '  kinetik validate [--config <path>] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
-    '  kinetik simulate --input <path> [--json]',
+    '  kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json>] [--json]',
+    '  kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] [--json]',
     '  kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] [--json]',
     '  kinetik mcp',
     '',
@@ -280,9 +289,48 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       if (!inputPath) {
         throw new Error('Missing simulation input file. Usage: kinetik simulate --input <path>');
       }
-      const result = runSimulateCommand({ cwd, inputPath });
+      const parseOptionalNonNeg = (key: string): number | undefined => {
+        const raw = getStringFlag(flags, key);
+        if (raw === undefined) {
+          return undefined;
+        }
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) {
+          throw new Error(`Flag --${key} must be a non-negative finite number.`);
+        }
+        return n;
+      };
+      if (flags.chaos === true) {
+        const resolvedPath = path.resolve(cwd, inputPath);
+        const raw = JSON.parse(readFileSync(resolvedPath, 'utf8')) as unknown;
+        const result = await runChaosSimulation(raw);
+        if (jsonMode) {
+          writeJson(stdout, result);
+        } else {
+          stdout(
+            `${renderAnsiBadge('agent', result.ok ? 'Chaos passed' : 'Chaos failed')} retries=${result.retriesPerformed} singleCharge=${result.invariants.singleChargePreserved}\n`,
+          );
+        }
+        return result.ok ? 0 : 1;
+      }
+      const result = runSimulateCommand({
+        cwd,
+        inputPath,
+        invariants: flags.invariants === true,
+        candidatePath: getStringFlag(flags, 'candidate'),
+        maxDeltaMinor: parseOptionalNonNeg('max-delta-minor'),
+        maxDeltaPercent: parseOptionalNonNeg('max-delta-percent'),
+      });
       if (jsonMode) {
         writeJson(stdout, result);
+      } else if (result.ok && result.invariants) {
+        stdout(
+          `${renderAnsiBadge('agent', 'Invariants passed')} scenarios=${result.invariants.scenariosEvaluated}\n`,
+        );
+      } else if (result.ok && result.regression) {
+        stdout(
+          `${renderAnsiBadge('agent', 'Regression passed')} changed=${result.regression.changedCount}/${result.regression.scenariosEvaluated}\n`,
+        );
       } else if (result.ok && result.quote) {
         stdout(
           `${renderAnsiBadge('agent', 'Simulated')} eligible=${result.quote.eligible} totalMinor=${result.quote.totalMinor}\n`,
@@ -291,6 +339,34 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         stderr(
           `${result.error?.message ?? result.workflowRun?.error?.message ?? 'Simulation failed'}\n`,
         );
+      }
+      return result.ok ? 0 : 1;
+    }
+
+    if (command === 'replay') {
+      const result = await runReplayCommand({
+        cwd,
+        inputPath: getStringFlag(flags, 'input'),
+        candidatePath: getStringFlag(flags, 'candidate'),
+        url: getStringFlag(flags, 'url'),
+        token: getStringFlag(flags, 'token'),
+        tenantId: getStringFlag(flags, 'tenant'),
+        sessionId: getStringFlag(flags, 'session'),
+        audit: flags.audit === true,
+        fetch: io.fetch,
+      });
+      if (jsonMode) {
+        writeJson(stdout, result);
+      } else if (result.ok && result.replay) {
+        stdout(
+          `${renderAnsiBadge('agent', 'Replayed')} session=${result.replay.sessionId} match=${result.replay.initialQuote.deterministicMatch} delta=${result.replay.initialQuote.deltaMinor}\n`,
+        );
+      } else if (result.ok && result.audit) {
+        stdout(
+          `${renderAnsiBadge('agent', 'Audit')} session=${result.audit.sessionId} digest=${result.audit.integrity.canonicalDigest.slice(0, 12)}\n`,
+        );
+      } else {
+        stderr(`${result.error?.message ?? 'Replay failed'}\n`);
       }
       return result.ok ? 0 : 1;
     }

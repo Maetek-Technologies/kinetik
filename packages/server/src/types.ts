@@ -137,6 +137,13 @@ export interface KinetikServerConfig {
    * has to authenticate a payment before others can get its stock. Default: 900.
    */
   inventoryReservationTtlSeconds?: number;
+  /**
+   * Optional HMAC-SHA256 secret used to sign pricing audit records returned by
+   * `GET /v1/checkout/sessions/:sessionId/audit`.
+   */
+  auditSigningSecret?: string;
+  /** Optional key identifier included in signed pricing audit records. */
+  auditSigningKeyId?: string;
 }
 
 export interface ApiSuccessEnvelope<T> {

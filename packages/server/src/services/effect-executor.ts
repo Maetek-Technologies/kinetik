@@ -411,6 +411,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
 
         context.finalQuote = recalculated;
+        context.finalMetrics = mergedMetrics;
+        context.finalRecalculatedAt = timestamp;
         context.finalSubtotalMinor = recalculated.subtotalMinor;
         context.finalTotalMinor = recalculated.totalMinor;
         context.tipMinor = tipMinor;

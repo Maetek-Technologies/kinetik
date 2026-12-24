@@ -8,10 +8,12 @@ import type {
   GeoPoint,
   KinetikStreamEvent,
   PaymentIntentStatus,
+  PricingAuditRecord,
   Product,
   ReconciliationReport,
   RuleSet,
   SavedAddress,
+  SessionReplayResult,
   StoredQuote,
   UiStep,
   WorkflowEffectType,
@@ -55,6 +57,20 @@ export interface CatalogProductResponse {
 
 export interface ReconciliationResponse {
   report: ReconciliationReport;
+}
+
+export interface SessionAuditResponse {
+  audit: PricingAuditRecord;
+}
+
+export interface ReplaySessionRequest {
+  candidateRuleSet?: RuleSet;
+  candidateRuleSetId?: string;
+  candidateRuleSetVersion?: number;
+}
+
+export interface ReplaySessionResponse {
+  replay: SessionReplayResult;
 }
 
 export interface CreateQuoteRequest {

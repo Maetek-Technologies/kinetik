@@ -20,12 +20,14 @@ import {
   type StockLevel,
   type StoredQuote,
   type WorkflowActor,
+  buildPricingAuditRecord,
   canTransition,
   createCheckoutSession,
   evaluatePricing,
   findReservedContextKeys,
   formatSlotSku,
   getAvailableTransitions,
+  replaySessionPricing,
   transitionSession,
   validateCustomer,
   validateProduct,
@@ -1471,6 +1473,128 @@ export class Kinetik {
       const sessionId = c.req.param('sessionId');
       const session = await this.loadSession(auth, sessionId, 'read');
       return c.json(success(await this.describeSession(auth, session)));
+    });
+
+    // Exportable quote-vs-charge pricing audit record (canonical SHA-256 digest + optional HMAC)
+    this.app.get('/v1/checkout/sessions/:sessionId/audit', async (c) => {
+      const auth = c.get('auth');
+      const sessionId = c.req.param('sessionId');
+      const session = withoutPending(await this.loadSession(auth, sessionId, 'read'));
+      if (!session.quoteId) {
+        throw new HttpError(
+          404,
+          'QUOTE_NOT_FOUND',
+          `Checkout session "${sessionId}" has no associated quote to audit`,
+        );
+      }
+      const quote = await this.config.storage.getQuoteById(auth.tenantId, session.quoteId);
+      if (!quote) {
+        throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${session.quoteId}" not found`);
+      }
+      const audit = await buildPricingAuditRecord({
+        session,
+        quote,
+        signingSecret: this.config.auditSigningSecret,
+        signingKeyId: this.config.auditSigningKeyId,
+        generatedAt: this.now(),
+      });
+      return c.json(success({ audit }));
+    });
+
+    // Admin deterministic price-trace replay & candidate ruleset diff
+    this.app.post('/v1/admin/sessions/:sessionId/replay', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sessionId = c.req.param('sessionId');
+      const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+      if (!session) {
+        throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
+      }
+      if (!session.quoteId) {
+        throw new HttpError(
+          404,
+          'QUOTE_NOT_FOUND',
+          `Checkout session "${sessionId}" has no associated quote to replay`,
+        );
+      }
+      const quote = await this.config.storage.getQuoteById(auth.tenantId, session.quoteId);
+      if (!quote) {
+        throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${session.quoteId}" not found`);
+      }
+      const product = await this.config.storage.getProductById(auth.tenantId, quote.productId);
+      if (!product) {
+        throw new HttpError(404, 'PRODUCT_NOT_FOUND', `Product "${quote.productId}" not found`);
+      }
+      const pinnedRuleSet =
+        (await this.config.storage.getRuleSetVersion(
+          auth.tenantId,
+          quote.ruleSetId,
+          quote.ruleSetVersion,
+        )) ?? (await this.config.storage.getRuleSetById(auth.tenantId, quote.ruleSetId));
+      if (!pinnedRuleSet) {
+        throw new HttpError(
+          404,
+          'RULESET_NOT_FOUND',
+          `RuleSet "${quote.ruleSetId}" v${quote.ruleSetVersion} not found`,
+        );
+      }
+
+      let body: Record<string, unknown> = {};
+      const rawText = await c.req.text();
+      if (rawText.trim().length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+        }
+        if (!isPlainRecord(parsed)) {
+          throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
+        }
+        body = parsed;
+      }
+
+      let candidateRuleSet: ReturnType<typeof validateRuleSet> | undefined;
+      if (isPlainRecord(body.candidateRuleSet)) {
+        candidateRuleSet = validateRuleSet({
+          ...body.candidateRuleSet,
+          tenantId: auth.tenantId,
+        });
+      } else if (
+        typeof body.candidateRuleSetId === 'string' &&
+        body.candidateRuleSetId.length > 0
+      ) {
+        const version =
+          typeof body.candidateRuleSetVersion === 'number' &&
+          Number.isInteger(body.candidateRuleSetVersion) &&
+          body.candidateRuleSetVersion > 0
+            ? body.candidateRuleSetVersion
+            : undefined;
+        const loaded = version
+          ? await this.config.storage.getRuleSetVersion(
+              auth.tenantId,
+              body.candidateRuleSetId,
+              version,
+            )
+          : await this.config.storage.getRuleSetById(auth.tenantId, body.candidateRuleSetId);
+        if (!loaded) {
+          throw new HttpError(
+            404,
+            'RULESET_NOT_FOUND',
+            `Candidate ruleset "${body.candidateRuleSetId}"${version ? ` v${version}` : ''} not found`,
+          );
+        }
+        candidateRuleSet = loaded;
+      }
+
+      const replay = replaySessionPricing({
+        session: withoutPending(session),
+        quote,
+        product,
+        pinnedRuleSet,
+        ...(candidateRuleSet ? { candidateRuleSet } : {}),
+      });
+      return c.json(success({ replay }));
     });
 
     // Finishes a transition after the customer has authenticated its payment

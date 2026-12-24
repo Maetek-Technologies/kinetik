@@ -299,6 +299,8 @@ export const RESERVED_CONTEXT_KEYS = [
   'quotedSubtotalMinor',
   'quotedTotalMinor',
   'finalQuote',
+  'finalMetrics',
+  'finalRecalculatedAt',
   'finalSubtotalMinor',
   'finalTotalMinor',
   'finalChargeMinor',

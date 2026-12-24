@@ -12,16 +12,30 @@ export {
   runInitCommand,
 } from './commands/init';
 export {
+  type ChaosSimulationResult,
+  ChaosSimulationInputSchema,
+  runChaosSimulation,
+} from './commands/chaos';
+export {
   type ReconcileCommandOptions,
   type ReconcileCommandResult,
   runReconcileCommand,
 } from './commands/reconcile';
+export {
+  type ReplayCommandOptions,
+  type ReplayCommandResult,
+  ReplayInputSchema,
+  runReplayCommand,
+  runReplayInProcess,
+} from './commands/replay';
 export {
   type SimulateCommandOptions,
   type SimulateResult,
   SimulationInputSchema,
   type SimulatedTransitionStep,
   type WorkflowSimulationSummary,
+  runInvariantsInProcess,
+  runRegressionInProcess,
   runSimulateCommand,
   runSimulateInProcess,
 } from './commands/simulate';

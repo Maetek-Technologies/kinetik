@@ -472,9 +472,15 @@ importers:
 
   packages/cli:
     dependencies:
+      '@maetek/kinetik-adapter-memory':
+        specifier: workspace:*
+        version: link:../adapter-memory
       '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core
+      '@maetek/kinetik-server':
+        specifier: workspace:*
+        version: link:../server
       '@maetek/kinetik-tokens':
         specifier: workspace:*
         version: link:../tokens

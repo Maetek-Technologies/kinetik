@@ -3,10 +3,12 @@ import type {
   Customer,
   ListCustomersOptions,
   ListSessionsOptions,
+  PricingAuditRecord,
   Product,
   ReconciliationOptions,
   ReconciliationReport,
   RuleSet,
+  SessionReplayResult,
   StockLevel,
   ValidationIssue,
 } from '@maetek/kinetik-core';
@@ -32,7 +34,10 @@ import type {
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   ReconciliationResponse,
+  ReplaySessionRequest,
+  ReplaySessionResponse,
   RequestOptions,
+  SessionAuditResponse,
   SessionSubscription,
   StreamSessionOptions,
   UpdateCustomerMeRequest,
@@ -111,6 +116,11 @@ export interface KinetikAdminClient {
   runReconciliation(
     options?: ReconciliationOptions & RequestOptions,
   ): Promise<ReconciliationReport>;
+  replaySession(
+    sessionId: string,
+    input?: ReplaySessionRequest,
+    options?: RequestOptions,
+  ): Promise<SessionReplayResult>;
 }
 
 export class KinetikClient {
@@ -279,6 +289,17 @@ export class KinetikClient {
         );
         return res.report;
       },
+      replaySession: async (sessionId, input, options) => {
+        const res = await this.request<ReplaySessionResponse>(
+          'POST',
+          `/v1/admin/sessions/${encodeURIComponent(sessionId)}/replay`,
+          {
+            body: input ?? {},
+            options,
+          },
+        );
+        return res.replay;
+      },
     };
   }
 
@@ -438,6 +459,15 @@ export class KinetikClient {
       `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
       { options },
     );
+  }
+
+  async getSessionAudit(sessionId: string, options?: RequestOptions): Promise<PricingAuditRecord> {
+    const res = await this.request<SessionAuditResponse>(
+      'GET',
+      `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/audit`,
+      { options },
+    );
+    return res.audit;
   }
 
   async dispatchEvent(
