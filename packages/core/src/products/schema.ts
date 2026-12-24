@@ -76,7 +76,7 @@ export const OnDemandServiceFulfillmentConfigSchema = z
       for (const tier of config.serviceTiers) {
         if (seen.has(tier.code)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['serviceTiers'],
             message: `Duplicate service tier code "${tier.code}"`,
           });
@@ -107,7 +107,7 @@ export const TimeSlotResourceFulfillmentConfigSchema = z
   .superRefine((config, ctx) => {
     if (config.maxBookingSlots !== undefined && config.maxBookingSlots < config.minBookingSlots) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['maxBookingSlots'],
         message: `maxBookingSlots (${config.maxBookingSlots}) must be >= minBookingSlots (${config.minBookingSlots})`,
       });

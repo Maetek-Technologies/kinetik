@@ -297,39 +297,39 @@ const GetArchetypeRulesArgsSchema = z
   })
   .strict();
 const ValidateScreenArgsSchema = z.object({
-  screen: z.record(z.unknown()),
+  screen: z.record(z.string(), z.unknown()),
 });
 const ValidateDomainArgsSchema = z.object({
   kind: z.enum(['config', 'product', 'ruleset', 'workflow', 'screen']),
   document: z.unknown().refine((v) => v !== undefined, { message: 'document is required' }),
 });
 const SimulatePricingArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  cart: z.record(z.unknown()),
-  environment: z.record(z.unknown()).optional(),
+  product: z.record(z.string(), z.unknown()),
+  ruleSet: z.record(z.string(), z.unknown()),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
 });
 const SimulateWorkflowArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  cart: z.record(z.unknown()),
-  environment: z.record(z.unknown()).optional(),
-  workflow: z.record(z.unknown()),
-  session: z.record(z.unknown()).optional(),
-  events: z.array(z.record(z.unknown())).optional(),
+  product: z.record(z.string(), z.unknown()),
+  ruleSet: z.record(z.string(), z.unknown()),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
+  workflow: z.record(z.string(), z.unknown()),
+  session: z.record(z.string(), z.unknown()).optional(),
+  events: z.array(z.record(z.string(), z.unknown())).optional(),
 });
 const ReplayPricingArgsSchema = z.object({
-  session: z.record(z.unknown()),
-  quote: z.record(z.unknown()),
-  product: z.record(z.unknown()),
-  pinnedRuleSet: z.record(z.unknown()),
-  candidateRuleSet: z.record(z.unknown()).optional(),
+  session: z.record(z.string(), z.unknown()),
+  quote: z.record(z.string(), z.unknown()),
+  product: z.record(z.string(), z.unknown()),
+  pinnedRuleSet: z.record(z.string(), z.unknown()),
+  candidateRuleSet: z.record(z.string(), z.unknown()).optional(),
 });
 const CheckRuleInvariantsArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  scenarios: z.array(z.record(z.unknown())),
-  options: z.record(z.unknown()).optional(),
+  product: z.record(z.string(), z.unknown()),
+  ruleSet: z.record(z.string(), z.unknown()),
+  scenarios: z.array(z.record(z.string(), z.unknown())),
+  options: z.record(z.string(), z.unknown()).optional(),
 });
 
 function toolTextResult(payload: unknown, isError = false) {

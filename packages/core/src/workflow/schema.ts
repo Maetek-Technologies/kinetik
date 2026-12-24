@@ -254,7 +254,7 @@ export const CheckoutWorkflowSchema = z
     const issues = validateWorkflowGraph(workflow);
     for (const issue of issues) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: issue.path.split('.'),
         message: issue.message,
       });

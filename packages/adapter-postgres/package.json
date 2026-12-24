@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@maetek/kinetik-core": "workspace:*",
-    "drizzle-orm": "^0.41.0"
+    "drizzle-orm": "^0.45.2"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.2.17",

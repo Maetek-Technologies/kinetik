@@ -46,12 +46,12 @@ export type CanTransitionResult =
   | { allowed: false; code: WorkflowErrorCode; reason: string };
 
 function formatWorkflowValidationError(
-  issues: { path: (string | number)[]; message: string; code: string }[],
+  issues: { path: (string | number | symbol)[]; message: string; code: string }[],
 ): KinetikValidationError {
   return new KinetikValidationError(
     'Invalid checkout workflow definition',
     issues.map((issue) => ({
-      path: issue.path.join('.'),
+      path: issue.path.map(String).join('.'),
       message: issue.message,
       code: issue.code,
     })),

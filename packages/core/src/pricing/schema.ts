@@ -122,7 +122,7 @@ export const CommerceRuleSchema = z
 
       if (rule.phase === 'eligibility' && action.type !== 'reject') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'type'],
           message: `Eligibility phase rules may only use "reject" actions, received "${action.type}"`,
         });
@@ -130,7 +130,7 @@ export const CommerceRuleSchema = z
 
       if (rule.phase !== 'eligibility' && action.type === 'reject') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'type'],
           message: `"reject" actions are only allowed in the "eligibility" phase, not "${rule.phase}"`,
         });
@@ -143,7 +143,7 @@ export const CommerceRuleSchema = z
         action.minUnits > action.maxUnits
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'minUnits'],
           message: `minUnits (${action.minUnits}) cannot be greater than maxUnits (${action.maxUnits})`,
         });
@@ -173,7 +173,7 @@ export const RuleSetSchema = z
       }
       if (seenIds.has(rule.id)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['rules', i, 'id'],
           message: `Duplicate rule id "${rule.id}" in ruleset "${ruleSet.id}"`,
         });

@@ -315,12 +315,12 @@ function buildEvaluationContext(
 
 function formatZodError(
   label: string,
-  issues: { path: (string | number)[]; message: string; code: string }[],
+  issues: { path: (string | number | symbol)[]; message: string; code: string }[],
 ): KinetikValidationError {
   return new KinetikValidationError(
     `Invalid ${label}`,
     issues.map((issue) => ({
-      path: issue.path.join('.'),
+      path: issue.path.map(String).join('.'),
       message: issue.message,
       code: issue.code,
     })),

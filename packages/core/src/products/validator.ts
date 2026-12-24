@@ -8,10 +8,10 @@ export type SafeValidationResult<T> =
   | { success: false; error: KinetikValidationError };
 
 function formatZodIssues(
-  issues: { path: (string | number)[]; message: string; code: string }[],
+  issues: { path: (string | number | symbol)[]; message: string; code: string }[],
 ): ValidationIssue[] {
   return issues.map((issue) => ({
-    path: issue.path.join('.'),
+    path: issue.path.map(String).join('.'),
     message: issue.message,
     code: issue.code,
   }));

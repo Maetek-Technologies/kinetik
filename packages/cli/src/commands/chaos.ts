@@ -35,15 +35,15 @@ const ChaosFaultSchema = z.object({
 export const ChaosSimulationInputSchema = z.object({
   product: z.unknown(),
   ruleSet: z.unknown(),
-  cart: z.record(z.unknown()),
-  environment: z.record(z.unknown()).optional(),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
   workflow: z.unknown(),
   stock: z.record(z.string(), z.number().int().min(0)).optional(),
   faults: z.array(ChaosFaultSchema).optional(),
   maxRetries: z.number().int().min(0).max(10).optional(),
   session: z
     .object({
-      initialContext: z.record(z.unknown()).optional(),
+      initialContext: z.record(z.string(), z.unknown()).optional(),
       timestamp: z.string().min(1).optional(),
     })
     .optional(),
@@ -55,7 +55,7 @@ export const ChaosSimulationInputSchema = z.object({
           id: z.string().min(1),
           role: z.enum(['customer', 'operator', 'admin', 'system']),
         }),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
         idempotencyKey: z.string().min(1).optional(),
       }),
     )
