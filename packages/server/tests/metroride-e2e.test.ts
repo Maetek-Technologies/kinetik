@@ -211,6 +211,7 @@ const metrorideWorkflow: CheckoutWorkflow = {
             required: ['operatorId'],
             properties: { operatorId: { type: 'string', minLength: 1 } },
           },
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
         },
         {
           event: 'CANCEL',

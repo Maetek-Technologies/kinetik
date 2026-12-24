@@ -77,6 +77,25 @@ function hasExternalProgress(pending: PendingTransition): boolean {
   );
 }
 
+function resolveAssignOperatorTarget(
+  transition: Pick<PendingTransition, 'actor' | 'payload' | 'effects'>,
+): string | undefined {
+  if (transition.actor.role === 'operator') {
+    return transition.actor.id;
+  }
+  if (
+    typeof transition.payload.operatorId === 'string' &&
+    transition.payload.operatorId.length > 0
+  ) {
+    return transition.payload.operatorId;
+  }
+  const assignEffect = transition.effects.find((effect) => effect.type === 'ASSIGN_OPERATOR');
+  return typeof assignEffect?.params?.operatorId === 'string' &&
+    assignEffect.params.operatorId.length > 0
+    ? assignEffect.params.operatorId
+    : undefined;
+}
+
 function isDefinitiveFailure(error: unknown): boolean {
   return error instanceof KinetikError && error.code !== 'PAYMENT_INDETERMINATE';
 }
@@ -124,7 +143,39 @@ export class TransitionRunner {
         effectsExecuted: [],
       },
     };
-    await this.write(tenantId, claimed, expectedRevision);
+    try {
+      await this.write(tenantId, claimed, expectedRevision);
+    } catch (error) {
+      if (
+        error instanceof SessionConflictError &&
+        transition.effects.some((effect) => effect.type === 'ASSIGN_OPERATOR')
+      ) {
+        const latest = await this.config.storage.getSessionById(tenantId, base.id);
+        const intendedAssignee = resolveAssignOperatorTarget(transition);
+        const latestOperatorId =
+          latest?.operatorId ??
+          (typeof latest?.context.operatorId === 'string' && latest.context.operatorId.length > 0
+            ? latest.context.operatorId
+            : undefined);
+        const pendingAssign = latest?.pendingTransition?.effects.some(
+          (effect) => effect.type === 'ASSIGN_OPERATOR',
+        )
+          ? latest.pendingTransition
+          : undefined;
+        const pendingAssignee = pendingAssign
+          ? resolveAssignOperatorTarget(pendingAssign)
+          : undefined;
+        const winningAssignee = latestOperatorId ?? pendingAssignee;
+        if (winningAssignee && winningAssignee !== intendedAssignee) {
+          throw new KinetikError(
+            'OPERATOR_ALREADY_ASSIGNED',
+            `Checkout session "${base.id}" is already assigned to another operator`,
+            { sessionId: base.id },
+          );
+        }
+      }
+      throw error;
+    }
     return this.run(tenantId, claimed);
   }
 
@@ -245,7 +296,13 @@ export class TransitionRunner {
           ...rest,
           nextEffectIndex: index + 1,
           leaseExpiresAt: this.leaseExpiry(),
-          outcome: { ...pending.outcome, context: result.session.context },
+          outcome: {
+            ...pending.outcome,
+            ...(result.session.operatorId !== undefined
+              ? { operatorId: result.session.operatorId }
+              : {}),
+            context: result.session.context,
+          },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
         };
 

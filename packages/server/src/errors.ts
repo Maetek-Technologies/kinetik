@@ -139,7 +139,9 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     } else if (
       err.code === 'INVALID_QUOTE_TOTAL' ||
       err.code === 'MISSING_PAYMENT_AMOUNT' ||
-      err.code === 'INVALID_SLOT_BOOKING'
+      err.code === 'INVALID_SLOT_BOOKING' ||
+      err.code === 'INVALID_INITIAL_CONTEXT' ||
+      err.code === 'INVALID_TRANSITION_PAYLOAD'
     ) {
       status = 422;
     } else if (
@@ -152,7 +154,8 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'DUPLICATE_SLUG' ||
       err.code === 'CONFLICT' ||
       err.code === 'OUT_OF_STOCK' ||
-      err.code === 'IDENTITY_CONFLICT'
+      err.code === 'IDENTITY_CONFLICT' ||
+      err.code === 'OPERATOR_ALREADY_ASSIGNED'
     ) {
       status = 409;
     }

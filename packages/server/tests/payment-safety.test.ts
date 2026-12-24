@@ -96,11 +96,17 @@ describe('session ownership', () => {
     expect((await t.create({ quoteId }, 'bob')).body.error.code).toBe('QUOTE_NOT_FOUND');
 
     expect((await t.call('alice', 'GET', path)).status).toBe(200);
-    expect((await t.call('driver', 'GET', path)).status).toBe(200);
+    expect((await t.call('admin', 'GET', path)).status).toBe(200);
+    expect((await t.call('driver', 'GET', path)).status).toBe(404);
   });
 
   it('lets authorizeSession narrow operator access', async () => {
-    const t = await setup({ config: { authorizeSession: ({ auth }) => auth.role !== 'operator' } });
+    const t = await setup({
+      config: {
+        operatorSessionAccess: 'tenant_wide',
+        authorizeSession: ({ auth }) => auth.role !== 'operator',
+      },
+    });
     const { id } = await t.session();
     expect((await t.call('driver', 'GET', `/v1/checkout/sessions/${id}`)).status).toBe(404);
     expect((await t.call('alice', 'GET', `/v1/checkout/sessions/${id}`)).status).toBe(200);
@@ -292,7 +298,7 @@ describe('unsuccessful payments', () => {
 });
 
 describe('audit regressions', () => {
-  it('ignores customer-supplied refundAmountMinor and still honors trusted operator overrides', async () => {
+  it('ignores customer-supplied refundAmountMinor and still honors trusted back-office overrides', async () => {
     const t = await setup();
     await t.storage.saveWorkflow(
       TENANT,
@@ -324,7 +330,7 @@ describe('audit regressions', () => {
               {
                 event: 'REFUND',
                 target: 'Refunded',
-                allowedActors: ['customer', 'operator'],
+                allowedActors: ['customer', 'admin'],
                 effects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: 2000 } }],
               },
             ],
@@ -351,9 +357,9 @@ describe('audit regressions', () => {
     const s2 = (await t.create({ quoteId: q2, workflowId: 'refundable' }, 'admin')).body.data
       .session.id;
     expect((await t.send(s2, 'PAY', CARD, 'alice')).status).toBe(200);
-    const operatorRefund = await t.send(s2, 'REFUND', { refundAmountMinor: 5000 }, 'driver');
-    expect(operatorRefund.status).toBe(200);
-    expect(operatorRefund.body.data.session.context.refundedAmountMinor).toBe(5000);
+    const adminRefund = await t.send(s2, 'REFUND', { refundAmountMinor: 5000 }, 'admin');
+    expect(adminRefund.status).toBe(200);
+    expect(adminRefund.body.data.session.context.refundedAmountMinor).toBe(5000);
   });
 
   it('replaces pending.actor when a customer resumes after a definitive failure', async () => {
@@ -381,7 +387,7 @@ describe('audit regressions', () => {
               {
                 event: 'SETTLE',
                 target: 'Paid',
-                allowedActors: ['operator', 'customer'],
+                allowedActors: ['admin', 'customer'],
                 effects: [{ type: 'CREATE_PAYMENT_HOLD' }, { type: 'CAPTURE_PAYMENT' }],
               },
             ],
@@ -403,11 +409,11 @@ describe('audit regressions', () => {
       )
     ).body.data.session.id;
 
-    // Operator starts SETTLE with no quote: hold succeeds, capture fails definitively.
-    const first = await t.send(sessionId, 'SETTLE', { ...CARD, amountMinor: 12000 }, 'driver');
+    // Admin starts SETTLE with no quote: hold succeeds, capture fails definitively.
+    const first = await t.send(sessionId, 'SETTLE', { ...CARD, amountMinor: 12000 }, 'admin');
     expect(first.status).toBe(402);
 
-    // Customer resumes SETTLE with amountMinor: 1 — must NOT inherit operator's trusted role.
+    // Customer resumes SETTLE with amountMinor: 1 — must NOT inherit admin's trusted role.
     failCapture = false;
     const resumed = await t.send(sessionId, 'SETTLE', { ...CARD, amountMinor: 1 }, 'alice');
     expect(resumed.status).toBe(422);
@@ -436,7 +442,14 @@ describe('audit regressions', () => {
             id: 'Confirmed',
             label: 'Confirmed',
             uiStepSchema: { stepType: 'awaiting_assignment' },
-            transitions: [{ event: 'ACCEPT', target: 'Accepted', allowedActors: ['operator'] }],
+            transitions: [
+              {
+                event: 'ACCEPT',
+                target: 'Accepted',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
           },
           Accepted: {
             id: 'Accepted',
@@ -506,7 +519,8 @@ describe('customer authentication (3-D Secure)', () => {
 
     expect((await t.get(id, 'bob')).status).toBe(404);
     expect((await t.confirm(id, 'bob')).status).toBe(404);
-    expect((await t.get(id, 'driver')).body.data.pendingPayment).not.toHaveProperty('clientSecret');
+    expect((await t.get(id, 'driver')).status).toBe(404);
+    expect((await t.get(id, 'admin')).body.data.pendingPayment).not.toHaveProperty('clientSecret');
     expect(JSON.stringify(await t.storage.getSessionById(TENANT, id))).not.toContain('_secret');
     const again = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' });
     expect(JSON.stringify(again.body)).not.toContain('_secret');
@@ -631,7 +645,13 @@ describe('customer authentication (3-D Secure)', () => {
   });
 
   it('finishes creating a session whose first payment needs authentication', async () => {
-    const t = await setup3ds({ initialEffects: [{ type: 'CREATE_PAYMENT_HOLD' }] });
+    const t = await setup3ds({
+      initialEffects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+      initialContextSchema: {
+        type: 'object',
+        properties: { paymentMethodId: { type: 'string' } },
+      },
+    });
     const quoteId = (await t.quote()).body.data.quote.id;
     const body = { quoteId, initialContext: { paymentMethodId: 'pm_3ds' } };
     const created = await t.create(body, 'alice', 'k');

@@ -49,7 +49,11 @@ describe('pricing audit and time-travel replay HTTP endpoints', () => {
                 event: 'COMPLETE',
                 target: 'Done',
                 allowedActors: ['operator'],
-                effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+                effects: [
+                  { type: 'ASSIGN_OPERATOR' },
+                  { type: 'RECALCULATE_FINAL_QUOTE' },
+                  { type: 'CAPTURE_PAYMENT' },
+                ],
               },
             ],
           },

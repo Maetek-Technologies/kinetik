@@ -76,7 +76,7 @@ export interface PricingContextRequest {
   product: Product;
   /** Product inputs, already validated against the product's inputSchema. */
   inputs: Record<string, unknown>;
-  /** What the client sent. Untrusted when auth.role is "customer". */
+  /** What the client sent. Untrusted when auth.role is not admin or system. */
   requested: ResolvedPricingContext;
   timestamp: string;
 }
@@ -114,14 +114,22 @@ export interface KinetikServerConfig {
   customEffectHandlers?: Record<string, CustomEffectHandler>;
   /**
    * Computes trip distance, surge, geofences, loyalty tier and similar facts on the server. Its
-   * result replaces whatever a customer sent; operator, system and admin values take precedence.
+   * result replaces whatever a customer or operator sent; admin and system values take precedence.
    */
   resolvePricingContext?: PricingContextResolver;
   /**
-   * Lets customers supply metrics, environment and customer attributes, and so choose their own
-   * price. For local simulators and tests only. Default: false.
+   * Lets non-back-office callers supply metrics, environment and customer attributes, and so choose
+   * their own price. For local simulators and tests only. Default: false.
    */
   allowClientPricingContext?: boolean;
+  /**
+   * Controls which checkout sessions an `operator` may access by default (before `authorizeSession`).
+   * - `'assigned_only'` (default): operators can only access sessions assigned to them
+   *   (`session.operatorId === auth.userId`), or unassigned sessions whose current workflow state
+   *   exposes a self-claim transition (`allowedActors` includes `'operator'` and emits `ASSIGN_OPERATOR`).
+   * - `'tenant_wide'`: operators can access all sessions in their tenant unless restricted by `authorizeSession`.
+   */
+  operatorSessionAccess?: 'assigned_only' | 'tenant_wide';
   /**
    * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
    * that customers own the session, and cannot widen it.
@@ -161,4 +169,9 @@ export interface ApiErrorPayload {
 export interface ApiErrorEnvelope {
   ok: false;
   error: ApiErrorPayload;
+}
+
+/** Returns true for trusted back-office roles (`admin` and `system`). */
+export function isBackOfficeRole(role: WorkflowActorRole): boolean {
+  return role === 'admin' || role === 'system';
 }

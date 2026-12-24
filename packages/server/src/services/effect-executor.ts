@@ -3,6 +3,7 @@ import {
   type CurrencyCode,
   type EventBusAdapter,
   KinetikError,
+  KinetikWorkflowError,
   type PaymentAdapter,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
@@ -11,7 +12,7 @@ import {
   type WorkflowEffect,
   evaluatePricing,
 } from '@maetek/kinetik-core';
-import type { CustomEffectHandler, ExecutedEffectRecord } from '../types';
+import { type CustomEffectHandler, type ExecutedEffectRecord, isBackOfficeRole } from '../types';
 import { SessionInventory, resolveInventoryTarget } from './inventory';
 
 export interface ExecuteEffectsInput {
@@ -189,9 +190,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   } = input;
 
   const firstEffectIndex = input.firstEffectIndex ?? 0;
-  const trustedActor = input.actor !== undefined && input.actor.role !== 'customer';
-  const payloadAmount = trustedActor ? payload.amountMinor : undefined;
+  const trustedBackOffice = input.actor !== undefined && isBackOfficeRole(input.actor.role);
+  const canSupplyMeteredUsage = input.actor !== undefined && input.actor.role !== 'customer';
+  const payloadAmount = trustedBackOffice ? payload.amountMinor : undefined;
 
+  let operatorId = input.session.operatorId;
   const context: Record<string, unknown> = { ...input.session.context };
   const effectsExecuted: ExecutedEffectRecord[] = [];
   const inventory = new SessionInventory(
@@ -332,7 +335,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           payload.actualDistanceMiles !== undefined ||
           payload.actualDurationMinutes !== undefined ||
           payload.actualMetrics !== undefined;
-        if (hasMeteredPayload && !trustedActor && !input.allowClientPricingContext) {
+        if (hasMeteredPayload && !canSupplyMeteredUsage && !input.allowClientPricingContext) {
           throw new KinetikError(
             'UNTRUSTED_PRICING_INPUT',
             'Customers cannot supply the metered usage that determines their final price',
@@ -577,7 +580,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           break;
         }
 
-        const payloadRefundAmount = trustedActor ? payload.refundAmountMinor : undefined;
+        const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
         const intent = await payments.refund({
           tenantId,
           sessionId: input.session.id,
@@ -726,6 +729,38 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         break;
       }
 
+      case 'ASSIGN_OPERATOR': {
+        const assignee =
+          input.actor?.role === 'operator'
+            ? asString(input.actor.id)
+            : (asString(payload.operatorId) ?? asString(effect.params?.operatorId));
+        if (!assignee) {
+          throw new KinetikWorkflowError(
+            'INVALID_TRANSITION_PAYLOAD',
+            'ASSIGN_OPERATOR requires operatorId in payload or effect params',
+            { fromState: input.session.currentState, actorRole: input.actor?.role },
+          );
+        }
+
+        const existingOperatorId = operatorId ?? asString(context.operatorId);
+        if (existingOperatorId && existingOperatorId !== assignee) {
+          throw new KinetikError(
+            'OPERATOR_ALREADY_ASSIGNED',
+            `Checkout session "${input.session.id}" is already assigned to another operator`,
+            { sessionId: input.session.id },
+          );
+        }
+
+        operatorId = assignee;
+        context.operatorId = assignee;
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          details: { operatorId: assignee },
+        });
+        break;
+      }
+
       case 'CUSTOM': {
         const handlerName = asString(effect.params?.name);
         const handler = handlerName ? customEffectHandlers?.[handlerName] : undefined;
@@ -744,6 +779,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
         const updatedSession: CheckoutSession = {
           ...input.session,
+          ...(operatorId !== undefined ? { operatorId } : {}),
           context,
         };
         const details = await handler({
@@ -772,6 +808,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   return {
     session: {
       ...input.session,
+      ...(operatorId !== undefined ? { operatorId } : {}),
       context,
       updatedAt: timestamp,
     },

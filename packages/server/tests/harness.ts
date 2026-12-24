@@ -7,6 +7,7 @@ import {
 } from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutSession,
+  type JsonSchemaObject,
   type KinetikError,
   type PaymentAdapter,
   type PaymentWebhookEvent,
@@ -49,7 +50,7 @@ export function workflow(
   id: string,
   effects: WorkflowEffect[],
   initialEffects: WorkflowEffect[] = [],
-  cancelEffects: WorkflowEffect[] = [],
+  initialContextSchema?: JsonSchemaObject,
 ) {
   return validateWorkflow({
     id,
@@ -57,6 +58,7 @@ export function workflow(
     name: id,
     version: 1,
     initialState: 'Cart',
+    ...(initialContextSchema ? { initialContextSchema } : {}),
     states: {
       Cart: {
         id: 'Cart',
@@ -88,6 +90,7 @@ export async function setup(
   options: {
     effects?: WorkflowEffect[];
     initialEffects?: WorkflowEffect[];
+    initialContextSchema?: JsonSchemaObject;
     fail?: (operation: MemoryPaymentOperation) => KinetikError | Error | null;
     requiresAction?: MemoryPaymentAdapterOptions['requiresAction'];
     wrapPayments?: (payments: MemoryPaymentAdapter) => PaymentAdapter;
@@ -178,7 +181,12 @@ export async function setup(
   }
   await storage.saveWorkflow(
     TENANT,
-    workflow('checkout', options.effects ?? [{ type: 'CAPTURE_PAYMENT' }], options.initialEffects),
+    workflow(
+      'checkout',
+      options.effects ?? [{ type: 'CAPTURE_PAYMENT' }],
+      options.initialEffects,
+      options.initialContextSchema,
+    ),
   );
   await storage.saveWorkflow(TENANT, workflow('free', []));
 

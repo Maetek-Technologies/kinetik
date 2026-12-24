@@ -1,6 +1,11 @@
 import type { CartContext, Customer, Product } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import type { KinetikAuthContext, KinetikServerConfig, ResolvedPricingContext } from '../types';
+import {
+  type KinetikAuthContext,
+  type KinetikServerConfig,
+  type ResolvedPricingContext,
+  isBackOfficeRole,
+} from '../types';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -26,8 +31,8 @@ export interface QuoteContext {
 
 /**
  * Decides which facts the pricing rules see. Metrics, environment and customer attributes change
- * the price, so for customers they come from the server's resolver or stored customer record,
- * never from the request.
+ * the price, so for customers and operators they come from the server's resolver or stored customer
+ * record, never from the request.
  */
 export async function resolveQuoteContext(input: QuoteContextInput): Promise<QuoteContext> {
   const { auth, body, product, inputs, timestamp, config, storedCustomer } = input;
@@ -36,7 +41,7 @@ export async function resolveQuoteContext(input: QuoteContextInput): Promise<Quo
     environment: asRecord(body.environment),
     customer: asRecord(body.customer),
   };
-  const trusted = auth.role !== 'customer' || config.allowClientPricingContext === true;
+  const trusted = isBackOfficeRole(auth.role) || config.allowClientPricingContext === true;
 
   if (!trusted && !config.resolvePricingContext) {
     const supplied = [
@@ -48,7 +53,7 @@ export async function resolveQuoteContext(input: QuoteContextInput): Promise<Quo
       throw new HttpError(
         403,
         'UNTRUSTED_PRICING_INPUT',
-        `Customers cannot supply pricing facts (${supplied.join(', ')}). Configure resolvePricingContext on the server to compute them.`,
+        `Callers with role "${auth.role}" cannot supply pricing facts (${supplied.join(', ')}). Configure resolvePricingContext on the server to compute them.`,
       );
     }
   }
@@ -75,7 +80,7 @@ export async function resolveQuoteContext(input: QuoteContextInput): Promise<Quo
 
   return {
     metrics: Object.keys(metrics).length > 0 ? metrics : undefined,
-    customer: auth.role === 'customer' ? { ...customer, id: auth.userId } : customer,
+    customer: !isBackOfficeRole(auth.role) ? { ...customer, id: auth.userId } : customer,
     environment: { timestamp, ...resolved.environment, ...overrides.environment },
   };
 }

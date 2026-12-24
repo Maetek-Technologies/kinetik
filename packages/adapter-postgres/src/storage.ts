@@ -447,7 +447,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     }
     if (options.operatorId !== undefined) {
       conditions.push(
-        sql`${kinetikSessions.payload}->'context'->>'operatorId' = ${options.operatorId}`,
+        sql`coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${options.operatorId}`,
       );
     }
     if (options.hasPendingTransition === true) {

@@ -353,6 +353,16 @@ function runStorageContractSuite(
           context: { quotedTotalMinor: 1800, operatorId: 'drv_1' },
           updatedAt: '2026-12-22T12:10:00Z',
         });
+        await adapter.saveSession('tnt_1', {
+          ...session,
+          id: 'sess_q3',
+          customerId: 'cust_c',
+          operatorId: 'drv_2',
+          currentState: 'DispatchMatch',
+          status: 'active',
+          context: { quotedTotalMinor: 1900 },
+          updatedAt: '2026-12-22T12:08:00Z',
+        });
         await adapter.saveSession('tnt_2', {
           ...session,
           id: 'sess_other_tenant',
@@ -368,6 +378,9 @@ function runStorageContractSuite(
         expect(
           (await adapter.listSessions('tnt_1', { operatorId: 'drv_1' })).map((s) => s.id),
         ).toEqual(['sess_q2']);
+        expect(
+          (await adapter.listSessions('tnt_1', { operatorId: 'drv_2' })).map((s) => s.id),
+        ).toEqual(['sess_q3']);
         expect(
           (await adapter.listSessions('tnt_1', { customerId: 'cust_a' })).map((s) => s.id),
         ).toEqual(['sess_q1']);

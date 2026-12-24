@@ -213,7 +213,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
       if (options.customerId !== undefined && session.customerId !== options.customerId) {
         return false;
       }
-      if (options.operatorId !== undefined && session.context.operatorId !== options.operatorId) {
+      if (
+        options.operatorId !== undefined &&
+        (session.operatorId ?? session.context.operatorId) !== options.operatorId
+      ) {
         return false;
       }
       if (options.hasPendingTransition === true && session.pendingTransition === undefined) {

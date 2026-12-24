@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import type { CheckoutSession } from '@maetek/kinetik-core';
+import { type CheckoutSession, validateWorkflow } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
 import { type KinetikAuthContext, createKinetikServer } from '../src';
 
@@ -35,6 +35,37 @@ function makeSession(overrides: Partial<CheckoutSession> & { id: string }): Chec
 describe('GET /v1/checkout/sessions', () => {
   it('enforces customer isolation, supports operator dispatch queries, and rejects bad params', async () => {
     const storage = new MemoryStorageAdapter();
+    await storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_1',
+        tenantId: TENANT,
+        name: 'Dispatch Queue',
+        version: 1,
+        initialState: 'PreAuthHold',
+        states: {
+          PreAuthHold: {
+            id: 'PreAuthHold',
+            label: 'PreAuthHold',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'CLAIM',
+                target: 'DispatchMatch',
+                allowedActors: ['operator', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          DispatchMatch: {
+            id: 'DispatchMatch',
+            label: 'DispatchMatch',
+            terminal: true,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+          },
+        },
+      }),
+    );
     await storage.saveSession(
       TENANT,
       makeSession({
@@ -59,8 +90,20 @@ describe('GET /v1/checkout/sessions', () => {
         id: 's_c1_claimed',
         customerId: 'usr_cust_1',
         currentState: 'DispatchMatch',
-        context: { operatorId: 'drv_42' },
+        operatorId: 'usr_op_1',
+        context: { operatorId: 'usr_op_1' },
         updatedAt: '2026-12-23T12:03:00Z',
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 's_c2_other_op',
+        customerId: 'usr_cust_2',
+        currentState: 'DispatchMatch',
+        operatorId: 'drv_42',
+        context: { operatorId: 'drv_42' },
+        updatedAt: '2026-12-23T12:04:00Z',
       }),
     );
 
@@ -86,7 +129,7 @@ describe('GET /v1/checkout/sessions', () => {
     const custJson = (await custRes.json()) as { ok: true; data: { sessions: CheckoutSession[] } };
     expect(custJson.data.sessions.map((s) => s.id)).toEqual(['s_c1_claimed', 's_c1_hold']);
 
-    // Operator discovers PreAuthHold offers across customers
+    // Operator discovers open self-claim PreAuthHold offers across customers
     const opQueueRes = await server.fetch(
       new Request('http://local/v1/checkout/sessions?state=PreAuthHold&status=active', {
         headers: { Authorization: 'Bearer op1', 'X-Kinetik-Tenant': TENANT },
@@ -99,9 +142,9 @@ describe('GET /v1/checkout/sessions', () => {
     };
     expect(opQueueJson.data.sessions.map((s) => s.id)).toEqual(['s_c2_hold', 's_c1_hold']);
 
-    // Operator filters by operatorId
+    // Operator filters by their own operatorId and cannot see another operator's assigned session
     const opMineRes = await server.fetch(
-      new Request('http://local/v1/checkout/sessions?operatorId=drv_42', {
+      new Request('http://local/v1/checkout/sessions?operatorId=usr_op_1', {
         headers: { Authorization: 'Bearer op1', 'X-Kinetik-Tenant': TENANT },
       }),
     );
@@ -110,6 +153,17 @@ describe('GET /v1/checkout/sessions', () => {
       data: { sessions: CheckoutSession[] };
     };
     expect(opMineJson.data.sessions.map((s) => s.id)).toEqual(['s_c1_claimed']);
+
+    const opOtherRes = await server.fetch(
+      new Request('http://local/v1/checkout/sessions?operatorId=drv_42', {
+        headers: { Authorization: 'Bearer op1', 'X-Kinetik-Tenant': TENANT },
+      }),
+    );
+    const opOtherJson = (await opOtherRes.json()) as {
+      ok: true;
+      data: { sessions: CheckoutSession[] };
+    };
+    expect(opOtherJson.data.sessions).toEqual([]);
 
     // Invalid status and limit return 400
     const badStatus = await server.fetch(

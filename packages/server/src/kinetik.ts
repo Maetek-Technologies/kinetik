@@ -14,6 +14,7 @@ import {
   KinetikValidationError,
   KinetikWorkflowError,
   type PendingTransition,
+  RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
   SavedAddressSchema,
@@ -29,6 +30,7 @@ import {
   getAvailableTransitions,
   replaySessionPricing,
   transitionSession,
+  validateAgainstJsonSchema,
   validateCustomer,
   validateProduct,
   validateProductInputs,
@@ -42,14 +44,17 @@ import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
 import { TransitionRunner, withoutPending } from './services/transition-runner';
-import type {
-  ApiSuccessEnvelope,
-  ExecutedEffectRecord,
-  KinetikAuthContext,
-  KinetikServerConfig,
-  PendingPayment,
-  SessionAction,
+import {
+  type ApiSuccessEnvelope,
+  type ExecutedEffectRecord,
+  type KinetikAuthContext,
+  type KinetikServerConfig,
+  type PendingPayment,
+  type SessionAction,
+  isBackOfficeRole,
 } from './types';
+
+const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
 
 type AppVariables = {
   auth: KinetikAuthContext;
@@ -130,8 +135,24 @@ function requireSameRequest(storedHash: string | undefined, requestHash: string)
 
 /** The session fields a transition changes. */
 function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
-  const { currentState, status, context, history, processedIdempotencyKeys, updatedAt } = session;
-  return { currentState, status, context, history, processedIdempotencyKeys, updatedAt };
+  const {
+    currentState,
+    status,
+    operatorId,
+    context,
+    history,
+    processedIdempotencyKeys,
+    updatedAt,
+  } = session;
+  return {
+    currentState,
+    status,
+    ...(operatorId !== undefined ? { operatorId } : {}),
+    context,
+    history,
+    processedIdempotencyKeys,
+    updatedAt,
+  };
 }
 
 function formatSseFrame(event: {
@@ -200,6 +221,51 @@ export class Kinetik {
     );
   }
 
+  private canOperatorAccessSession(
+    workflow: CheckoutWorkflow | null,
+    session: CheckoutSession,
+    auth: KinetikAuthContext,
+  ): boolean {
+    if (this.config.operatorSessionAccess === 'tenant_wide') {
+      return true;
+    }
+    const assignedOperatorId =
+      session.operatorId ??
+      (typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+        ? session.context.operatorId
+        : undefined);
+    if (assignedOperatorId !== undefined) {
+      return assignedOperatorId === auth.userId;
+    }
+    if (!workflow) {
+      return false;
+    }
+    const currentNode = workflow.states[session.currentState];
+    if (!currentNode || currentNode.terminal || session.status === 'completed') {
+      return false;
+    }
+    return currentNode.transitions.some((transition) => {
+      if (!transition.allowedActors.includes('operator')) {
+        return false;
+      }
+      if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+        return true;
+      }
+      const targetNode = workflow.states[transition.target];
+      return Boolean(
+        targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'),
+      );
+    });
+  }
+
+  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+    const { tenantId, workflowId, workflowVersion } = session;
+    return (
+      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
+      (await this.config.storage.getWorkflowById(tenantId, workflowId))
+    );
+  }
+
   /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
   private async loadSession(
     auth: KinetikAuthContext,
@@ -207,15 +273,28 @@ export class Kinetik {
     action: SessionAction,
   ): Promise<CheckoutSession> {
     const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-    const allowed =
-      session !== null &&
-      (auth.role !== 'customer' || session.customerId === auth.userId) &&
-      (await (this.config.authorizeSession?.({
-        auth,
-        session: withoutPending(session),
-        action,
-      }) ?? true));
-    if (!session || !allowed) {
+    if (!session) {
+      throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
+    }
+    const clean = withoutPending(session);
+    let allowed = true;
+    if (auth.role === 'customer') {
+      allowed = session.customerId === auth.userId;
+    } else if (auth.role === 'operator') {
+      const assignedOperatorId =
+        clean.operatorId ??
+        (typeof clean.context.operatorId === 'string' && clean.context.operatorId.length > 0
+          ? clean.context.operatorId
+          : undefined);
+      const needsWorkflow =
+        this.config.operatorSessionAccess !== 'tenant_wide' && assignedOperatorId === undefined;
+      const workflow = needsWorkflow ? await this.findSessionWorkflow(clean) : null;
+      allowed = this.canOperatorAccessSession(workflow, clean, auth);
+    }
+    if (allowed && this.config.authorizeSession) {
+      allowed = await this.config.authorizeSession({ auth, session: clean, action });
+    }
+    if (!allowed) {
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
     return session;
@@ -487,6 +566,17 @@ export class Kinetik {
     }
 
     const keys = pending.outcome.processedIdempotencyKeys;
+    const allowedPayloadKeys = check.transition.payloadSchema?.properties
+      ? Object.keys(check.transition.payloadSchema.properties)
+      : Object.keys(payload);
+    const mergedPayload: Record<string, unknown> = {};
+    if (isDefinitive) {
+      for (const key of allowedPayloadKeys) {
+        if (!RESERVED_CONTEXT_KEY_SET.has(key) && Object.hasOwn(payload, key)) {
+          mergedPayload[key] = payload[key];
+        }
+      }
+    }
     return this.runner.resume(auth.tenantId, session, {
       ...pending,
       actor,
@@ -494,7 +584,7 @@ export class Kinetik {
       outcome: {
         ...pending.outcome,
         context: isDefinitive
-          ? { ...pending.outcome.context, ...payload }
+          ? { ...pending.outcome.context, ...mergedPayload }
           : pending.outcome.context,
         processedIdempotencyKeys:
           request.idempotencyKey && !keys.includes(request.idempotencyKey)
@@ -856,11 +946,11 @@ export class Kinetik {
         );
       }
 
-      if (auth.role === 'customer' && ruleSetId !== product.defaultRuleSetId) {
+      if (!isBackOfficeRole(auth.role) && ruleSetId !== product.defaultRuleSetId) {
         throw new HttpError(
           403,
           'RULESET_NOT_ALLOWED',
-          "Customers can only be quoted with the product's default ruleset",
+          "Customers and operators can only be quoted with the product's default ruleset",
         );
       }
 
@@ -880,10 +970,9 @@ export class Kinetik {
         isPlainRecord(body.customer) && typeof body.customer.id === 'string'
           ? body.customer.id
           : undefined;
-      const targetCustomerId =
-        auth.role === 'customer'
-          ? (auth.customerId ?? auth.userId)
-          : (requestedCustomerId ?? auth.customerId);
+      const targetCustomerId = isBackOfficeRole(auth.role)
+        ? (requestedCustomerId ?? auth.customerId)
+        : (auth.customerId ?? auth.userId);
       const storedCustomer = targetCustomerId
         ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
         : null;
@@ -955,10 +1044,9 @@ export class Kinetik {
         body.ttlSeconds > 0
           ? body.ttlSeconds
           : this.defaultQuoteTtlSeconds;
-      const ttlSeconds =
-        auth.role === 'customer'
-          ? Math.min(requestedTtlSeconds, this.defaultQuoteTtlSeconds)
-          : requestedTtlSeconds;
+      const ttlSeconds = !isBackOfficeRole(auth.role)
+        ? Math.min(requestedTtlSeconds, this.defaultQuoteTtlSeconds)
+        : requestedTtlSeconds;
       const expiresAt = new Date(Date.parse(timestamp) + ttlSeconds * 1000).toISOString();
 
       const storedQuote: StoredQuote = {
@@ -1033,10 +1121,13 @@ export class Kinetik {
       }
 
       const quoteId = typeof body.quoteId === 'string' ? body.quoteId : undefined;
-      const initialContext: Record<string, unknown> = isPlainRecord(body.initialContext)
+      if (body.initialContext !== undefined && !isPlainRecord(body.initialContext)) {
+        throw new HttpError(422, 'INVALID_INITIAL_CONTEXT', 'initialContext must be a JSON object');
+      }
+      const rawInitialContext: Record<string, unknown> = isPlainRecord(body.initialContext)
         ? { ...body.initialContext }
         : {};
-      const reservedKeys = findReservedContextKeys(initialContext);
+      const reservedKeys = findReservedContextKeys(rawInitialContext);
       if (reservedKeys.length > 0) {
         throw new HttpError(
           422,
@@ -1049,11 +1140,31 @@ export class Kinetik {
       let productId = typeof body.productId === 'string' ? body.productId : undefined;
       let customerId = typeof body.customerId === 'string' ? body.customerId : undefined;
 
+      if (auth.role === 'operator' && customerId !== undefined && customerId !== auth.userId) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Operators cannot create checkout sessions for another customer',
+        );
+      }
+
+      let quote: StoredQuote | null = null;
       if (quoteId) {
-        const quote = await this.config.storage.getQuoteById(tenantId, quoteId);
+        quote = await this.config.storage.getQuoteById(tenantId, quoteId);
         const quotedFor = quote?.cartContext.customer?.id;
         if (!quote || (auth.role === 'customer' && quotedFor !== auth.userId)) {
           throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${quoteId}" not found`);
+        }
+        if (
+          auth.role === 'operator' &&
+          typeof quotedFor === 'string' &&
+          quotedFor !== auth.userId
+        ) {
+          throw new HttpError(
+            403,
+            'FORBIDDEN',
+            'Operators cannot create checkout sessions for another customer',
+          );
         }
         if (Date.parse(quote.expiresAt) <= Date.parse(nowIso)) {
           throw new HttpError(
@@ -1064,9 +1175,6 @@ export class Kinetik {
         }
         productId = quote.productId;
         customerId ??= typeof quotedFor === 'string' ? quotedFor : undefined;
-        initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
-        initialContext.quotedTotalMinor = quote.result.totalMinor;
-        initialContext.currency = quote.result.currency;
       }
       if (auth.role === 'customer') {
         customerId = auth.userId;
@@ -1090,14 +1198,56 @@ export class Kinetik {
           `No workflowId supplied and product "${product.slug}" has no defaultWorkflowId`,
         );
       }
-      if (auth.role === 'customer' && workflowId !== product.defaultWorkflowId) {
+      if (!isBackOfficeRole(auth.role) && workflowId !== product.defaultWorkflowId) {
         throw new HttpError(
           403,
           'WORKFLOW_NOT_ALLOWED',
-          "Customers can only check out with the product's default workflow",
+          "Customers and operators can only check out with the product's default workflow",
         );
       }
       const workflow = await this.loadWorkflow(tenantId, workflowId);
+
+      const initialContext: Record<string, unknown> = {};
+      if (isBackOfficeRole(auth.role)) {
+        Object.assign(initialContext, rawInitialContext);
+      } else if (!workflow.initialContextSchema) {
+        const suppliedKeys = Object.keys(rawInitialContext);
+        if (suppliedKeys.length > 0) {
+          throw new HttpError(
+            422,
+            'INVALID_INITIAL_CONTEXT',
+            `Workflow "${workflow.id}" does not declare initialContextSchema; initialContext keys are not allowed (${suppliedKeys.join(', ')})`,
+          );
+        }
+      } else {
+        const schema =
+          workflow.initialContextSchema.additionalProperties === undefined
+            ? { ...workflow.initialContextSchema, additionalProperties: false }
+            : workflow.initialContextSchema;
+        const validation = validateAgainstJsonSchema(schema, rawInitialContext);
+        if (!validation.valid) {
+          const summary = validation.errors
+            .map((e) => `${e.path || 'initialContext'}: ${e.message}`)
+            .join('; ');
+          throw new HttpError(
+            422,
+            'INVALID_INITIAL_CONTEXT',
+            `Invalid initialContext for workflow "${workflow.id}": ${summary}`,
+            { issues: validation.errors },
+          );
+        }
+        for (const key of Object.keys(workflow.initialContextSchema.properties)) {
+          if (Object.hasOwn(rawInitialContext, key) && !RESERVED_CONTEXT_KEY_SET.has(key)) {
+            initialContext[key] = rawInitialContext[key];
+          }
+        }
+      }
+
+      if (quote) {
+        initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
+        initialContext.quotedTotalMinor = quote.result.totalMinor;
+        initialContext.currency = quote.result.currency;
+      }
 
       if (idempotency && !sessionId) {
         sessionId = this.generateId('sess');
@@ -1185,17 +1335,46 @@ export class Kinetik {
       const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
       const operatorId = c.req.query('operatorId')?.trim() || undefined;
 
+      const fetchLimit =
+        auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide'
+          ? Math.min(500, Math.max(limit * 4, 100))
+          : limit;
+
       const sessions = await this.config.storage.listSessions(auth.tenantId, {
         state,
         status: statusRaw,
         customerId,
         operatorId,
-        limit,
+        limit: fetchLimit,
       });
 
+      const workflowCache = new Map<string, CheckoutWorkflow | null>();
       const visible: CheckoutSession[] = [];
       for (const session of sessions) {
         const clean = withoutPending(session);
+        if (auth.role === 'operator') {
+          const assignedOperatorId =
+            clean.operatorId ??
+            (typeof clean.context.operatorId === 'string' && clean.context.operatorId.length > 0
+              ? clean.context.operatorId
+              : undefined);
+          let workflow: CheckoutWorkflow | null = null;
+          if (
+            this.config.operatorSessionAccess !== 'tenant_wide' &&
+            assignedOperatorId === undefined
+          ) {
+            const cacheKey = `${clean.workflowId}:${clean.workflowVersion}`;
+            if (workflowCache.has(cacheKey)) {
+              workflow = workflowCache.get(cacheKey) ?? null;
+            } else {
+              workflow = await this.findSessionWorkflow(clean);
+              workflowCache.set(cacheKey, workflow);
+            }
+          }
+          if (!this.canOperatorAccessSession(workflow, clean, auth)) {
+            continue;
+          }
+        }
         const allowed = await (this.config.authorizeSession?.({
           auth,
           session: clean,
@@ -1203,6 +1382,9 @@ export class Kinetik {
         }) ?? true);
         if (allowed) {
           visible.push(clean);
+          if (visible.length >= limit) {
+            break;
+          }
         }
       }
 

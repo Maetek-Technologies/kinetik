@@ -148,7 +148,7 @@ describe('inventory reservations', () => {
               event: 'SHIP',
               target: 'Shipped',
               allowedActors: ['operator'],
-              effects: [{ type: 'CAPTURE_PAYMENT' }],
+              effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
             },
             {
               event: 'CANCEL',
@@ -252,7 +252,14 @@ describe('inventory reservations', () => {
   });
 
   it('reclaims overdue stock on the first try from a non-rollbackable 3-D Secure session creation', async () => {
-    const t = await setupShop(1, { initialEffects: RESERVE_AND_PAY, effects: [] });
+    const t = await setupShop(1, {
+      initialEffects: RESERVE_AND_PAY,
+      effects: [],
+      initialContextSchema: {
+        type: 'object',
+        properties: { paymentMethodId: { type: 'string' } },
+      },
+    });
     const q1 = (await t.quote({ productId: 'shoe' }, 'alice')).body.data.quote.id;
     const waiting = await t.create(
       { quoteId: q1, initialContext: { paymentMethodId: 'pm_3ds' } },
