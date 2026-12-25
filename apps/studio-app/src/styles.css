@@ -251,6 +251,20 @@ select {
   font-size: 0.85rem;
 }
 
+.conflict-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.conflict-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
 .actor-switch {
   display: flex;
   align-items: center;

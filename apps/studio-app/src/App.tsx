@@ -1,4 +1,8 @@
-import { type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
+import {
+  type KinetikClient,
+  KinetikClientError,
+  createKinetikClient,
+} from '@maetek/kinetik-client';
 import {
   type CheckoutWorkflow,
   type Product,
@@ -152,7 +156,10 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [importText, setImportText] = useState('');
   const [publishStatus, setPublishStatus] = useState<string | null>(null);
   const [publishError, setPublishError] = useState<string | null>(null);
+  const [publishConflict, setPublishConflict] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const isBusy = publishing || reloading;
 
   useEffect(() => {
     try {
@@ -176,6 +183,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
+    setPublishConflict(null);
     setPublishStatus(`Loaded ${tpl.name} template (${tpl.product.slug}).`);
     try {
       const basePath = globalThis.window?.location?.pathname ?? '/';
@@ -185,39 +193,102 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     }
   };
 
-  const handlePublish = async () => {
+  const getClient = () =>
+    publishClient ??
+    createKinetikClient({
+      baseUrl: targetUrl,
+      tenantId: product.tenantId,
+      getAuthToken: () => adminToken,
+    });
+
+  const publishWorkspace = async (force = false) => {
     setPublishing(true);
     setPublishStatus(null);
     setPublishError(null);
+    setPublishConflict(null);
     try {
-      const client =
-        publishClient ??
-        createKinetikClient({
-          baseUrl: targetUrl,
-          tenantId: product.tenantId,
-          getAuthToken: () => adminToken,
-        });
+      const client = getClient();
 
-      const savedProduct = await client.admin.upsertProduct(product, { allowAutoIncrement: true });
-      const savedRuleSet = await client.admin.upsertRuleSet(ruleSet, { allowAutoIncrement: true });
-      const savedWorkflow = await client.admin.upsertWorkflow(workflow, {
-        allowAutoIncrement: true,
-      });
+      const savedProduct = await client.admin.upsertProduct(
+        product,
+        force ? { allowAutoIncrement: true } : { expectedVersion: product.version },
+      );
       setProduct(savedProduct);
+
+      const savedRuleSet = await client.admin.upsertRuleSet(
+        ruleSet,
+        force ? { allowAutoIncrement: true } : { expectedVersion: ruleSet.version },
+      );
       setRuleSet(savedRuleSet);
+
+      const savedWorkflow = await client.admin.upsertWorkflow(
+        workflow,
+        force ? { allowAutoIncrement: true } : { expectedVersion: workflow.version },
+      );
       setWorkflow(savedWorkflow);
+
       setPublishStatus(
         `Published ${savedProduct.slug}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
-      setPublishError(err instanceof Error ? err.message : String(err));
+      if (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT') {
+        setPublishConflict(err.message);
+      } else {
+        setPublishError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setPublishing(false);
     }
   };
 
+  const handlePublish = () => publishWorkspace(false);
+
+  const handleReloadFromServer = async () => {
+    setReloading(true);
+    setPublishStatus(null);
+    setPublishError(null);
+    try {
+      const client = getClient();
+      const [products, ruleSets, workflows] = await Promise.all([
+        client.admin.listProducts(),
+        client.admin.listRuleSets(),
+        client.admin.listWorkflows(),
+      ]);
+
+      const remoteProduct =
+        products.find((item) => item.id === product.id) ??
+        products.find((item) => item.slug === product.slug);
+      const remoteRuleSet = ruleSets.find((item) => item.id === ruleSet.id);
+      const remoteWorkflow = workflows.find((item) => item.id === workflow.id);
+
+      if (!remoteProduct && !remoteRuleSet && !remoteWorkflow) {
+        setPublishConflict(null);
+        setPublishError('No matching product, rule set, or workflow found on server.');
+        return;
+      }
+
+      const nextProduct = remoteProduct ?? product;
+      const nextRuleSet = remoteRuleSet ?? ruleSet;
+      const nextWorkflow = remoteWorkflow ?? workflow;
+
+      if (remoteProduct) setProduct(remoteProduct);
+      if (remoteRuleSet) setRuleSet(remoteRuleSet);
+      if (remoteWorkflow) setWorkflow(remoteWorkflow);
+
+      setPublishConflict(null);
+      setPublishStatus(
+        `Reloaded latest from server: ${nextProduct.slug} (v${nextProduct.version}), ${nextRuleSet.id} (v${nextRuleSet.version}), and ${nextWorkflow.id} (v${nextWorkflow.version}).`,
+      );
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReloading(false);
+    }
+  };
+
   const handleImportJson = () => {
     setPublishError(null);
+    setPublishConflict(null);
     setPublishStatus(null);
     try {
       const parsed = JSON.parse(importText) as unknown;
@@ -258,6 +329,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
+    setPublishConflict(null);
     setPublishStatus('Reset workspace to MetroRide defaults.');
     try {
       if (typeof localStorage !== 'undefined') {
@@ -348,7 +420,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             <button
               type="button"
               className="primary"
-              disabled={publishing}
+              disabled={isBusy}
               onClick={() => void handlePublish()}
             >
               {publishing ? 'Publishing...' : 'Publish to Server'}
@@ -371,6 +443,35 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             >
               {publishStatus}
             </p>
+          ) : null}
+          {publishConflict ? (
+            <div
+              className="conflict-banner"
+              role="alert"
+              data-testid="publish-conflict-banner"
+              style={{ marginBottom: '0.75rem' }}
+            >
+              <div>
+                <strong>Publish conflict:</strong> {publishConflict}
+              </div>
+              <div className="conflict-actions">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleReloadFromServer()}
+                >
+                  {reloading ? 'Reloading...' : 'Reload Latest from Server'}
+                </button>
+                <button
+                  type="button"
+                  className="danger-btn"
+                  disabled={isBusy}
+                  onClick={() => void publishWorkspace(true)}
+                >
+                  Force Publish Overwrite
+                </button>
+              </div>
+            </div>
           ) : null}
           {publishError ? <p role="alert">{publishError}</p> : null}
 
