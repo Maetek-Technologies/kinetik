@@ -138,7 +138,7 @@ export function KinetikPage({
           flexDirection: 'column',
           minHeight: '100%',
           padding: preset.containerPadding,
-          paddingBottom: 'env(safe-area-inset-bottom, 16px)',
+          paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
           gap: KINETIK_TOKENS.spacing.md,
         }}
       >

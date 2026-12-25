@@ -13,9 +13,9 @@ export interface KinetikSheetProps {
 
 /**
  * Target-adaptive overlay container:
- * - `desktop`: `docked-inspector` side panel
- * - `mobile`: `bottom-sheet` drawer with `>= 48px` close button
- * - `web`: centered `modal` dialog
+ * - `desktop`: non-modal `docked-inspector` side panel (`<aside role="region">`)
+ * - `mobile`: fixed `bottom-sheet` drawer with safe-area bottom padding and `>= 48px` close button
+ * - `web`: centered `modal` dialog with `aria-modal="true"`
  */
 export function KinetikSheet({
   open,
@@ -46,36 +46,8 @@ export function KinetikSheet({
     return null;
   }
 
-  const sheetMode =
-    resolvedTarget === 'desktop'
-      ? 'docked-inspector'
-      : resolvedTarget === 'mobile'
-        ? 'bottom-sheet'
-        : 'modal';
-
-  return (
-    <dialog
-      open
-      className={className}
-      aria-modal="true"
-      aria-label={title}
-      data-kinetik-component="sheet"
-      data-kinetik-target={resolvedTarget}
-      data-kinetik-sheet-mode={sheetMode}
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: KINETIK_TOKENS.spacing.sm,
-        padding: preset.containerPadding,
-        backgroundColor: KINETIK_TOKENS.color.surface.elevated,
-        border: `1px solid ${KINETIK_TOKENS.color.border.default}`,
-        borderRadius:
-          resolvedTarget === 'mobile'
-            ? `${KINETIK_TOKENS.radius.lg} ${KINETIK_TOKENS.radius.lg} 0 0`
-            : KINETIK_TOKENS.radius.md,
-        boxShadow: KINETIK_TOKENS.elevation.lg,
-      }}
-    >
+  const sheetBody = (
+    <>
       <div
         style={{
           display: 'flex',
@@ -100,6 +72,111 @@ export function KinetikSheet({
         </button>
       </div>
       <div>{children}</div>
-    </dialog>
+    </>
+  );
+
+  if (resolvedTarget === 'desktop') {
+    return (
+      <aside
+        // biome-ignore lint/a11y/useSemanticElements: docked inspector uses <aside role="region"> landmark contract
+        role="region"
+        aria-label={title}
+        className={className}
+        data-kinetik-component="sheet"
+        data-kinetik-target="desktop"
+        data-kinetik-sheet-mode="docked-inspector"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: KINETIK_TOKENS.spacing.sm,
+          padding: preset.containerPadding,
+          backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
+          color: 'var(--kinetik-color-text-primary, #0F172A)',
+          border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+          borderRadius: KINETIK_TOKENS.radius.md,
+          boxShadow: KINETIK_TOKENS.elevation.lg,
+        }}
+      >
+        {sheetBody}
+      </aside>
+    );
+  }
+
+  const sheetMode = resolvedTarget === 'mobile' ? 'bottom-sheet' : 'modal';
+
+  return (
+    <>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: aria-hidden backdrop; keyboard dismissal uses Escape and Close button */}
+      <div
+        aria-hidden="true"
+        data-kinetik-sheet-backdrop="true"
+        onClick={onClose}
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 49,
+          backgroundColor: 'rgba(15, 23, 42, 0.45)',
+        }}
+      />
+      <dialog
+        open
+        className={className}
+        aria-modal="true"
+        aria-label={title}
+        data-kinetik-component="sheet"
+        data-kinetik-target={resolvedTarget}
+        data-kinetik-sheet-mode={sheetMode}
+        style={
+          resolvedTarget === 'mobile'
+            ? {
+                position: 'fixed',
+                left: 0,
+                right: 0,
+                bottom: 0,
+                zIndex: 50,
+                margin: 0,
+                width: '100%',
+                boxSizing: 'border-box',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: KINETIK_TOKENS.spacing.sm,
+                paddingTop: preset.containerPadding,
+                paddingRight: preset.containerPadding,
+                paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
+                paddingLeft: preset.containerPadding,
+                backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
+                color: 'var(--kinetik-color-text-primary, #0F172A)',
+                border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+                borderRadius: `${KINETIK_TOKENS.radius.lg} ${KINETIK_TOKENS.radius.lg} 0 0`,
+                boxShadow: KINETIK_TOKENS.elevation.lg,
+              }
+            : {
+                position: 'fixed',
+                top: '50%',
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                zIndex: 50,
+                margin: 0,
+                width: 'min(560px, calc(100vw - 32px))',
+                maxWidth: '100%',
+                boxSizing: 'border-box',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: KINETIK_TOKENS.spacing.sm,
+                paddingTop: preset.containerPadding,
+                paddingRight: preset.containerPadding,
+                paddingBottom: preset.containerPadding,
+                paddingLeft: preset.containerPadding,
+                backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
+                color: 'var(--kinetik-color-text-primary, #0F172A)',
+                border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+                borderRadius: KINETIK_TOKENS.radius.md,
+                boxShadow: KINETIK_TOKENS.elevation.lg,
+              }
+        }
+      >
+        {sheetBody}
+      </dialog>
+    </>
   );
 }
