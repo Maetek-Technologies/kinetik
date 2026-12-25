@@ -1,26 +1,52 @@
 ---
 name: kinetik
-description: Build, validate, simulate, and scaffold multi-platform Kinetik Web, Desktop, and Mobile applications using @maetek/kinetik-cli and kinetik mcp.
+description: Build, validate, simulate, replay, inspect, and scaffold multi-platform Kinetik Web, Desktop, and Mobile applications using @maetek/kinetik-cli and kinetik mcp.
 ---
 
 # Kinetik Agent-First CLI & MCP Skill
 
-Use `@maetek/kinetik-cli` (`kinetik`) and its built-in stdio MCP server (`kinetik mcp`) whenever working with Kinetik design tokens, adaptive `Kinetik.*` UI primitives, layout archetype contracts, pricing rules, or checkout workflows.
+Use `@maetek/kinetik-cli` (`kinetik`) and its built-in stdio MCP server (`kinetik mcp`) whenever working with Kinetik design tokens, adaptive `Kinetik.*` UI primitives, layout archetype contracts, pricing rules, checkout workflows, or live session diagnostics.
 
 ## Machine-Readable CLI Commands (`--json`)
 
-Always pass `--json` when invoking `kinetik` programmatically so stdout contains only valid JSON:
+Always pass `--json` when invoking `kinetik` CLI commands programmatically so stdout contains only valid JSON:
 
 - `kinetik init [--name <name>] [--force] --json` — Generates `kinetik.config.json`.
 - `kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] --json` — Emits CSS custom properties, W3C JSON, TypeScript snapshots, SwiftUI, Jetpack Compose, and canonical SVG brand marks.
 - `kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] --json` — Scaffolds shared business logic, target-adapted React TSX components, and validated screen archetype JSON manifests.
-- `kinetik validate [--config <path>] [--file <path> --kind config|product|ruleset|workflow|screen] --json` — Validates workspace manifests, products, rulesets, workflows (including graph checks), and layout archetypes with structured issue paths.
-- `kinetik simulate --input <path> --json` — Evaluates pricing rules and checkout workflow transitions strictly in-process via `@maetek/kinetik-core`.
-- `kinetik mcp` — Starts the newline-delimited JSON-RPC 2.0 MCP server over stdio.
+- `kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] --json` — Validates workspace manifests, products, rulesets, workflows (including graph and custom-effect checks), and layout archetypes with structured issue paths.
+- `kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json> [--max-delta-minor <n>] [--max-delta-percent <n>]] --json` — Evaluates pricing rules, workflow state transitions, chaos failure/retry single-charge safety, invariant matrices, or candidate ruleset regressions in-process via `@maetek/kinetik-core`.
+- `kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] --json` — Replays pinned session quotes locally or against a live server and exports cryptographic pricing audit records.
+- `kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] --json` — Inspects or resumes interrupted payment transitions on a live server.
+- `kinetik mcp [--api-url <url>] [--token <token>] [--tenant <id>]` — Starts the newline-delimited JSON-RPC 2.0 MCP server over stdio (also reads `KINETIK_API_URL`, `KINETIK_API_TOKEN`, and `KINETIK_TENANT_ID`).
 
-## MCP Tools & Resources
+## MCP Tools (13) & Resources (3)
 
-Connect any MCP-capable agent to `kinetik mcp` for grounded introspection:
+Connect any MCP-capable agent to `kinetik mcp` for grounded introspection. File-backed `*Path` arguments (`productPath`, `ruleSetPath`, `workflowPath`, `screenPath`, `documentPath`, `scenariosPath`, `sessionPath`, `quotePath`, `pinnedRuleSetPath`, `candidateRuleSetPath`) are preferred over pasting large inline JSON blobs, and `includeTraces` defaults to `false` on passing workflow/invariant runs to keep token usage compact.
 
-- Tools: `kinetik_list_tokens`, `kinetik_list_components`, `kinetik_get_archetype_rules`, `kinetik_validate_screen`, `kinetik_validate_domain`, `kinetik_simulate_pricing`, `kinetik_simulate_workflow`.
-- Resources: `kinetik://tokens/w3c`, `kinetik://archetypes/rules`, `kinetik://ui/taxonomy`.
+### Design-Time In-Process Tools (9)
+
+- `kinetik_list_tokens` (`prefix?`)
+- `kinetik_list_components` (`category?`: `provider` | `adaptive_primitive` | `commerce_component`)
+- `kinetik_get_archetype_rules` (`target?`: `web` | `desktop` | `mobile`)
+- `kinetik_validate_screen` (`screen` | `screenPath`)
+- `kinetik_validate_domain` (`kind`, `document` | `documentPath`, `registeredCustomEffects?`)
+- `kinetik_simulate_pricing` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `cart`, `environment?`)
+- `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`)
+- `kinetik_replay_pricing` (`session` | `sessionPath`, `quote` | `quotePath`, `product` | `productPath`, `pinnedRuleSet` | `pinnedRuleSetPath`, `candidateRuleSet?` | `candidateRuleSetPath?`)
+- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`)
+
+### Read-Only Live Inspection Tools (4)
+
+Requires `--api-url` / `KINETIK_API_URL` (and `--token` / `KINETIK_API_TOKEN` for authenticated endpoints) configured when launching `kinetik mcp`. `apiUrl` is never passed as a per-call tool argument.
+
+- `kinetik_live_list_sessions` (`status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `tenantId?`)
+- `kinetik_live_get_session` (`sessionId`, `tenantId?`)
+- `kinetik_live_get_session_audit` (`sessionId`, `tenantId?`)
+- `kinetik_live_reconcile_preview` (`maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?` — strictly read-only, always enforces `dryRun: true`)
+
+### Resources (3)
+
+- `kinetik://tokens/w3c`
+- `kinetik://archetypes/rules`
+- `kinetik://ui/taxonomy`

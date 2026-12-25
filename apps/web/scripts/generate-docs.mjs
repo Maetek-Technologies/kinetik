@@ -161,7 +161,8 @@ const PAGE_SPECS = [
     slug: 'reference/cli-and-mcp',
     group: 'reference',
     title: 'CLI & MCP Reference (@maetek/kinetik-cli)',
-    summary: 'Machine-readable --json CLI commands and stdio MCP server tools for coding agents.',
+    summary:
+      'Machine-readable --json CLI commands and 13 stdio MCP server tools (design-time + live read-only) for coding agents.',
     sources: [{ level: 3, match: 'Agent-First CLI & MCP (`@maetek/kinetik-cli`)' }],
   },
 ];
@@ -365,10 +366,10 @@ export function buildGeneratedArtifacts(guideMarkdown) {
   llmsLines.push(
     '## MCP Server',
     '',
-    'Expose tokens, UI taxonomy, layout archetype validators, and in-process pricing/workflow simulation over stdio JSON-RPC 2.0:',
+    'Expose 13 MCP tools (tokens, UI taxonomy, layout archetype validators, in-process pricing/workflow simulation, replay, invariant checks, and 4 read-only live session/audit/reconciliation tools) over stdio JSON-RPC 2.0:',
     '',
     '```bash',
-    'npx @maetek/kinetik-cli mcp',
+    'npx @maetek/kinetik-cli mcp [--api-url <url> --token <token>]',
     '```',
     '',
   );
