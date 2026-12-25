@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Scaffold, validate and simulate Kinetik pricing and workflows from the command line. Includes an MCP server for coding agents.",
   "type": "module",
   "license": "MIT",
@@ -35,7 +35,12 @@
       }
     }
   },
-  "files": ["dist", "skill", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "skill",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",

@@ -1,5 +1,15 @@
 # @maetek/kinetik-web
 
+## 0.1.7
+
+### Patch Changes
+
+- Updated dependencies [531761d]
+  - @maetek/kinetik-core@0.5.0
+  - @maetek/kinetik-tokens@0.2.0
+  - @maetek/kinetik-ui@0.4.0
+  - @maetek/kinetik-example-rideshare@0.1.6
+
 ## 0.1.6
 
 ### Patch Changes
