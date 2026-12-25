@@ -42,6 +42,25 @@ export function UseInMyAppDrawer({ product, ruleSet, workflow, onClose }: UseInM
         ? `\nawait storage.setStockOnHand(${JSON.stringify(product.tenantId)}, ${JSON.stringify(product.fulfillmentConfig.sku)}, 12);`
         : '';
 
+    const customEffectsLine = JSON.stringify(workflow).includes('"metroride_cancel_with_policy"')
+      ? `
+  customEffectHandlers: {
+    metroride_cancel_with_policy: async ({ tenantId: activeTenantId, session, payments: activePayments, idempotencyKey }) => {
+      const paymentIntentId = typeof session.context.paymentIntentId === 'string' ? session.context.paymentIntentId : undefined;
+      if (!paymentIntentId) return { feeApplied: false, feeMinor: 0 };
+      const released = await activePayments.releaseHold({
+        tenantId: activeTenantId,
+        sessionId: session.id,
+        paymentIntentId,
+        idempotencyKey: idempotencyKey ? \`\${idempotencyKey}:cancel_release\` : undefined,
+      });
+      session.context.cancellationFeeMinor = 0;
+      session.context.paymentStatus = released.status;
+      return { feeApplied: false, feeMinor: 0 };
+    },
+  },`
+      : '';
+
     return `// server.ts — run with: pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-memory @hono/node-server
 import { serve } from '@hono/node-server';
 import {
@@ -65,7 +84,7 @@ const kinetik = createKinetikServer({
   storage,
   payments,
   eventBus,
-  cors: true,
+  cors: true,${customEffectsLine}
   auth: {
     verifyRequest: async (request) => {
       const token = request.headers.get('Authorization')?.replace('Bearer ', '');

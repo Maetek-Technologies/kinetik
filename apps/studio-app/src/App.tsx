@@ -198,10 +198,17 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           getAuthToken: () => adminToken,
         });
 
-      await client.admin.upsertProduct(product);
-      await client.admin.upsertRuleSet(ruleSet);
-      await client.admin.upsertWorkflow(workflow);
-      setPublishStatus(`Published ${product.slug}, ${ruleSet.id}, and ${workflow.id} cleanly.`);
+      const savedProduct = await client.admin.upsertProduct(product, { allowAutoIncrement: true });
+      const savedRuleSet = await client.admin.upsertRuleSet(ruleSet, { allowAutoIncrement: true });
+      const savedWorkflow = await client.admin.upsertWorkflow(workflow, {
+        allowAutoIncrement: true,
+      });
+      setProduct(savedProduct);
+      setRuleSet(savedRuleSet);
+      setWorkflow(savedWorkflow);
+      setPublishStatus(
+        `Published ${savedProduct.slug}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
+      );
     } catch (err) {
       setPublishError(err instanceof Error ? err.message : String(err));
     } finally {

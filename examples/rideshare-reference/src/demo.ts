@@ -76,9 +76,8 @@ async function runDemo() {
 
   const matchStep = await driverClient.dispatchEvent(session.id, {
     event: 'OPERATOR_ASSIGNED',
-    payload: { operatorId: 'drv_42' },
   });
-  console.log(`Transition -> ${matchStep.toState} (driver: drv_42)`);
+  console.log(`Transition -> ${matchStep.toState} (driver: ${matchStep.session.operatorId})`);
 
   await driverClient.publishTelemetry(session.id, {
     coordinates: { lat: 37.7752, lng: -122.4185 },
@@ -99,12 +98,28 @@ async function runDemo() {
 
   const paymentIntentId = String(endStep.session.context.paymentIntentId);
   const intent = await payments.getPaymentIntent(METRORIDE_TENANT_ID, paymentIntentId);
+  const totalCapturedMinor = Number(
+    endStep.session.context.capturedAmountMinor ?? intent?.capturedAmountMinor ?? 0,
+  );
+  const ledger = Array.isArray(endStep.session.context.paymentIntents)
+    ? (endStep.session.context.paymentIntents as Array<{
+        kind: string;
+        capturedAmountMinor: number;
+      }>)
+    : [];
+  const shortfallEntry = ledger.find((entry) => entry.kind === 'shortfall');
 
   console.log(`Transition -> ${endStep.toState} (status: ${endStep.session.status})`);
   console.log(
     `Final Quote: ${formatUsd(Number(endStep.session.context.finalTotalMinor))} + Tip: ${formatUsd(
       Number(endStep.session.context.tipMinor),
-    )} = Captured: ${formatUsd(intent?.capturedAmountMinor ?? 0)}`,
+    )} = Captured: ${formatUsd(totalCapturedMinor)}${
+      shortfallEntry
+        ? ` (hold ${formatUsd(intent?.capturedAmountMinor ?? 0)} + shortfall ${formatUsd(
+            shortfallEntry.capturedAmountMinor,
+          )})`
+        : ''
+    }`,
   );
 
   subscription.close();

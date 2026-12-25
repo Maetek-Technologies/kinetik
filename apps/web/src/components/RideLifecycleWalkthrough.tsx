@@ -61,7 +61,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
     actor: 'customer',
     effects: ['CREATE_PAYMENT_HOLD (holdBufferPercent: 20)', 'EMIT_DISPATCH_EVENT'],
     summary:
-      'Before matching a driver, Kinetik holds the quote plus a 20% temporary buffer ($28.42) so small route variations capture without needing an authorization increase. It also requests incremental auth & overcapture if_available.',
+      'Before matching a driver, Kinetik holds the quote plus a 20% temporary buffer ($28.42) so route variations capture within the buffer, and arms a 300s declarative PreAuthHold timeout so unclaimed holds release automatically.',
     requestLabel: 'POST /v1/checkout/sessions/sess_42/events',
     requestJson: JSON.stringify(
       {
@@ -77,6 +77,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
         currentState: 'PreAuthHold',
         status: 'active',
         revision: 2,
+        stateTimeoutAt: '2026-12-22T18:05:00.000Z',
         context: {
           quotedTotalMinor: 2368,
           authorizedAmountMinor: 2842,
@@ -94,14 +95,13 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
     label: 'Driver Matched',
     state: 'DispatchMatch',
     actor: 'operator',
-    effects: ['SEND_NOTIFICATION (driver_matched)'],
+    effects: ['ASSIGN_OPERATOR', 'SEND_NOTIFICATION (driver_matched)'],
     summary:
-      'Only an operator or system token can trigger OPERATOR_ASSIGNED. The rider receives a live SSE update with the assigned driver while the $28.42 hold stays authorized.',
+      'An authenticated driver self-claims the ride via ASSIGN_OPERATOR (or central dispatch assigns one as system/admin). CAS locks the session to operatorId: drv_42 under default assigned_only isolation while the $28.42 hold stays authorized.',
     requestLabel: 'POST /v1/checkout/sessions/sess_42/events',
     requestJson: JSON.stringify(
       {
         event: 'OPERATOR_ASSIGNED',
-        payload: { operatorId: 'drv_42' },
       },
       null,
       2,
@@ -111,6 +111,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
       {
         currentState: 'DispatchMatch',
         status: 'active',
+        operatorId: 'drv_42',
         revision: 3,
         context: {
           operatorId: 'drv_42',
@@ -128,9 +129,9 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
     label: 'Trip Runs Long',
     state: 'InProgressMetering',
     actor: 'operator',
-    effects: ['guard: context.operatorId exists'],
+    effects: ['guard: actor.id == session.operatorId (valueFromFact)'],
     summary:
-      'The trip takes a detour: 6 mi and 18 min instead of the quoted 4 mi and 12 min. Clients cannot submit their own metered distances — only the operator or system can report final usage.',
+      'The trip takes a detour: 6 mi and 18 min instead of the quoted 4 mi and 12 min. Customers cannot submit metered distances, and valueFromFact guards ensure only the assigned driver (drv_42) or system can start and complete the ride.',
     requestLabel: 'POST /v1/checkout/sessions/sess_42/events',
     requestJson: JSON.stringify(
       {
@@ -144,6 +145,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
       {
         currentState: 'InProgressMetering',
         status: 'active',
+        operatorId: 'drv_42',
         revision: 4,
         meteredSoFar: {
           distanceMiles: 6,
@@ -162,9 +164,9 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
     label: 'Final Capture',
     state: 'FinalCaptureAndTip',
     actor: 'operator',
-    effects: ['RECALCULATE_FINAL_QUOTE', 'CAPTURE_PAYMENT'],
+    effects: ['RECALCULATE_FINAL_QUOTE', 'CAPTURE_PAYMENT', 'COLLECT_PAYMENT_SHORTFALL'],
     summary:
-      'Kinetik recalculates the fare using the original ruleset v1 ($31.84) plus a $3.00 tip ($34.84 total). Because $34.84 exceeds the $28.42 hold, the Stripe adapter tries incremental auth or overcapture — or captures $28.42 and records paymentShortfallMinor: 642.',
+      'Kinetik recalculates the fare using pinned ruleset v1 ($31.84) plus a $3.00 tip ($34.84 total). Because $34.84 exceeds the $28.42 hold, CAPTURE_PAYMENT captures $28.42 on the hold and COLLECT_PAYMENT_SHORTFALL collects the $6.42 difference in a multi-intent ledger.',
     requestLabel: 'POST /v1/checkout/sessions/sess_42/events',
     requestJson: JSON.stringify(
       {
@@ -178,7 +180,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
       null,
       2,
     ),
-    snapshotLabel: 'Final Session Context (eligible card)',
+    snapshotLabel: 'Final Session Context (multi-intent ledger)',
     snapshotJson: JSON.stringify(
       {
         currentState: 'FinalCaptureAndTip',
@@ -191,6 +193,7 @@ const LIFECYCLE_STAGES: LifecycleStage[] = [
           tipMinor: 300,
           finalChargeMinor: 3484,
           capturedAmountMinor: 3484,
+          paymentShortfallMinor: 0,
           paymentStatus: 'captured',
         },
       },
