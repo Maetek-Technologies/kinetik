@@ -943,48 +943,116 @@ function summarizeLiveSession(session: CheckoutSession): Record<string, unknown>
   };
 }
 
+const MIN_GLOBAL_URL_SECRET_LENGTH = 4;
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function pushSecretVariants(target: string[], rawValue: string, minLength = 1): void {
+  if (rawValue.length >= minLength) {
+    target.push(rawValue);
+  }
+  const decoded = safeDecodeURIComponent(rawValue);
+  if (decoded !== rawValue && decoded.length >= minLength) {
+    target.push(decoded);
+  }
+}
+
+function collectParamValues(rawQueryOrHash: string, target: string[]): void {
+  if (!rawQueryOrHash) {
+    return;
+  }
+  for (const part of rawQueryOrHash.split('&')) {
+    if (!part) {
+      continue;
+    }
+    const eqIdx = part.indexOf('=');
+    const rawValue = eqIdx >= 0 ? part.slice(eqIdx + 1) : part;
+    pushSecretVariants(target, rawValue, MIN_GLOBAL_URL_SECRET_LENGTH);
+  }
+}
+
 function sanitizeBaseUrl(rawUrl: string): { sanitized: string; secrets: string[] } {
+  const secrets: string[] = [];
   try {
     const parsed = new URL(rawUrl);
-    const secrets: string[] = [];
     if (parsed.username) {
-      secrets.push(decodeURIComponent(parsed.username), parsed.username);
+      pushSecretVariants(secrets, parsed.username, MIN_GLOBAL_URL_SECRET_LENGTH);
       parsed.username = '';
     }
     if (parsed.password) {
-      secrets.push(decodeURIComponent(parsed.password), parsed.password);
+      pushSecretVariants(secrets, parsed.password, MIN_GLOBAL_URL_SECRET_LENGTH);
       parsed.password = '';
     }
     if (parsed.search) {
+      collectParamValues(parsed.search.slice(1), secrets);
       for (const [, value] of parsed.searchParams) {
-        if (value.length > 0) {
-          secrets.push(value);
-        }
+        pushSecretVariants(secrets, value, MIN_GLOBAL_URL_SECRET_LENGTH);
       }
       parsed.search = '';
     }
-    parsed.hash = '';
+    if (parsed.hash) {
+      const rawHash = parsed.hash.slice(1);
+      pushSecretVariants(secrets, rawHash, MIN_GLOBAL_URL_SECRET_LENGTH);
+      collectParamValues(rawHash, secrets);
+      parsed.hash = '';
+    }
     return {
       sanitized: parsed.toString().replace(/\/+$/, ''),
       secrets,
     };
   } catch {
+    const userinfoMatch = /^https?:\/\/([^/?#\s]+)@/i.exec(rawUrl);
+    if (userinfoMatch?.[1]) {
+      const userinfo = userinfoMatch[1];
+      const colonIdx = userinfo.indexOf(':');
+      if (colonIdx >= 0) {
+        pushSecretVariants(secrets, userinfo.slice(0, colonIdx), MIN_GLOBAL_URL_SECRET_LENGTH);
+        pushSecretVariants(secrets, userinfo.slice(colonIdx + 1), MIN_GLOBAL_URL_SECRET_LENGTH);
+      } else {
+        pushSecretVariants(secrets, userinfo, MIN_GLOBAL_URL_SECRET_LENGTH);
+      }
+    }
+    const queryIdx = rawUrl.indexOf('?');
+    const hashIdx = rawUrl.indexOf('#');
+    if (queryIdx >= 0 && (hashIdx < 0 || queryIdx < hashIdx)) {
+      const queryEnd = hashIdx >= 0 ? hashIdx : rawUrl.length;
+      collectParamValues(rawUrl.slice(queryIdx + 1, queryEnd), secrets);
+    }
+    if (hashIdx >= 0) {
+      const rawHash = rawUrl.slice(hashIdx + 1);
+      pushSecretVariants(secrets, rawHash, MIN_GLOBAL_URL_SECRET_LENGTH);
+      collectParamValues(rawHash, secrets);
+    }
     return {
       sanitized: rawUrl.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1').replace(/[?#].*$/, ''),
-      secrets: [],
+      secrets,
     };
   }
 }
 
 function redactSecrets(text: string, secrets: readonly string[]): string {
-  let result = text;
-  for (const secret of secrets) {
-    if (secret.length > 0) {
-      result = result.split(secret).join('[REDACTED]');
-    }
-  }
+  // Always strip userinfo, query strings, and hash fragments in-place on URLs (even short values).
+  let result = text.replace(
+    /(https?:\/\/)([^/?#\s"'<>]+)([^?#\s"'<>]*)([?#][^\s"'<>)]*)?/gi,
+    (_match, scheme: string, authority: string, pathname: string) => {
+      const atIdx = authority.lastIndexOf('@');
+      const cleanAuthority = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+      return `${scheme}${cleanAuthority}${pathname}`;
+    },
+  );
   result = result.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
-  result = result.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1');
+  const uniqueSorted = Array.from(new Set(secrets.filter((secret) => secret.length > 0))).sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const secret of uniqueSorted) {
+    result = result.split(secret).join('[REDACTED]');
+  }
   return result;
 }
 

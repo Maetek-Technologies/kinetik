@@ -1154,6 +1154,48 @@ describe('kinetik mcp server', () => {
     expect(serialized).not.toContain('tok_super_secret');
   });
 
+  it('redacts percent-encoded query and hash secrets without mangling short diagnostic values', async () => {
+    const failingFetch: typeof globalThis.fetch = async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(
+          new Error(
+            'connect ECONNREFUSED 127.0.0.1:9999 https://api.kinetik.test:8443/?token=abc%2Fdef&v=1#secret=xyz leaked=abc%2Fdef decoded=abc/def',
+          ),
+          { code: 'ECONNREFUSED' },
+        ),
+      });
+    };
+
+    const res = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 86,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      {
+        apiUrl: 'https://api.kinetik.test:8443/?token=abc%2Fdef&v=1#secret=xyz',
+        token: 'tok_encoded_test',
+        fetchImpl: failingFetch,
+      },
+    );
+
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res);
+    expect(payload.code).toBe('MCP_LIVE_API_UNREACHABLE');
+    expect(payload.baseUrl).toBe('https://api.kinetik.test:8443');
+    expect(String(payload.cause)).toContain('127.0.0.1:9999');
+
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain('abc%2Fdef');
+    expect(serialized).not.toContain('abc/def');
+    expect(serialized).not.toContain('secret=xyz');
+    expect(serialized).not.toContain('xyz');
+  });
+
   it('includes all 0.5.0 props across KINETIK_UI_TAXONOMY entries', () => {
     const byName = new Map(KINETIK_UI_TAXONOMY.map((entry) => [entry.name, entry.keyProps]));
     expect(byName.get('Kinetik.Page')).toEqual(expect.arrayContaining(['className', 'children']));
