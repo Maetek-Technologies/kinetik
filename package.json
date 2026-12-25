@@ -11,7 +11,7 @@
     "format": "biome format --write .",
     "clean": "turbo run clean",
     "changeset": "changeset",
-    "version-packages": "changeset version",
+    "version-packages": "changeset version && biome format --write .",
     "release": "turbo run build && changeset publish"
   },
   "devDependencies": {
