@@ -21,6 +21,7 @@ export interface FlatToken {
 export interface TargetTokenPreset {
   target: KinetikUiTarget;
   accentHex: string;
+  brandForegroundHex: string;
   density: 'compact' | 'comfortable' | 'touch';
   controlMinHeight: string;
   rowHeight: string;
@@ -81,6 +82,7 @@ export const KINETIK_W3C_TOKENS = {
       success: { $value: '#16A34A', $type: 'color' },
       warning: { $value: '#D97706', $type: 'color' },
       error: { $value: '#DC2626', $type: 'color' },
+      errorForeground: { $value: '#F8FAFC', $type: 'color' },
       info: { $value: '#0284C7', $type: 'color' },
     },
   },
@@ -161,6 +163,7 @@ export const KINETIK_TARGET_PRESETS: Readonly<Record<KinetikUiTarget, TargetToke
   web: {
     target: 'web',
     accentHex: BRAND_PALETTE.web,
+    brandForegroundHex: '#0F172A',
     density: 'comfortable',
     controlMinHeight: '40px',
     rowHeight: '44px',
@@ -169,6 +172,7 @@ export const KINETIK_TARGET_PRESETS: Readonly<Record<KinetikUiTarget, TargetToke
   desktop: {
     target: 'desktop',
     accentHex: BRAND_PALETTE.desktop,
+    brandForegroundHex: '#F8FAFC',
     density: 'compact',
     controlMinHeight: '32px',
     rowHeight: '32px',
@@ -177,12 +181,53 @@ export const KINETIK_TARGET_PRESETS: Readonly<Record<KinetikUiTarget, TargetToke
   mobile: {
     target: 'mobile',
     accentHex: BRAND_PALETTE.mobile,
+    brandForegroundHex: '#0F172A',
     density: 'touch',
     controlMinHeight: '48px',
     rowHeight: '56px',
     containerPadding: '16px',
   },
 };
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const cleaned = hex.trim().replace(/^#/, '');
+  const normalized =
+    cleaned.length === 3
+      ? `${cleaned[0]}${cleaned[0]}${cleaned[1]}${cleaned[1]}${cleaned[2]}${cleaned[2]}`
+      : cleaned;
+  if (!/^[0-9a-fA-F]{6}$/.test(normalized)) {
+    throw new Error(`Invalid hex color "${hex}". Expected #RGB or #RRGGBB.`);
+  }
+  const r = Number.parseInt(normalized.slice(0, 2), 16);
+  const g = Number.parseInt(normalized.slice(2, 4), 16);
+  const b = Number.parseInt(normalized.slice(4, 6), 16);
+  return [r, g, b];
+}
+
+function srgbChannelToLinear(channel8Bit: number): number {
+  const srgb = channel8Bit / 255;
+  return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+}
+
+function computeRelativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexRgb(hex);
+  return (
+    0.2126 * srgbChannelToLinear(r) +
+    0.7152 * srgbChannelToLinear(g) +
+    0.0722 * srgbChannelToLinear(b)
+  );
+}
+
+/**
+ * Computes the WCAG 2.1 contrast ratio (`1` to `21`) between two hex colors.
+ */
+export function computeContrastRatio(fgHex: string, bgHex: string): number {
+  const fgLum = computeRelativeLuminance(fgHex);
+  const bgLum = computeRelativeLuminance(bgHex);
+  const lighter = Math.max(fgLum, bgLum);
+  const darker = Math.min(fgLum, bgLum);
+  return (lighter + 0.05) / (darker + 0.05);
+}
 
 function isW3cToken(value: unknown): value is W3cToken {
   return typeof value === 'object' && value !== null && '$value' in value && '$type' in value;
@@ -265,6 +310,7 @@ export const KINETIK_TOKENS = {
       success: KINETIK_W3C_TOKENS.color.status.success.$value,
       warning: KINETIK_W3C_TOKENS.color.status.warning.$value,
       error: KINETIK_W3C_TOKENS.color.status.error.$value,
+      errorForeground: KINETIK_W3C_TOKENS.color.status.errorForeground.$value,
       info: KINETIK_W3C_TOKENS.color.status.info.$value,
     },
   },

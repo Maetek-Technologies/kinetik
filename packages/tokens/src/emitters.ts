@@ -66,6 +66,7 @@ export function emitCssVariables(options: EmitCssOptions = {}): string {
         [
           `[data-kinetik-target="${preset.target}"] {`,
           `  --kinetik-color-brand-primary: ${preset.accentHex};`,
+          `  --kinetik-color-brand-foreground: ${preset.brandForegroundHex};`,
           `  --kinetik-control-min-height: ${preset.controlMinHeight};`,
           `  --kinetik-row-height: ${preset.rowHeight};`,
           `  --kinetik-container-padding: ${preset.containerPadding};`,

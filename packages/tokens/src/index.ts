@@ -27,6 +27,7 @@ export {
   type TargetTokenPreset,
   type W3cToken,
   type W3cTokenGroup,
+  computeContrastRatio,
   flattenTokens,
   isValidTokenPath,
   listTokenPaths,

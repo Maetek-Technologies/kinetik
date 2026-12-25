@@ -4,7 +4,8 @@ import { useKinetikTarget } from '../target-provider';
 
 export interface KinetikActionProps {
   label: string;
-  onClick: () => void;
+  onClick?: () => void;
+  type?: 'button' | 'submit' | 'reset';
   fab?: boolean;
   shortcut?: string;
   icon?: ReactNode;
@@ -24,6 +25,7 @@ export interface KinetikActionProps {
 export function KinetikAction({
   label,
   onClick,
+  type = 'button',
   fab = false,
   shortcut,
   icon,
@@ -33,7 +35,7 @@ export function KinetikAction({
   target,
   className,
 }: KinetikActionProps) {
-  const { target: resolvedTarget, preset, accentHex } = useKinetikTarget(target);
+  const { target: resolvedTarget, preset } = useKinetikTarget(target);
 
   const mode =
     resolvedTarget === 'desktop'
@@ -46,17 +48,21 @@ export function KinetikAction({
 
   const backgroundColor =
     variant === 'danger'
-      ? KINETIK_TOKENS.color.status.error
+      ? 'var(--kinetik-color-status-error)'
       : variant === 'secondary'
-        ? KINETIK_TOKENS.color.surface.elevated
-        : accentHex;
+        ? 'var(--kinetik-color-surface-elevated)'
+        : 'var(--kinetik-color-brand-primary)';
 
   const color =
-    variant === 'secondary' ? KINETIK_TOKENS.color.text.primary : KINETIK_TOKENS.color.text.inverse;
+    variant === 'danger'
+      ? 'var(--kinetik-color-status-error-foreground)'
+      : variant === 'secondary'
+        ? 'var(--kinetik-color-text-primary)'
+        : 'var(--kinetik-color-brand-foreground)';
 
   return (
     <button
-      type="button"
+      type={type}
       className={className}
       disabled={disabled}
       aria-label={ariaLabel}
@@ -80,7 +86,7 @@ export function KinetikAction({
             : KINETIK_TOKENS.radius.sm,
         border:
           variant === 'secondary'
-            ? `1px solid ${KINETIK_TOKENS.color.border.default}`
+            ? '1px solid var(--kinetik-color-border-default)'
             : '1px solid transparent',
         backgroundColor,
         color,

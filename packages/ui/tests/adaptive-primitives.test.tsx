@@ -69,6 +69,49 @@ describe('KinetikTargetProvider & detectKinetikTarget', () => {
       `web:light:${KINETIK_TARGET_PRESETS.web.accentHex}`,
     );
   });
+
+  it('KinetikTargetProvider injects dark theme CSS variables and brand foreground variable', () => {
+    const { container, rerender } = render(
+      <KinetikTargetProvider target="web" theme="light">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-canvas')).toBe('#F8FAFC');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-elevated')).toBe('#FFFFFF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-primary')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-border-default')).toBe('#CBD5E1');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-status-error')).toBe('#DC2626');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#00C6FF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
+
+    rerender(
+      <KinetikTargetProvider target="desktop" theme="dark">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-canvas')).toBe('#020617');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-elevated')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-subtle')).toBe('#1E293B');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-primary')).toBe('#F8FAFC');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-secondary')).toBe('#CBD5E1');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-inverse')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-border-default')).toBe('#334155');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-status-error')).toBe('#DC2626');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#0052FF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#F8FAFC');
+
+    rerender(
+      <KinetikTargetProvider target="mobile" theme="dark">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#FF5500');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
+  });
 });
 
 describe('Kinetik.Page', () => {
@@ -259,6 +302,61 @@ describe('Kinetik.Action', () => {
     button = screen.getByRole('button', { name: 'Continue' });
     expect(button.getAttribute('data-kinetik-action-mode')).toBe('button');
     expect(button.style.minHeight).toBe('40px');
+  });
+
+  it('KinetikAction uses CSS custom properties instead of hardcoded hex', () => {
+    render(
+      <Kinetik.TargetProvider target="web" theme="dark">
+        <Kinetik.Action label="Primary CTA" variant="primary" />
+        <Kinetik.Action label="Secondary CTA" variant="secondary" />
+        <Kinetik.Action label="Danger CTA" variant="danger" />
+      </Kinetik.TargetProvider>,
+    );
+
+    const primary = screen.getByRole('button', { name: 'Primary CTA' });
+    const secondary = screen.getByRole('button', { name: 'Secondary CTA' });
+    const danger = screen.getByRole('button', { name: 'Danger CTA' });
+
+    expect(primary.style.backgroundColor).toBe('var(--kinetik-color-brand-primary)');
+    expect(primary.style.color).toBe('var(--kinetik-color-brand-foreground)');
+
+    expect(secondary.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(secondary.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(secondary.style.border).toBe('1px solid var(--kinetik-color-border-default)');
+
+    expect(danger.style.backgroundColor).toBe('var(--kinetik-color-status-error)');
+    expect(danger.style.color).toBe('var(--kinetik-color-status-error-foreground)');
+
+    for (const btn of [primary, secondary, danger]) {
+      const styleAttr = btn.getAttribute('style') ?? '';
+      expect(styleAttr).not.toMatch(/#[0-9a-f]{3,8}/i);
+      expect(styleAttr).not.toMatch(/rgb\(/i);
+    }
+  });
+
+  it('KinetikAction accepts type="submit" without onClick', () => {
+    const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+
+    render(
+      <Kinetik.TargetProvider target="mobile">
+        <form onSubmit={onSubmit}>
+          <Kinetik.Action label="Book Ride" type="submit" />
+          <Kinetik.Action label="Reset Form" type="reset" variant="secondary" />
+          <Kinetik.Action label="Default Button" />
+        </form>
+      </Kinetik.TargetProvider>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Book Ride' });
+    const resetBtn = screen.getByRole('button', { name: 'Reset Form' });
+    const defaultBtn = screen.getByRole('button', { name: 'Default Button' });
+
+    expect(submitBtn.getAttribute('type')).toBe('submit');
+    expect(resetBtn.getAttribute('type')).toBe('reset');
+    expect(defaultBtn.getAttribute('type')).toBe('button');
+
+    fireEvent.click(submitBtn);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 });
 
