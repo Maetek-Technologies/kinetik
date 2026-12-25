@@ -3,6 +3,7 @@ import {
   type CheckoutWorkflow,
   type Customer,
   type CustomerIdentity,
+  type CustomerPage,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
@@ -543,36 +544,82 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
-  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+  private matchesCustomerFilters(customer: Customer, options: ListCustomersOptions): boolean {
+    if (options.status !== undefined && customer.status !== options.status) {
+      return false;
+    }
+    if (
+      options.email !== undefined &&
+      customer.profile.email?.toLowerCase() !== options.email.toLowerCase()
+    ) {
+      return false;
+    }
+    if (
+      options.provider !== undefined &&
+      !customer.identities.some((id) => id.provider === options.provider)
+    ) {
+      return false;
+    }
+    const needle = options.query?.trim().toLowerCase();
+    if (needle !== undefined && needle.length > 0) {
+      const matched =
+        customer.id.toLowerCase().includes(needle) ||
+        (customer.profile.email?.toLowerCase().includes(needle) ?? false) ||
+        (customer.profile.displayName?.toLowerCase().includes(needle) ?? false) ||
+        (customer.profile.phone?.toLowerCase().includes(needle) ?? false) ||
+        customer.identities.some(
+          (identity) => identity.email?.toLowerCase().includes(needle) ?? false,
+        );
+      if (!matched) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async listCustomersPage(
+    tenantId: string,
+    options: ListCustomersOptions = {},
+  ): Promise<CustomerPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
     const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
-    const emailFilter = options.email?.toLowerCase();
+    const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const customers = Array.from(this.customers.get(tenantId)?.values() ?? []).filter(
       (customer) => {
-        if (options.status !== undefined && customer.status !== options.status) {
+        if (!this.matchesCustomerFilters(customer, options)) {
           return false;
         }
-        if (emailFilter !== undefined && customer.profile.email?.toLowerCase() !== emailFilter) {
-          return false;
-        }
-        if (
-          options.provider !== undefined &&
-          !customer.identities.some((id) => id.provider === options.provider)
-        ) {
-          return false;
+        if (cursor !== undefined && cursorMs !== undefined) {
+          const customerMs = Date.parse(customer.updatedAt);
+          if (customerMs > cursorMs || (customerMs === cursorMs && customer.id >= cursor.id)) {
+            return false;
+          }
         }
         return true;
       },
     );
 
     customers.sort((a, b) => {
-      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      const timeCmp = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
       if (timeCmp !== 0) {
         return timeCmp;
       }
-      return b.id.localeCompare(a.id);
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
     });
 
-    return customers.slice(0, limit).map((customer) => deepClone(customer));
+    const hasMore = customers.length > limit;
+    const pageItems = customers.slice(0, limit).map((customer) => deepClone(customer));
+    const lastItem = pageItems[pageItems.length - 1];
+    const nextCursor =
+      hasMore && lastItem
+        ? encodeKeysetCursor(new Date(lastItem.updatedAt).toISOString(), lastItem.id)
+        : null;
+
+    return { customers: pageItems, nextCursor };
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    return (await this.listCustomersPage(tenantId, options)).customers;
   }
 
   async linkCustomerIdentity(

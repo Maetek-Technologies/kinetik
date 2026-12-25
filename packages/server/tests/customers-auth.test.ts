@@ -511,4 +511,203 @@ describe('Customer profiles & multi-IdP OIDC/JWKS auth', () => {
       }),
     );
   });
+
+  function createAdminCustomerServer() {
+    const storage = new MemoryStorageAdapter();
+    const server = createKinetikServer({
+      storage,
+      payments: {
+        createHold: vi.fn(),
+        capture: vi.fn(),
+        releaseHold: vi.fn(),
+        refund: vi.fn(),
+        getPaymentIntent: vi.fn(async () => null),
+      },
+      eventBus: new MemoryEventBusAdapter(),
+      now: () => '2026-12-24T12:00:00.000Z',
+      auth: createMultiIdpAuth({
+        storage,
+        now: () => '2026-12-24T12:00:00.000Z',
+        providers: [
+          createStaticTokenVerifier({
+            tokens: {
+              admin_tok: { tenantId: 'tnt_1', role: 'admin', subject: 'usr_admin' },
+            },
+          }),
+        ],
+      }),
+    });
+    return { storage, server };
+  }
+
+  it('paginates over 100 customers via cursor without skipping or duplicating', async () => {
+    const { storage, server } = createAdminCustomerServer();
+
+    for (let i = 0; i < 115; i += 1) {
+      const bucket = Math.floor(i / 4);
+      const min = String(bucket).padStart(2, '0');
+      const idx = String(i).padStart(3, '0');
+      await storage.saveCustomer('tnt_1', {
+        id: `cust_http_${idx}`,
+        tenantId: 'tnt_1',
+        status: 'active',
+        profile: { displayName: `Customer ${idx}` },
+        identities: [],
+        attributes: {},
+        paymentCustomers: {},
+        savedAddresses: [],
+        createdAt: `2026-12-24T10:${min}:00.000Z`,
+        updatedAt: `2026-12-24T11:${min}:00.000Z`,
+      });
+    }
+
+    const seenIds: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const params = new URLSearchParams({ limit: '25' });
+      if (cursor !== undefined) {
+        params.set('cursor', cursor);
+      }
+      const res = await server.app.request(`/v1/admin/customers?${params.toString()}`, {
+        headers: { Authorization: 'Bearer admin_tok' },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: true;
+        data: { customers: Array<{ id: string }>; nextCursor: string | null };
+      };
+      seenIds.push(...body.data.customers.map((c) => c.id));
+      cursor = body.data.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    expect(seenIds).toHaveLength(115);
+    expect(new Set(seenIds).size).toBe(115);
+  });
+
+  it('searches customers case-insensitively by displayName, email, phone, id, and linked identity email', async () => {
+    const { storage, server } = createAdminCustomerServer();
+    const ts = '2026-12-24T12:00:00.000Z';
+
+    await storage.saveCustomer('tnt_1', {
+      id: 'cust_find_1',
+      tenantId: 'tnt_1',
+      status: 'active',
+      profile: {
+        displayName: 'Morgan Freeman',
+        email: 'morgan.primary@cinema.example',
+        phone: '+1-310-555-0188',
+      },
+      identities: [],
+      attributes: {},
+      paymentCustomers: {},
+      savedAddresses: [],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    await storage.saveCustomer('tnt_1', {
+      id: 'cust_special_id_777',
+      tenantId: 'tnt_1',
+      status: 'active',
+      profile: { displayName: 'Casey' },
+      identities: [
+        {
+          provider: 'clerk',
+          subject: 'clerk_casey',
+          email: 'Casey.Linked@Auth.io',
+          linkedAt: ts,
+        },
+      ],
+      attributes: {},
+      paymentCustomers: {},
+      savedAddresses: [],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+
+    const queryIds = async (query: string) => {
+      const params = new URLSearchParams({ query });
+      const res = await server.app.request(`/v1/admin/customers?${params.toString()}`, {
+        headers: { Authorization: 'Bearer admin_tok' },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        data: { customers: Array<{ id: string }>; nextCursor: string | null };
+      };
+      return body.data.customers.map((c) => c.id);
+    };
+
+    expect(await queryIds('freeman')).toEqual(['cust_find_1']);
+    expect(await queryIds('MORGAN.PRIMARY')).toEqual(['cust_find_1']);
+    expect(await queryIds('555-0188')).toEqual(['cust_find_1']);
+    expect(await queryIds('SPECIAL_ID_777')).toEqual(['cust_special_id_777']);
+    expect(await queryIds('casey.linked@auth')).toEqual(['cust_special_id_777']);
+  });
+
+  it('escapes %, _, and \\ wildcards literally in customer query search', async () => {
+    const { storage, server } = createAdminCustomerServer();
+    const ts = '2026-12-24T12:00:00.000Z';
+
+    const save = async (id: string, displayName: string) =>
+      storage.saveCustomer('tnt_1', {
+        id,
+        tenantId: 'tnt_1',
+        status: 'active',
+        profile: { displayName },
+        identities: [],
+        attributes: {},
+        paymentCustomers: {},
+        savedAddresses: [],
+        createdAt: ts,
+        updatedAt: ts,
+      });
+
+    await save('cust_100_pct', 'Discount 100% Member');
+    await save('cust_1000_decoy', 'Discount 1000 Member');
+    await save('cust_foo_bar', 'Team foo_bar');
+    await save('cust_fooxbar_decoy', 'Team fooxbar');
+    await save('cust_backslash', 'Org a\\b');
+    await save('cust_noslash_decoy', 'Org ab');
+
+    const search = async (rawQuery: string) => {
+      const params = new URLSearchParams({ query: rawQuery });
+      const res = await server.app.request(`/v1/admin/customers?${params.toString()}`, {
+        headers: { Authorization: 'Bearer admin_tok' },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { data: { customers: Array<{ id: string }> } };
+      return body.data.customers.map((c) => c.id);
+    };
+
+    expect(await search('100%')).toEqual(['cust_100_pct']);
+    expect(await search('foo_bar')).toEqual(['cust_foo_bar']);
+    expect(await search('a\\b')).toEqual(['cust_backslash']);
+
+    // Also verify raw unencoded ?query=100% URL
+    const rawPctRes = await server.app.request('/v1/admin/customers?query=100%', {
+      headers: { Authorization: 'Bearer admin_tok' },
+    });
+    expect(rawPctRes.status).toBe(200);
+    const rawPctBody = (await rawPctRes.json()) as { data: { customers: Array<{ id: string }> } };
+    expect(rawPctBody.data.customers.map((c) => c.id)).toEqual(['cust_100_pct']);
+  });
+
+  it('returns 400 INVALID_CURSOR for malformed cursor on GET /v1/admin/customers', async () => {
+    const { server } = createAdminCustomerServer();
+
+    for (const badCursor of [
+      '%%%not-base64%%%',
+      toBase64Url('not-json'),
+      toBase64Url(JSON.stringify({ t: 'not-a-timestamp', i: 'cust_1' })),
+      toBase64Url(JSON.stringify({ t: '2026-12-24T12:00:00.000Z', i: '' })),
+    ]) {
+      const params = new URLSearchParams({ cursor: badCursor });
+      const res = await server.app.request(`/v1/admin/customers?${params.toString()}`, {
+        headers: { Authorization: 'Bearer admin_tok' },
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { ok: false; error: { code: string } };
+      expect(body.ok).toBe(false);
+      expect(body.error.code).toBe('INVALID_CURSOR');
+    }
+  });
 });

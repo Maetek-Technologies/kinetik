@@ -112,7 +112,7 @@ export interface KinetikAdminClient {
   setStock(sku: string, onHand: number, options?: RequestOptions): Promise<StockLevel>;
   /** Adds or removes units. Not idempotent: after a timeout, check getStock before retrying. */
   adjustStock(sku: string, delta: number, options?: RequestOptions): Promise<StockLevel>;
-  listCustomers(options?: ListCustomersOptions & RequestOptions): Promise<Customer[]>;
+  listCustomers(options?: ListCustomersOptions & RequestOptions): Promise<ListCustomersResponse>;
   getCustomer(customerId: string, options?: RequestOptions): Promise<Customer>;
   upsertCustomer(
     customer: Partial<Customer> & { id?: string },
@@ -265,14 +265,15 @@ export class KinetikClient {
         if (options?.status !== undefined) query.set('status', options.status);
         if (options?.email !== undefined) query.set('email', options.email);
         if (options?.provider !== undefined) query.set('provider', options.provider);
+        if (options?.query !== undefined) query.set('query', options.query);
         if (options?.limit !== undefined) query.set('limit', String(options.limit));
+        if (options?.cursor !== undefined) query.set('cursor', options.cursor);
         const qs = query.toString();
-        const res = await this.request<ListCustomersResponse>(
+        return this.request<ListCustomersResponse>(
           'GET',
           `/v1/admin/customers${qs ? `?${qs}` : ''}`,
           { options },
         );
-        return res.customers;
       },
       getCustomer: async (customerId, options) => {
         const res = await this.request<GetCustomerResponse>(

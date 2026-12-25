@@ -197,6 +197,11 @@ export const kinetikCustomers = pgTable(
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
     index('kinetik_customers_tenant_email_idx').on(table.tenantId, sql`lower(${table.email})`),
+    index('kinetik_customers_tenant_updated_id_idx').on(
+      table.tenantId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
   ],
 );
 

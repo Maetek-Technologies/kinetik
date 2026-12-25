@@ -129,6 +129,8 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
   );`,
   `CREATE INDEX IF NOT EXISTS kinetik_customers_tenant_email_idx
     ON kinetik_customers (tenant_id, lower(email));`,
+  `CREATE INDEX IF NOT EXISTS kinetik_customers_tenant_updated_id_idx
+    ON kinetik_customers (tenant_id, updated_at DESC, id DESC);`,
   `CREATE TABLE IF NOT EXISTS kinetik_customer_identities (
     tenant_id text NOT NULL,
     provider text NOT NULL,

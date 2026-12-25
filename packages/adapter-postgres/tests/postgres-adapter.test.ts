@@ -852,6 +852,248 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('paginates over 100 customers via cursor without skipping or duplicating', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        for (let i = 0; i < 125; i += 1) {
+          const bucketMinute = Math.floor(i / 5);
+          const paddedMin = String(bucketMinute).padStart(2, '0');
+          const paddedIdx = String(i).padStart(3, '0');
+          const updatedAt =
+            i % 2 === 0
+              ? `2026-12-24T14:${paddedMin}:00.000Z`
+              : `2026-12-24T14:${paddedMin}:00+00:00`;
+          await adapter.saveCustomer('tnt_1', {
+            id: `cust_page_${paddedIdx}`,
+            tenantId: 'tnt_1',
+            status: i % 10 === 0 ? 'suspended' : 'active',
+            profile: {
+              displayName: `Rider ${paddedIdx}`,
+              email: `rider${paddedIdx}@example.com`,
+            },
+            identities: [],
+            attributes: {},
+            paymentCustomers: {},
+            savedAddresses: [],
+            createdAt: `2026-12-24T13:${paddedMin}:00.000Z`,
+            updatedAt,
+          });
+        }
+
+        // Another tenant's customer must never appear
+        await adapter.saveCustomer('tnt_2', {
+          id: 'cust_other_tenant',
+          tenantId: 'tnt_2',
+          status: 'active',
+          profile: { displayName: 'Other Tenant' },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: '2026-12-24T15:00:00.000Z',
+          updatedAt: '2026-12-24T15:00:00.000Z',
+        });
+
+        // Page size 17 cuts across 5-way tied timestamps
+        const collected: string[] = [];
+        const collectedCustomers = [];
+        let cursor: string | undefined;
+        let pageCount = 0;
+        do {
+          pageCount += 1;
+          expect(pageCount).toBeLessThanOrEqual(10);
+          const page = await adapter.listCustomersPage('tnt_1', { limit: 17, cursor });
+          collected.push(...page.customers.map((c) => c.id));
+          collectedCustomers.push(...page.customers);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+
+        expect(collected).toHaveLength(125);
+        expect(new Set(collected).size).toBe(125);
+
+        for (let i = 1; i < collectedCustomers.length; i += 1) {
+          const prev = collectedCustomers[i - 1];
+          const curr = collectedCustomers[i];
+          if (!prev || !curr) {
+            throw new Error('Expected collected customers');
+          }
+          const prevMs = Date.parse(prev.updatedAt);
+          const currMs = Date.parse(curr.updatedAt);
+          expect(prevMs).toBeGreaterThanOrEqual(currMs);
+          if (prevMs === currMs) {
+            expect(prev.id > curr.id).toBe(true);
+          }
+        }
+
+        await expect(
+          adapter.listCustomersPage('tnt_1', { cursor: '%%%bad-cursor%%%' }),
+        ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('searches customers case-insensitively by displayName, email, phone, id, and linked identity email', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-24T16:00:00.000Z';
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_alpha_01',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Alex Rivera',
+            email: 'alex.primary@example.com',
+            phone: '+1-415-555-0142',
+          },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_vip_98765',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Jordan Chen',
+          },
+          identities: [
+            {
+              provider: 'google',
+              subject: 'google|jordan',
+              email: 'Jordan.SSO@Enterprise.io',
+              emailVerified: true,
+              linkedAt: ts,
+            },
+          ],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_unmatched',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Taylor Swiftly',
+            email: 'taylor@other.org',
+            phone: '+1-212-555-0100',
+          },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_2', {
+          id: 'cust_other_rivera',
+          tenantId: 'tnt_2',
+          status: 'active',
+          profile: { displayName: 'Alex Rivera Other Tenant' },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'rivera' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'ALEX.PRIMARY' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: '555-0142' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'VIP_987' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_vip_98765']);
+
+        expect(
+          (
+            await adapter.listCustomersPage('tnt_1', { query: 'jordan.sso@enterprise' })
+          ).customers.map((c) => c.id),
+        ).toEqual(['cust_vip_98765']);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('escapes %, _, and \\ wildcards literally in customer query search', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-24T17:00:00.000Z';
+        const seed = async (id: string, displayName: string, identityEmail?: string) => {
+          await adapter.saveCustomer('tnt_1', {
+            id,
+            tenantId: 'tnt_1',
+            status: 'active',
+            profile: { displayName },
+            identities: identityEmail
+              ? [
+                  {
+                    provider: 'oidc',
+                    subject: `sub_${id}`,
+                    email: identityEmail,
+                    linkedAt: ts,
+                  },
+                ]
+              : [],
+            attributes: {},
+            paymentCustomers: {},
+            savedAddresses: [],
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        };
+
+        await seed('cust_pct_literal', 'Coupon 100% Off');
+        await seed('cust_pct_decoy', 'Coupon 1000 Off');
+        await seed('cust_under_literal', 'Tag foo_bar user');
+        await seed('cust_under_decoy', 'Tag fooxbar user');
+        await seed('cust_slash_literal', 'Path a\\b corp');
+        await seed('cust_slash_decoy', 'Path ab corp');
+        await seed('cust_ident_pct', 'Identity User', 'promo+100%@example.com');
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: '100%' })).customers
+            .map((c) => c.id)
+            .sort(),
+        ).toEqual(['cust_ident_pct', 'cust_pct_literal']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'foo_bar' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_under_literal']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'a\\b' })).customers.map((c) => c.id),
+        ).toEqual(['cust_slash_literal']);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -1268,6 +1510,12 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       );
       expect(keysetIdxRes.rows).toHaveLength(1);
       expect(keysetIdxRes.rows[0]?.indexdef).toContain('(tenant_id, updated_at DESC, id DESC)');
+
+      const custKeysetIdxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_customers' AND indexname = 'kinetik_customers_tenant_updated_id_idx'`,
+      );
+      expect(custKeysetIdxRes.rows).toHaveLength(1);
+      expect(custKeysetIdxRes.rows[0]?.indexdef).toContain('(tenant_id, updated_at DESC, id DESC)');
 
       const due = await storage.listSessions('tnt_1', {
         dueTimeoutBefore: '2026-12-24T10:05:00.000Z',

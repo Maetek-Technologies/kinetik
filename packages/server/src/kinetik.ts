@@ -2394,13 +2394,21 @@ export class Kinetik {
         limit = Math.min(parsed, 100);
       }
 
-      const customers = await this.config.storage.listCustomers(auth.tenantId, {
+      const rawCursor = c.req.query('cursor');
+      const cursor = rawCursor !== undefined && rawCursor !== '' ? rawCursor : undefined;
+      if (cursor !== undefined) {
+        decodeKeysetCursor(cursor);
+      }
+
+      const page = await this.config.storage.listCustomersPage(auth.tenantId, {
         status: statusRaw as Customer['status'] | undefined,
         email: c.req.query('email')?.trim() || undefined,
         provider: c.req.query('provider')?.trim() || undefined,
+        query: c.req.query('query')?.trim() || undefined,
         limit,
+        cursor,
       });
-      return c.json(success({ customers }));
+      return c.json(success({ customers: page.customers, nextCursor: page.nextCursor }));
     });
 
     this.app.post('/v1/admin/customers', async (c) => {

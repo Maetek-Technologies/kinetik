@@ -473,7 +473,8 @@ describe('@maetek/kinetik-client', () => {
     expect(linked.identities.some((id) => id.provider === 'clerk')).toBe(true);
 
     const listed = await adminClient.admin.listCustomers({ provider: 'clerk' });
-    expect(listed.map((c) => c.id)).toEqual(['u_cust']);
+    expect(listed.customers.map((c) => c.id)).toEqual(['u_cust']);
+    expect(listed.nextCursor).toBeNull();
 
     const unlinked = await adminClient.admin.unlinkCustomerIdentity('u_cust', 'clerk', 'clerk_123');
     expect(unlinked.identities.some((id) => id.provider === 'clerk')).toBe(false);
@@ -752,6 +753,45 @@ describe('@maetek/kinetik-client', () => {
     expect(new Set(collected)).toEqual(new Set(createdIds));
 
     await expect(customer.listSessions({ cursor: '%%%bad%%%' })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_CURSOR',
+    });
+  });
+
+  it('paginates and searches admin.listCustomers with cursor, query, and 400 INVALID_CURSOR', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const cust = await admin.admin.upsertCustomer({
+        id: `cust_paged_${i}`,
+        profile: {
+          displayName: i === 2 ? 'Promo 100% Winner' : `Customer ${i}`,
+          email: `c${i}@example.com`,
+        },
+        createdAt: `2026-12-24T09:0${i}:00.000Z`,
+        updatedAt: `2026-12-24T09:0${i}:00.000Z`,
+      });
+      createdIds.push(cust.id);
+    }
+
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await admin.admin.listCustomers({ limit: 2, cursor });
+      collected.push(...page.customers.map((c) => c.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    expect(collected).toHaveLength(5);
+    expect(new Set(collected)).toEqual(new Set(createdIds));
+
+    const searched = await admin.admin.listCustomers({ query: '100%' });
+    expect(searched.customers.map((c) => c.id)).toEqual(['cust_paged_2']);
+    expect(searched.nextCursor).toBeNull();
+
+    await expect(admin.admin.listCustomers({ cursor: '%%%bad%%%' })).rejects.toMatchObject({
       status: 400,
       code: 'INVALID_CURSOR',
     });

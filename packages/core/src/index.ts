@@ -221,6 +221,7 @@ export {
 export type {
   CapturePaymentInput,
   CreatePaymentHoldInput,
+  CustomerPage,
   EnsurePaymentCustomerInput,
   EventBusAdapter,
   EventSubscriber,

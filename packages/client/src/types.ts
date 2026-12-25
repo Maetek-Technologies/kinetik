@@ -195,6 +195,7 @@ export interface EnsurePaymentCustomerResponse {
 
 export interface ListCustomersResponse {
   customers: Customer[];
+  nextCursor: string | null;
 }
 
 export interface UpdateCustomerMeRequest {

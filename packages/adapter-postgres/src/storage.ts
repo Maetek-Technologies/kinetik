@@ -3,6 +3,7 @@ import {
   type CheckoutWorkflow,
   type Customer,
   type CustomerIdentity,
+  type CustomerPage,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
@@ -85,6 +86,10 @@ function isActiveSql(now: string) {
 }
 
 const reservedUnitsSql = sql<number>`coalesce(sum(${kinetikReservations.quantity}), 0)::integer`;
+
+function escapeLikePattern(query: string): string {
+  return `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+}
 
 export class PostgresStorageAdapter implements StorageAdapter {
   private readonly db: KinetikPostgresDb;
@@ -1053,8 +1058,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.payload ?? null;
   }
 
-  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+  private buildCustomerFilterConditions(tenantId: string, options: ListCustomersOptions) {
     const conditions = [eq(kinetikCustomers.tenantId, tenantId)];
 
     if (options.status !== undefined) {
@@ -1073,14 +1077,67 @@ export class PostgresStorageAdapter implements StorageAdapter {
         )`,
       );
     }
+    const trimmedQuery = options.query?.trim();
+    if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
+      const pattern = escapeLikePattern(trimmedQuery);
+      conditions.push(
+        sql`(
+          ${kinetikCustomers.id} ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.email} ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.payload}->'profile'->>'displayName' ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.payload}->'profile'->>'phone' ILIKE ${pattern} ESCAPE '\\'
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              coalesce(${kinetikCustomers.payload}->'identities', '[]'::jsonb)
+            ) AS elem
+            WHERE elem->>'email' ILIKE ${pattern} ESCAPE '\\'
+          )
+        )`,
+      );
+    }
+
+    return conditions;
+  }
+
+  async listCustomersPage(
+    tenantId: string,
+    options: ListCustomersOptions = {},
+  ): Promise<CustomerPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const conditions = this.buildCustomerFilterConditions(tenantId, options);
+    if (cursor !== undefined) {
+      conditions.push(
+        sql`(${kinetikCustomers.updatedAt}, ${kinetikCustomers.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
+      );
+    }
 
     const rows = await this.db
-      .select({ payload: kinetikCustomers.payload })
+      .select({
+        id: kinetikCustomers.id,
+        updatedAt: kinetikCustomers.updatedAt,
+        payload: kinetikCustomers.payload,
+      })
       .from(kinetikCustomers)
       .where(and(...conditions))
       .orderBy(desc(kinetikCustomers.updatedAt), desc(kinetikCustomers.id))
-      .limit(limit);
-    return rows.map((row) => row.payload);
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeKeysetCursor(lastRow.updatedAt.toISOString(), lastRow.id) : null;
+
+    return {
+      customers: pageRows.map((row) => row.payload),
+      nextCursor,
+    };
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    return (await this.listCustomersPage(tenantId, options)).customers;
   }
 
   async linkCustomerIdentity(

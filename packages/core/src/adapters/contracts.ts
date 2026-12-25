@@ -60,7 +60,14 @@ export interface ListCustomersOptions {
   status?: CustomerStatus;
   email?: string;
   provider?: string;
+  query?: string;
   limit?: number;
+  cursor?: string;
+}
+
+export interface CustomerPage {
+  customers: Customer[];
+  nextCursor: string | null;
 }
 
 export interface StorageAdapter {
@@ -174,6 +181,8 @@ export interface StorageAdapter {
     subject: string,
   ): Promise<Customer | null>;
   listCustomers(tenantId: string, options?: ListCustomersOptions): Promise<Customer[]>;
+  /** Lists a keyset-paginated page of tenant-scoped customers ordered by `(updatedAt DESC, id DESC)`. */
+  listCustomersPage(tenantId: string, options?: ListCustomersOptions): Promise<CustomerPage>;
   linkCustomerIdentity(
     tenantId: string,
     customerId: string,

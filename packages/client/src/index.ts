@@ -12,6 +12,7 @@ export {
   type SubscribeStreamParams,
 } from './sse';
 export type {
+  CustomerPage,
   ListCustomersOptions,
   ListSessionsOptions,
   SaveDefinitionOptions,
