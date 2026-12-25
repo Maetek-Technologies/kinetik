@@ -12,7 +12,7 @@ import {
   METRORIDE_GEOFENCE,
 } from '@maetek/kinetik-example-rideshare';
 import { QuoteReceiptCard } from '@maetek/kinetik-ui';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 const OUTSIDE_GEOFENCE = { lat: 37.6213, lng: -122.379 };
 const PHASES: readonly PricingPhase[] = ['eligibility', 'base_rate', 'modifiers', 'fees_and_taxes'];
@@ -60,15 +60,66 @@ function formatActionSummary(action: PricingAction): string {
   }
 }
 
+function getVehicleTierOptions(product: Product): string[] {
+  const schemaEnum = product.inputSchema.properties.vehicleTier?.enum;
+  if (Array.isArray(schemaEnum) && schemaEnum.length > 0) {
+    return schemaEnum.map(String);
+  }
+  if (product.archetype === 'on_demand_service' && product.fulfillmentConfig.serviceTiers?.length) {
+    return product.fulfillmentConfig.serviceTiers.map((tier) => tier.code);
+  }
+  return ['standard', 'xl'];
+}
+
+function getDefaultVehicleTier(product: Product, options: string[]): string {
+  const schemaDefault = product.inputSchema.properties.vehicleTier?.default;
+  if (typeof schemaDefault === 'string' && options.includes(schemaDefault)) {
+    return schemaDefault;
+  }
+  if (product.slug.endsWith('-xl') && options.includes('xl')) {
+    return 'xl';
+  }
+  if (options.includes('standard')) {
+    return 'standard';
+  }
+  return options[0] ?? 'standard';
+}
+
+function parseJsonObject(raw: string, label: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(
+      `${label} is invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
   const isMetroRide = product.slug.startsWith('metroride-');
+  const vehicleTierOptions = useMemo(() => getVehicleTierOptions(product), [product]);
 
-  const [vehicleTier, setVehicleTier] = useState<'standard' | 'xl'>('standard');
+  const [vehicleTier, setVehicleTier] = useState<string>(() =>
+    getDefaultVehicleTier(product, getVehicleTierOptions(product)),
+  );
   const [hourOfDay, setHourOfDay] = useState(14);
   const [distanceMiles, setDistanceMiles] = useState(4);
   const [durationMinutes, setDurationMinutes] = useState(12);
   const [passengerCount, setPassengerCount] = useState(2);
   const [inGeofence, setInGeofence] = useState(true);
+  const [promoCodesText, setPromoCodesText] = useState('');
+  const [demandRatioText, setDemandRatioText] = useState('');
+  const [customerJsonText, setCustomerJsonText] = useState('{}');
+  const [envJsonText, setEnvJsonText] = useState('{}');
 
   const [genericInputs, setGenericInputs] = useState<Record<string, unknown>>(() =>
     buildGenericDefaults(product),
@@ -77,14 +128,36 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
   const [quantity, setQuantity] = useState(1);
 
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const prevProductIdRef = useRef(product.id);
 
   useEffect(() => {
+    const nextOptions = getVehicleTierOptions(product);
+    if (prevProductIdRef.current !== product.id) {
+      prevProductIdRef.current = product.id;
+      setVehicleTier(getDefaultVehicleTier(product, nextOptions));
+    } else {
+      setVehicleTier((prev) =>
+        nextOptions.includes(prev) ? prev : getDefaultVehicleTier(product, nextOptions),
+      );
+    }
     setGenericInputs(buildGenericDefaults(product));
     setEditingRuleId(null);
   }, [product]);
 
   const quoteResult = useMemo(() => {
     try {
+      const promoCodes = promoCodesText
+        .split(',')
+        .map((code) => code.trim())
+        .filter((code) => code.length > 0);
+      const trimmedDemand = demandRatioText.trim();
+      const parsedDemand = trimmedDemand.length > 0 ? Number(trimmedDemand) : undefined;
+      if (parsedDemand !== undefined && (!Number.isFinite(parsedDemand) || parsedDemand < 0)) {
+        throw new Error('Demand ratio must be a non-negative number.');
+      }
+      const parsedCustomer = parseJsonObject(customerJsonText, 'Customer attributes JSON');
+      const parsedEnv = parseJsonObject(envJsonText, 'Environment facts JSON');
+
       const result = evaluatePricing(
         product,
         {
@@ -100,11 +173,21 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
           metrics: isMetroRide
             ? { distanceMiles, durationMinutes }
             : { rentalHours, distanceMiles, durationMinutes },
+          ...(promoCodes.length > 0 ? { promoCodes } : {}),
+          ...(Object.keys(parsedCustomer).length > 0 ? { customer: parsedCustomer } : {}),
         },
         {
-          timestamp: '2026-12-22T12:00:00Z',
+          ...parsedEnv,
+          timestamp:
+            typeof parsedEnv.timestamp === 'string' && parsedEnv.timestamp.length > 0
+              ? parsedEnv.timestamp
+              : '2026-12-22T12:00:00Z',
           hourOfDay,
-          geofences: { downtown: METRORIDE_GEOFENCE },
+          geofences:
+            parsedEnv.geofences && typeof parsedEnv.geofences === 'object'
+              ? (parsedEnv.geofences as Record<string, unknown>)
+              : { downtown: METRORIDE_GEOFENCE },
+          ...(parsedDemand !== undefined ? { demandRatio: parsedDemand } : {}),
         },
         ruleSet,
       );
@@ -123,6 +206,10 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
     durationMinutes,
     passengerCount,
     inGeofence,
+    promoCodesText,
+    demandRatioText,
+    customerJsonText,
+    envJsonText,
     genericInputs,
     rentalHours,
   ]);
@@ -220,12 +307,12 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
             <>
               <label>
                 Vehicle Tier
-                <select
-                  value={vehicleTier}
-                  onChange={(e) => setVehicleTier(e.target.value as 'standard' | 'xl')}
-                >
-                  <option value="standard">standard</option>
-                  <option value="xl">xl</option>
+                <select value={vehicleTier} onChange={(e) => setVehicleTier(e.target.value)}>
+                  {vehicleTierOptions.map((tier) => (
+                    <option key={tier} value={tier}>
+                      {tier}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label>
@@ -280,17 +367,24 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
           ) : (
             <>
               {Object.entries(product.inputSchema.properties).map(([key, prop]) => {
-                if (prop.enum && prop.enum.length > 0) {
+                const serviceTierEnum =
+                  key === 'vehicleTier' &&
+                  product.archetype === 'on_demand_service' &&
+                  product.fulfillmentConfig.serviceTiers?.length
+                    ? product.fulfillmentConfig.serviceTiers.map((tier) => tier.code)
+                    : undefined;
+                const enumOptions = prop.enum && prop.enum.length > 0 ? prop.enum : serviceTierEnum;
+                if (enumOptions && enumOptions.length > 0) {
                   return (
                     <label key={key}>
                       {prop.title ?? key}
                       <select
-                        value={String(genericInputs[key] ?? prop.enum[0])}
+                        value={String(genericInputs[key] ?? enumOptions[0])}
                         onChange={(e) =>
                           setGenericInputs((prev) => ({ ...prev, [key]: e.target.value }))
                         }
                       >
-                        {prop.enum.map((opt) => (
+                        {enumOptions.map((opt) => (
                           <option key={String(opt)} value={String(opt)}>
                             {String(opt)}
                           </option>
@@ -373,6 +467,56 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
               </label>
             </>
           )}
+        </div>
+
+        <div className="facts-section" data-testid="sandbox-facts-section">
+          <h3 style={{ marginBottom: '0.5rem' }}>Pricing Facts &amp; Context</h3>
+          <div className="field-grid">
+            <label>
+              Promo Codes
+              <input
+                type="text"
+                aria-label="Promo Codes"
+                placeholder="e.g. SAVE10, VIP"
+                value={promoCodesText}
+                onChange={(e) => setPromoCodesText(e.target.value)}
+              />
+            </label>
+            <label>
+              Demand Ratio
+              <input
+                type="number"
+                aria-label="Demand Ratio"
+                min={0}
+                step="0.1"
+                placeholder="e.g. 1.5"
+                value={demandRatioText}
+                onChange={(e) => setDemandRatioText(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="field-grid">
+            <label>
+              Customer Attributes (JSON)
+              <textarea
+                aria-label="Customer Attributes (JSON)"
+                rows={2}
+                placeholder='{"loyaltyTier": "gold"}'
+                value={customerJsonText}
+                onChange={(e) => setCustomerJsonText(e.target.value)}
+              />
+            </label>
+            <label>
+              Environment Facts (JSON)
+              <textarea
+                aria-label="Environment Facts (JSON)"
+                rows={2}
+                placeholder='{"region": "sf-downtown", "metadata": {"weather": "rain"}}'
+                value={envJsonText}
+                onChange={(e) => setEnvJsonText(e.target.value)}
+              />
+            </label>
+          </div>
         </div>
 
         <div className="panel-header" style={{ marginTop: '0.75rem' }}>

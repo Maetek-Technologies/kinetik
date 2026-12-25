@@ -39,16 +39,41 @@ export interface StudioAppProps {
 export const STUDIO_STORAGE_KEY = 'kinetik_studio_workspace_v1';
 
 interface StudioWorkspace {
-  product: Product;
+  products: Product[];
+  activeProductIndex: number;
   ruleSet: RuleSet;
   workflow: CheckoutWorkflow;
   templateId: StudioTemplateId | null;
 }
 
+function cloneProductVariant(source: Product, existingProducts: Product[]): Product {
+  const existingIds = new Set(existingProducts.map((p) => p.id));
+  const existingSlugs = new Set(existingProducts.map((p) => p.slug));
+  let suffix = existingProducts.length + 1;
+  while (
+    existingIds.has(`${source.id}_copy_${suffix}`) ||
+    existingSlugs.has(`${source.slug}-${suffix}`)
+  ) {
+    suffix += 1;
+  }
+  const cloned = JSON.parse(JSON.stringify(source)) as Product;
+  return {
+    ...cloned,
+    id: `${source.id}_copy_${suffix}`,
+    slug: `${source.slug}-${suffix}`,
+    name: `${source.name} ${suffix}`,
+    version: 1,
+  };
+}
+
 function defaultWorkspace(): StudioWorkspace {
   const rideshare = STUDIO_TEMPLATES[0] as StudioTemplate;
+  const cloned = cloneTemplateWorkspace(rideshare);
   return {
-    ...cloneTemplateWorkspace(rideshare),
+    products: [cloned.product],
+    activeProductIndex: 0,
+    ruleSet: cloned.ruleSet,
+    workflow: cloned.workflow,
     templateId: rideshare.id,
   };
 }
@@ -58,11 +83,41 @@ function validateWorkspaceBundle(
   templateId: StudioTemplateId | null = null,
 ): StudioWorkspace {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error('Workspace JSON must be an object containing product, ruleSet, and workflow.');
+    throw new Error(
+      'Workspace JSON must be an object containing product (or products), ruleSet, and workflow.',
+    );
   }
-  const bundle = raw as Partial<StudioWorkspace>;
+  const bundle = raw as {
+    product?: unknown;
+    products?: unknown;
+    activeProductIndex?: unknown;
+    ruleSet?: unknown;
+    workflow?: unknown;
+  };
+  let products: Product[];
+  if (bundle.products !== undefined) {
+    if (!Array.isArray(bundle.products) || bundle.products.length === 0) {
+      throw new Error('Workspace JSON "products" must be a non-empty array of valid products.');
+    }
+    products = bundle.products.map((item) => validateProduct(item));
+  } else if (bundle.product !== undefined) {
+    products = [validateProduct(bundle.product)];
+  } else {
+    throw new Error('Workspace JSON must contain "product" or a non-empty "products" array.');
+  }
+
+  const rawIndex = bundle.activeProductIndex;
+  const activeProductIndex =
+    typeof rawIndex === 'number' &&
+    Number.isInteger(rawIndex) &&
+    rawIndex >= 0 &&
+    rawIndex < products.length
+      ? rawIndex
+      : 0;
+
   return {
-    product: validateProduct(bundle.product),
+    products,
+    activeProductIndex,
     ruleSet: validateRuleSet(bundle.ruleSet),
     workflow: validateWorkflow(bundle.workflow),
     templateId,
@@ -70,7 +125,7 @@ function validateWorkspaceBundle(
 }
 
 function encodeShareState(
-  workspace: Pick<StudioWorkspace, 'product' | 'ruleSet' | 'workflow'>,
+  workspace: Pick<StudioWorkspace, 'products' | 'activeProductIndex' | 'ruleSet' | 'workflow'>,
 ): string {
   const bytes = new TextEncoder().encode(JSON.stringify(workspace));
   let binary = '';
@@ -116,8 +171,12 @@ function loadInitialWorkspace(): StudioWorkspace {
     const templateParam = new URLSearchParams(search).get('template');
     const matchedTemplate = getStudioTemplate(templateParam);
     if (matchedTemplate) {
+      const cloned = cloneTemplateWorkspace(matchedTemplate);
       return {
-        ...cloneTemplateWorkspace(matchedTemplate),
+        products: [cloned.product],
+        activeProductIndex: 0,
+        ruleSet: cloned.ruleSet,
+        workflow: cloned.workflow,
         templateId: matchedTemplate.id,
       };
     }
@@ -183,9 +242,13 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [tab, setTab] = useState<StudioTab>(initialTab);
   const [initial] = useState<StudioWorkspace>(() => loadInitialWorkspace());
   const [templateId, setTemplateId] = useState<StudioTemplateId | null>(initial.templateId);
-  const [product, setProduct] = useState<Product>(initial.product);
+  const [products, setProducts] = useState<Product[]>(initial.products);
+  const [activeProductIndex, setActiveProductIndex] = useState<number>(initial.activeProductIndex);
   const [ruleSet, setRuleSet] = useState<RuleSet>(initial.ruleSet);
   const [workflow, setWorkflow] = useState<CheckoutWorkflow>(initial.workflow);
+
+  const safeActiveIndex = activeProductIndex < products.length ? activeProductIndex : 0;
+  const activeProduct = products[safeActiveIndex] as Product;
 
   const [targetUrl, setTargetUrl] = useState('http://localhost:4000');
   const [adminToken, setAdminToken] = useState<string>(DEMO_TOKENS.admin);
@@ -204,20 +267,54 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem(
           STUDIO_STORAGE_KEY,
-          JSON.stringify({ product, ruleSet, workflow, templateId }),
+          JSON.stringify({
+            products,
+            activeProductIndex: safeActiveIndex,
+            ruleSet,
+            workflow,
+            templateId,
+          }),
         );
       }
     } catch {
       // Ignore storage quota or restricted environments
     }
-  }, [product, ruleSet, workflow, templateId]);
+  }, [products, safeActiveIndex, ruleSet, workflow, templateId]);
+
+  const handleUpdateActiveProduct = (next: Product) => {
+    setProducts((prev) => prev.map((item, idx) => (idx === safeActiveIndex ? next : item)));
+  };
+
+  const handleAddProduct = () => {
+    const nextProduct = cloneProductVariant(activeProduct, products);
+    setProducts((prev) => [...prev, nextProduct]);
+    setActiveProductIndex(products.length);
+    setPublishError(null);
+    setPublishConflict(null);
+    setPublishStatus(`Added product ${nextProduct.slug}.`);
+  };
+
+  const handleRemoveProduct = (index: number) => {
+    if (products.length <= 1) return;
+    const removed = products[index];
+    setProducts((prev) => prev.filter((_, idx) => idx !== index));
+    setActiveProductIndex((prev) => {
+      if (index < prev) return prev - 1;
+      if (index === prev) return Math.max(0, prev - 1);
+      return prev;
+    });
+    if (removed) {
+      setPublishStatus(`Removed product ${removed.slug}.`);
+    }
+  };
 
   const handleSelectTemplate = (id: StudioTemplateId) => {
     const tpl = getStudioTemplate(id);
     if (!tpl) return;
     const next = cloneTemplateWorkspace(tpl);
     setTemplateId(tpl.id);
-    setProduct(next.product);
+    setProducts([next.product]);
+    setActiveProductIndex(0);
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
@@ -235,7 +332,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     publishClient ??
     createKinetikClient({
       baseUrl: targetUrl,
-      tenantId: product.tenantId,
+      tenantId: activeProduct.tenantId,
       getAuthToken: () => adminToken,
     });
 
@@ -247,13 +344,24 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     try {
       const client = getClient();
 
-      const savedProduct = await saveWithOptimisticConcurrency(
-        'Product',
-        product.version,
-        (opts) => client.admin.upsertProduct(product, opts),
-        force,
-      );
-      setProduct(savedProduct);
+      const nextProducts = [...products];
+      for (let i = 0; i < products.length; i += 1) {
+        const currentProduct = products[i] as Product;
+        const label = products.length === 1 ? 'Product' : `Product (${currentProduct.slug})`;
+        try {
+          const savedProduct = await saveWithOptimisticConcurrency(
+            label,
+            currentProduct.version,
+            (opts) => client.admin.upsertProduct(currentProduct, opts),
+            force,
+          );
+          nextProducts[i] = savedProduct;
+        } catch (err) {
+          setProducts(nextProducts);
+          throw err;
+        }
+      }
+      setProducts(nextProducts);
 
       const savedRuleSet = await saveWithOptimisticConcurrency(
         'RuleSet',
@@ -271,8 +379,9 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       );
       setWorkflow(savedWorkflow);
 
+      const productSummary = nextProducts.map((item) => item.slug).join(', ');
       setPublishStatus(
-        `Published ${savedProduct.slug}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
+        `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
       if (err instanceof PublishConflictError) {
@@ -295,35 +404,45 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setPublishError(null);
     try {
       const client = getClient();
-      const [products, ruleSets, workflows] = await Promise.all([
+      const [remoteProducts, ruleSets, workflows] = await Promise.all([
         client.admin.listProducts(),
         client.admin.listRuleSets(),
         client.admin.listWorkflows(),
       ]);
 
-      const remoteProduct =
-        products.find((item) => item.id === product.id) ??
-        products.find((item) => item.slug === product.slug);
+      let matchedAnyProduct = false;
+      const nextProducts = products.map((current) => {
+        const match =
+          remoteProducts.find((item) => item.id === current.id) ??
+          remoteProducts.find((item) => item.slug === current.slug);
+        if (match) {
+          matchedAnyProduct = true;
+          return match;
+        }
+        return current;
+      });
       const remoteRuleSet = ruleSets.find((item) => item.id === ruleSet.id);
       const remoteWorkflow = workflows.find((item) => item.id === workflow.id);
 
-      if (!remoteProduct && !remoteRuleSet && !remoteWorkflow) {
+      if (!matchedAnyProduct && !remoteRuleSet && !remoteWorkflow) {
         setPublishConflict(null);
         setPublishError('No matching product, rule set, or workflow found on server.');
         return;
       }
 
-      const nextProduct = remoteProduct ?? product;
       const nextRuleSet = remoteRuleSet ?? ruleSet;
       const nextWorkflow = remoteWorkflow ?? workflow;
 
-      if (remoteProduct) setProduct(remoteProduct);
+      if (matchedAnyProduct) setProducts(nextProducts);
       if (remoteRuleSet) setRuleSet(remoteRuleSet);
       if (remoteWorkflow) setWorkflow(remoteWorkflow);
 
       setPublishConflict(null);
+      const productSummary = nextProducts
+        .map((item) => `${item.slug} (v${item.version})`)
+        .join(', ');
       setPublishStatus(
-        `Reloaded latest from server: ${nextProduct.slug} (v${nextProduct.version}), ${nextRuleSet.id} (v${nextRuleSet.version}), and ${nextWorkflow.id} (v${nextWorkflow.version}).`,
+        `Reloaded latest from server: ${productSummary}, ${nextRuleSet.id} (v${nextRuleSet.version}), and ${nextWorkflow.id} (v${nextWorkflow.version}).`,
       );
     } catch (err) {
       setPublishError(err instanceof Error ? err.message : String(err));
@@ -340,13 +459,15 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       const parsed = JSON.parse(importText) as unknown;
       const loaded = validateWorkspaceBundle(parsed, null);
       setTemplateId(null);
-      setProduct(loaded.product);
+      setProducts(loaded.products);
+      setActiveProductIndex(loaded.activeProductIndex);
       setRuleSet(loaded.ruleSet);
       setWorkflow(loaded.workflow);
       setShowImport(false);
       setImportText('');
+      const importedSummary = loaded.products.map((item) => item.slug).join(', ');
       setPublishStatus(
-        `Imported ${loaded.product.slug}, ${loaded.ruleSet.id}, and ${loaded.workflow.id}.`,
+        `Imported ${importedSummary}, ${loaded.ruleSet.id}, and ${loaded.workflow.id}.`,
       );
     } catch (err) {
       setPublishError(err instanceof Error ? err.message : String(err));
@@ -356,7 +477,12 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const handleShareLink = async () => {
     setPublishError(null);
     try {
-      const encoded = encodeShareState({ product, ruleSet, workflow });
+      const encoded = encodeShareState({
+        products,
+        activeProductIndex: safeActiveIndex,
+        ruleSet,
+        workflow,
+      });
       const base =
         globalThis.window?.location?.href.split('#')[0] ?? 'https://studio.kinetik.build/';
       const shareUrl = `${base}#state=${encoded}`;
@@ -371,7 +497,8 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const handleResetWorkspace = () => {
     const next = defaultWorkspace();
     setTemplateId(next.templateId);
-    setProduct(next.product);
+    setProducts(next.products);
+    setActiveProductIndex(next.activeProductIndex);
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
@@ -481,6 +608,37 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             onJumpToTab={setTab}
           />
 
+          <div className="product-switcher" data-testid="product-switcher">
+            <span className="template-picker-label">Products:</span>
+            <div className="template-pills">
+              {products.map((item, idx) => (
+                <div key={`${item.id}-${idx}`} className="product-pill-group">
+                  <button
+                    type="button"
+                    className={idx === safeActiveIndex ? 'active template-pill' : 'template-pill'}
+                    title={`${item.slug} (v${item.version})`}
+                    onClick={() => setActiveProductIndex(idx)}
+                  >
+                    {item.name}
+                  </button>
+                  {products.length > 1 ? (
+                    <button
+                      type="button"
+                      className="pill-remove-btn"
+                      aria-label={`Remove product ${item.slug}`}
+                      onClick={() => handleRemoveProduct(idx)}
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+            <button type="button" onClick={handleAddProduct}>
+              Add Product
+            </button>
+          </div>
+
           {publishStatus ? (
             <p
               className="badge ok"
@@ -523,7 +681,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
 
           {showUseInApp ? (
             <UseInMyAppDrawer
-              product={product}
+              product={activeProduct}
               ruleSet={ruleSet}
               workflow={workflow}
               onClose={() => setShowUseInApp(false)}
@@ -536,7 +694,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
               <textarea
                 aria-label="Workspace JSON"
                 rows={8}
-                placeholder='{"product": {...}, "ruleSet": {...}, "workflow": {...}}'
+                placeholder='{"products": [{...}], "ruleSet": {...}, "workflow": {...}}'
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
               />
@@ -549,15 +707,17 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             </section>
           ) : null}
 
-          {tab === 'product' ? <ProductBuilder product={product} onChange={setProduct} /> : null}
+          {tab === 'product' ? (
+            <ProductBuilder product={activeProduct} onChange={handleUpdateActiveProduct} />
+          ) : null}
           {tab === 'rules' ? (
-            <RuleSandbox product={product} ruleSet={ruleSet} onChange={setRuleSet} />
+            <RuleSandbox product={activeProduct} ruleSet={ruleSet} onChange={setRuleSet} />
           ) : null}
           {tab === 'workflow' ? (
             <WorkflowEditor workflow={workflow} onChange={setWorkflow} />
           ) : null}
           {tab === 'simulator' ? (
-            <MobileSimulator product={product} ruleSet={ruleSet} workflow={workflow} />
+            <MobileSimulator product={activeProduct} ruleSet={ruleSet} workflow={workflow} />
           ) : null}
         </main>
       </div>

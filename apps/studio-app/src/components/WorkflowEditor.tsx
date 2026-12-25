@@ -143,6 +143,61 @@ export function WorkflowEditor({ workflow, onChange }: WorkflowEditorProps) {
     });
   };
 
+  const handleAddTimeout = (stateId: string) => {
+    const sourceNode = workflow.states[stateId];
+    if (!sourceNode) return;
+    const preferredTransition =
+      sourceNode.transitions.find((t) => t.allowedActors.includes('system')) ??
+      sourceNode.transitions[0];
+    onChange({
+      ...workflow,
+      states: {
+        ...workflow.states,
+        [stateId]: {
+          ...sourceNode,
+          timeout: {
+            afterSeconds: 300,
+            event: preferredTransition?.event ?? 'TIMEOUT',
+          },
+        },
+      },
+    });
+  };
+
+  const handleUpdateTimeout = (
+    stateId: string,
+    patch: Partial<{ afterSeconds: number; event: string }>,
+  ) => {
+    const sourceNode = workflow.states[stateId];
+    if (!sourceNode?.timeout) return;
+    onChange({
+      ...workflow,
+      states: {
+        ...workflow.states,
+        [stateId]: {
+          ...sourceNode,
+          timeout: {
+            ...sourceNode.timeout,
+            ...patch,
+          },
+        },
+      },
+    });
+  };
+
+  const handleRemoveTimeout = (stateId: string) => {
+    const sourceNode = workflow.states[stateId];
+    if (!sourceNode?.timeout) return;
+    const { timeout: _removed, ...restNode } = sourceNode;
+    onChange({
+      ...workflow,
+      states: {
+        ...workflow.states,
+        [stateId]: restNode,
+      },
+    });
+  };
+
   return (
     <div className="workflow-layout" data-testid="workflow-editor">
       <section className="panel">
@@ -297,6 +352,37 @@ export function WorkflowEditor({ workflow, onChange }: WorkflowEditorProps) {
                   <text x={NODE_W / 2} y="40" fontSize="9.5" fill="#94a3b8" textAnchor="middle">
                     {node.terminal ? 'terminal' : node.uiStepSchema.stepType}
                   </text>
+                  {node.timeout
+                    ? (() => {
+                        const label = `⏱ ${node.timeout.afterSeconds}s`;
+                        const badgeW = Math.max(46, label.length * 6.1 + 14);
+                        return (
+                          <g
+                            data-testid={`graph-node-timeout-${node.id}`}
+                            transform={`translate(${NODE_W - badgeW - 4}, -10)`}
+                          >
+                            <rect
+                              width={badgeW}
+                              height={18}
+                              rx="9"
+                              fill="#78350f"
+                              stroke="#f59e0b"
+                              strokeWidth="1.2"
+                            />
+                            <text
+                              x={badgeW / 2}
+                              y="12.5"
+                              fontSize="9"
+                              fontWeight="700"
+                              fill="#fde68a"
+                              textAnchor="middle"
+                            >
+                              {label}
+                            </text>
+                          </g>
+                        );
+                      })()
+                    : null}
                 </g>
               );
             })}
@@ -339,6 +425,68 @@ export function WorkflowEditor({ workflow, onChange }: WorkflowEditorProps) {
                   {selectedNode.onExitEffects.map((e) => e.type).join(', ')}
                 </p>
               ) : null}
+
+              <div className="timeout-section">
+                <div className="rule-row-top">
+                  <h3 style={{ marginBottom: 0 }}>State Timeout</h3>
+                  {selectedNode.timeout ? (
+                    <button
+                      type="button"
+                      className="danger-btn"
+                      onClick={() => handleRemoveTimeout(selectedNode.id)}
+                    >
+                      Remove Timeout
+                    </button>
+                  ) : !selectedNode.terminal ? (
+                    <button type="button" onClick={() => handleAddTimeout(selectedNode.id)}>
+                      Add Timeout
+                    </button>
+                  ) : null}
+                </div>
+                {selectedNode.timeout ? (
+                  <div className="field-grid" style={{ marginTop: '0.5rem' }}>
+                    <label>
+                      Timeout After (seconds)
+                      <input
+                        type="number"
+                        aria-label="Timeout After (seconds)"
+                        min={1}
+                        step={1}
+                        value={selectedNode.timeout.afterSeconds}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          if (Number.isFinite(next) && next > 0) {
+                            handleUpdateTimeout(selectedNode.id, { afterSeconds: next });
+                          }
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Timeout Event
+                      <input
+                        type="text"
+                        aria-label="Timeout Event"
+                        list={`timeout-events-${selectedNode.id}`}
+                        value={selectedNode.timeout.event}
+                        onChange={(e) =>
+                          handleUpdateTimeout(selectedNode.id, { event: e.target.value })
+                        }
+                      />
+                      <datalist id={`timeout-events-${selectedNode.id}`}>
+                        {selectedNode.transitions.map((t, idx) => (
+                          <option key={`${t.event}-${idx}`} value={t.event} />
+                        ))}
+                      </datalist>
+                    </label>
+                  </div>
+                ) : (
+                  <p className="muted" style={{ marginTop: '0.35rem' }}>
+                    {selectedNode.terminal
+                      ? 'Terminal states cannot time out.'
+                      : 'No timeout configured for this state.'}
+                  </p>
+                )}
+              </div>
 
               <h3>Outgoing Transitions ({selectedNode.transitions.length})</h3>
               {selectedNode.transitions.length === 0 ? (
