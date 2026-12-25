@@ -5,6 +5,20 @@ export {
 } from './client';
 export { KinetikClientError, type KinetikClientErrorOptions } from './errors';
 export {
+  type DroppedOfflineCommand,
+  type FlushOfflineQueueOptions,
+  type FlushResult,
+  type OfflineCommandQueue,
+  type OfflineQueueBridge,
+  type OfflineSyncErrorKind,
+  type QueuedCommandKind,
+  type QueuedOperatorCommand,
+  classifyOfflineSyncError,
+  createOfflineCommandQueue,
+  flushOfflineQueue,
+  generateIdempotencyKey,
+} from './offline';
+export {
   parseSseChunk,
   type ParseSseChunkResult,
   type ParsedSseFrame,
