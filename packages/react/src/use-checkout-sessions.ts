@@ -76,6 +76,8 @@ export function useCheckoutSessions(
   const [error, setError] = useState<Error | null>(null);
 
   const requestGenRef = useRef(0);
+  const isLoadingRef = useRef<boolean>(enabled);
+  const pageFetchInFlightRef = useRef<boolean>(false);
   const loadMoreInFlightRef = useRef(false);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
 
@@ -120,13 +122,20 @@ export function useCheckoutSessions(
     ],
   );
 
+  const paramsKey = useMemo(() => JSON.stringify({ ...baseParams, cursor }), [baseParams, cursor]);
+  const activeParamsKeyRef = useRef<string>(paramsKey);
+
   const fetchSessions = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, fetchOptions?: { isPoll?: boolean }) => {
       if (!enabled) {
+        isLoadingRef.current = false;
+        pageFetchInFlightRef.current = false;
+        setNextCursor(null);
         setIsLoading(false);
         return;
       }
 
+      const isPoll = fetchOptions?.isPoll === true;
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
       loadMoreInFlightRef.current = false;
@@ -134,10 +143,18 @@ export function useCheckoutSessions(
 
       const gen = requestGenRef.current + 1;
       requestGenRef.current = gen;
+      pageFetchInFlightRef.current = true;
+      if (!isPoll) {
+        isLoadingRef.current = true;
+        activeParamsKeyRef.current = paramsKey;
+        setIsLoading(true);
+        setNextCursor(null);
+      }
       setError(null);
       try {
         const res = await client.listSessions({ ...baseParams, cursor }, { signal });
         if (!signal?.aborted && requestGenRef.current === gen) {
+          activeParamsKeyRef.current = paramsKey;
           setSessions(res.sessions);
           setNextCursor(res.nextCursor ?? null);
         }
@@ -147,27 +164,29 @@ export function useCheckoutSessions(
         }
       } finally {
         if (!signal?.aborted && requestGenRef.current === gen) {
+          pageFetchInFlightRef.current = false;
+          isLoadingRef.current = false;
           setIsLoading(false);
         }
       }
     },
-    [baseParams, client, cursor, enabled],
+    [baseParams, client, cursor, enabled, paramsKey],
   );
 
   useEffect(() => {
     const controller = new AbortController();
-    setIsLoading(enabled);
     void fetchSessions(controller.signal);
 
     let timer: ReturnType<typeof setInterval> | undefined;
     if (enabled && pollIntervalMs !== undefined && pollIntervalMs > 0) {
       timer = setInterval(() => {
-        void fetchSessions(controller.signal);
+        void fetchSessions(controller.signal, { isPoll: true });
       }, pollIntervalMs);
     }
 
     return () => {
       controller.abort();
+      pageFetchInFlightRef.current = false;
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
       loadMoreInFlightRef.current = false;
@@ -178,12 +197,18 @@ export function useCheckoutSessions(
   }, [enabled, fetchSessions, pollIntervalMs]);
 
   const refresh = useCallback(async () => {
-    setIsLoading(true);
     await fetchSessions();
   }, [fetchSessions]);
 
   const loadMore = useCallback(async () => {
-    if (!enabled || nextCursor === null || loadMoreInFlightRef.current) {
+    if (
+      !enabled ||
+      nextCursor === null ||
+      isLoadingRef.current ||
+      pageFetchInFlightRef.current ||
+      activeParamsKeyRef.current !== paramsKey ||
+      loadMoreInFlightRef.current
+    ) {
       return;
     }
 
@@ -214,7 +239,7 @@ export function useCheckoutSessions(
         setIsLoadingMore(false);
       }
     }
-  }, [baseParams, client, enabled, nextCursor]);
+  }, [baseParams, client, enabled, nextCursor, paramsKey]);
 
   return {
     sessions,
