@@ -11,7 +11,15 @@ export {
   subscribeToSessionStream,
   type SubscribeStreamParams,
 } from './sse';
-export type { ListCustomersOptions, ListSessionsOptions } from '@maetek/kinetik-core';
+export type {
+  ListCustomersOptions,
+  ListSessionsOptions,
+  SweepOptions,
+  SweepReport,
+  SweepSummary,
+  SweepTimeoutItem,
+  SweepTimeoutOutcome,
+} from '@maetek/kinetik-core';
 export type {
   AdminUpdateCustomerRequest,
   CatalogProductResponse,
@@ -44,5 +52,6 @@ export type {
   SessionSubscription,
   StreamConnectionState,
   StreamSessionOptions,
+  SweepResponse,
   UpdateCustomerMeRequest,
 } from './types';

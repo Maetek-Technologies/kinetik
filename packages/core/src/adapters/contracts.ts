@@ -44,6 +44,8 @@ export interface ListSessionsOptions {
   operatorId?: string;
   hasPendingTransition?: boolean;
   paymentStatus?: PaymentIntentStatus;
+  /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
+  dueTimeoutBefore?: string;
   limit?: number;
 }
 

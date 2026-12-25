@@ -18,7 +18,7 @@ import {
   planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, desc, eq, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
@@ -357,6 +357,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
   }
 
   async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
+    const stateTimeoutAt = session.stateTimeoutAt ? new Date(session.stateTimeoutAt) : null;
     await this.db
       .insert(kinetikSessions)
       .values({
@@ -366,6 +367,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         productId: session.productId,
         currentState: session.currentState,
         status: session.status,
+        stateTimeoutAt,
         payload: session,
         updatedAt: new Date(session.updatedAt),
       })
@@ -376,6 +378,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
           productId: session.productId,
           currentState: session.currentState,
           status: session.status,
+          stateTimeoutAt,
           payload: session,
           updatedAt: new Date(session.updatedAt),
         },
@@ -393,6 +396,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       productId: session.productId,
       currentState: session.currentState,
       status: session.status,
+      stateTimeoutAt: session.stateTimeoutAt ? new Date(session.stateTimeoutAt) : null,
       payload: session,
       updatedAt: new Date(session.updatedAt),
     };
@@ -461,12 +465,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
         sql`${kinetikSessions.payload}->'context'->>'paymentStatus' = ${options.paymentStatus}`,
       );
     }
+    if (options.dueTimeoutBefore !== undefined) {
+      conditions.push(isNotNull(kinetikSessions.stateTimeoutAt));
+      conditions.push(lte(kinetikSessions.stateTimeoutAt, new Date(options.dueTimeoutBefore)));
+    }
 
     const rows = await this.db
       .select({ payload: kinetikSessions.payload })
       .from(kinetikSessions)
       .where(and(...conditions))
-      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .orderBy(
+        ...(options.dueTimeoutBefore !== undefined
+          ? [asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id)]
+          : [desc(kinetikSessions.updatedAt), desc(kinetikSessions.id)]),
+      )
       .limit(limit);
 
     return rows.map((row) => row.payload);

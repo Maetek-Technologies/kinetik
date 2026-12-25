@@ -179,6 +179,8 @@ export {
   type WorkflowGraphIssue,
   type WorkflowStateNode,
   WorkflowStateNodeSchema,
+  type WorkflowStateTimeout,
+  WorkflowStateTimeoutSchema,
   type WorkflowTransition,
   WorkflowTransitionSchema,
 } from './workflow/schema';
@@ -253,6 +255,11 @@ export type {
   ReconciliationStuckOutcome,
   ReconciliationSummary,
   ShortfallItem,
+  SweepOptions,
+  SweepReport,
+  SweepSummary,
+  SweepTimeoutItem,
+  SweepTimeoutOutcome,
 } from './reconciliation/types';
 export { canonicalJson } from './primitives/canonical-json';
 export { planRuleSetVersion, planWorkflowVersion } from './primitives/versioning';

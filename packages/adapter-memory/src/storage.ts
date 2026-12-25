@@ -203,6 +203,8 @@ export class MemoryStorageAdapter implements StorageAdapter {
     options: ListSessionsOptions = {},
   ): Promise<CheckoutSession[]> {
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const dueBeforeMs =
+      options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
       if (options.state !== undefined && session.currentState !== options.state) {
         return false;
@@ -231,16 +233,35 @@ export class MemoryStorageAdapter implements StorageAdapter {
       ) {
         return false;
       }
+      if (dueBeforeMs !== undefined) {
+        if (!session.stateTimeoutAt) {
+          return false;
+        }
+        const timeoutMs = Date.parse(session.stateTimeoutAt);
+        if (!Number.isFinite(timeoutMs) || timeoutMs > dueBeforeMs) {
+          return false;
+        }
+      }
       return true;
     });
 
-    sessions.sort((a, b) => {
-      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
-      if (timeCmp !== 0) {
-        return timeCmp;
-      }
-      return b.id.localeCompare(a.id);
-    });
+    if (dueBeforeMs !== undefined) {
+      sessions.sort((a, b) => {
+        const timeCmp = Date.parse(a.stateTimeoutAt ?? '') - Date.parse(b.stateTimeoutAt ?? '');
+        if (timeCmp !== 0) {
+          return timeCmp;
+        }
+        return a.id.localeCompare(b.id);
+      });
+    } else {
+      sessions.sort((a, b) => {
+        const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+        if (timeCmp !== 0) {
+          return timeCmp;
+        }
+        return b.id.localeCompare(a.id);
+      });
+    }
 
     return sessions.slice(0, limit).map((session) => deepClone(session));
   }

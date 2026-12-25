@@ -6,6 +6,8 @@ import type {
   Product,
   StorageAdapter,
   StoredQuote,
+  SweepOptions,
+  SweepReport,
   ValidationIssue,
   WorkflowActor,
   WorkflowActorRole,
@@ -125,6 +127,19 @@ export interface KinetikPublicEstimatesConfig {
   defaultTenantId?: string;
 }
 
+export interface KinetikSweeperConfig {
+  /** Interval in milliseconds between automatic sweep runs. Must be a positive number. */
+  intervalMs: number;
+  /** Tenants to sweep on each tick. */
+  tenantIds: readonly string[];
+  /** Optional default sweep options passed to `sweep()` on each tick. */
+  options?: SweepOptions;
+  /** Optional callback invoked after each tenant sweep completes. */
+  onSweepComplete?: (report: SweepReport) => void;
+  /** Optional callback invoked if a tenant sweep throws an unexpected error. */
+  onSweepError?: (error: unknown, tenantId: string) => void;
+}
+
 export interface KinetikServerConfig {
   storage: StorageAdapter;
   payments: PaymentAdapter;
@@ -187,6 +202,11 @@ export interface KinetikServerConfig {
   auditSigningSecret?: string;
   /** Optional key identifier included in signed pricing audit records. */
   auditSigningKeyId?: string;
+  /**
+   * Optional periodic background sweeper configuration. Call `startSweeper()` to start and
+   * `stopSweeper()` to stop.
+   */
+  sweeper?: KinetikSweeperConfig;
   /**
    * Optional callback invoked when a request fails with an unhandled 500 error.
    * Receives the raw error and request context before a sanitized response is sent.

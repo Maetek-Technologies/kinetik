@@ -10,6 +10,8 @@ import type {
   RuleSet,
   SessionReplayResult,
   StockLevel,
+  SweepOptions,
+  SweepReport,
   ValidationIssue,
 } from '@maetek/kinetik-core';
 import { KinetikClientError } from './errors';
@@ -43,6 +45,7 @@ import type {
   SessionAuditResponse,
   SessionSubscription,
   StreamSessionOptions,
+  SweepResponse,
   UpdateCustomerMeRequest,
 } from './types';
 
@@ -123,6 +126,7 @@ export interface KinetikAdminClient {
   runReconciliation(
     options?: ReconciliationOptions & RequestOptions,
   ): Promise<ReconciliationReport>;
+  sweep(options?: SweepOptions & RequestOptions): Promise<SweepReport>;
   replaySession(
     sessionId: string,
     input?: ReplaySessionRequest,
@@ -301,6 +305,27 @@ export class KinetikClient {
             options,
           },
         );
+        return res.report;
+      },
+      sweep: async (options) => {
+        const res = await this.request<SweepResponse>('POST', '/v1/admin/sweep', {
+          body: {
+            ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+            ...(options?.skipTimeouts !== undefined ? { skipTimeouts: options.skipTimeouts } : {}),
+            ...(options?.skipReconciliation !== undefined
+              ? { skipReconciliation: options.skipReconciliation }
+              : {}),
+            ...(options?.timeoutLimit !== undefined ? { timeoutLimit: options.timeoutLimit } : {}),
+            ...(options?.maxAutoResumeAgeHours !== undefined
+              ? { maxAutoResumeAgeHours: options.maxAutoResumeAgeHours }
+              : {}),
+            ...(options?.holdWarningHours !== undefined
+              ? { holdWarningHours: options.holdWarningHours }
+              : {}),
+            ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+          },
+          options,
+        });
         return res.report;
       },
       replaySession: async (sessionId, input, options) => {

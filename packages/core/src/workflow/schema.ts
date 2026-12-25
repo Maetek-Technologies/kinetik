@@ -67,6 +67,14 @@ export const WorkflowTransitionSchema = z.object({
 
 export type WorkflowTransition = z.infer<typeof WorkflowTransitionSchema>;
 
+export const WorkflowStateTimeoutSchema = z.object({
+  afterSeconds: z.number().positive(),
+  event: z.string().min(1),
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type WorkflowStateTimeout = z.infer<typeof WorkflowStateTimeoutSchema>;
+
 export const WorkflowStateNodeSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
@@ -75,6 +83,7 @@ export const WorkflowStateNodeSchema = z.object({
   onEnterEffects: z.array(WorkflowEffectSchema).optional(),
   onExitEffects: z.array(WorkflowEffectSchema).optional(),
   transitions: z.array(WorkflowTransitionSchema).default([]),
+  timeout: WorkflowStateTimeoutSchema.optional(),
 });
 
 export type WorkflowStateNode = z.infer<typeof WorkflowStateNodeSchema>;
@@ -139,6 +148,19 @@ export function validateWorkflowGraph(workflow: {
         code: 'NON_TERMINAL_NO_TRANSITIONS',
         message: `Non-terminal state "${key}" must define at least one outgoing transition`,
       });
+    }
+
+    if (node.timeout) {
+      const hasSystemTimeoutTransition = node.transitions.some(
+        (t) => t.event === node.timeout?.event && t.allowedActors.includes('system'),
+      );
+      if (!hasSystemTimeoutTransition) {
+        issues.push({
+          path: `states.${key}.timeout.event`,
+          code: 'INVALID_TIMEOUT_EVENT',
+          message: `State "${key}" timeout event "${node.timeout.event}" must match a transition on "${key}" whose allowedActors includes "system"`,
+        });
+      }
     }
 
     for (let i = 0; i < node.transitions.length; i += 1) {
@@ -383,6 +405,8 @@ export const PendingTransitionSchema = z.object({
     currentState: z.string().min(1),
     status: z.enum(['active', 'completed']),
     operatorId: z.string().min(1).optional(),
+    stateEnteredAt: z.string().min(1).optional(),
+    stateTimeoutAt: z.string().min(1).nullable().optional(),
     context: z.record(z.string(), z.unknown()),
     history: z.array(TransitionHistoryEntrySchema),
     processedIdempotencyKeys: z.array(z.string()),
@@ -408,6 +432,10 @@ export const CheckoutSessionSchema = z.object({
   pendingTransition: PendingTransitionSchema.optional(),
   currentState: z.string().min(1),
   status: z.enum(['active', 'completed']),
+  /** Timestamp when the session entered `currentState`. */
+  stateEnteredAt: z.string().min(1).optional(),
+  /** ISO-8601 deadline when `currentState`'s declarative timeout becomes due, or null if none. */
+  stateTimeoutAt: z.string().min(1).nullable().optional(),
   context: z.record(z.string(), z.unknown()),
   history: z.array(TransitionHistoryEntrySchema),
   processedIdempotencyKeys: z.array(z.string()),

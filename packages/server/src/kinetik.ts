@@ -20,6 +20,8 @@ import {
   SavedAddressSchema,
   type StockLevel,
   type StoredQuote,
+  type SweepOptions,
+  type SweepReport,
   type WorkflowActor,
   buildPricingAuditRecord,
   canTransition,
@@ -47,12 +49,14 @@ import { trackedSku } from './services/inventory';
 import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
+import { sweepTenant } from './services/sweeper';
 import { TransitionRunner, withoutPending } from './services/transition-runner';
 import {
   type ApiSuccessEnvelope,
   type ExecutedEffectRecord,
   type KinetikAuthContext,
   type KinetikServerConfig,
+  type KinetikSweeperConfig,
   type PendingPayment,
   type SessionAction,
   isBackOfficeRole,
@@ -163,6 +167,8 @@ function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
     currentState,
     status,
     operatorId,
+    stateEnteredAt,
+    stateTimeoutAt,
     context,
     history,
     processedIdempotencyKeys,
@@ -172,6 +178,8 @@ function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
     currentState,
     status,
     ...(operatorId !== undefined ? { operatorId } : {}),
+    ...(stateEnteredAt !== undefined ? { stateEnteredAt } : {}),
+    ...(stateTimeoutAt !== undefined ? { stateTimeoutAt } : {}),
     context,
     history,
     processedIdempotencyKeys,
@@ -200,6 +208,8 @@ export class Kinetik {
   private readonly generateId: (prefix: string) => string;
   private readonly defaultQuoteTtlSeconds: number;
   private readonly runner: TransitionRunner;
+  private sweeperTimer: ReturnType<typeof setInterval> | null = null;
+  private sweeperInFlight = false;
 
   constructor(config: KinetikServerConfig) {
     this.config = config;
@@ -244,6 +254,109 @@ export class Kinetik {
       tenantId,
       options,
     );
+  }
+
+  /**
+   * Executes a unified tenant sweep: fires due declarative state timeouts as `system:timeout`
+   * through the CAS-safe transition pipeline, then runs `reconcile()`.
+   */
+  async sweep(tenantId: string, options?: SweepOptions): Promise<SweepReport> {
+    return sweepTenant(
+      {
+        storage: this.config.storage,
+        now: this.now,
+        loadSessionWorkflow: (session) => this.loadSessionWorkflow(session),
+        dispatchSystemEvent: async ({
+          tenantId: targetTenantId,
+          session,
+          workflow,
+          event,
+          payload,
+          actor,
+          idempotencyKey,
+        }) => {
+          const auth: KinetikAuthContext = {
+            userId: actor.id,
+            role: actor.role,
+            tenantId: targetTenantId,
+          };
+          const requestHash = await hashRequest(actor.id, { event, payload });
+          const result = await this.dispatchEventInternal({
+            auth,
+            session,
+            workflow,
+            eventName: event,
+            payload,
+            scopedEventKey: idempotencyKey,
+            requestHash,
+          });
+          return { session: result.session, replayed: result.replayed };
+        },
+        reconcile: (targetTenantId, reconcileOptions) =>
+          this.reconcile(targetTenantId, reconcileOptions),
+      },
+      tenantId,
+      options,
+    );
+  }
+
+  /**
+   * Starts the periodic background sweeper configured in `config.sweeper` (or the given override).
+   * Calls `.unref?.()` on the timer so Node processes and test runners do not hang on exit.
+   */
+  startSweeper(overrideConfig?: KinetikSweeperConfig): void {
+    const sweeperConfig = overrideConfig ?? this.config.sweeper;
+    if (!sweeperConfig) {
+      throw new KinetikError(
+        'INVALID_SWEEPER_CONFIG',
+        'Sweeper configuration with intervalMs and tenantIds is required to start the sweeper',
+      );
+    }
+    if (!Number.isFinite(sweeperConfig.intervalMs) || sweeperConfig.intervalMs <= 0) {
+      throw new KinetikError(
+        'INVALID_SWEEPER_CONFIG',
+        'Sweeper intervalMs must be a positive finite number',
+      );
+    }
+
+    this.stopSweeper();
+
+    const runTick = async () => {
+      if (this.sweeperInFlight) {
+        return;
+      }
+      this.sweeperInFlight = true;
+      try {
+        for (const tenantId of sweeperConfig.tenantIds) {
+          try {
+            const report = await this.sweep(tenantId, sweeperConfig.options);
+            sweeperConfig.onSweepComplete?.(report);
+          } catch (error) {
+            if (sweeperConfig.onSweepError) {
+              sweeperConfig.onSweepError(error, tenantId);
+            } else {
+              this.config.onError?.(error, { method: 'SWEEP', path: 'sweeper', tenantId });
+            }
+          }
+        }
+      } finally {
+        this.sweeperInFlight = false;
+      }
+    };
+
+    const timer = setInterval(() => {
+      void runTick();
+    }, sweeperConfig.intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.sweeperTimer = timer;
+  }
+
+  /** Stops the periodic background sweeper if it is running. */
+  stopSweeper(): void {
+    if (this.sweeperTimer !== null) {
+      clearInterval(this.sweeperTimer);
+      this.sweeperTimer = null;
+    }
   }
 
   private canOperatorAccessSession(
@@ -793,6 +906,114 @@ export class Kinetik {
     });
   }
 
+  /** Shared CAS-safe event transition pipeline used by HTTP event dispatch and system timeouts. */
+  private async dispatchEventInternal(params: {
+    auth: KinetikAuthContext;
+    session: CheckoutSession;
+    workflow: CheckoutWorkflow;
+    eventName: string;
+    payload: Record<string, unknown>;
+    scopedEventKey?: string;
+    requestHash: string;
+  }): Promise<{
+    session: CheckoutSession;
+    fromState: string;
+    effectsExecuted: ExecutedEffectRecord[];
+    replayed: boolean;
+    timestamp: string;
+  }> {
+    const { auth, workflow, eventName, payload, scopedEventKey, requestHash } = params;
+    let session = params.session;
+    const nowIso = this.now();
+    const actor: WorkflowActor = { id: auth.userId, role: auth.role };
+    const fromState = session.currentState;
+
+    this.requireUnlocked(session);
+
+    let finalSession: CheckoutSession;
+    let effectsExecuted: ExecutedEffectRecord[] = [];
+    let replayed = false;
+
+    const waiting = session.pendingTransition;
+    if (waiting?.awaitingPayment && waiting.kind === 'event') {
+      const isRetry =
+        waiting.event === eventName &&
+        (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
+      if (!isRetry) {
+        // The caller changed direction (e.g. another card or timeout). Check that the new event is
+        // valid before canceling the payment they were asked to authenticate.
+        transitionSession(workflow, session, {
+          event: eventName,
+          actor,
+          payload,
+          timestamp: nowIso,
+        });
+        session = await this.runner.abandon(
+          auth.tenantId,
+          session,
+          waiting,
+          waiting.awaitingPayment.paymentIntentId,
+        );
+      }
+    }
+
+    if (session.pendingTransition) {
+      const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
+        event: eventName,
+        payload,
+        idempotencyKey: scopedEventKey,
+        requestHash,
+      });
+      finalSession = result.session;
+      effectsExecuted = result.effectsExecuted;
+    } else {
+      const transitioned = transitionSession(workflow, session, {
+        event: eventName,
+        actor,
+        payload,
+        idempotencyKey: scopedEventKey,
+        timestamp: nowIso,
+      });
+      replayed = transitioned.replayed;
+      finalSession = transitioned.session;
+
+      if (!replayed) {
+        const result = await this.runner.start(auth.tenantId, session, {
+          kind: 'event',
+          event: eventName,
+          payload,
+          actor,
+          idempotencyKey: scopedEventKey,
+          requestHash,
+          startedAt: nowIso,
+          effects: transitioned.effectsToExecute,
+          outcome: toOutcome(transitioned.session),
+        });
+        finalSession = result.session;
+        effectsExecuted = result.effectsExecuted;
+      }
+    }
+
+    if (!replayed) {
+      await this.publishTransition(
+        finalSession,
+        eventName,
+        fromState,
+        actor,
+        effectsExecuted,
+        nowIso,
+      );
+    }
+
+    return {
+      session: finalSession,
+      fromState,
+      effectsExecuted,
+      replayed,
+      timestamp: nowIso,
+    };
+  }
+
   private registerErrorHandling(): void {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
@@ -1095,6 +1316,36 @@ export class Kinetik {
         holdWarningHours:
           body.holdWarningHours !== undefined ? (body.holdWarningHours as number) : undefined,
         limit: body.limit !== undefined ? (body.limit as number) : undefined,
+      });
+      return c.json(success({ report }));
+    });
+
+    // Unified sweep: due state timeouts + interrupted payment reconciliation
+    this.app.post('/v1/admin/sweep', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readOptionalJsonBody(c);
+      const parseOptionalBool = (field: string): boolean | undefined => {
+        if (body[field] === undefined) {
+          return undefined;
+        }
+        if (typeof body[field] !== 'boolean') {
+          throw new HttpError(400, 'INVALID_SWEEP_OPTIONS', `"${field}" must be a boolean`);
+        }
+        return body[field];
+      };
+      const report = await this.sweep(auth.tenantId, {
+        dryRun: parseOptionalBool('dryRun') ?? false,
+        skipTimeouts: parseOptionalBool('skipTimeouts'),
+        skipReconciliation: parseOptionalBool('skipReconciliation'),
+        ...(body.timeoutLimit !== undefined ? { timeoutLimit: body.timeoutLimit as number } : {}),
+        ...(body.maxAutoResumeAgeHours !== undefined
+          ? { maxAutoResumeAgeHours: body.maxAutoResumeAgeHours as number }
+          : {}),
+        ...(body.holdWarningHours !== undefined
+          ? { holdWarningHours: body.holdWarningHours as number }
+          : {}),
+        ...(body.limit !== undefined ? { limit: body.limit as number } : {}),
       });
       return c.json(success({ report }));
     });
@@ -2007,7 +2258,7 @@ export class Kinetik {
       const scope = `session_event:${sessionId}:${auth.userId}`;
       const scopedEventKey = idempotencyKey ? `${auth.userId}:${idempotencyKey}` : undefined;
 
-      let session = await this.loadSession(auth, sessionId, 'event');
+      const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
       const requestHash = await hashRequest(auth.userId, body);
 
@@ -2042,87 +2293,23 @@ export class Kinetik {
         );
       }
       const payload = isPlainRecord(body.payload) ? body.payload : {};
-
-      const nowIso = this.now();
       const actor: WorkflowActor = { id: auth.userId, role: auth.role };
-      const fromState = session.currentState;
 
-      this.requireUnlocked(session);
-
-      let finalSession: CheckoutSession;
-      let effectsExecuted: ExecutedEffectRecord[] = [];
-      let replayed = false;
-
-      const waiting = session.pendingTransition;
-      if (waiting?.awaitingPayment && waiting.kind === 'event') {
-        const isRetry =
-          waiting.event === eventName &&
-          (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
-        if (!isRetry) {
-          // The customer changed their mind, e.g. to another card. Check that the new event is
-          // valid before canceling the payment they were asked to authenticate.
-          transitionSession(workflow, session, {
-            event: eventName,
-            actor,
-            payload,
-            timestamp: nowIso,
-          });
-          session = await this.runner.abandon(
-            auth.tenantId,
-            session,
-            waiting,
-            waiting.awaitingPayment.paymentIntentId,
-          );
-        }
-      }
-
-      if (session.pendingTransition) {
-        const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
-          event: eventName,
-          payload,
-          idempotencyKey: scopedEventKey,
-          requestHash,
-        });
-        finalSession = result.session;
-        effectsExecuted = result.effectsExecuted;
-      } else {
-        const transitioned = transitionSession(workflow, session, {
-          event: eventName,
-          actor,
-          payload,
-          idempotencyKey: scopedEventKey,
-          timestamp: nowIso,
-        });
-        replayed = transitioned.replayed;
-        finalSession = transitioned.session;
-
-        if (!replayed) {
-          const result = await this.runner.start(auth.tenantId, session, {
-            kind: 'event',
-            event: eventName,
-            payload,
-            actor,
-            idempotencyKey: scopedEventKey,
-            requestHash,
-            startedAt: nowIso,
-            effects: transitioned.effectsToExecute,
-            outcome: toOutcome(transitioned.session),
-          });
-          finalSession = result.session;
-          effectsExecuted = result.effectsExecuted;
-        }
-      }
-
-      if (!replayed) {
-        await this.publishTransition(
-          finalSession,
-          eventName,
-          fromState,
-          actor,
-          effectsExecuted,
-          nowIso,
-        );
-      }
+      const {
+        session: finalSession,
+        fromState,
+        effectsExecuted,
+        replayed,
+        timestamp: nowIso,
+      } = await this.dispatchEventInternal({
+        auth,
+        session,
+        workflow,
+        eventName,
+        payload,
+        scopedEventKey,
+        requestHash,
+      });
 
       if (replayed) {
         c.header('X-Idempotency-Replayed', 'true');

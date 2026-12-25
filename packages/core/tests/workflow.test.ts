@@ -1003,4 +1003,186 @@ describe('checkout workflow state machine', () => {
       paymentCustomerId: 'cus_tnt_1_cust_1',
     });
   });
+
+  it('computes stateTimeoutAt on state entry and clears it when transitioning to a state without timeout', () => {
+    const timedWorkflow = validateWorkflow({
+      id: 'wf_timed_dispatch',
+      tenantId: 'tnt',
+      name: 'Timed Dispatch',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          uiStepSchema: { stepType: 'collect_inputs' },
+          timeout: {
+            afterSeconds: 120,
+            event: 'QUOTE_EXPIRED',
+            payload: { reason: 'quote_timeout' },
+          },
+          transitions: [
+            {
+              event: 'AUTHORIZE',
+              target: 'PreAuthHold',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+            {
+              event: 'QUOTE_EXPIRED',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+            },
+          ],
+        },
+        PreAuthHold: {
+          id: 'PreAuthHold',
+          label: 'Awaiting Driver',
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 300,
+            event: 'DISPATCH_TIMEOUT',
+            payload: { reason: 'no_driver_available' },
+          },
+          transitions: [
+            {
+              event: 'DRIVER_ACCEPTED',
+              target: 'InProgress',
+              allowedActors: ['operator'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+            {
+              event: 'DISPATCH_TIMEOUT',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+              effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        InProgress: {
+          id: 'InProgress',
+          label: 'In Progress',
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'COMPLETE',
+              target: 'Completed',
+              allowedActors: ['operator'],
+              effects: [{ type: 'CAPTURE_PAYMENT' }],
+            },
+          ],
+        },
+        Completed: {
+          id: 'Completed',
+          label: 'Completed',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+        },
+        Cancelled: {
+          id: 'Cancelled',
+          label: 'Cancelled',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+        },
+      },
+    });
+
+    const created = createCheckoutSession(timedWorkflow, {
+      id: 'sess_timed_1',
+      productId: metrorideStandardProduct.id,
+      timestamp: '2026-12-24T10:00:00.000Z',
+    });
+    expect(created.session.stateEnteredAt).toBe('2026-12-24T10:00:00.000Z');
+    expect(created.session.stateTimeoutAt).toBe('2026-12-24T10:02:00.000Z');
+
+    const held = transitionSession(timedWorkflow, created.session, {
+      event: 'AUTHORIZE',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00.000Z',
+    });
+    expect(held.session.currentState).toBe('PreAuthHold');
+    expect(held.session.stateEnteredAt).toBe('2026-12-24T10:01:00.000Z');
+    expect(held.session.stateTimeoutAt).toBe('2026-12-24T10:06:00.000Z');
+
+    const accepted = transitionSession(timedWorkflow, held.session, {
+      event: 'DRIVER_ACCEPTED',
+      actor: operator,
+      timestamp: '2026-12-24T10:02:30.000Z',
+    });
+    expect(accepted.session.currentState).toBe('InProgress');
+    expect(accepted.session.stateEnteredAt).toBe('2026-12-24T10:02:30.000Z');
+    expect(accepted.session.stateTimeoutAt).toBeNull();
+  });
+
+  it('rejects state timeout whose event has no system-allowed transition', () => {
+    const missingEventIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'NO_SUCH_EVENT' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(missingEventIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_EVENT');
+
+    const customerOnlyIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'CANCEL' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(customerOnlyIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_EVENT');
+
+    const parsed = safeValidateWorkflow({
+      id: 'wf_bad_timeout',
+      tenantId: 'tnt',
+      name: 'Bad Timeout',
+      version: 1,
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'CANCEL' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(parsed.success).toBe(false);
+  });
 });

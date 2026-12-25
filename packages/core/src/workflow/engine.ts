@@ -82,6 +82,17 @@ export function validateWorkflow(input: unknown): CheckoutWorkflow {
   return result.data;
 }
 
+function computeStateTimeoutAt(timestamp: string, afterSeconds: number): string {
+  const baseMs = Date.parse(timestamp);
+  if (!Number.isFinite(baseMs)) {
+    throw new KinetikWorkflowError(
+      'INVALID_WORKFLOW',
+      `Invalid timestamp "${timestamp}" when computing state timeout`,
+    );
+  }
+  return new Date(baseMs + afterSeconds * 1000).toISOString();
+}
+
 export function createCheckoutSession(
   workflowInput: CheckoutWorkflow,
   params: CreateCheckoutSessionParams,
@@ -100,6 +111,10 @@ export function createCheckoutSession(
     ? [...initialNode.onEnterEffects]
     : [];
 
+  const stateTimeoutAt = initialNode.timeout
+    ? computeStateTimeoutAt(params.timestamp, initialNode.timeout.afterSeconds)
+    : null;
+
   const session: CheckoutSession = {
     id: params.id,
     tenantId: workflow.tenantId,
@@ -110,6 +125,8 @@ export function createCheckoutSession(
     customerId: params.customerId,
     currentState: workflow.initialState,
     status: initialNode.terminal ? 'completed' : 'active',
+    stateEnteredAt: params.timestamp,
+    stateTimeoutAt,
     context: params.initialContext ? { ...params.initialContext } : {},
     history: [],
     processedIdempotencyKeys: [],
@@ -430,10 +447,16 @@ export function transitionSession(
     ? [...session.processedIdempotencyKeys, request.idempotencyKey]
     : [...session.processedIdempotencyKeys];
 
+  const stateTimeoutAt = targetNode.timeout
+    ? computeStateTimeoutAt(request.timestamp, targetNode.timeout.afterSeconds)
+    : null;
+
   const nextSession: CheckoutSession = {
     ...session,
     currentState: transition.target,
     status: targetNode.terminal ? 'completed' : 'active',
+    stateEnteredAt: request.timestamp,
+    stateTimeoutAt,
     context: nextContext,
     history: [...session.history, historyEntry],
     processedIdempotencyKeys: nextIdempotencyKeys,

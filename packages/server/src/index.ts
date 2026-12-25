@@ -20,6 +20,12 @@ export {
   type ExecuteEffectsResult,
 } from './services/effect-executor';
 export {
+  DEFAULT_SWEEP_TIMEOUT_LIMIT,
+  SYSTEM_TIMEOUT_ACTOR,
+  sweepTenant,
+  type SweeperDependencies,
+} from './services/sweeper';
+export {
   isBackOfficeRole,
   type ApiErrorEnvelope,
   type ApiErrorPayload,
@@ -34,6 +40,7 @@ export {
   type KinetikCorsConfig,
   type KinetikPublicEstimatesConfig,
   type KinetikServerConfig,
+  type KinetikSweeperConfig,
   type PendingPayment,
   type PricingContextRequest,
   type PricingContextResolver,

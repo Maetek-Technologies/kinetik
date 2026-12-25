@@ -532,6 +532,87 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('filters sessions by dueTimeoutBefore and clears stateTimeoutAt on CAS updates', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const base: CheckoutSession = {
+          id: 'sess_t1',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'PreAuthHold',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-24T10:00:00.000Z',
+          updatedAt: '2026-12-24T10:00:00.000Z',
+        };
+
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_overdue_early',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:02:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_overdue_late',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:05:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_future',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:20:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_no_timeout',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: null,
+        });
+        await adapter.saveSession('tnt_2', {
+          ...base,
+          id: 'sess_other_tenant_overdue',
+          tenantId: 'tnt_2',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:01:00.000Z',
+        });
+
+        const due = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+        });
+        expect(due.map((s) => s.id)).toEqual(['sess_overdue_early', 'sess_overdue_late']);
+
+        // Clearing stateTimeoutAt via compareAndSaveSession removes it from dueTimeoutBefore queries
+        const cleared = await adapter.compareAndSaveSession(
+          'tnt_1',
+          {
+            ...base,
+            id: 'sess_overdue_early',
+            currentState: 'Done',
+            status: 'completed',
+            revision: 1,
+            stateEnteredAt: '2026-12-24T10:05:00.000Z',
+            stateTimeoutAt: null,
+            updatedAt: '2026-12-24T10:05:00.000Z',
+          },
+          0,
+        );
+        expect(cleared).toBe(true);
+
+        const dueAfterClear = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+        });
+        expect(dueAfterClear.map((s) => s.id)).toEqual(['sess_overdue_late']);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -867,6 +948,56 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         }),
       ]);
       expect([s1.status, s2.status].sort()).toEqual([201, 409]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('filters sessions by dueTimeoutBefore using state_timeout_at index', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const base: CheckoutSession = {
+        id: 'sess_idx_1',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        currentState: 'PreAuthHold',
+        status: 'active',
+        context: {},
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-24T10:00:00.000Z',
+        updatedAt: '2026-12-24T10:00:00.000Z',
+      };
+
+      await storage.saveSession('tnt_1', {
+        ...base,
+        id: 'sess_idx_due',
+        stateEnteredAt: '2026-12-24T10:00:00.000Z',
+        stateTimeoutAt: '2026-12-24T10:03:00.000Z',
+      });
+      await storage.saveSession('tnt_1', {
+        ...base,
+        id: 'sess_idx_future',
+        stateEnteredAt: '2026-12-24T10:00:00.000Z',
+        stateTimeoutAt: '2026-12-24T10:30:00.000Z',
+      });
+
+      const idxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_sessions' AND indexname = 'kinetik_sessions_timeout_idx'`,
+      );
+      expect(idxRes.rows).toHaveLength(1);
+      expect(idxRes.rows[0]?.indexdef).toContain('state_timeout_at IS NOT NULL');
+
+      const due = await storage.listSessions('tnt_1', {
+        dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+      });
+      expect(due.map((s) => s.id)).toEqual(['sess_idx_due']);
     } finally {
       await client.close();
     }

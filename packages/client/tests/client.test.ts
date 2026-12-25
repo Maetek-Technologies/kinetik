@@ -526,4 +526,14 @@ describe('@maetek/kinetik-client', () => {
     });
     expect(second.estimate.totalMinor).toBe(1200);
   });
+
+  it('calls POST /v1/admin/sweep via admin.sweep()', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const report = await admin.admin.sweep({ dryRun: true });
+    expect(report.tenantId).toBe(TENANT_ID);
+    expect(report.dryRun).toBe(true);
+    expect(report.summary.scannedTimeoutCount).toBe(0);
+    expect(report.reconciliation?.dryRun).toBe(true);
+  });
 });

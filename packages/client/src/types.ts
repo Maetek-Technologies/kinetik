@@ -16,6 +16,7 @@ import type {
   SavedAddress,
   SessionReplayResult,
   StoredQuote,
+  SweepReport,
   UiStep,
   WorkflowEffectType,
   WorkflowTransition,
@@ -58,6 +59,10 @@ export interface CatalogProductResponse {
 
 export interface ReconciliationResponse {
   report: ReconciliationReport;
+}
+
+export interface SweepResponse {
+  report: SweepReport;
 }
 
 export interface SessionAuditResponse {
