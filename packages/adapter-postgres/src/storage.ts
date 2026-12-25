@@ -690,10 +690,11 @@ export class PostgresStorageAdapter implements StorageAdapter {
       return updated.length > 0;
     }
 
-    const lockKey = `${tenantId}:${operatorClaim.operatorId}`;
     return this.db.transaction(
       async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`);
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${tenantId}::text), hashtext(${operatorClaim.operatorId}::text))`,
+        );
 
         if (expectedRevision === null) {
           const existing = await tx

@@ -780,4 +780,23 @@ describe('maxActiveSessionsPerOperator', () => {
     });
     expect(reclaim.status).toBe(200);
   });
+
+  it('rejects non-positive or non-integer maxActiveSessionsPerOperator at server construction', () => {
+    for (const invalid of [0, -1, Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createKinetikServer({
+          storage: new MemoryStorageAdapter(),
+          payments: new MemoryPaymentAdapter(),
+          eventBus: new MemoryEventBusAdapter(),
+          auth: { verifyRequest: () => null },
+          maxActiveSessionsPerOperator: invalid,
+        }),
+      ).toThrow(
+        expect.objectContaining({
+          code: 'INVALID_CONFIG',
+          message: 'maxActiveSessionsPerOperator must be a positive integer',
+        }),
+      );
+    }
+  });
 });

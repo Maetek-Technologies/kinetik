@@ -1358,9 +1358,19 @@ describe('StripePaymentAdapter.parseWebhook', () => {
       { ...valid, body: valid.body.replace('sess_1', 'sess_2') },
       { ...valid, getHeader: () => undefined },
     ]) {
-      expect(() => adapter.parseWebhook(forged)).toThrow(
-        expect.objectContaining({ code: 'WEBHOOK_SIGNATURE_INVALID' }),
-      );
+      let caught: unknown;
+      try {
+        adapter.parseWebhook(forged);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toMatchObject({
+        code: 'WEBHOOK_SIGNATURE_INVALID',
+        message: 'Invalid webhook signature.',
+      });
+      const descriptor = Object.getOwnPropertyDescriptor(caught as object, 'cause');
+      expect(descriptor?.enumerable).toBe(false);
+      expect(descriptor?.value).toBeInstanceOf(Error);
     }
     const unconfigured = new StripePaymentAdapter({ apiKey: 'sk_test_unused' });
     expect(() => unconfigured.parseWebhook(valid)).toThrow(/webhookSecret/);

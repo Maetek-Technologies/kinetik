@@ -25,6 +25,7 @@ pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard, XL & pro
 | `NODE_ENV` | Set `production` to enforce locked-down Bearer tokens (disables demo tokens) |
 | `DATABASE_URL` | Optional PostgreSQL connection string (`PostgresStorageAdapter` + `bootstrapKinetikSchema`) |
 | `KINETIK_ADMIN_TOKEN` | Required in production (`>= 16` chars) |
+| `KINETIK_AUDITOR_TOKEN` | Optional read-only `'auditor'` Bearer token (recommended for live `kinetik mcp`) |
 | `KINETIK_OPERATOR_TOKEN` | Optional operator/driver Bearer token |
 | `KINETIK_CUSTOMER_TOKEN` | Optional customer/rider Bearer token |
 | `CORS_ORIGINS` | Comma-separated allowed browser origins |
@@ -41,5 +42,6 @@ pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard, XL & pro
 | Role | Token |
 | --- | --- |
 | Admin | `Bearer metroride_admin` |
+| Auditor (read-only) | `Bearer metroride_auditor` |
 | Rider (Customer) | `Bearer metroride_rider` |
 | Driver (Operator) | `Bearer metroride_driver` |

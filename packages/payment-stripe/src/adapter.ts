@@ -777,8 +777,10 @@ export class StripePaymentAdapter implements PaymentAdapter {
     try {
       return this.client.webhooks.constructEvent(payload, signature, webhookSecret);
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Invalid Stripe webhook signature';
-      throw new KinetikError('WEBHOOK_SIGNATURE_INVALID', message);
+      throw attachCause(
+        new KinetikError('WEBHOOK_SIGNATURE_INVALID', 'Invalid webhook signature.'),
+        error,
+      );
     }
   }
 }

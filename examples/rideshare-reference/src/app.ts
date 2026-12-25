@@ -27,6 +27,7 @@ import { resolveMetroRidePricing } from './metroride-pricing';
 
 export interface MetroRideTokenSet {
   admin?: string;
+  auditor?: string;
   rider?: string;
   driver?: string;
 }
@@ -67,6 +68,13 @@ function buildTokenDirectory(tokens?: MetroRideTokenSet): Record<string, Kinetik
     directory[effective.admin] = {
       userId: 'usr_admin',
       role: 'admin',
+      tenantId: METRORIDE_TENANT_ID,
+    };
+  }
+  if (effective.auditor) {
+    directory[effective.auditor] = {
+      userId: 'usr_auditor',
+      role: 'auditor',
       tenantId: METRORIDE_TENANT_ID,
     };
   }
