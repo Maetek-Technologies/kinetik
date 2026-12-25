@@ -9,8 +9,8 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { describe, expect, it } from 'vitest';
-import { type KinetikAuthContext, createKinetikServer } from '../src';
+import { describe, expect, it, vi } from 'vitest';
+import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
 
 interface ParsedFrame {
   id: string;
@@ -67,7 +67,7 @@ async function readFrames(
   return parseSseFrames(buffer);
 }
 
-async function createStreamFixture() {
+async function createStreamFixture(overrides: Partial<KinetikServerConfig> = {}) {
   const storage = new MemoryStorageAdapter();
   const payments = new MemoryPaymentAdapter();
   const eventBus = new MemoryEventBusAdapter();
@@ -183,6 +183,7 @@ async function createStreamFixture() {
     auth: {
       verifyRequest: (req) => tokens[req.headers.get('Authorization') ?? ''] ?? null,
     },
+    ...overrides,
   });
 
   async function createSessionFor(bearer: string): Promise<string> {
@@ -331,5 +332,100 @@ describe('GET /v1/admin/events/stream', () => {
 
     const unauthRes = await server.app.request('/v1/admin/events/stream');
     expect(unauthRes.status).toBe(401);
+  });
+
+  it('emits : keep-alive SSE comment frames on sseKeepAliveMs interval and cleans up on abort', async () => {
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    try {
+      const { server, createSessionFor } = await createStreamFixture({
+        sseKeepAliveMs: 25,
+      });
+      const sessionId = await createSessionFor('Bearer rider1');
+
+      const adminController = new AbortController();
+      const adminRes = await server.fetch(
+        new Request('http://localhost/v1/admin/events/stream', {
+          headers: { Authorization: 'Bearer admin' },
+          signal: adminController.signal,
+        }),
+      );
+      expect(adminRes.status).toBe(200);
+
+      const sessionController = new AbortController();
+      const sessionRes = await server.fetch(
+        new Request(`http://localhost/v1/checkout/sessions/${sessionId}/stream`, {
+          headers: { Authorization: 'Bearer rider1' },
+          signal: sessionController.signal,
+        }),
+      );
+      expect(sessionRes.status).toBe(200);
+
+      const collectRawUntilAbort = async (response: Response) => {
+        const reader = response.body?.getReader();
+        expect(reader).toBeDefined();
+        const decoder = new TextDecoder();
+        let raw = '';
+        while (true) {
+          const chunk = await reader?.read();
+          if (!chunk || chunk.done) {
+            break;
+          }
+          raw += decoder.decode(chunk.value, { stream: true });
+        }
+        return raw;
+      };
+
+      const adminReadPromise = collectRawUntilAbort(adminRes);
+      const sessionReadPromise = collectRawUntilAbort(sessionRes);
+
+      await new Promise((resolve) => setTimeout(resolve, 85));
+      const clearsBeforeAbort = clearIntervalSpy.mock.calls.length;
+
+      adminController.abort();
+      sessionController.abort();
+
+      const [adminRaw, sessionRaw] = await Promise.all([adminReadPromise, sessionReadPromise]);
+
+      expect(adminRaw).toContain(': connected\n\n');
+      expect(adminRaw).toContain(': keep-alive\n\n');
+      expect(adminRaw.split(': keep-alive\n\n').length - 1).toBeGreaterThanOrEqual(2);
+
+      expect(sessionRaw).toContain('event: session.snapshot\n');
+      expect(sessionRaw).toContain(': keep-alive\n\n');
+      expect(sessionRaw.split(': keep-alive\n\n').length - 1).toBeGreaterThanOrEqual(2);
+
+      expect(clearIntervalSpy.mock.calls.length - clearsBeforeAbort).toBeGreaterThanOrEqual(2);
+
+      // Verify ReadableStream.cancel() also clears the keep-alive interval
+      const cancelRes = await server.fetch(
+        new Request('http://localhost/v1/admin/events/stream', {
+          headers: { Authorization: 'Bearer admin' },
+        }),
+      );
+      const cancelReader = cancelRes.body?.getReader();
+      expect(cancelReader).toBeDefined();
+      const clearsBeforeCancel = clearIntervalSpy.mock.calls.length;
+      await cancelReader?.cancel();
+      expect(clearIntervalSpy.mock.calls.length - clearsBeforeCancel).toBeGreaterThanOrEqual(1);
+
+      // Verify sseKeepAliveMs: 0 disables keep-alive heartbeats
+      const { server: disabledServer } = await createStreamFixture({
+        sseKeepAliveMs: 0,
+      });
+      const disabledController = new AbortController();
+      const disabledRes = await disabledServer.fetch(
+        new Request('http://localhost/v1/admin/events/stream', {
+          headers: { Authorization: 'Bearer admin' },
+          signal: disabledController.signal,
+        }),
+      );
+      const disabledReadPromise = collectRawUntilAbort(disabledRes);
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      disabledController.abort();
+      const disabledRaw = await disabledReadPromise;
+      expect(disabledRaw).toBe(': connected\n\n');
+    } finally {
+      clearIntervalSpy.mockRestore();
+    }
   });
 });

@@ -187,16 +187,120 @@ function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
   };
 }
 
-function formatSseFrame(event: {
+interface SseFramePayload {
   id: string;
   type: string;
   timestamp: string;
   sessionId: string;
   tenantId: string;
   data: Record<string, unknown>;
-}): string {
+}
+
+interface SseStreamWriter {
+  sendEvent: (event: SseFramePayload) => void;
+  sendComment: (comment: string) => void;
+}
+
+function formatSseFrame(event: SseFramePayload): string {
   const payload = JSON.stringify(event);
   return `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`;
+}
+
+const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
+
+function createSseResponse(
+  reqSignal: AbortSignal,
+  keepAliveMs: number,
+  subscribe: (writer: SseStreamWriter) => () => void,
+): Response {
+  const encoder = new TextEncoder();
+  let unsubscribe: (() => void) | null = null;
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  let onAbort: (() => void) | null = null;
+  let closed = false;
+
+  const cleanup = () => {
+    closed = true;
+    if (keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    if (onAbort !== null) {
+      reqSignal.removeEventListener('abort', onAbort);
+      onAbort = null;
+    }
+    if (unsubscribe !== null) {
+      const unsub = unsubscribe;
+      unsubscribe = null;
+      unsub();
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      const enqueueRaw = (raw: string) => {
+        if (closed) {
+          return;
+        }
+        try {
+          controller.enqueue(encoder.encode(raw));
+        } catch {
+          cleanup();
+        }
+      };
+
+      const writer: SseStreamWriter = {
+        sendEvent: (event) => enqueueRaw(formatSseFrame(event)),
+        sendComment: (comment) => enqueueRaw(`: ${comment}\n\n`),
+      };
+
+      unsubscribe = subscribe(writer);
+      if (closed) {
+        cleanup();
+        return;
+      }
+
+      if (reqSignal.aborted) {
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // stream already closed
+        }
+        return;
+      }
+
+      onAbort = () => {
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // stream already closed
+        }
+      };
+      reqSignal.addEventListener('abort', onAbort, { once: true });
+
+      if (Number.isFinite(keepAliveMs) && keepAliveMs > 0) {
+        const timer = setInterval(() => {
+          writer.sendComment('keep-alive');
+        }, keepAliveMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        keepAliveTimer = timer;
+      }
+    },
+    cancel: () => {
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    },
+  });
 }
 
 export class Kinetik {
@@ -2402,96 +2506,24 @@ export class Kinetik {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
       const session = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
+      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
 
-      const encoder = new TextEncoder();
-      let unsubscribe: (() => void) | null = null;
-      let closed = false;
+      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+        // Subscribe before sending snapshot so no in-flight transition is missed.
+        const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
+          writer.sendEvent(event);
+        });
 
-      const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          const cleanup = () => {
-            if (closed) {
-              return;
-            }
-            closed = true;
-            if (unsubscribe) {
-              unsubscribe();
-              unsubscribe = null;
-            }
-          };
+        writer.sendEvent({
+          id: this.generateId('evt'),
+          type: 'session.snapshot',
+          tenantId: auth.tenantId,
+          sessionId: session.id,
+          timestamp: this.now(),
+          data: { session },
+        });
 
-          const enqueueEvent = (event: {
-            id: string;
-            type: string;
-            timestamp: string;
-            sessionId: string;
-            tenantId: string;
-            data: Record<string, unknown>;
-          }) => {
-            if (closed) {
-              return;
-            }
-            try {
-              controller.enqueue(encoder.encode(formatSseFrame(event)));
-            } catch {
-              cleanup();
-            }
-          };
-
-          // Subscribe before sending snapshot so no in-flight transition is missed.
-          unsubscribe = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
-            enqueueEvent(event);
-          });
-
-          enqueueEvent({
-            id: this.generateId('evt'),
-            type: 'session.snapshot',
-            tenantId: auth.tenantId,
-            sessionId: session.id,
-            timestamp: this.now(),
-            data: { session },
-          });
-
-          const signal = c.req.raw.signal;
-          if (signal.aborted) {
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // stream already closed
-            }
-            return;
-          }
-
-          signal.addEventListener(
-            'abort',
-            () => {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // stream already closed
-              }
-            },
-            { once: true },
-          );
-        },
-        cancel: () => {
-          closed = true;
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = null;
-          }
-        },
-      });
-
-      return new Response(stream, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-        },
+        return unsub;
       });
     });
 
@@ -2515,95 +2547,18 @@ export class Kinetik {
               .filter((entry) => entry.length > 0),
           )
         : null;
+      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
 
-      const encoder = new TextEncoder();
-      let unsubscribe: (() => void) | null = null;
-      let closed = false;
-
-      const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          const cleanup = () => {
-            if (closed) {
-              return;
-            }
-            closed = true;
-            if (unsubscribe) {
-              unsubscribe();
-              unsubscribe = null;
-            }
-          };
-
-          const enqueueEvent = (event: {
-            id: string;
-            type: string;
-            timestamp: string;
-            sessionId: string;
-            tenantId: string;
-            data: Record<string, unknown>;
-          }) => {
-            if (closed) {
-              return;
-            }
-            try {
-              controller.enqueue(encoder.encode(formatSseFrame(event)));
-            } catch {
-              cleanup();
-            }
-          };
-
-          unsubscribe = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
-            if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
-              return;
-            }
-            enqueueEvent(event);
-          });
-
-          try {
-            controller.enqueue(encoder.encode(': connected\n\n'));
-          } catch {
-            cleanup();
-          }
-
-          const signal = c.req.raw.signal;
-          if (signal.aborted) {
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // stream already closed
-            }
+      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+        const unsub = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+          if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
             return;
           }
+          writer.sendEvent(event);
+        });
 
-          signal.addEventListener(
-            'abort',
-            () => {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // stream already closed
-              }
-            },
-            { once: true },
-          );
-        },
-        cancel: () => {
-          closed = true;
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = null;
-          }
-        },
-      });
-
-      return new Response(stream, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-        },
+        writer.sendComment('connected');
+        return unsub;
       });
     });
   }

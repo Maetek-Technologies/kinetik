@@ -1,6 +1,11 @@
 import type { KinetikStreamEvent } from '@maetek/kinetik-core';
 import { KinetikClientError } from './errors';
-import type { FetchLike, SessionSubscription, StreamSessionOptions } from './types';
+import type {
+  FetchLike,
+  SessionSubscription,
+  StreamConnectionState,
+  StreamSessionOptions,
+} from './types';
 
 export interface ParsedSseFrame {
   id?: string;
@@ -105,15 +110,27 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+
 export function subscribeToSessionStream(params: SubscribeStreamParams): SessionSubscription {
   const { url, fetchImpl, buildHeaders, options } = params;
   const initialRetryDelayMs = options.initialRetryDelayMs ?? 250;
   const maxRetryDelayMs = options.maxRetryDelayMs ?? 5000;
   const maxRetries = options.maxRetries;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const useIdleWatchdog = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0;
 
   const controller = new AbortController();
   let closed = false;
   let lastEventId = options.lastEventId;
+  let currentState: StreamConnectionState | null = null;
+
+  const emitState = (next: StreamConnectionState) => {
+    if (currentState !== next) {
+      currentState = next;
+      options.onStateChange?.(next);
+    }
+  };
 
   const onExternalAbort = () => {
     closed = true;
@@ -143,7 +160,51 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
     let totalReconnects = 0;
 
     while (!closed && !controller.signal.aborted) {
-      options.onStateChange?.(totalReconnects === 0 ? 'connecting' : 'reconnecting');
+      emitState(totalReconnects === 0 ? 'connecting' : 'reconnecting');
+
+      const attemptController = new AbortController();
+      let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleTimedOut = false;
+
+      const clearWatchdog = () => {
+        if (watchdogTimer !== null) {
+          clearTimeout(watchdogTimer);
+          watchdogTimer = null;
+        }
+      };
+
+      const onOuterAbort = () => {
+        clearWatchdog();
+        attemptController.abort();
+        if (activeReader !== null) {
+          void activeReader.cancel().catch(() => {});
+        }
+      };
+
+      if (controller.signal.aborted) {
+        attemptController.abort();
+      } else {
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+
+      const resetWatchdog = () => {
+        clearWatchdog();
+        if (!useIdleWatchdog || closed || attemptController.signal.aborted) {
+          return;
+        }
+        watchdogTimer = setTimeout(() => {
+          watchdogTimer = null;
+          if (closed || controller.signal.aborted) {
+            return;
+          }
+          idleTimedOut = true;
+          attemptController.abort();
+          if (activeReader !== null) {
+            void activeReader.cancel().catch(() => {});
+          }
+        }, idleTimeoutMs);
+      };
 
       try {
         const headers = await buildHeaders();
@@ -155,7 +216,7 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
         const response = await fetchImpl(url, {
           method: 'GET',
           headers,
-          signal: controller.signal,
+          signal: attemptController.signal,
         });
 
         if (!response.ok) {
@@ -186,18 +247,23 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
         }
 
         retryAttempt = 0;
-        options.onStateChange?.('open');
+        emitState('open');
 
         const reader = response.body.getReader();
+        activeReader = reader;
         const decoder = new TextDecoder();
         let buffer = '';
 
         try {
-          while (!closed && !controller.signal.aborted) {
+          resetWatchdog();
+          while (!closed && !attemptController.signal.aborted) {
             const result = await reader.read();
             if (result.done) {
+              clearWatchdog();
               break;
             }
+            resetWatchdog();
+
             const chunk = decoder.decode(result.value, { stream: true });
             const parsed = parseSseChunk(buffer, chunk);
             buffer = parsed.remainder;
@@ -215,13 +281,23 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
             }
           }
         } finally {
+          clearWatchdog();
+          activeReader = null;
           reader.releaseLock();
         }
       } catch (err) {
-        if (closed || controller.signal.aborted || isAbortError(err)) {
+        if (closed || controller.signal.aborted) {
           break;
         }
-        options.onError?.(err);
+        if (!idleTimedOut && isAbortError(err)) {
+          break;
+        }
+        if (!idleTimedOut) {
+          options.onError?.(err);
+        }
+      } finally {
+        clearWatchdog();
+        controller.signal.removeEventListener('abort', onOuterAbort);
       }
 
       if (closed || controller.signal.aborted) {
@@ -234,13 +310,13 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
         break;
       }
 
-      options.onStateChange?.('reconnecting');
+      emitState('reconnecting');
       const delay = Math.min(maxRetryDelayMs, initialRetryDelayMs * 2 ** (retryAttempt - 1));
       await sleep(delay, controller.signal);
     }
 
     options.signal?.removeEventListener('abort', onExternalAbort);
-    options.onStateChange?.('closed');
+    emitState('closed');
   };
 
   return {

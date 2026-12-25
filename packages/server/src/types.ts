@@ -208,6 +208,11 @@ export interface KinetikServerConfig {
    */
   sweeper?: KinetikSweeperConfig;
   /**
+   * Interval in milliseconds between `: keep-alive\n\n` SSE comment heartbeats emitted on
+   * session and admin SSE streams. Pass `0` to disable. Default: `15_000`.
+   */
+  sseKeepAliveMs?: number;
+  /**
    * Optional callback invoked when a request fails with an unhandled 500 error.
    * Receives the raw error and request context before a sanitized response is sent.
    */

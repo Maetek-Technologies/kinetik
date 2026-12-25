@@ -229,6 +229,12 @@ export interface StreamSessionOptions {
   initialRetryDelayMs?: number;
   maxRetryDelayMs?: number;
   maxRetries?: number;
+  /**
+   * Maximum milliseconds an open SSE stream may remain silent (receiving neither data frames
+   * nor `: keep-alive` comments) before aborting the connection and reconnecting.
+   * Pass `0` to disable. Default: `45_000`.
+   */
+  idleTimeoutMs?: number;
   lastEventId?: string;
   signal?: AbortSignal;
 }
