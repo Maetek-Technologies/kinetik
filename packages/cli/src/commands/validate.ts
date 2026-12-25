@@ -1,13 +1,20 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
+  type CheckoutWorkflow,
+  type WorkflowEffect,
   safeValidateProduct,
   safeValidateRuleSet,
   safeValidateWorkflow,
   validateWorkflowGraph,
 } from '@maetek/kinetik-core';
 import { safeValidateScreenArchetype } from '@maetek/kinetik-ui/archetypes';
-import { KINETIK_CONFIG_FILENAME, KinetikConfigSchema, loadKinetikConfig } from '../config';
+import {
+  KINETIK_CONFIG_FILENAME,
+  type KinetikConfig,
+  KinetikConfigSchema,
+  loadKinetikConfig,
+} from '../config';
 
 export type ValidationKind = 'config' | 'product' | 'ruleset' | 'workflow' | 'screen';
 
@@ -21,6 +28,7 @@ export interface DocumentValidationResult {
   valid: boolean;
   kind: ValidationKind;
   issues: StructuredIssue[];
+  requiredCustomEffects?: string[];
 }
 
 export interface FileValidationResult extends DocumentValidationResult {
@@ -32,6 +40,8 @@ export interface ValidateCommandOptions {
   configPath?: string;
   file?: string;
   kind?: ValidationKind;
+  strict?: boolean;
+  registeredCustomEffects?: string[];
 }
 
 export interface ValidateCommandResult {
@@ -41,12 +51,83 @@ export interface ValidateCommandResult {
   validCount: number;
   invalidCount: number;
   results: FileValidationResult[];
+  warnings: StructuredIssue[];
+}
+
+export interface CustomEffectCollectionResult {
+  requiredCustomEffects: string[];
+  issues: StructuredIssue[];
+}
+
+/**
+ * Inspects `onEnterEffects`, `onExitEffects`, and `transition.effects` across a workflow,
+ * returning the sorted unique list of `CUSTOM` effect handler names and any static issues.
+ */
+export function collectCustomEffectNames(
+  workflow: Pick<CheckoutWorkflow, 'states'>,
+  registeredCustomEffects?: readonly string[],
+): CustomEffectCollectionResult {
+  const names = new Set<string>();
+  const issues: StructuredIssue[] = [];
+  const registered =
+    registeredCustomEffects !== undefined ? new Set(registeredCustomEffects) : undefined;
+
+  const inspectEffects = (effects: readonly WorkflowEffect[] | undefined, basePath: string) => {
+    if (!effects) {
+      return;
+    }
+    for (let i = 0; i < effects.length; i += 1) {
+      const effect = effects[i];
+      if (!effect || effect.type !== 'CUSTOM') {
+        continue;
+      }
+      const rawName = effect.params?.name;
+      const namePath = `${basePath}.${i}.params.name`;
+      if (typeof rawName !== 'string' || rawName.trim().length === 0) {
+        issues.push({
+          code: 'MISSING_CUSTOM_EFFECT_NAME',
+          path: namePath,
+          message: `CUSTOM workflow effect at "${basePath}.${i}" must specify a non-empty string params.name.`,
+        });
+        continue;
+      }
+      names.add(rawName);
+      if (registered !== undefined && !registered.has(rawName)) {
+        issues.push({
+          code: 'UNKNOWN_CUSTOM_EFFECT',
+          path: namePath,
+          message: `CUSTOM workflow effect "${rawName}" is not in registeredCustomEffects.`,
+        });
+      }
+    }
+  };
+
+  for (const [stateKey, node] of Object.entries(workflow.states)) {
+    if (!node) {
+      continue;
+    }
+    inspectEffects(node.onEnterEffects, `states.${stateKey}.onEnterEffects`);
+    inspectEffects(node.onExitEffects, `states.${stateKey}.onExitEffects`);
+    for (let tIdx = 0; tIdx < node.transitions.length; tIdx += 1) {
+      const transition = node.transitions[tIdx];
+      if (!transition) {
+        continue;
+      }
+      inspectEffects(transition.effects, `states.${stateKey}.transitions.${tIdx}.effects`);
+    }
+  }
+
+  return {
+    requiredCustomEffects: Array.from(names).sort(),
+    issues,
+  };
 }
 
 /** Pure domain document validator reused by both the CLI and `kinetik mcp`. */
 export function validateDomainDocument(
   kind: ValidationKind,
   raw: unknown,
+  options?: { registeredCustomEffects?: readonly string[] },
 ): DocumentValidationResult {
   if (kind === 'config') {
     const parsed = KinetikConfigSchema.safeParse(raw);
@@ -111,19 +192,22 @@ export function validateDomainDocument(
     }
 
     const graphIssues = validateWorkflowGraph(parsed.data);
-    if (graphIssues.length > 0) {
-      return {
-        valid: false,
-        kind,
-        issues: graphIssues.map((issue) => ({
-          code: issue.code,
-          path: issue.path || '$',
-          message: issue.message,
-        })),
-      };
-    }
+    const customEffects = collectCustomEffectNames(parsed.data, options?.registeredCustomEffects);
+    const issues: StructuredIssue[] = [
+      ...graphIssues.map((issue) => ({
+        code: issue.code,
+        path: issue.path || '$',
+        message: issue.message,
+      })),
+      ...customEffects.issues,
+    ];
 
-    return { valid: true, kind, issues: [] };
+    return {
+      valid: issues.length === 0,
+      kind,
+      issues,
+      requiredCustomEffects: customEffects.requiredCustomEffects,
+    };
   }
 
   const screenResult = safeValidateScreenArchetype(raw);
@@ -157,11 +241,15 @@ function collectJsonFiles(dirPath: string): string[] {
   return results.sort();
 }
 
-function validateJsonFile(filePath: string, kind: ValidationKind): FileValidationResult {
+function validateJsonFile(
+  filePath: string,
+  kind: ValidationKind,
+  options?: { registeredCustomEffects?: readonly string[] },
+): FileValidationResult {
   try {
     const content = readFileSync(filePath, 'utf8');
     const raw = JSON.parse(content) as unknown;
-    return { file: filePath, ...validateDomainDocument(kind, raw) };
+    return { file: filePath, ...validateDomainDocument(kind, raw, options) };
   } catch (error) {
     return {
       file: filePath,
@@ -182,53 +270,88 @@ function validateJsonFile(filePath: string, kind: ValidationKind): FileValidatio
 export function runValidateCommand(options: ValidateCommandOptions): ValidateCommandResult {
   const cwd = path.resolve(options.cwd);
   const results: FileValidationResult[] = [];
+  const warnings: StructuredIssue[] = [];
+  const domainOptions =
+    options.registeredCustomEffects !== undefined
+      ? { registeredCustomEffects: options.registeredCustomEffects }
+      : undefined;
 
   if (options.file && options.kind) {
     const targetPath = path.resolve(cwd, options.file);
-    results.push(validateJsonFile(targetPath, options.kind));
+    results.push(validateJsonFile(targetPath, options.kind, domainOptions));
   } else {
     const configPath = options.configPath
       ? path.resolve(cwd, options.configPath)
       : path.join(cwd, KINETIK_CONFIG_FILENAME);
+    const configExists = existsSync(configPath);
+    const baseDir = configExists ? path.dirname(configPath) : cwd;
 
-    let domainDirs = {
+    let domainDirs: KinetikConfig['domain'] = {
       productsDir: 'config/products',
       ruleSetsDir: 'config/rulesets',
       workflowsDir: 'config/workflows',
       screensDir: 'config/screens',
     };
 
-    if (existsSync(configPath)) {
-      const configResult = validateJsonFile(configPath, 'config');
+    if (configExists) {
+      const configResult = validateJsonFile(configPath, 'config', domainOptions);
       results.push(configResult);
       if (configResult.valid) {
         domainDirs = loadKinetikConfig(cwd, configPath).config.domain;
       }
+    } else if (options.configPath) {
+      results.push(validateJsonFile(configPath, 'config', domainOptions));
     }
 
-    const dirSpecs: Array<{ dir: string; kind: ValidationKind }> = [
-      { dir: domainDirs.productsDir, kind: 'product' },
-      { dir: domainDirs.ruleSetsDir, kind: 'ruleset' },
-      { dir: domainDirs.workflowsDir, kind: 'workflow' },
-      { dir: domainDirs.screensDir, kind: 'screen' },
-    ];
+    if (configExists || !options.configPath) {
+      const dirSpecs: Array<{
+        key: keyof KinetikConfig['domain'];
+        dir: string;
+        kind: ValidationKind;
+      }> = [
+        { key: 'productsDir', dir: domainDirs.productsDir, kind: 'product' },
+        { key: 'ruleSetsDir', dir: domainDirs.ruleSetsDir, kind: 'ruleset' },
+        { key: 'workflowsDir', dir: domainDirs.workflowsDir, kind: 'workflow' },
+        { key: 'screensDir', dir: domainDirs.screensDir, kind: 'screen' },
+      ];
 
-    for (const spec of dirSpecs) {
-      for (const file of collectJsonFiles(path.resolve(cwd, spec.dir))) {
-        results.push(validateJsonFile(file, spec.kind));
+      for (const spec of dirSpecs) {
+        const resolvedDir = path.resolve(baseDir, spec.dir);
+        if (!existsSync(resolvedDir)) {
+          warnings.push({
+            code: 'DOMAIN_DIR_MISSING',
+            path: `domain.${spec.key}`,
+            message: `Configured ${spec.kind} directory "${resolvedDir}" does not exist.`,
+          });
+          continue;
+        }
+        const files = collectJsonFiles(resolvedDir);
+        if (files.length === 0) {
+          warnings.push({
+            code: 'DOMAIN_DIR_EMPTY',
+            path: `domain.${spec.key}`,
+            message: `Configured ${spec.kind} directory "${resolvedDir}" contains 0 .json files.`,
+          });
+          continue;
+        }
+        for (const file of files) {
+          results.push(validateJsonFile(file, spec.kind, domainOptions));
+        }
       }
     }
   }
 
   const validCount = results.filter((item) => item.valid).length;
   const invalidCount = results.length - validCount;
+  const ok = invalidCount === 0 && !(options.strict && warnings.length > 0);
 
   return {
-    ok: invalidCount === 0,
+    ok,
     command: 'validate',
     checkedFiles: results.length,
     validCount,
     invalidCount,
     results,
+    warnings,
   };
 }

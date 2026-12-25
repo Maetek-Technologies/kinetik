@@ -141,7 +141,7 @@ function formatHelp(): string {
     '  kinetik init [--name <name>] [--force] [--json]',
     '  kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]',
     '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]',
-    '  kinetik validate [--config <path>] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
+    '  kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
     '  kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json>] [--json]',
     '  kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] [--json]',
     '  kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] [--json]',
@@ -273,6 +273,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         configPath: getStringFlag(flags, 'config'),
         file,
         kind,
+        strict: flags.strict === true || flags.strict === 'true',
       });
       if (jsonMode) {
         writeJson(stdout, result);
@@ -280,6 +281,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         stdout(
           `${renderAnsiBadge('agent', result.ok ? 'Valid' : 'Invalid')}: ${result.validCount}/${result.checkedFiles} passed\n`,
         );
+        for (const warning of result.warnings) {
+          stderr(`Warning [${warning.code}] (${warning.path}): ${warning.message}\n`);
+        }
       }
       return result.ok ? 0 : 1;
     }
