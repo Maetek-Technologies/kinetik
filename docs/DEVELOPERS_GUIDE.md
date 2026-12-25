@@ -271,10 +271,10 @@ console.log(done.toState, done.session.context.capturedAmountMinor); // 'Receipt
 | --- | --- | --- |
 | `'physical'` | `requiresShipping`, `inventoryTracking`, `sku?`, `weightGrams?`, `dimensionsCm?` | Validates against `product.inputSchema` |
 | `'on_demand_service'` | `requiresOperatorMatch`, `requiresOriginDestination`, `supportsLiveMetering`, `serviceTiers?`, `cancellationPolicy?` (`freeWindowSeconds`, `feeMinor`, `noShowFeeMinor?`, `noShowWaitSeconds?`) | Validates `origin`/`destination` `GeoPoint`s when required + valid `vehicleTier`/`serviceTier` |
-
-`OnDemandServiceSchema` also enforces schema consistency at definition time: `requiresOriginDestination: true` requires `origin` and `destination` in `inputSchema.properties`, and non-empty `serviceTiers` requires `vehicleTier` or `serviceTier` in `inputSchema.properties`.
 | `'time_slot_resource'` | `slotDurationMinutes`, `minBookingSlots`, `maxBookingSlots?`, `capacityPerSlot`, `timezone?` | Validates `slotCount` within `[minBookingSlots, maxBookingSlots]` |
 | `'digital'` | `deliveryMethod` (`download` \| `license_key` \| `api_entitlement` \| `email`), `maxDownloads?` | Validates against `product.inputSchema` |
+
+`OnDemandServiceSchema` also enforces schema consistency at definition time: `requiresOriginDestination: true` requires `origin` and `destination` in `inputSchema.properties`, and non-empty `serviceTiers` requires `vehicleTier` or `serviceTier` in `inputSchema.properties`.
 
 `inputSchema` supports JSON Schema properties including `type`, `title`, `description`, `default`, `properties`, `required`, `additionalProperties`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`, `items`, `minItems`/`maxItems`, `format` (`date-time`, `date`, `email`, `uri`, `coordinates`), and UI hint `'x-kinetik-widget'` (`map_pin`, `tier_select`, `stepper`, etc.).
 
