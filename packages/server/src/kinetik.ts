@@ -194,6 +194,10 @@ function parseSaveDefinitionRequest(
   const {
     expectedVersion: rawExpectedVersion,
     allowAutoIncrement: rawAllowAutoIncrement,
+    createdAt: _clientCreatedAt,
+    createdBy: _clientCreatedBy,
+    updatedAt: _clientUpdatedAt,
+    updatedBy: _clientUpdatedBy,
     ...rest
   } = body;
 
@@ -1911,7 +1915,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const product = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const product = { ...validated, updatedAt: this.now(), updatedBy: auth.userId };
       const saved = await this.config.storage.saveProduct(auth.tenantId, product, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ product: saved }), 201);
@@ -1933,7 +1938,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const ruleSet = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const ruleSet = { ...validated, createdAt: this.now(), createdBy: auth.userId };
       const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ ruleSet: saved }), 201);
@@ -1986,7 +1992,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const workflow = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const workflow = { ...validated, createdAt: this.now(), createdBy: auth.userId };
       const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ workflow: saved }), 201);

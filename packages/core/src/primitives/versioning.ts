@@ -18,6 +18,16 @@ export interface SaveDefinitionOptions {
   allowAutoIncrement?: boolean;
 }
 
+const AUDIT_METADATA_KEYS = ['createdAt', 'createdBy', 'updatedAt', 'updatedBy'] as const;
+
+function stripAuditMetadata<T extends { version: number }>(value: T): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...value };
+  for (const key of AUDIT_METADATA_KEYS) {
+    delete copy[key];
+  }
+  return copy;
+}
+
 /**
  * Decides what a storage adapter stores when a versioned definition is saved. Changed content
  * always gets a new version so the versions that quotes and running sessions use never change.
@@ -58,7 +68,9 @@ function planVersion<T extends { version: number }>(
     return next;
   }
 
-  const isSame = canonicalJson({ ...next, version: latest.version }) === canonicalJson(latest);
+  const isSame =
+    canonicalJson({ ...stripAuditMetadata(next), version: latest.version }) ===
+    canonicalJson(stripAuditMetadata(latest));
   if (isSame && next.version <= latest.version) {
     return latest;
   }

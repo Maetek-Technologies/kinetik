@@ -92,6 +92,16 @@ function escapeLikePattern(query: string): string {
   return `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
 }
 
+function withBackfilledCreatedAt<T extends { createdAt?: string }>(
+  definition: T,
+  createdAt: Date,
+): T {
+  if (definition.createdAt !== undefined && definition.createdAt !== '') {
+    return definition;
+  }
+  return { ...definition, createdAt: createdAt.toISOString() };
+}
+
 export class PostgresStorageAdapter implements StorageAdapter {
   private readonly db: KinetikPostgresDb;
 
@@ -320,7 +330,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
     version: number,
   ): Promise<RuleSet | null> {
     const rows = await this.db
-      .select({ definition: kinetikRuleSetVersions.definition })
+      .select({
+        definition: kinetikRuleSetVersions.definition,
+        createdAt: kinetikRuleSetVersions.createdAt,
+      })
       .from(kinetikRuleSetVersions)
       .where(
         and(
@@ -330,12 +343,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .limit(1);
-    return rows[0]?.definition ?? null;
+    return rows[0] ? withBackfilledCreatedAt(rows[0].definition, rows[0].createdAt) : null;
   }
 
   async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
     const rows = await this.db
-      .select({ definition: kinetikRuleSetVersions.definition })
+      .select({
+        definition: kinetikRuleSetVersions.definition,
+        createdAt: kinetikRuleSetVersions.createdAt,
+      })
       .from(kinetikRuleSetVersions)
       .where(
         and(
@@ -344,7 +360,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .orderBy(desc(kinetikRuleSetVersions.version));
-    return rows.map((row) => row.definition);
+    return rows.map((row) => withBackfilledCreatedAt(row.definition, row.createdAt));
   }
 
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
@@ -456,7 +472,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
     version: number,
   ): Promise<CheckoutWorkflow | null> {
     const rows = await this.db
-      .select({ definition: kinetikWorkflowVersions.definition })
+      .select({
+        definition: kinetikWorkflowVersions.definition,
+        createdAt: kinetikWorkflowVersions.createdAt,
+      })
       .from(kinetikWorkflowVersions)
       .where(
         and(
@@ -466,12 +485,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .limit(1);
-    return rows[0]?.definition ?? null;
+    return rows[0] ? withBackfilledCreatedAt(rows[0].definition, rows[0].createdAt) : null;
   }
 
   async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
     const rows = await this.db
-      .select({ definition: kinetikWorkflowVersions.definition })
+      .select({
+        definition: kinetikWorkflowVersions.definition,
+        createdAt: kinetikWorkflowVersions.createdAt,
+      })
       .from(kinetikWorkflowVersions)
       .where(
         and(
@@ -480,7 +502,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .orderBy(desc(kinetikWorkflowVersions.version));
-    return rows.map((row) => row.definition);
+    return rows.map((row) => withBackfilledCreatedAt(row.definition, row.createdAt));
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {

@@ -7,6 +7,9 @@ import {
   planProductVersion,
   planRuleSetVersion,
   planWorkflowVersion,
+  validateProduct,
+  validateRuleSet,
+  validateWorkflow,
 } from '../src';
 
 const base: CheckoutWorkflow = {
@@ -164,6 +167,73 @@ describe('planWorkflowVersion', () => {
         { ...baseProduct, name: 'Updated', version: 1 },
         { expectedVersion: 2 },
       ),
+    ).toThrowError(expect.objectContaining({ code: 'VERSION_CONFLICT' }));
+  });
+
+  it('ignores top-level audit metadata keys when comparing versions for equality', () => {
+    const stampedRs = validateRuleSet({
+      ...baseRuleSet,
+      createdAt: '2026-12-22T08:00:00.000Z',
+      createdBy: 'admin_a',
+    });
+    const reSavedRs = validateRuleSet({
+      ...baseRuleSet,
+      createdAt: '2026-12-23T09:30:00.000Z',
+      createdBy: 'admin_b',
+    });
+    const sameRs = planRuleSetVersion(stampedRs, reSavedRs);
+    expect(sameRs).toBe(stampedRs);
+    expect(sameRs.version).toBe(2);
+    expect(sameRs.createdAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(sameRs.createdBy).toBe('admin_a');
+
+    // Legacy record without audit metadata matches newly stamped identical content
+    expect(planRuleSetVersion(baseRuleSet, reSavedRs)).toBe(baseRuleSet);
+    // Re-saving at a lower version also stays idempotent instead of throwing VERSION_CONFLICT
+    expect(planRuleSetVersion(stampedRs, { ...reSavedRs, version: 1 })).toBe(stampedRs);
+
+    // Same for workflows
+    const stampedWf = validateWorkflow({
+      ...base,
+      createdAt: '2026-12-22T08:00:00.000Z',
+      createdBy: 'admin_a',
+    });
+    const reSavedWf = validateWorkflow({
+      ...base,
+      createdAt: '2026-12-23T09:30:00.000Z',
+      createdBy: 'admin_b',
+    });
+    expect(planWorkflowVersion(stampedWf, reSavedWf)).toBe(stampedWf);
+
+    // Same for products (updatedAt / updatedBy)
+    const stampedProd = validateProduct({
+      ...baseProduct,
+      updatedAt: '2026-12-22T08:00:00.000Z',
+      updatedBy: 'admin_a',
+    });
+    const reSavedProd = validateProduct({
+      ...baseProduct,
+      updatedAt: '2026-12-23T09:30:00.000Z',
+      updatedBy: 'admin_b',
+    });
+    const sameProd = planProductVersion(stampedProd, reSavedProd);
+    expect(sameProd).toBe(stampedProd);
+    expect(sameProd.updatedAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(sameProd.updatedBy).toBe('admin_a');
+
+    // Changing content keeps the new audit metadata on the new version
+    const updatedRs = planRuleSetVersion(
+      stampedRs,
+      { ...reSavedRs, name: 'Renamed' },
+      { expectedVersion: 2 },
+    );
+    expect(updatedRs.version).toBe(3);
+    expect(updatedRs.createdAt).toBe('2026-12-23T09:30:00.000Z');
+    expect(updatedRs.createdBy).toBe('admin_b');
+
+    // Nested keys inside metadata are NOT stripped
+    expect(() =>
+      planRuleSetVersion(stampedRs, { ...reSavedRs, metadata: { createdBy: 'admin_b' } }),
     ).toThrowError(expect.objectContaining({ code: 'VERSION_CONFLICT' }));
   });
 });

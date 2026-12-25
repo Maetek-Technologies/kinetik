@@ -336,6 +336,8 @@ export const CheckoutWorkflowSchema = z
     initialContextSchema: JsonSchemaObjectSchema.optional(),
     states: z.record(z.string(), WorkflowStateNodeSchema),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    createdAt: z.string().min(1).optional(),
+    createdBy: z.string().min(1).optional(),
   })
   .superRefine((workflow, ctx) => {
     const issues = validateWorkflowGraph(workflow);

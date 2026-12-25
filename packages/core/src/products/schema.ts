@@ -42,6 +42,8 @@ const ProductBaseSchema = z.object({
   defaultRuleSetId: z.string().min(1).optional(),
   active: z.boolean().default(true),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  updatedAt: z.string().min(1).optional(),
+  updatedBy: z.string().min(1).optional(),
 });
 
 export const PhysicalFulfillmentConfigSchema = z.object({

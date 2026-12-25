@@ -378,4 +378,191 @@ describe('admin optimistic concurrency', () => {
       ).toBe(403);
     }
   });
+
+  it('stamps server-recorded audit metadata, overwrites client-forged values, and ignores audit fields on idempotent resaves', async () => {
+    const t = await setup({
+      config: {
+        auth: {
+          verifyRequest: (req) => {
+            const token = req.headers.get('Authorization');
+            if (token === 'adminA') {
+              return { userId: 'usr_admin_a', role: 'admin', tenantId: TENANT };
+            }
+            if (token === 'adminB') {
+              return { userId: 'usr_admin_b', role: 'admin', tenantId: TENANT };
+            }
+            return null;
+          },
+        },
+      },
+    });
+
+    const baseRs = (await t.storage.getRuleSetById(TENANT, 'default')) as RuleSet;
+    const baseWf = (await t.storage.getWorkflowById(TENANT, 'checkout')) as CheckoutWorkflow;
+
+    // 1. Ruleset created with forged audit metadata (including non-string/cross-type fields)
+    const rsPayload = {
+      ...baseRs,
+      id: 'audited_rs',
+      name: 'Audited Rules',
+      createdAt: '1999-01-01T00:00:00.000Z',
+      createdBy: 'forged_user',
+      updatedAt: 12345,
+      updatedBy: 'forged_updater',
+    };
+    const rsCreate = await adminPost(t.server.app, '/v1/admin/rulesets', rsPayload, {
+      Authorization: 'adminA',
+    });
+    expect(rsCreate.status).toBe(201);
+    const createdRs = rsCreate.body.data?.ruleSet as RuleSet;
+    expect(createdRs.version).toBe(1);
+    expect(createdRs.createdAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(createdRs.createdBy).toBe('usr_admin_a');
+
+    // 2. Workflow created with forged audit metadata
+    const wfPayload = {
+      ...baseWf,
+      id: 'audited_wf',
+      name: 'Audited Workflow',
+      createdAt: '1999-01-01T00:00:00.000Z',
+      createdBy: 'forged_user',
+      updatedAt: '1999-01-01T00:00:00.000Z',
+      updatedBy: 'forged_updater',
+    };
+    const wfCreate = await adminPost(t.server.app, '/v1/admin/workflows', wfPayload, {
+      Authorization: 'adminA',
+    });
+    expect(wfCreate.status).toBe(201);
+    const createdWf = wfCreate.body.data?.workflow as CheckoutWorkflow;
+    expect(createdWf.version).toBe(1);
+    expect(createdWf.createdAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(createdWf.createdBy).toBe('usr_admin_a');
+
+    // 3. Product created with forged audit metadata
+    const prodPayload = {
+      id: 'audited_prod',
+      slug: 'audited-prod',
+      name: 'Audited Product',
+      archetype: 'digital',
+      baseCurrency: 'USD',
+      active: true,
+      inputSchema: { type: 'object', properties: {} },
+      fulfillmentConfig: { deliveryMethod: 'download' },
+      updatedAt: '1999-01-01T00:00:00.000Z',
+      updatedBy: 'forged_user',
+      createdAt: 99999,
+      createdBy: 'forged_creator',
+    };
+    const prodCreate = await adminPost(t.server.app, '/v1/admin/products', prodPayload, {
+      Authorization: 'adminA',
+    });
+    expect(prodCreate.status).toBe(201);
+    const createdProd = prodCreate.body.data?.product as Product;
+    expect(createdProd.version).toBe(1);
+    expect(createdProd.updatedAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(createdProd.updatedBy).toBe('usr_admin_a');
+
+    // 4. Advance clock and have a different admin re-save identical definitions
+    t.advance(3600);
+
+    const rsResave = await adminPost(
+      t.server.app,
+      '/v1/admin/rulesets',
+      { ...rsPayload, createdAt: '2099-01-01T00:00:00.000Z', createdBy: 'another_forger' },
+      { Authorization: 'adminB' },
+    );
+    expect(rsResave.status).toBe(201);
+    expect(rsResave.etag).toBe('"1"');
+    const resavedRs = rsResave.body.data?.ruleSet as RuleSet;
+    expect(resavedRs.version).toBe(1);
+    expect(resavedRs.createdAt).toBe('2026-12-22T08:00:00.000Z');
+    expect(resavedRs.createdBy).toBe('usr_admin_a');
+
+    const wfResave = await adminPost(t.server.app, '/v1/admin/workflows', wfPayload, {
+      Authorization: 'adminB',
+    });
+    expect(wfResave.status).toBe(201);
+    expect((wfResave.body.data?.workflow as CheckoutWorkflow).version).toBe(1);
+    expect((wfResave.body.data?.workflow as CheckoutWorkflow).createdAt).toBe(
+      '2026-12-22T08:00:00.000Z',
+    );
+    expect((wfResave.body.data?.workflow as CheckoutWorkflow).createdBy).toBe('usr_admin_a');
+
+    const prodResave = await adminPost(t.server.app, '/v1/admin/products', prodPayload, {
+      Authorization: 'adminB',
+    });
+    expect(prodResave.status).toBe(201);
+    expect((prodResave.body.data?.product as Product).version).toBe(1);
+    expect((prodResave.body.data?.product as Product).updatedAt).toBe('2026-12-22T08:00:00.000Z');
+    expect((prodResave.body.data?.product as Product).updatedBy).toBe('usr_admin_a');
+
+    // 5. Real updates by adminB record adminB and the new timestamp as v2
+    const rsUpdate = await adminPost(
+      t.server.app,
+      '/v1/admin/rulesets',
+      { ...rsPayload, name: 'Audited Rules v2' },
+      { Authorization: 'adminB', 'If-Match': '"1"' },
+    );
+    expect(rsUpdate.status).toBe(201);
+    expect((rsUpdate.body.data?.ruleSet as RuleSet).version).toBe(2);
+    expect((rsUpdate.body.data?.ruleSet as RuleSet).createdAt).toBe('2026-12-22T09:00:00.000Z');
+    expect((rsUpdate.body.data?.ruleSet as RuleSet).createdBy).toBe('usr_admin_b');
+
+    const wfUpdate = await adminPost(
+      t.server.app,
+      '/v1/admin/workflows',
+      { ...wfPayload, name: 'Audited Workflow v2' },
+      { Authorization: 'adminB', 'If-Match': '"1"' },
+    );
+    expect(wfUpdate.status).toBe(201);
+
+    const prodUpdate = await adminPost(
+      t.server.app,
+      '/v1/admin/products',
+      { ...prodPayload, name: 'Audited Product v2' },
+      { Authorization: 'adminB', 'If-Match': '"1"' },
+    );
+    expect(prodUpdate.status).toBe(201);
+    expect((prodUpdate.body.data?.product as Product).updatedAt).toBe('2026-12-22T09:00:00.000Z');
+    expect((prodUpdate.body.data?.product as Product).updatedBy).toBe('usr_admin_b');
+
+    // 6. Version list endpoints return createdAt and createdBy for every version
+    const rsVersionsRes = await adminGet(
+      t.server.app,
+      '/v1/admin/rulesets/audited_rs/versions',
+      'adminA',
+    );
+    expect(rsVersionsRes.status).toBe(200);
+    const rsVersions = rsVersionsRes.body.data?.versions as RuleSet[];
+    expect(rsVersions).toHaveLength(2);
+    expect(rsVersions[0]).toMatchObject({
+      version: 2,
+      createdAt: '2026-12-22T09:00:00.000Z',
+      createdBy: 'usr_admin_b',
+    });
+    expect(rsVersions[1]).toMatchObject({
+      version: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+      createdBy: 'usr_admin_a',
+    });
+
+    const wfVersionsRes = await adminGet(
+      t.server.app,
+      '/v1/admin/workflows/audited_wf/versions',
+      'adminA',
+    );
+    expect(wfVersionsRes.status).toBe(200);
+    const wfVersions = wfVersionsRes.body.data?.versions as CheckoutWorkflow[];
+    expect(wfVersions).toHaveLength(2);
+    expect(wfVersions[0]).toMatchObject({
+      version: 2,
+      createdAt: '2026-12-22T09:00:00.000Z',
+      createdBy: 'usr_admin_b',
+    });
+    expect(wfVersions[1]).toMatchObject({
+      version: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+      createdBy: 'usr_admin_a',
+    });
+  });
 });

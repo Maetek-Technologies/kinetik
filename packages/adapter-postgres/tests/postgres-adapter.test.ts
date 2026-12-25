@@ -193,13 +193,24 @@ function runStorageContractSuite(
         expect(await publish('two', 5)).toBe(5);
         expect(await publish('one')).toBe(6);
 
-        expect(await adapter.getWorkflowVersion('tnt_1', 'wf_1', 1)).toEqual(named('one'));
-        expect(await adapter.getWorkflowVersion('tnt_1', 'wf_1', 2)).toEqual(named('two', 2));
+        const omitCreatedAt = <T extends { createdAt?: string }>(value: T | null) => {
+          if (!value) {
+            return value;
+          }
+          const { createdAt: _createdAt, ...rest } = value;
+          return rest;
+        };
+        expect(omitCreatedAt(await adapter.getWorkflowVersion('tnt_1', 'wf_1', 1))).toEqual(
+          named('one'),
+        );
+        expect(omitCreatedAt(await adapter.getWorkflowVersion('tnt_1', 'wf_1', 2))).toEqual(
+          named('two', 2),
+        );
         expect(await adapter.getWorkflowVersion('tnt_1', 'wf_1', 3)).toBeNull();
         expect(await adapter.getWorkflowVersion('tnt_2', 'wf_1', 1)).toBeNull();
         expect(await adapter.getWorkflowById('tnt_1', 'wf_1')).toEqual(named('one', 6));
         expect(await adapter.listWorkflows('tnt_1')).toEqual([named('one', 6)]);
-        expect(await adapter.listWorkflowVersions('tnt_1', 'wf_1')).toEqual([
+        expect((await adapter.listWorkflowVersions('tnt_1', 'wf_1')).map(omitCreatedAt)).toEqual([
           named('one', 6),
           named('two', 5),
           named('two', 2),
@@ -230,13 +241,24 @@ function runStorageContractSuite(
         expect(await publish('two', 5)).toBe(5);
         expect(await publish('one')).toBe(6);
 
-        expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 1)).toEqual(named('one'));
-        expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 2)).toEqual(named('two', 2));
+        const omitCreatedAt = <T extends { createdAt?: string }>(value: T | null) => {
+          if (!value) {
+            return value;
+          }
+          const { createdAt: _createdAt, ...rest } = value;
+          return rest;
+        };
+        expect(omitCreatedAt(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 1))).toEqual(
+          named('one'),
+        );
+        expect(omitCreatedAt(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 2))).toEqual(
+          named('two', 2),
+        );
         expect(await adapter.getRuleSetVersion('tnt_1', 'rs_1', 3)).toBeNull();
         expect(await adapter.getRuleSetVersion('tnt_2', 'rs_1', 1)).toBeNull();
         expect(await adapter.getRuleSetById('tnt_1', 'rs_1')).toEqual(named('one', 6));
         expect(await adapter.listRuleSets('tnt_1')).toEqual([named('one', 6)]);
-        expect(await adapter.listRuleSetVersions('tnt_1', 'rs_1')).toEqual([
+        expect((await adapter.listRuleSetVersions('tnt_1', 'rs_1')).map(omitCreatedAt)).toEqual([
           named('one', 6),
           named('two', 5),
           named('two', 2),
@@ -1281,12 +1303,18 @@ describe('bootstrapKinetikSchema', () => {
         (await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' }, { expectedVersion: 3 }))
           .version,
       ).toBe(4);
-      expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual(old);
+      expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual({
+        ...old,
+        createdAt: expect.any(String),
+      });
       expect(
         (await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' }, { expectedVersion: 5 }))
           .version,
       ).toBe(6);
-      expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual(oldRules);
+      expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual({
+        ...oldRules,
+        createdAt: expect.any(String),
+      });
 
       // Legacy product JSONB missing `version` is treated as version 1
       const { version: _v, ...legacyProductDef } = sampleProductA;
@@ -1310,6 +1338,94 @@ describe('bootstrapKinetikSchema', () => {
         { expectedVersion: 1 },
       );
       expect(upgraded.version).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('backfills createdAt from version table created_at when legacy JSONB lacks it and preserves stored audit fields', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const legacyCreatedAt = new Date('2025-06-15T10:30:00.000Z');
+      const dbFallbackAt = new Date('2026-02-01T00:00:00.000Z');
+
+      // Legacy ruleset v1 without createdAt/createdBy in JSONB
+      const legacyRs = { ...sampleRuleSet, version: 1 };
+      // New ruleset v2 with explicit server-stamped createdAt/createdBy in JSONB
+      const stampedRs = {
+        ...sampleRuleSet,
+        name: 'Stamped RS',
+        version: 2,
+        createdAt: '2026-01-02T03:04:05.000Z',
+        createdBy: 'usr_admin',
+      };
+      await db.insert(kinetikSchema.kinetikRuleSetVersions).values([
+        {
+          tenantId: 'tnt_1',
+          id: legacyRs.id,
+          version: 1,
+          definition: legacyRs,
+          createdAt: legacyCreatedAt,
+        },
+        {
+          tenantId: 'tnt_1',
+          id: stampedRs.id,
+          version: 2,
+          definition: stampedRs,
+          createdAt: dbFallbackAt,
+        },
+      ]);
+
+      // Legacy workflow v1 without createdAt/createdBy in JSONB
+      const legacyWf = { ...sampleWorkflow, version: 1 };
+      // New workflow v2 with explicit server-stamped createdAt/createdBy in JSONB
+      const stampedWf = {
+        ...sampleWorkflow,
+        name: 'Stamped WF',
+        version: 2,
+        createdAt: '2026-01-03T04:05:06.000Z',
+        createdBy: 'usr_admin_2',
+      };
+      await db.insert(kinetikSchema.kinetikWorkflowVersions).values([
+        {
+          tenantId: 'tnt_1',
+          id: legacyWf.id,
+          version: 1,
+          definition: legacyWf,
+          createdAt: legacyCreatedAt,
+        },
+        {
+          tenantId: 'tnt_1',
+          id: stampedWf.id,
+          version: 2,
+          definition: stampedWf,
+          createdAt: dbFallbackAt,
+        },
+      ]);
+
+      const adapter = new PostgresStorageAdapter({ db });
+
+      expect(await adapter.getRuleSetVersion('tnt_1', legacyRs.id, 1)).toEqual({
+        ...legacyRs,
+        createdAt: '2025-06-15T10:30:00.000Z',
+      });
+      expect(await adapter.getRuleSetVersion('tnt_1', stampedRs.id, 2)).toEqual(stampedRs);
+      expect(await adapter.listRuleSetVersions('tnt_1', legacyRs.id)).toEqual([
+        stampedRs,
+        { ...legacyRs, createdAt: '2025-06-15T10:30:00.000Z' },
+      ]);
+
+      expect(await adapter.getWorkflowVersion('tnt_1', legacyWf.id, 1)).toEqual({
+        ...legacyWf,
+        createdAt: '2025-06-15T10:30:00.000Z',
+      });
+      expect(await adapter.getWorkflowVersion('tnt_1', stampedWf.id, 2)).toEqual(stampedWf);
+      expect(await adapter.listWorkflowVersions('tnt_1', legacyWf.id)).toEqual([
+        stampedWf,
+        { ...legacyWf, createdAt: '2025-06-15T10:30:00.000Z' },
+      ]);
     } finally {
       await client.close();
     }
