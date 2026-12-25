@@ -43,6 +43,7 @@ import type {
   ReplaySessionRequest,
   ReplaySessionResponse,
   RequestOptions,
+  SaveDefinitionRequestOptions,
   SessionAuditResponse,
   SessionSubscription,
   StreamSessionOptions,
@@ -84,11 +85,14 @@ interface EnvelopeError {
 type ApiEnvelope<T> = EnvelopeSuccess<T> | EnvelopeError;
 
 export interface KinetikAdminClient {
-  upsertProduct(product: Product, options?: RequestOptions): Promise<Product>;
+  upsertProduct(product: Product, options?: SaveDefinitionRequestOptions): Promise<Product>;
   listProducts(options?: { activeOnly?: boolean } & RequestOptions): Promise<Product[]>;
-  upsertRuleSet(ruleSet: RuleSet, options?: RequestOptions): Promise<RuleSet>;
+  upsertRuleSet(ruleSet: RuleSet, options?: SaveDefinitionRequestOptions): Promise<RuleSet>;
   listRuleSets(options?: RequestOptions): Promise<RuleSet[]>;
-  upsertWorkflow(workflow: CheckoutWorkflow, options?: RequestOptions): Promise<CheckoutWorkflow>;
+  upsertWorkflow(
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionRequestOptions,
+  ): Promise<CheckoutWorkflow>;
   listWorkflows(options?: RequestOptions): Promise<CheckoutWorkflow[]>;
   listStock(options?: RequestOptions): Promise<StockLevel[]>;
   getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
@@ -156,10 +160,11 @@ export class KinetikClient {
 
     this.admin = {
       upsertProduct: async (product, options) => {
-        const res = await this.request<{ product: Product }>('POST', '/v1/admin/products', {
-          body: product,
-          options,
-        });
+        const res = await this.request<{ product: Product }>(
+          'POST',
+          '/v1/admin/products',
+          this.buildDefinitionSaveRequest(product, options),
+        );
         return res.product;
       },
       listProducts: async (options) => {
@@ -172,10 +177,11 @@ export class KinetikClient {
         return res.products;
       },
       upsertRuleSet: async (ruleSet, options) => {
-        const res = await this.request<{ ruleSet: RuleSet }>('POST', '/v1/admin/rulesets', {
-          body: ruleSet,
-          options,
-        });
+        const res = await this.request<{ ruleSet: RuleSet }>(
+          'POST',
+          '/v1/admin/rulesets',
+          this.buildDefinitionSaveRequest(ruleSet, options),
+        );
         return res.ruleSet;
       },
       listRuleSets: async (options) => {
@@ -188,7 +194,7 @@ export class KinetikClient {
         const res = await this.request<{ workflow: CheckoutWorkflow }>(
           'POST',
           '/v1/admin/workflows',
-          { body: workflow, options },
+          this.buildDefinitionSaveRequest(workflow, options),
         );
         return res.workflow;
       },
@@ -341,6 +347,34 @@ export class KinetikClient {
         );
         return res.replay;
       },
+    };
+  }
+
+  private buildDefinitionSaveRequest<T extends object>(
+    definition: T,
+    options?: SaveDefinitionRequestOptions,
+  ): { body: Record<string, unknown>; options?: RequestOptions } {
+    if (!options) {
+      return { body: definition as Record<string, unknown> };
+    }
+    const { expectedVersion, allowAutoIncrement, ...requestOptions } = options;
+    const body: Record<string, unknown> = { ...(definition as Record<string, unknown>) };
+    const headers: Record<string, string> = { ...(requestOptions.headers ?? {}) };
+
+    if (expectedVersion !== undefined) {
+      body.expectedVersion = expectedVersion;
+      const hasIfMatch = Object.keys(headers).some((key) => key.toLowerCase() === 'if-match');
+      if (!hasIfMatch) {
+        headers['If-Match'] = expectedVersion === null ? '"0"' : `"${expectedVersion}"`;
+      }
+    }
+    if (allowAutoIncrement !== undefined) {
+      body.allowAutoIncrement = allowAutoIncrement;
+    }
+
+    return {
+      body,
+      options: { ...requestOptions, headers },
     };
   }
 

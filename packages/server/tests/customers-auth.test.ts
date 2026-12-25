@@ -46,6 +46,7 @@ const sampleProduct: PhysicalGood = {
   tenantId: 'tnt_1',
   slug: 'widget',
   name: 'Widget',
+  version: 1,
   archetype: 'physical',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_loyalty',

@@ -34,6 +34,7 @@ const sampleProductA: Product = {
   tenantId: 'tnt_1',
   slug: 'ride-standard',
   name: 'Ride Standard',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_1',
@@ -182,7 +183,8 @@ function runStorageContractSuite(
       const { adapter, cleanup } = await createAdapter();
       const named = (name: string, version = 1) => ({ ...sampleWorkflow, name, version });
       const publish = async (name: string, version?: number) =>
-        (await adapter.saveWorkflow('tnt_1', named(name, version))).version;
+        (await adapter.saveWorkflow('tnt_1', named(name, version), { allowAutoIncrement: true }))
+          .version;
       try {
         expect(await publish('one')).toBe(1);
         expect(await publish('one')).toBe(1);
@@ -210,7 +212,8 @@ function runStorageContractSuite(
       const { adapter, cleanup } = await createAdapter();
       const named = (name: string, version = 1) => ({ ...sampleRuleSet, name, version });
       const publish = async (name: string, version?: number) =>
-        (await adapter.saveRuleSet('tnt_1', named(name, version))).version;
+        (await adapter.saveRuleSet('tnt_1', named(name, version), { allowAutoIncrement: true }))
+          .version;
       try {
         expect(await publish('one')).toBe(1);
         expect(await publish('one')).toBe(1);
@@ -229,6 +232,118 @@ function runStorageContractSuite(
         const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
         expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);
         expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.version).toBe(10);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('rejects stale concurrent saveRuleSet, saveWorkflow, and saveProduct with VERSION_CONFLICT', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        // Create-only with expectedVersion: null succeeds once, then rejects on duplicate
+        const createdRs = await adapter.saveRuleSet('tnt_1', sampleRuleSet, {
+          expectedVersion: null,
+        });
+        expect(createdRs.version).toBe(1);
+        await expect(
+          adapter.saveRuleSet('tnt_1', sampleRuleSet, { expectedVersion: null }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        const createdWf = await adapter.saveWorkflow('tnt_1', sampleWorkflow, {
+          expectedVersion: 0,
+        });
+        expect(createdWf.version).toBe(1);
+        await expect(
+          adapter.saveWorkflow('tnt_1', sampleWorkflow, { expectedVersion: 0 }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        const createdProd = await adapter.saveProduct('tnt_1', sampleProductA, {
+          expectedVersion: null,
+        });
+        expect(createdProd.version).toBe(1);
+        await expect(
+          adapter.saveProduct('tnt_1', sampleProductA, { expectedVersion: null }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        // Identical saves remain idempotent with unchanged version
+        expect((await adapter.saveRuleSet('tnt_1', sampleRuleSet)).version).toBe(1);
+        expect((await adapter.saveWorkflow('tnt_1', sampleWorkflow)).version).toBe(1);
+        expect((await adapter.saveProduct('tnt_1', sampleProductA)).version).toBe(1);
+
+        // Changed content at stale version without allowAutoIncrement or matching expectedVersion fails
+        await expect(
+          adapter.saveRuleSet('tnt_1', { ...sampleRuleSet, name: 'Stale RS' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+        await expect(
+          adapter.saveWorkflow('tnt_1', { ...sampleWorkflow, name: 'Stale WF' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+        await expect(
+          adapter.saveProduct('tnt_1', { ...sampleProductA, name: 'Stale Prod' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        // Concurrent updates expecting version 1: exactly one wins with v2, the other gets VERSION_CONFLICT
+        const rsRace = await Promise.allSettled([
+          adapter.saveRuleSet(
+            'tnt_1',
+            { ...sampleRuleSet, name: 'Admin A RS' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveRuleSet(
+            'tnt_1',
+            { ...sampleRuleSet, name: 'Admin B RS' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const rsFulfilled = rsRace.filter((r) => r.status === 'fulfilled');
+        const rsRejected = rsRace.filter((r) => r.status === 'rejected');
+        expect(rsFulfilled).toHaveLength(1);
+        expect(rsRejected).toHaveLength(1);
+        expect(rsFulfilled[0]?.status === 'fulfilled' && rsFulfilled[0].value.version).toBe(2);
+        expect(rsRejected[0]?.status === 'rejected' && rsRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
+
+        const wfRace = await Promise.allSettled([
+          adapter.saveWorkflow(
+            'tnt_1',
+            { ...sampleWorkflow, name: 'Admin A WF' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveWorkflow(
+            'tnt_1',
+            { ...sampleWorkflow, name: 'Admin B WF' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const wfFulfilled = wfRace.filter((r) => r.status === 'fulfilled');
+        const wfRejected = wfRace.filter((r) => r.status === 'rejected');
+        expect(wfFulfilled).toHaveLength(1);
+        expect(wfRejected).toHaveLength(1);
+        expect(wfFulfilled[0]?.status === 'fulfilled' && wfFulfilled[0].value.version).toBe(2);
+        expect(wfRejected[0]?.status === 'rejected' && wfRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
+
+        const prodRace = await Promise.allSettled([
+          adapter.saveProduct(
+            'tnt_1',
+            { ...sampleProductA, name: 'Admin A Prod' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveProduct(
+            'tnt_1',
+            { ...sampleProductA, name: 'Admin B Prod' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const prodFulfilled = prodRace.filter((r) => r.status === 'fulfilled');
+        const prodRejected = prodRace.filter((r) => r.status === 'rejected');
+        expect(prodFulfilled).toHaveLength(1);
+        expect(prodRejected).toHaveLength(1);
+        expect(prodFulfilled[0]?.status === 'fulfilled' && prodFulfilled[0].value.version).toBe(2);
+        expect(prodRejected[0]?.status === 'rejected' && prodRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
       } finally {
         await cleanup?.();
       }
@@ -264,7 +379,12 @@ function runStorageContractSuite(
         ).rejects.toThrow(KinetikError);
 
         // Renaming slug frees old slug
-        await adapter.saveProduct('tnt_1', { ...sampleProductA, slug: 'ride-plus' });
+        const renamed = await adapter.saveProduct(
+          'tnt_1',
+          { ...sampleProductA, slug: 'ride-plus' },
+          { expectedVersion: 1 },
+        );
+        expect(renamed.version).toBe(2);
         expect(await adapter.getProductBySlug('tnt_1', 'ride-standard')).toBeNull();
         expect((await adapter.getProductBySlug('tnt_1', 'ride-plus'))?.id).toBe('prod_a');
 
@@ -648,10 +768,39 @@ describe('bootstrapKinetikSchema', () => {
       await bootstrapKinetikSchema(db);
 
       const adapter = new PostgresStorageAdapter({ db });
-      expect((await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' })).version).toBe(4);
+      expect(
+        (await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' }, { expectedVersion: 3 }))
+          .version,
+      ).toBe(4);
       expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual(old);
-      expect((await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' })).version).toBe(6);
+      expect(
+        (await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' }, { expectedVersion: 5 }))
+          .version,
+      ).toBe(6);
       expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual(oldRules);
+
+      // Legacy product JSONB missing `version` is treated as version 1
+      const { version: _v, ...legacyProductDef } = sampleProductA;
+      await db.insert(kinetikSchema.kinetikProducts).values({
+        tenantId: 'tnt_1',
+        id: sampleProductA.id,
+        slug: sampleProductA.slug,
+        active: true,
+        definition: legacyProductDef as Product,
+      });
+      await expect(
+        adapter.saveProduct(
+          'tnt_1',
+          { ...sampleProductA, name: 'Bad Expect' },
+          { expectedVersion: 2 },
+        ),
+      ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+      const upgraded = await adapter.saveProduct(
+        'tnt_1',
+        { ...sampleProductA, name: 'Upgraded' },
+        { expectedVersion: 1 },
+      );
+      expect(upgraded.version).toBe(2);
     } finally {
       await client.close();
     }
@@ -872,6 +1021,7 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         tenantId: 'tnt_1',
         slug: 'room-1',
         name: 'Room 1',
+        version: 1,
         archetype: 'time_slot_resource',
         baseCurrency: 'USD',
         defaultRuleSetId: 'rs_1',

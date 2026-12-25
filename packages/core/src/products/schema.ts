@@ -32,6 +32,7 @@ const ProductBaseSchema = z.object({
   tenantId: z.string().min(1),
   slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Slug must be lowercase kebab-case'),
   name: z.string().min(1),
+  version: z.number().int().positive().default(1),
   description: z.string().optional(),
   baseCurrency: CurrencyCodeSchema,
   inputSchema: JsonSchemaObjectSchema,

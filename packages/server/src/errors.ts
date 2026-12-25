@@ -158,6 +158,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     } else if (
       err.code === 'DUPLICATE_SLUG' ||
       err.code === 'CONFLICT' ||
+      err.code === 'VERSION_CONFLICT' ||
       err.code === 'OUT_OF_STOCK' ||
       err.code === 'IDENTITY_CONFLICT' ||
       err.code === 'OPERATOR_ALREADY_ASSIGNED'

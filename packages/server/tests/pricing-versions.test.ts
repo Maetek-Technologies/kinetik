@@ -19,7 +19,12 @@ async function setupShop(options: Parameters<typeof setup>[0] = {}) {
       const rules = [
         { ...rule, actions: [{ type: 'add_fixed', code: 'ITEM', label: 'Item', amountMinor }] },
       ];
-      return t.call('admin', 'POST', '/v1/admin/rulesets', { ...current, version: 1, rules });
+      return t.call('admin', 'POST', '/v1/admin/rulesets', {
+        ...current,
+        version: 1,
+        allowAutoIncrement: true,
+        rules,
+      });
     },
     charged: () => t.payments.listIntents(TENANT).map((intent) => intent.capturedAmountMinor),
   };
@@ -64,6 +69,7 @@ describe('ruleset versions', () => {
     await t.storage.saveRuleSet(
       TENANT,
       JSON.parse(JSON.stringify(rules).replace('"rateMinor":100', '"rateMinor":900')),
+      { allowAutoIncrement: true },
     );
     await t.send(id, 'PAY', { ...CARD, actualMetrics: { km: 12 } });
     expect(t.charged()).toEqual([1200]);

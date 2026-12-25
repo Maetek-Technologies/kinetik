@@ -27,7 +27,10 @@ describe('workflow versions', () => {
   it('finishes a checkout on the version it started with', async () => {
     const t = await setup();
     const { id } = await t.session();
-    const published = await t.call('admin', 'POST', '/v1/admin/workflows', REPLACEMENT);
+    const published = await t.call('admin', 'POST', '/v1/admin/workflows', {
+      ...REPLACEMENT,
+      allowAutoIncrement: true,
+    });
     expect(published.body.data).toMatchObject({ workflow: { version: 2 } });
 
     const before = (await t.get(id)).body.data as unknown as Described;
@@ -46,7 +49,7 @@ describe('workflow versions', () => {
     const t = await setup({ requiresAction: () => true });
     const { id } = await t.session();
     const waiting = await t.send(id, 'PAY', { paymentMethodId: 'pm_3ds' });
-    await t.storage.saveWorkflow(TENANT, REPLACEMENT);
+    await t.storage.saveWorkflow(TENANT, REPLACEMENT, { allowAutoIncrement: true });
 
     // Another card is still accepted, because the old version allows PAY.
     const retried = await t.send(id, 'PAY', { paymentMethodId: 'pm_other' });

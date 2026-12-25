@@ -11,10 +11,12 @@ import {
   type ListSessionsOptions,
   type Product,
   type RuleSet,
+  type SaveDefinitionOptions,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
   isReservationActive,
+  planProductVersion,
   planReservation,
   planRuleSetVersion,
   planWorkflowVersion,
@@ -48,25 +50,36 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly customers = new Map<string, Map<string, Customer>>();
   private readonly customerIdentities = new Map<string, Map<string, string>>();
 
-  async saveProduct(tenantId: string, product: Product): Promise<Product> {
+  async saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product> {
     const bucket = getOrCreateBucket(this.products, tenantId);
     const slugIndex = getOrCreateBucket(this.productSlugs, tenantId);
 
-    const existingOwner = slugIndex.get(product.slug);
-    if (existingOwner !== undefined && existingOwner !== product.id) {
+    const previous = bucket.get(product.id) ?? null;
+    const previousVersion = previous ? ((previous as { version?: number }).version ?? 1) : null;
+    const saved = planProductVersion(previous, product, options);
+
+    if (previous !== null && saved.version === previousVersion) {
+      return deepClone(saved);
+    }
+
+    const existingOwner = slugIndex.get(saved.slug);
+    if (existingOwner !== undefined && existingOwner !== saved.id) {
       throw new KinetikError(
         'DUPLICATE_SLUG',
-        `Product slug "${product.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
-        { tenantId, slug: product.slug, existingProductId: existingOwner },
+        `Product slug "${saved.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
+        { tenantId, slug: saved.slug, existingProductId: existingOwner },
       );
     }
 
-    const previous = bucket.get(product.id);
-    if (previous && previous.slug !== product.slug) {
+    if (previous && previous.slug !== saved.slug) {
       slugIndex.delete(previous.slug);
     }
 
-    const cloned = deepClone(product);
+    const cloned = deepClone(saved);
     bucket.set(cloned.id, cloned);
     slugIndex.set(cloned.slug, cloned.id);
     return deepClone(cloned);
@@ -95,11 +108,15 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return filtered.map((item) => deepClone(item));
   }
 
-  async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
+  async saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet> {
     const versions = getOrCreateBucket(this.ruleSets, tenantId);
     const existing = versions.get(ruleSet.id) ?? [];
     const latest = existing.at(-1) ?? null;
-    const saved = planRuleSetVersion(latest, ruleSet);
+    const saved = planRuleSetVersion(latest, ruleSet, options);
     if (saved !== latest) {
       versions.set(ruleSet.id, [...existing, deepClone(saved)]);
     }
@@ -127,11 +144,15 @@ export class MemoryStorageAdapter implements StorageAdapter {
     );
   }
 
-  async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
+  async saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow> {
     const versions = getOrCreateBucket(this.workflows, tenantId);
     const existing = versions.get(workflow.id) ?? [];
     const latest = existing.at(-1) ?? null;
-    const saved = planWorkflowVersion(latest, workflow);
+    const saved = planWorkflowVersion(latest, workflow, options);
     if (saved !== latest) {
       versions.set(workflow.id, [...existing, deepClone(saved)]);
     }

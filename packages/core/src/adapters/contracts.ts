@@ -3,6 +3,7 @@ import type { InventoryReservation, StockLevel } from '../inventory/reservations
 import type { QuoteResult } from '../pricing/engine';
 import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema';
 import type { CurrencyCode } from '../primitives/money';
+import type { SaveDefinitionOptions } from '../primitives/versioning';
 import type { Product } from '../products/schema';
 import type { CheckoutSession, CheckoutWorkflow } from '../workflow/schema';
 
@@ -57,7 +58,11 @@ export interface ListCustomersOptions {
 }
 
 export interface StorageAdapter {
-  saveProduct(tenantId: string, product: Product): Promise<Product>;
+  saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product>;
   getProductById(tenantId: string, productId: string): Promise<Product | null>;
   getProductBySlug(tenantId: string, slug: string): Promise<Product | null>;
   listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]>;
@@ -66,7 +71,11 @@ export interface StorageAdapter {
    * Stores the ruleset as decided by planRuleSetVersion() and returns it with its final version.
    * Stored versions must never be changed or deleted: quotes depend on them.
    */
-  saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet>;
+  saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet>;
   /** The latest version. */
   getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
   getRuleSetVersion(tenantId: string, ruleSetId: string, version: number): Promise<RuleSet | null>;
@@ -77,7 +86,11 @@ export interface StorageAdapter {
    * Stores the workflow as decided by planWorkflowVersion() and returns it with its final version.
    * Stored versions must never be changed or deleted: running sessions depend on them.
    */
-  saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow>;
+  saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow>;
   /** The latest version. */
   getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null>;
   getWorkflowVersion(

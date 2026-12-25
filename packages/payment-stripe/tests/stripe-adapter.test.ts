@@ -309,6 +309,7 @@ function createMeteredServerFixture(options: {
     tenantId: 'tnt_metroride',
     slug: 'ride-standard',
     name: 'Ride Standard',
+    version: 1,
     archetype: 'on_demand_service',
     baseCurrency: 'USD',
     defaultRuleSetId: 'rs_ride',

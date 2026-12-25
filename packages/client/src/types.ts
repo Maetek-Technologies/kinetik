@@ -15,6 +15,7 @@ import type {
   QuoteResult,
   ReconciliationReport,
   RuleSet,
+  SaveDefinitionOptions,
   SavedAddress,
   SessionReplayResult,
   StoredQuote,
@@ -40,6 +41,8 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
+
+export interface SaveDefinitionRequestOptions extends RequestOptions, SaveDefinitionOptions {}
 
 export interface ExecutedEffectSummary {
   type: WorkflowEffectType;

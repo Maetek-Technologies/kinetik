@@ -17,6 +17,7 @@ import {
   RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
+  type SaveDefinitionOptions,
   SavedAddressSchema,
   type StockLevel,
   type StoredQuote,
@@ -129,8 +130,97 @@ const DEFAULT_CORS_HEADERS = [
   'Content-Type',
   'X-Kinetik-Tenant',
   'Idempotency-Key',
+  'If-Match',
   'Last-Event-ID',
 ] as const;
+
+function parseIfMatchHeader(raw: string | undefined): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  const match = /^(?:W\/)?"(\d+)"$|^(\d+)$/.exec(trimmed);
+  const digits = match?.[1] ?? match?.[2];
+  if (digits === undefined) {
+    throw new HttpError(
+      400,
+      'INVALID_HEADER',
+      'If-Match header must be an integer version ETag such as "3", W/"3", or 3',
+    );
+  }
+  const parsed = Number(digits);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new HttpError(
+      400,
+      'INVALID_HEADER',
+      'If-Match header must be a non-negative integer version',
+    );
+  }
+  return parsed;
+}
+
+function parseSaveDefinitionRequest(
+  rawIfMatch: string | undefined,
+  body: Record<string, unknown>,
+): { definitionBody: Record<string, unknown>; options?: SaveDefinitionOptions } {
+  const headerExpectedVersion = parseIfMatchHeader(rawIfMatch);
+  const {
+    expectedVersion: rawExpectedVersion,
+    allowAutoIncrement: rawAllowAutoIncrement,
+    ...rest
+  } = body;
+
+  let bodyExpectedVersion: number | null | undefined;
+  if (rawExpectedVersion !== undefined) {
+    if (rawExpectedVersion === null) {
+      bodyExpectedVersion = null;
+    } else if (
+      typeof rawExpectedVersion === 'number' &&
+      Number.isSafeInteger(rawExpectedVersion) &&
+      rawExpectedVersion >= 0
+    ) {
+      bodyExpectedVersion = rawExpectedVersion;
+    } else {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'expectedVersion must be null or a non-negative integer',
+      );
+    }
+  }
+
+  if (headerExpectedVersion !== undefined && bodyExpectedVersion !== undefined) {
+    const normalizedBody = bodyExpectedVersion === null ? 0 : bodyExpectedVersion;
+    if (headerExpectedVersion !== normalizedBody) {
+      throw new HttpError(
+        400,
+        'CONFLICTING_VERSION_EXPECTATION',
+        'If-Match header and body.expectedVersion disagree',
+        { details: { ifMatch: headerExpectedVersion, expectedVersion: bodyExpectedVersion } },
+      );
+    }
+  }
+
+  let allowAutoIncrement: boolean | undefined;
+  if (rawAllowAutoIncrement !== undefined) {
+    if (typeof rawAllowAutoIncrement !== 'boolean') {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
+    }
+    allowAutoIncrement = rawAllowAutoIncrement;
+  }
+
+  const expectedVersion =
+    bodyExpectedVersion !== undefined ? bodyExpectedVersion : headerExpectedVersion;
+  const options: SaveDefinitionOptions | undefined =
+    expectedVersion !== undefined || allowAutoIncrement !== undefined
+      ? {
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
+        }
+      : undefined;
+
+  return { definitionBody: rest, options };
+}
 
 function requireAdmin(auth: KinetikAuthContext): void {
   if (auth.role !== 'admin') {
@@ -1334,8 +1424,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const product = validateProduct({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveProduct(auth.tenantId, product);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const product = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveProduct(auth.tenantId, product, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ product: saved }), 201);
     });
 
@@ -1351,8 +1446,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const ruleSet = validateRuleSet({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const ruleSet = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ ruleSet: saved }), 201);
     });
 
@@ -1367,8 +1467,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const workflow = validateWorkflow({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const workflow = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ workflow: saved }), 201);
     });
 

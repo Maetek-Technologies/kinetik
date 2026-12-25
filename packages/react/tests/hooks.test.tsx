@@ -37,6 +37,7 @@ const product: OnDemandService = {
   tenantId: TENANT_ID,
   slug: 'metroride-standard',
   name: 'MetroRide Standard',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_ride',

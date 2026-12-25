@@ -7,6 +7,7 @@ const sampleProduct: Product = {
   tenantId: 'tnt_a',
   slug: 'city-ride',
   name: 'City Ride',
+  version: 1,
   archetype: 'digital',
   baseCurrency: 'USD',
   active: true,
@@ -37,7 +38,12 @@ describe('MemoryStorageAdapter', () => {
       KinetikError,
     );
 
-    await storage.saveProduct('tnt_a', { ...sampleProduct, slug: 'metro-ride' });
+    const renamed = await storage.saveProduct(
+      'tnt_a',
+      { ...sampleProduct, slug: 'metro-ride' },
+      { expectedVersion: 1 },
+    );
+    expect(renamed.version).toBe(2);
     expect(await storage.getProductBySlug('tnt_a', 'city-ride')).toBeNull();
     expect((await storage.getProductBySlug('tnt_a', 'metro-ride'))?.id).toBe('prod_1');
   });

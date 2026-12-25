@@ -38,6 +38,7 @@ const product: OnDemandService = {
   tenantId: TENANT_ID,
   slug: 'city-ride',
   name: 'City Ride',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultWorkflowId: 'wf_ride',
@@ -660,5 +661,42 @@ describe('@maetek/kinetik-client', () => {
 
     const fetchedSession = await customer.getSession(created.session.id);
     expect(fetchedSession.quoteSummary).toEqual(created.quoteSummary);
+  });
+
+  it('forwards expectedVersion and allowAutoIncrement on admin definition upserts', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const p1 = await admin.admin.upsertProduct(product, { expectedVersion: null });
+    expect(p1.version).toBe(1);
+    const rs1 = await admin.admin.upsertRuleSet(ruleSet, { expectedVersion: null });
+    expect(rs1.version).toBe(1);
+    const wf1 = await admin.admin.upsertWorkflow(workflow, { expectedVersion: null });
+    expect(wf1.version).toBe(1);
+
+    const p2 = await admin.admin.upsertProduct(
+      { ...p1, name: 'City Ride v2' },
+      { expectedVersion: 1 },
+    );
+    expect(p2.version).toBe(2);
+
+    await expect(
+      admin.admin.upsertProduct({ ...p1, name: 'Stale Ride' }, { expectedVersion: 1 }),
+    ).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+    const rs2 = await admin.admin.upsertRuleSet(
+      { ...rs1, name: 'City Ride Pricing v2' },
+      { expectedVersion: 1 },
+    );
+    expect(rs2.version).toBe(2);
+    await expect(
+      admin.admin.upsertRuleSet({ ...rs1, name: 'Stale Pricing' }, { expectedVersion: 1 }),
+    ).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+    const wf2 = await admin.admin.upsertWorkflow(
+      { ...wf1, name: 'Ride Flow v2' },
+      { allowAutoIncrement: true },
+    );
+    expect(wf2.version).toBe(2);
   });
 });

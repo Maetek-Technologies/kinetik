@@ -264,4 +264,9 @@ export type {
   SweepTimeoutOutcome,
 } from './reconciliation/types';
 export { canonicalJson } from './primitives/canonical-json';
-export { planRuleSetVersion, planWorkflowVersion } from './primitives/versioning';
+export {
+  type SaveDefinitionOptions,
+  planProductVersion,
+  planRuleSetVersion,
+  planWorkflowVersion,
+} from './primitives/versioning';

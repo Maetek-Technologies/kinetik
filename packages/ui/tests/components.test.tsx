@@ -25,6 +25,7 @@ const rideProduct: OnDemandService = {
   tenantId: 'tnt_ui',
   slug: 'metroride-standard',
   name: 'MetroRide Standard',
+  version: 1,
   description: 'City rides for up to 4 passengers.',
   archetype: 'on_demand_service',
   baseCurrency: 'USD',

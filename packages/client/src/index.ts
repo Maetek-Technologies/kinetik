@@ -14,6 +14,7 @@ export {
 export type {
   ListCustomersOptions,
   ListSessionsOptions,
+  SaveDefinitionOptions,
   SweepOptions,
   SweepReport,
   SweepSummary,
@@ -49,6 +50,7 @@ export type {
   ReplaySessionRequest,
   ReplaySessionResponse,
   RequestOptions,
+  SaveDefinitionRequestOptions,
   SessionAuditResponse,
   SessionQuoteSummary,
   SessionSubscription,

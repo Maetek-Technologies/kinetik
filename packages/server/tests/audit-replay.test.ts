@@ -88,10 +88,14 @@ describe('pricing audit and time-travel replay HTTP endpoints', () => {
     // Run as alice using a product whose defaultWorkflowId is metered_audit_wf
     const origMetered = await t.storage.getProductById(TENANT, 'metered');
     if (origMetered) {
-      await t.storage.saveProduct(TENANT, {
-        ...origMetered,
-        defaultWorkflowId: 'metered_audit_wf',
-      });
+      await t.storage.saveProduct(
+        TENANT,
+        {
+          ...origMetered,
+          defaultWorkflowId: 'metered_audit_wf',
+        },
+        { expectedVersion: origMetered.version },
+      );
     }
     const q2 = await t.call('alice', 'POST', '/v1/quotes', {
       productId: 'metered',
