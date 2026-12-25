@@ -199,6 +199,14 @@ function runStorageContractSuite(
         expect(await adapter.getWorkflowVersion('tnt_2', 'wf_1', 1)).toBeNull();
         expect(await adapter.getWorkflowById('tnt_1', 'wf_1')).toEqual(named('one', 6));
         expect(await adapter.listWorkflows('tnt_1')).toEqual([named('one', 6)]);
+        expect(await adapter.listWorkflowVersions('tnt_1', 'wf_1')).toEqual([
+          named('one', 6),
+          named('two', 5),
+          named('two', 2),
+          named('one', 1),
+        ]);
+        expect(await adapter.listWorkflowVersions('tnt_2', 'wf_1')).toEqual([]);
+        expect(await adapter.listWorkflowVersions('tnt_1', 'wf_missing')).toEqual([]);
 
         const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
         expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);
@@ -228,6 +236,14 @@ function runStorageContractSuite(
         expect(await adapter.getRuleSetVersion('tnt_2', 'rs_1', 1)).toBeNull();
         expect(await adapter.getRuleSetById('tnt_1', 'rs_1')).toEqual(named('one', 6));
         expect(await adapter.listRuleSets('tnt_1')).toEqual([named('one', 6)]);
+        expect(await adapter.listRuleSetVersions('tnt_1', 'rs_1')).toEqual([
+          named('one', 6),
+          named('two', 5),
+          named('two', 2),
+          named('one', 1),
+        ]);
+        expect(await adapter.listRuleSetVersions('tnt_2', 'rs_1')).toEqual([]);
+        expect(await adapter.listRuleSetVersions('tnt_1', 'rs_missing')).toEqual([]);
 
         const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
         expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);

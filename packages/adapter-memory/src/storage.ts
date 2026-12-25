@@ -128,6 +128,18 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return latest ? deepClone(latest) : null;
   }
 
+  private listSortedVersions<T extends { version: number }>(
+    bucket: Map<string, Map<string, T[]>>,
+    tenantId: string,
+    id: string,
+  ): T[] {
+    const versions = bucket.get(tenantId)?.get(id);
+    if (!versions) {
+      return [];
+    }
+    return [...versions].sort((a, b) => b.version - a.version).map((item) => deepClone(item));
+  }
+
   async getRuleSetVersion(
     tenantId: string,
     ruleSetId: string,
@@ -136,6 +148,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
     const versions = this.ruleSets.get(tenantId)?.get(ruleSetId);
     const found = versions?.find((item) => item.version === version);
     return found ? deepClone(found) : null;
+  }
+
+  async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
+    return this.listSortedVersions(this.ruleSets, tenantId, ruleSetId);
   }
 
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
@@ -172,6 +188,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
     const versions = this.workflows.get(tenantId)?.get(workflowId);
     const found = versions?.find((item) => item.version === version);
     return found ? deepClone(found) : null;
+  }
+
+  async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
+    return this.listSortedVersions(this.workflows, tenantId, workflowId);
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {

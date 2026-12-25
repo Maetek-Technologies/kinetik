@@ -698,5 +698,24 @@ describe('@maetek/kinetik-client', () => {
       { allowAutoIncrement: true },
     );
     expect(wf2.version).toBe(2);
+
+    const rsVersions = await admin.admin.listRuleSetVersions(rs1.id);
+    expect(rsVersions.map((v) => v.version)).toEqual([2, 1]);
+    expect((await admin.admin.getRuleSetVersion(rs1.id, 1)).name).toBe(rs1.name);
+    expect((await admin.admin.getRuleSetVersion(rs1.id, 2)).name).toBe('City Ride Pricing v2');
+
+    const wfVersions = await admin.admin.listWorkflowVersions(wf1.id);
+    expect(wfVersions.map((v) => v.version)).toEqual([2, 1]);
+    expect((await admin.admin.getWorkflowVersion(wf1.id, 1)).name).toBe(wf1.name);
+    expect((await admin.admin.getWorkflowVersion(wf1.id, 2)).name).toBe('Ride Flow v2');
+
+    await expect(admin.admin.getRuleSetVersion(rs1.id, 0)).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_VERSION',
+    });
+    await expect(admin.admin.listWorkflowVersions('wf_missing')).rejects.toMatchObject({
+      status: 404,
+      code: 'WORKFLOW_NOT_FOUND',
+    });
   });
 });

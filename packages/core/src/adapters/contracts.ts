@@ -79,6 +79,8 @@ export interface StorageAdapter {
   /** The latest version. */
   getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
   getRuleSetVersion(tenantId: string, ruleSetId: string, version: number): Promise<RuleSet | null>;
+  /** All stored versions of a ruleset, ordered newest first (`version DESC`). */
+  listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]>;
   /** The latest version of each ruleset. */
   listRuleSets(tenantId: string): Promise<RuleSet[]>;
 
@@ -98,6 +100,8 @@ export interface StorageAdapter {
     workflowId: string,
     version: number,
   ): Promise<CheckoutWorkflow | null>;
+  /** All stored versions of a workflow, ordered newest first (`version DESC`). */
+  listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]>;
   /** The latest version of each workflow. */
   listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]>;
 

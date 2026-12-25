@@ -324,6 +324,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.definition ?? null;
   }
 
+  async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
+    const rows = await this.db
+      .select({ definition: kinetikRuleSetVersions.definition })
+      .from(kinetikRuleSetVersions)
+      .where(
+        and(
+          eq(kinetikRuleSetVersions.tenantId, tenantId),
+          eq(kinetikRuleSetVersions.id, ruleSetId),
+        ),
+      )
+      .orderBy(desc(kinetikRuleSetVersions.version));
+    return rows.map((row) => row.definition);
+  }
+
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
     const rows = await this.db
       .select({ definition: kinetikRuleSets.definition })
@@ -444,6 +458,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
       )
       .limit(1);
     return rows[0]?.definition ?? null;
+  }
+
+  async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
+    const rows = await this.db
+      .select({ definition: kinetikWorkflowVersions.definition })
+      .from(kinetikWorkflowVersions)
+      .where(
+        and(
+          eq(kinetikWorkflowVersions.tenantId, tenantId),
+          eq(kinetikWorkflowVersions.id, workflowId),
+        ),
+      )
+      .orderBy(desc(kinetikWorkflowVersions.version));
+    return rows.map((row) => row.definition);
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {

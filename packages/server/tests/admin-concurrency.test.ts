@@ -28,6 +28,28 @@ async function adminPost(
   };
 }
 
+async function adminGet(
+  app: Awaited<ReturnType<typeof setup>>['server']['app'],
+  path: string,
+  authHeader = 'admin',
+) {
+  const res = await app.request(path, {
+    method: 'GET',
+    headers: {
+      Authorization: authHeader,
+    },
+  });
+  return {
+    status: res.status,
+    etag: res.headers.get('ETag'),
+    body: (await res.json()) as {
+      ok: boolean;
+      data?: Record<string, unknown>;
+      error?: { code: string; message: string; details?: Record<string, unknown> };
+    },
+  };
+}
+
 describe('admin optimistic concurrency', () => {
   it('prevents two admins from silently overwriting pricing rules via If-Match or stale version', async () => {
     const t = await setup();
@@ -236,5 +258,124 @@ describe('admin optimistic concurrency', () => {
     );
     expect(agree.status).toBe(201);
     expect(agree.etag).toBe('"2"');
+  });
+
+  it('lists and retrieves ruleset and workflow version history with admin-only access and validation', async () => {
+    const t = await setup();
+    const rsV1 = (await t.storage.getRuleSetById(TENANT, 'default')) as RuleSet;
+    const wfV1 = (await t.storage.getWorkflowById(TENANT, 'checkout')) as CheckoutWorkflow;
+
+    const rsV2Res = await adminPost(
+      t.server.app,
+      '/v1/admin/rulesets',
+      { ...rsV1, name: 'Default v2' },
+      { 'If-Match': '"1"' },
+    );
+    expect(rsV2Res.status).toBe(201);
+    const rsV3Res = await adminPost(
+      t.server.app,
+      '/v1/admin/rulesets',
+      { ...rsV1, name: 'Default v3' },
+      { 'If-Match': '"2"' },
+    );
+    expect(rsV3Res.status).toBe(201);
+
+    const wfV2Res = await adminPost(
+      t.server.app,
+      '/v1/admin/workflows',
+      { ...wfV1, name: 'Checkout v2' },
+      { 'If-Match': '"1"' },
+    );
+    expect(wfV2Res.status).toBe(201);
+    const wfV3Res = await adminPost(
+      t.server.app,
+      '/v1/admin/workflows',
+      { ...wfV1, name: 'Checkout v3' },
+      { 'If-Match': '"2"' },
+    );
+    expect(wfV3Res.status).toBe(201);
+
+    // List versions newest first ([v3, v2, v1])
+    const rsList = await adminGet(t.server.app, '/v1/admin/rulesets/default/versions');
+    expect(rsList.status).toBe(200);
+    const rsVersions = rsList.body.data?.versions as RuleSet[];
+    expect(rsVersions.map((v) => v.version)).toEqual([3, 2, 1]);
+    expect(rsVersions.map((v) => v.name)).toEqual(['Default v3', 'Default v2', rsV1.name]);
+
+    const wfList = await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions');
+    expect(wfList.status).toBe(200);
+    const wfVersions = wfList.body.data?.versions as CheckoutWorkflow[];
+    expect(wfVersions.map((v) => v.version)).toEqual([3, 2, 1]);
+    expect(wfVersions.map((v) => v.name)).toEqual(['Checkout v3', 'Checkout v2', wfV1.name]);
+
+    // Specific version snapshots
+    const rsOne = await adminGet(t.server.app, '/v1/admin/rulesets/default/versions/1');
+    expect(rsOne.status).toBe(200);
+    expect((rsOne.body.data?.ruleSet as RuleSet).version).toBe(1);
+    expect((rsOne.body.data?.ruleSet as RuleSet).name).toBe(rsV1.name);
+
+    const rsTwo = await adminGet(t.server.app, '/v1/admin/rulesets/default/versions/2');
+    expect(rsTwo.status).toBe(200);
+    expect((rsTwo.body.data?.ruleSet as RuleSet).version).toBe(2);
+    expect((rsTwo.body.data?.ruleSet as RuleSet).name).toBe('Default v2');
+
+    const wfOne = await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions/1');
+    expect(wfOne.status).toBe(200);
+    expect((wfOne.body.data?.workflow as CheckoutWorkflow).version).toBe(1);
+    expect((wfOne.body.data?.workflow as CheckoutWorkflow).name).toBe(wfV1.name);
+
+    const wfThree = await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions/3');
+    expect(wfThree.status).toBe(200);
+    expect((wfThree.body.data?.workflow as CheckoutWorkflow).version).toBe(3);
+    expect((wfThree.body.data?.workflow as CheckoutWorkflow).name).toBe('Checkout v3');
+
+    // 404 for unknown definition IDs and missing version numbers
+    expect((await adminGet(t.server.app, '/v1/admin/rulesets/missing/versions')).status).toBe(404);
+    expect((await adminGet(t.server.app, '/v1/admin/rulesets/missing/versions/1')).status).toBe(
+      404,
+    );
+    expect((await adminGet(t.server.app, '/v1/admin/rulesets/default/versions/99')).status).toBe(
+      404,
+    );
+    expect((await adminGet(t.server.app, '/v1/admin/workflows/missing/versions')).status).toBe(404);
+    expect((await adminGet(t.server.app, '/v1/admin/workflows/missing/versions/1')).status).toBe(
+      404,
+    );
+    expect((await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions/99')).status).toBe(
+      404,
+    );
+
+    // 400 INVALID_VERSION for non-positive-integer :version
+    for (const badVersion of ['0', '-1', '1.5', 'abc']) {
+      const rsBad = await adminGet(
+        t.server.app,
+        `/v1/admin/rulesets/default/versions/${badVersion}`,
+      );
+      expect(rsBad.status, `ruleset version ${badVersion}`).toBe(400);
+      expect(rsBad.body.error?.code).toBe('INVALID_VERSION');
+
+      const wfBad = await adminGet(
+        t.server.app,
+        `/v1/admin/workflows/checkout/versions/${badVersion}`,
+      );
+      expect(wfBad.status, `workflow version ${badVersion}`).toBe(400);
+      expect(wfBad.body.error?.code).toBe('INVALID_VERSION');
+    }
+
+    // 403 for non-admin callers on all 4 endpoints
+    for (const caller of ['alice', 'driver']) {
+      expect(
+        (await adminGet(t.server.app, '/v1/admin/rulesets/default/versions', caller)).status,
+      ).toBe(403);
+      expect(
+        (await adminGet(t.server.app, '/v1/admin/rulesets/default/versions/1', caller)).status,
+      ).toBe(403);
+      expect(
+        (await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions', caller)).status,
+      ).toBe(403);
+      expect(
+        (await adminGet(t.server.app, '/v1/admin/workflows/checkout/versions/1', caller)).status,
+      ).toBe(403);
+    }
   });
 });

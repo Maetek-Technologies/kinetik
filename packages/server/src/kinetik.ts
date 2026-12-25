@@ -228,6 +228,17 @@ function requireAdmin(auth: KinetikAuthContext): void {
   }
 }
 
+function parsePositiveVersionParam(raw: string): number {
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
+  }
+  return parsed;
+}
+
 const MAX_STOCK = 2_147_483_647;
 
 function requireStockInteger(body: Record<string, unknown>, field: string, min: number): number {
@@ -1463,6 +1474,38 @@ export class Kinetik {
       return c.json(success({ ruleSets }));
     });
 
+    this.app.get('/v1/admin/rulesets/:ruleSetId/versions', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const ruleSetId = c.req.param('ruleSetId');
+      const versions = await this.config.storage.listRuleSetVersions(auth.tenantId, ruleSetId);
+      if (versions.length === 0) {
+        throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
+      }
+      return c.json(success({ versions }));
+    });
+
+    this.app.get('/v1/admin/rulesets/:ruleSetId/versions/:version', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const ruleSetId = c.req.param('ruleSetId');
+      const version = parsePositiveVersionParam(c.req.param('version'));
+      const ruleSet = await this.config.storage.getRuleSetVersion(
+        auth.tenantId,
+        ruleSetId,
+        version,
+      );
+      if (!ruleSet) {
+        throw new HttpError(
+          404,
+          'RULESET_NOT_FOUND',
+          `RuleSet "${ruleSetId}" version ${version} not found`,
+        );
+      }
+      c.header('ETag', `"${ruleSet.version}"`);
+      return c.json(success({ ruleSet }));
+    });
+
     this.app.post('/v1/admin/workflows', async (c) => {
       const auth = c.get('auth');
       requireAdmin(auth);
@@ -1482,6 +1525,38 @@ export class Kinetik {
       requireAdmin(auth);
       const workflows = await this.config.storage.listWorkflows(auth.tenantId);
       return c.json(success({ workflows }));
+    });
+
+    this.app.get('/v1/admin/workflows/:workflowId/versions', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const workflowId = c.req.param('workflowId');
+      const versions = await this.config.storage.listWorkflowVersions(auth.tenantId, workflowId);
+      if (versions.length === 0) {
+        throw new HttpError(404, 'WORKFLOW_NOT_FOUND', `Workflow "${workflowId}" not found`);
+      }
+      return c.json(success({ versions }));
+    });
+
+    this.app.get('/v1/admin/workflows/:workflowId/versions/:version', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const workflowId = c.req.param('workflowId');
+      const version = parsePositiveVersionParam(c.req.param('version'));
+      const workflow = await this.config.storage.getWorkflowVersion(
+        auth.tenantId,
+        workflowId,
+        version,
+      );
+      if (!workflow) {
+        throw new HttpError(
+          404,
+          'WORKFLOW_NOT_FOUND',
+          `Workflow "${workflowId}" version ${version} not found`,
+        );
+      }
+      c.header('ETag', `"${workflow.version}"`);
+      return c.json(success({ workflow }));
     });
 
     // Inventory

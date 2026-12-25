@@ -31,12 +31,16 @@ import type {
   FetchLike,
   GetCustomerResponse,
   GetQuoteResponse,
+  GetRuleSetVersionResponse,
   GetSessionResponse,
+  GetWorkflowVersionResponse,
   HealthResponse,
   KinetikClientConfig,
   LinkCustomerIdentityRequest,
   ListCustomersResponse,
+  ListRuleSetVersionsResponse,
   ListSessionsResponse,
+  ListWorkflowVersionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   ReconciliationResponse,
@@ -89,11 +93,19 @@ export interface KinetikAdminClient {
   listProducts(options?: { activeOnly?: boolean } & RequestOptions): Promise<Product[]>;
   upsertRuleSet(ruleSet: RuleSet, options?: SaveDefinitionRequestOptions): Promise<RuleSet>;
   listRuleSets(options?: RequestOptions): Promise<RuleSet[]>;
+  listRuleSetVersions(ruleSetId: string, options?: RequestOptions): Promise<RuleSet[]>;
+  getRuleSetVersion(ruleSetId: string, version: number, options?: RequestOptions): Promise<RuleSet>;
   upsertWorkflow(
     workflow: CheckoutWorkflow,
     options?: SaveDefinitionRequestOptions,
   ): Promise<CheckoutWorkflow>;
   listWorkflows(options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+  listWorkflowVersions(workflowId: string, options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+  getWorkflowVersion(
+    workflowId: string,
+    version: number,
+    options?: RequestOptions,
+  ): Promise<CheckoutWorkflow>;
   listStock(options?: RequestOptions): Promise<StockLevel[]>;
   getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
   /** Replaces the on-hand count, e.g. after a stocktake. Use adjustStock for deliveries. */
@@ -190,6 +202,22 @@ export class KinetikClient {
         });
         return res.ruleSets;
       },
+      listRuleSetVersions: async (ruleSetId, options) => {
+        const res = await this.request<ListRuleSetVersionsResponse>(
+          'GET',
+          `/v1/admin/rulesets/${encodeURIComponent(ruleSetId)}/versions`,
+          { options },
+        );
+        return res.versions;
+      },
+      getRuleSetVersion: async (ruleSetId, version, options) => {
+        const res = await this.request<GetRuleSetVersionResponse>(
+          'GET',
+          `/v1/admin/rulesets/${encodeURIComponent(ruleSetId)}/versions/${encodeURIComponent(String(version))}`,
+          { options },
+        );
+        return res.ruleSet;
+      },
       upsertWorkflow: async (workflow, options) => {
         const res = await this.request<{ workflow: CheckoutWorkflow }>(
           'POST',
@@ -205,6 +233,22 @@ export class KinetikClient {
           { options },
         );
         return res.workflows;
+      },
+      listWorkflowVersions: async (workflowId, options) => {
+        const res = await this.request<ListWorkflowVersionsResponse>(
+          'GET',
+          `/v1/admin/workflows/${encodeURIComponent(workflowId)}/versions`,
+          { options },
+        );
+        return res.versions;
+      },
+      getWorkflowVersion: async (workflowId, version, options) => {
+        const res = await this.request<GetWorkflowVersionResponse>(
+          'GET',
+          `/v1/admin/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(String(version))}`,
+          { options },
+        );
+        return res.workflow;
       },
       listStock: async (options) => {
         const res = await this.request<{ stock: StockLevel[] }>('GET', '/v1/admin/inventory', {

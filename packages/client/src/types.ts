@@ -166,6 +166,22 @@ export interface ListSessionsResponse {
   sessions: CheckoutSession[];
 }
 
+export interface ListRuleSetVersionsResponse {
+  versions: RuleSet[];
+}
+
+export interface GetRuleSetVersionResponse {
+  ruleSet: RuleSet;
+}
+
+export interface ListWorkflowVersionsResponse {
+  versions: CheckoutWorkflow[];
+}
+
+export interface GetWorkflowVersionResponse {
+  workflow: CheckoutWorkflow;
+}
+
 export interface GetCustomerResponse {
   customer: Customer;
 }
