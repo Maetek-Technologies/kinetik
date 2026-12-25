@@ -72,6 +72,7 @@ export function useQuote(
   const [rejections, setRejections] = useState<EligibilityRejection[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<Error | null>(null);
+  const [settledKey, setSettledKey] = useState<string | null>(null);
 
   // Serialize request payload so inline objects/arrays don't trigger redundant refetches.
   const requestKey = useMemo(
@@ -113,6 +114,7 @@ export function useQuote(
         setEstimateBreakdown(null);
         setRejections([]);
         setError(null);
+        setSettledKey(null);
         setIsLoading(false);
         return;
       }
@@ -148,6 +150,7 @@ export function useQuote(
             setQuote(null);
             setEstimateBreakdown(response.estimate);
             setRejections([]);
+            setSettledKey(serialized);
           }
         } else {
           const response = await client.createQuote(quotePayload, { signal: controller.signal });
@@ -155,6 +158,7 @@ export function useQuote(
             setQuote(response.quote);
             setEstimateBreakdown(null);
             setRejections([]);
+            setSettledKey(serialized);
           }
         }
       } catch (err) {
@@ -164,6 +168,7 @@ export function useQuote(
           setEstimateBreakdown(null);
           setRejections(parsedRejections);
           setError(err instanceof Error ? err : new Error(String(err)));
+          setSettledKey(serialized);
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -180,6 +185,7 @@ export function useQuote(
       setEstimateBreakdown(null);
       setRejections([]);
       setError(null);
+      setSettledKey(null);
       setIsLoading(false);
       return;
     }
@@ -198,12 +204,14 @@ export function useQuote(
     await runFetch(requestKey);
   }, [runFetch, requestKey]);
 
+  const isPendingKey = Boolean(productSlug && enabled && settledKey !== requestKey);
+
   return {
-    quote: estimateOnly ? null : quote,
-    breakdown: estimateOnly ? estimateBreakdown : (quote?.result ?? null),
-    rejections,
-    isLoading,
-    error,
+    quote: estimateOnly || isPendingKey ? null : quote,
+    breakdown: isPendingKey ? null : estimateOnly ? estimateBreakdown : (quote?.result ?? null),
+    rejections: isPendingKey ? [] : rejections,
+    isLoading: isLoading || isPendingKey,
+    error: isPendingKey ? null : error,
     refetch,
   };
 }
