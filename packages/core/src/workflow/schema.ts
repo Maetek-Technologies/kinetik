@@ -15,6 +15,7 @@ export const WorkflowEffectTypeSchema = z.enum([
   'REFUND_PAYMENT',
   'EMIT_DISPATCH_EVENT',
   'ASSIGN_OPERATOR',
+  'UNASSIGN_OPERATOR',
   'RECALCULATE_FINAL_QUOTE',
   'RESERVE_INVENTORY',
   'RELEASE_INVENTORY',
@@ -475,7 +476,7 @@ export const PendingTransitionSchema = z.object({
   outcome: z.object({
     currentState: z.string().min(1),
     status: z.enum(['active', 'completed']),
-    operatorId: z.string().min(1).optional(),
+    operatorId: z.string().min(1).nullable().optional(),
     stateEnteredAt: z.string().min(1).optional(),
     stateTimeoutAt: z.string().min(1).nullable().optional(),
     latestTelemetry: SessionTelemetrySnapshotSchema.optional(),

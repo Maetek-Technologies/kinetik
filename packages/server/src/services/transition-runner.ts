@@ -7,7 +7,7 @@ import {
   type WorkflowEffect,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
+import { type ExecutedEffectRecord, type KinetikServerConfig, isBackOfficeRole } from '../types';
 import {
   CustomerActionRequiredError,
   PaymentFailedError,
@@ -81,6 +81,30 @@ class SessionConflictError extends HttpError {
 export function withoutPending(session: CheckoutSession): CheckoutSession {
   const { pendingTransition: _pending, ...rest } = session;
   return rest;
+}
+
+/** Merges a pending transition's outcome onto a session, treating `operatorId: null` as deletion. */
+function applyOutcome(
+  base: CheckoutSession,
+  outcome: PendingTransition['outcome'],
+): CheckoutSession {
+  const { operatorId: outcomeOperatorId, ...restOutcome } = outcome;
+  const merged: CheckoutSession = {
+    ...withoutPending(base),
+    ...restOutcome,
+  };
+  if (outcomeOperatorId === null) {
+    const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = merged;
+    const { operatorId: _ignoredContextOperatorId, ...contextWithoutOperator } = merged.context;
+    return {
+      ...sessionWithoutOperator,
+      context: contextWithoutOperator,
+    };
+  }
+  if (outcomeOperatorId !== undefined) {
+    merged.operatorId = outcomeOperatorId;
+  }
+  return merged;
 }
 
 const PAYMENT_LEDGER_CONTEXT_KEYS = [
@@ -172,7 +196,7 @@ export class TransitionRunner {
     };
 
     if (transition.effects.length === 0) {
-      const session = { ...withoutPending(base), ...sanitizedOutcome, revision };
+      const session = { ...applyOutcome(base, sanitizedOutcome), revision };
       await this.write(tenantId, session, expectedRevision);
       return { session, effectsExecuted: [] };
     }
@@ -194,10 +218,12 @@ export class TransitionRunner {
     try {
       await this.write(tenantId, claimed, expectedRevision);
     } catch (error) {
-      if (
-        error instanceof SessionConflictError &&
-        transition.effects.some((effect) => effect.type === 'ASSIGN_OPERATOR')
-      ) {
+      const blocksReassignConflict = transition.effects.some(
+        (effect) =>
+          effect.type === 'ASSIGN_OPERATOR' &&
+          !(isBackOfficeRole(transition.actor.role) && effect.params?.allowReassign !== false),
+      );
+      if (error instanceof SessionConflictError && blocksReassignConflict) {
         const latest = await this.config.storage.getSessionById(tenantId, base.id);
         const intendedAssignee = resolveAssignOperatorTarget(transition);
         const latestOperatorId =
@@ -328,7 +354,7 @@ export class TransitionRunner {
         const execute = () =>
           executeEffects({
             tenantId,
-            session: { ...withoutPending(current), ...pending.outcome },
+            session: applyOutcome(current, pending.outcome),
             effects: [effect],
             firstEffectIndex: index,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
@@ -386,15 +412,15 @@ export class TransitionRunner {
         }
 
         const { awaitingPayment: _awaitingPayment, ...rest } = pending;
+        const nextOperatorId =
+          result.operatorId !== undefined ? result.operatorId : result.session.operatorId;
         pending = {
           ...rest,
           nextEffectIndex: index + 1,
           leaseExpiresAt: this.leaseExpiry(),
           outcome: {
             ...pending.outcome,
-            ...(result.session.operatorId !== undefined
-              ? { operatorId: result.session.operatorId }
-              : {}),
+            ...(nextOperatorId !== undefined ? { operatorId: nextOperatorId } : {}),
             context: result.session.context,
           },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
@@ -415,8 +441,7 @@ export class TransitionRunner {
       }
 
       committed = {
-        ...withoutPending(current),
-        ...pending.outcome,
+        ...applyOutcome(current, pending.outcome),
         revision: (current.revision ?? 0) + 1,
       };
       await this.write(tenantId, committed, current.revision ?? 0);

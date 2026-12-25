@@ -67,6 +67,8 @@ export interface ExecuteEffectsInput {
 
 export interface ExecuteEffectsResult {
   session: CheckoutSession;
+  /** Explicitly `null` when an effect (e.g. UNASSIGN_OPERATOR) cleared operator assignment. */
+  operatorId?: string | null;
   effectsExecuted: ExecutedEffectRecord[];
   pendingEvents: KinetikStreamEvent[];
 }
@@ -655,8 +657,17 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   const canSupplyMeteredUsage = input.actor !== undefined && input.actor.role !== 'customer';
   const payloadAmount = trustedBackOffice ? payload.amountMinor : undefined;
 
-  let operatorId = input.session.operatorId;
-  const context: Record<string, unknown> = { ...input.session.context };
+  let operatorId: string | null | undefined = input.session.operatorId;
+  let context: Record<string, unknown> = { ...input.session.context };
+  const buildSessionSnapshot = (updatedAt?: string): CheckoutSession => {
+    const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = input.session;
+    return {
+      ...sessionWithoutOperator,
+      ...(typeof operatorId === 'string' ? { operatorId } : {}),
+      context,
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+    };
+  };
   const effectsExecuted: ExecutedEffectRecord[] = [];
   const inventory = new SessionInventory(
     storage,
@@ -870,11 +881,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           : { ...(storedQuote.cartContext.metrics ?? {}) };
         applyPayloadMetrics(mergedMetrics, payload);
         if (input.resolveFinalMetrics) {
-          const updatedSession: CheckoutSession = {
-            ...input.session,
-            ...(operatorId !== undefined ? { operatorId } : {}),
-            context,
-          };
+          const updatedSession = buildSessionSnapshot();
           const resolvedMetrics = await input.resolveFinalMetrics({
             tenantId,
             session: updatedSession,
@@ -1741,8 +1748,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        const existingOperatorId = operatorId ?? asString(context.operatorId);
-        if (existingOperatorId && existingOperatorId !== assignee) {
+        const existingOperatorId: string | undefined = operatorId ?? asString(context.operatorId);
+        const allowBackOfficeReassign =
+          input.actor !== undefined &&
+          isBackOfficeRole(input.actor.role) &&
+          effect.params?.allowReassign !== false;
+        if (existingOperatorId && existingOperatorId !== assignee && !allowBackOfficeReassign) {
           throw new KinetikError(
             'OPERATOR_ALREADY_ASSIGNED',
             `Checkout session "${input.session.id}" is already assigned to another operator`,
@@ -1755,7 +1766,25 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         effectsExecuted.push({
           type: effect.type,
           status: 'executed',
-          details: { operatorId: assignee },
+          details: {
+            operatorId: assignee,
+            ...(existingOperatorId && existingOperatorId !== assignee
+              ? { previousOperatorId: existingOperatorId }
+              : {}),
+          },
+        });
+        break;
+      }
+
+      case 'UNASSIGN_OPERATOR': {
+        const previousOperatorId: string | undefined = operatorId ?? asString(context.operatorId);
+        operatorId = null;
+        const { operatorId: _removedOperatorId, ...nextContext } = context;
+        context = nextContext;
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          ...(previousOperatorId ? { details: { previousOperatorId } } : {}),
         });
         break;
       }
@@ -1776,11 +1805,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        const updatedSession: CheckoutSession = {
-          ...input.session,
-          ...(operatorId !== undefined ? { operatorId } : {}),
-          context,
-        };
+        const updatedSession = buildSessionSnapshot();
         const details = await handler({
           tenantId,
           session: updatedSession,
@@ -1805,12 +1830,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   }
 
   return {
-    session: {
-      ...input.session,
-      ...(operatorId !== undefined ? { operatorId } : {}),
-      context,
-      updatedAt: timestamp,
-    },
+    session: buildSessionSnapshot(timestamp),
+    ...(operatorId === null || typeof operatorId === 'string' ? { operatorId } : {}),
     effectsExecuted,
     pendingEvents,
   };
