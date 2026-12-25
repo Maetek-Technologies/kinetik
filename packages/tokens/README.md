@@ -3,7 +3,7 @@
 Multi-platform **W3C Design Tokens**, brand SVG marks, ANSI CLI badges, and CSS / SwiftUI / Jetpack Compose emitters for **Kinetik** Web (`#00C6FF`), Desktop (`#0052FF`), Mobile (`#FF5500`), and Agent (`#7B2CBF`) surfaces.
 
 - Zero runtime dependencies and zero `process.env` reads.
-- Ships pre-compiled `tokens.css` and `tokens.json` subpath exports alongside dual ESM/CJS TypeScript APIs.
+- Ships pre-compiled `tokens.css` (including `:root` and per-target `--kinetik-color-brand-foreground` with WCAG AA `>= 4.5:1` contrast) and `tokens.json` subpath exports alongside dual ESM/CJS TypeScript APIs (`computeContrastRatio`, `brandForegroundHex`).
 
 ## Usage
 

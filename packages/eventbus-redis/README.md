@@ -3,7 +3,7 @@
 Redis Pub/Sub `EventBusAdapter` for horizontally scaled multi-instance **Kinetik** (`@maetek/kinetik-server`) SSE fan-out.
 
 - Zero native or Redis driver dependencies — works with **`ioredis`**, **`redis` (`node-redis` v4/v5)**, or any compatible client (e.g., Valkey).
-- URI-encoded channel keys (`{prefix}:{tenantId}:{sessionId}`) plus payload channel-matching checks to prevent cross-tenant spoofing.
+- URI-encoded channel keys (`{prefix}:{tenantId}:{sessionId}` plus tenant-wide channels via `subscribeTenant` with dual-publish & collision protection) and payload channel-matching checks to prevent cross-tenant spoofing.
 - Serialized per-channel `subscribe`/`unsubscribe` reconciliation and subscriber exception isolation.
 - Zero `process.env` reads.
 

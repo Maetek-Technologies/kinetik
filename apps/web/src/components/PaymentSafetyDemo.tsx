@@ -138,10 +138,11 @@ export function PaymentSafetyDemo() {
         </ol>
 
         <p className="muted safety-note">
-          <strong>Important limit:</strong> Kinetik does not run an automatic background sweeper.
-          Interrupted transitions resume when the client retries or when Stripe delivers a webhook,
-          and Stripe may expire stored idempotency keys after 24 hours — older unfinished
-          transitions require manual reconciliation.
+          <strong>Important limit:</strong> Interrupted transitions resume via client retry, Stripe
+          webhooks, <code>kinetik.sweep()</code> / <code>POST /v1/admin/sweep</code>, or the opt-in{' '}
+          <code>startSweeper()</code> timer. Because Stripe may expire stored idempotency keys after
+          24 hours, transitions older than <code>maxAutoResumeAgeHours</code> (default 20 hours) are
+          flagged for manual reconciliation rather than auto-resumed.
         </p>
       </div>
     </section>

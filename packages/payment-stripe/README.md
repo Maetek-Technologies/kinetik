@@ -2,10 +2,10 @@
 
 Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdapter` interface:
 
-- Manual-capture pre-authorization holds (`createHold`), requesting `request_incremental_authorization: 'if_available'` and `request_overcapture: 'if_available'` when enabled.
-- Forwards optional `paymentCustomerId` to Stripe `paymentIntents.create({ customer })` on manual holds and direct captures.
-- Final & adjusted captures (`capture`): checks `latest_charge.payment_method_details.card.incremental_authorization.status` before calling `incrementAuthorization`, falls back to Stripe overcapture when eligible (`:overcapture`), and handles amounts exceeding the hold according to `onExceededHold`:
-  - `'capture_authorized'` (default when `autoIncrementAuthorization` is enabled): captures the authorized hold (`:capture_held`) and records `shortfallMinor`.
+- Manual-capture pre-authorization holds (`createHold`). Both `autoIncrementAuthorization` and `allowOvercapture` default to `false` (opt-in only for IC+ eligible accounts); ineligible accounts surface HTTP `502 PAYMENT_CONFIGURATION_ERROR` rather than `402 PAYMENT_FAILED`.
+- `ensureCustomer` support plus forwarding optional `paymentCustomerId` to Stripe `paymentIntents.create({ customer })` on manual holds and direct captures.
+- Final & adjusted captures (`capture`): checks `latest_charge.payment_method_details.card.incremental_authorization.status` before calling `incrementAuthorization` (when opted in), falls back to Stripe overcapture when eligible (`:overcapture`), and handles amounts exceeding the hold according to `onExceededHold`:
+  - `'capture_authorized'` (default): captures the authorized hold (`:capture_held`) and records `shortfallMinor` (pair with `COLLECT_PAYMENT_SHORTFALL` on standard accounts).
   - `'fail'`: throws `PAYMENT_INCREMENT_UNAVAILABLE` or `PAYMENT_INCREMENT_DECLINED` (mapped to HTTP `402` by `@maetek/kinetik-server`) and leaves the original hold intact.
 - Immediate capture for linear retail checkout flows.
 - Hold cancellation/release (`releaseHold`).

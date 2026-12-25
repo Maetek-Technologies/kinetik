@@ -9,7 +9,7 @@ Mobile- and tablet-first Tauri v2 fulfillment app wired to `crates/tauri-plugin-
 - **Demo Mode (default):** Runs an in-process MetroRide backend and spawns an initial `PreAuthHold` ride offer with a `Spawn Ride Offer` button to queue additional offers.
 - **Live Server Mode:** Connects to `https://api.kinetik.build` (or `http://localhost:4000`) with operator Bearer token persistence (`kinetik_operator_token`) and automatic 4s polling when online.
 - **Dispatch Queue & Active Trips:** Powered by `client.listSessions()`, showing incoming `PreAuthHold` offers and active `drv_42` trips with one-click select/resume.
-- **Fulfillment Controls & Offline Sync:** `Accept Dispatch`, `Start Trip`, `Cancel Dispatch` (free operator cancel policy), GPS ping/watch streaming, and FIFO offline tunnel queue (`tauri-plugin-kinetik`) with auto-flush on reconnect.
+- **Fulfillment Controls & Offline Sync:** `Accept Dispatch` (`ASSIGN_OPERATOR`), `Start Trip`, `Cancel Dispatch` (free operator cancel policy), GPS ping/watch streaming, and FIFO offline tunnel queue (`crates/tauri-plugin-kinetik` with `build.rs`, `permissions/default.toml` / `"kinetik:default"`, and `record_command_attempt`) delegating permanent-vs-transient error handling and auto-flush to `createOfflineCommandQueue` / `flushOfflineQueue` from `@maetek/kinetik-client`.
 
 ## Commands
 

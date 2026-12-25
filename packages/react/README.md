@@ -5,9 +5,9 @@ Headless React provider and hooks connecting web and Tauri v2 applications to `@
 - `<KinetikProvider client={client} tenantId="..." />`
 - `useCustomer(options?)` (loads authenticated customer profile and saved addresses, exposing `customer`, `isLoading`, `isUpdating`, `error`, `refresh()`, and `updateProfile()`)
 - `useProduct(slug)`
-- `useQuote(productSlug, inputs, options?)` (debounced live pricing + structured eligibility rejections)
-- `useCheckoutSession(sessionId, options?)` (auto-reconnecting SSE, idempotent `dispatchEvent` with optimistic transition lock, plus `pendingPayment` & `confirmPayment()` for 3-D Secure)
-- `useCheckoutSessions(options?)` (tenant- & actor-scoped listing with `state`, `status`, `customerId`, `operatorId`, `limit`, `refresh()`, and optional `pollIntervalMs` for dispatch queues and trip history)
+- `useQuote(productSlug, inputs, options?)` (debounced live pricing + `estimateOnly` anonymous mode + structured eligibility rejections)
+- `useCheckoutSession(sessionId, options?)` (auto-reconnecting SSE, reconnect snapshot drift reload, scoped stream vs. action error clearing, `mergeHydratedTelemetry`, idempotent `dispatchEvent` with optimistic transition lock, plus `pendingPayment` & `confirmPayment()` for 3-D Secure)
+- `useCheckoutSessions(options?)` (tenant- & actor-scoped listing with `state`, `status`, `customerId`, `operatorId`, `limit`, `cursor`, `refresh()`, and optional `pollIntervalMs` for dispatch queues and trip history)
 
 ## License
 
