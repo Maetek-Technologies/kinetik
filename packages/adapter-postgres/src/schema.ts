@@ -124,6 +124,19 @@ export const kinetikSessions = pgTable(
       table.updatedAt.desc(),
       table.id.desc(),
     ),
+    index('kinetik_sessions_active_operator_idx')
+      .on(
+        table.tenantId,
+        sql`coalesce(${table.payload}->>'operatorId', ${table.payload}->'context'->>'operatorId')`,
+      )
+      .where(
+        sql`${table.status} = 'active' AND coalesce(${table.payload}->>'operatorId', ${table.payload}->'context'->>'operatorId') IS NOT NULL`,
+      ),
+    index('kinetik_sessions_active_claiming_operator_idx')
+      .on(table.tenantId, sql`(${table.payload}->'pendingTransition'->>'claimingOperatorId')`)
+      .where(
+        sql`${table.status} = 'active' AND ${table.payload}->'pendingTransition'->>'claimingOperatorId' IS NOT NULL`,
+      ),
   ],
 );
 

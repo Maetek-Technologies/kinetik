@@ -1,6 +1,7 @@
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type CompareAndSaveSessionOptions,
   type Customer,
   type CustomerIdentity,
   type CustomerPage,
@@ -555,6 +556,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    options?: CompareAndSaveSessionOptions,
   ): Promise<boolean> {
     const values = {
       workflowId: session.workflowId,
@@ -566,27 +568,111 @@ export class PostgresStorageAdapter implements StorageAdapter {
       updatedAt: new Date(session.updatedAt),
     };
 
-    if (expectedRevision === null) {
-      const inserted = await this.db
-        .insert(kinetikSessions)
-        .values({ tenantId, id: session.id, ...values })
-        .onConflictDoNothing()
+    const operatorClaim = options?.operatorClaim;
+    if (operatorClaim === undefined) {
+      if (expectedRevision === null) {
+        const inserted = await this.db
+          .insert(kinetikSessions)
+          .values({ tenantId, id: session.id, ...values })
+          .onConflictDoNothing()
+          .returning({ id: kinetikSessions.id });
+        return inserted.length > 0;
+      }
+
+      const updated = await this.db
+        .update(kinetikSessions)
+        .set(values)
+        .where(
+          and(
+            eq(kinetikSessions.tenantId, tenantId),
+            eq(kinetikSessions.id, session.id),
+            sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+          ),
+        )
         .returning({ id: kinetikSessions.id });
-      return inserted.length > 0;
+      return updated.length > 0;
     }
 
-    const updated = await this.db
-      .update(kinetikSessions)
-      .set(values)
-      .where(
-        and(
-          eq(kinetikSessions.tenantId, tenantId),
-          eq(kinetikSessions.id, session.id),
-          sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
-        ),
-      )
-      .returning({ id: kinetikSessions.id });
-    return updated.length > 0;
+    const lockKey = `${tenantId}:${operatorClaim.operatorId}`;
+    return this.db.transaction(
+      async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`);
+
+        if (expectedRevision === null) {
+          const existing = await tx
+            .select({ id: kinetikSessions.id })
+            .from(kinetikSessions)
+            .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, session.id)))
+            .limit(1);
+          if (existing.length > 0) {
+            return false;
+          }
+        } else {
+          const existing = await tx
+            .select({
+              revision: sql<number>`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0)`,
+            })
+            .from(kinetikSessions)
+            .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, session.id)))
+            .for('update');
+          if (existing.length === 0 || existing[0]?.revision !== expectedRevision) {
+            return false;
+          }
+        }
+
+        const countRows = await tx
+          .select({
+            count: sql<number>`count(*)::integer`,
+          })
+          .from(kinetikSessions)
+          .where(
+            and(
+              eq(kinetikSessions.tenantId, tenantId),
+              eq(kinetikSessions.status, 'active'),
+              ne(kinetikSessions.id, session.id),
+              sql`(
+                coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}
+                OR ${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}
+              )`,
+            ),
+          );
+        const activeCount = countRows[0]?.count ?? 0;
+        if (activeCount >= operatorClaim.maxActiveSessions) {
+          throw new KinetikError(
+            'OPERATOR_AT_CAPACITY',
+            `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
+            {
+              operatorId: operatorClaim.operatorId,
+              maxActiveSessions: operatorClaim.maxActiveSessions,
+              activeSessionCount: activeCount,
+            },
+          );
+        }
+
+        if (expectedRevision === null) {
+          const inserted = await tx
+            .insert(kinetikSessions)
+            .values({ tenantId, id: session.id, ...values })
+            .onConflictDoNothing()
+            .returning({ id: kinetikSessions.id });
+          return inserted.length > 0;
+        }
+
+        const updated = await tx
+          .update(kinetikSessions)
+          .set(values)
+          .where(
+            and(
+              eq(kinetikSessions.tenantId, tenantId),
+              eq(kinetikSessions.id, session.id),
+              sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+            ),
+          )
+          .returning({ id: kinetikSessions.id });
+        return updated.length > 0;
+      },
+      { isolationLevel: 'read committed' },
+    );
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {

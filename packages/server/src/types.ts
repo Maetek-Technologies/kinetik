@@ -192,6 +192,12 @@ export interface KinetikServerConfig {
    */
   operatorSessionAccess?: 'assigned_only' | 'tenant_wide';
   /**
+   * Optional maximum number of active sessions that may be assigned to (or concurrently claimed by)
+   * a single operator within a tenant. When set, transitions containing `ASSIGN_OPERATOR` fail with
+   * `409 OPERATOR_AT_CAPACITY` if the operator is already at the limit on other active sessions.
+   */
+  maxActiveSessionsPerOperator?: number;
+  /**
    * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
    * that customers own the session, and cannot widen it.
    */

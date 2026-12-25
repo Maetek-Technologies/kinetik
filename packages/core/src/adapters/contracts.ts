@@ -70,6 +70,19 @@ export interface CustomerPage {
   nextCursor: string | null;
 }
 
+export interface CompareAndSaveSessionOptions {
+  /**
+   * When present, atomically verifies that the operator has fewer than `maxActiveSessions` other
+   * active sessions (counting committed `operatorId`, `context.operatorId`, and pending
+   * `pendingTransition.claimingOperatorId`, excluding `session.id`) before writing.
+   * Throws `KinetikError('OPERATOR_AT_CAPACITY')` without writing if the operator is at capacity.
+   */
+  operatorClaim?: {
+    operatorId: string;
+    maxActiveSessions: number;
+  };
+}
+
 export interface StorageAdapter {
   saveProduct(
     tenantId: string,
@@ -133,6 +146,7 @@ export interface StorageAdapter {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    options?: CompareAndSaveSessionOptions,
   ): Promise<boolean>;
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */

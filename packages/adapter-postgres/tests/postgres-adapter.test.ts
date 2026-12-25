@@ -1094,6 +1094,154 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('enforces atomic operatorClaim capacity across committed and pending claimingOperatorId sessions', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-25T12:00:00.000Z';
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Searching',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: ts,
+          updatedAt: ts,
+          ...overrides,
+        });
+
+        await adapter.saveSession('tnt_1', makeSession('sess_cap_1'));
+        await adapter.saveSession('tnt_1', makeSession('sess_cap_2'));
+        // Completed session and other-tenant active session must NOT count against capacity
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_done', { status: 'completed', operatorId: 'drv_A' }),
+        );
+        await adapter.saveSession(
+          'tnt_2',
+          makeSession('sess_other_tenant', { tenantId: 'tnt_2', operatorId: 'drv_A' }),
+        );
+
+        // Concurrent claims using pendingTransition.claimingOperatorId (not yet committed to operatorId)
+        const pendingClaim = (id: string): CheckoutSession =>
+          makeSession(id, {
+            revision: 1,
+            pendingTransition: {
+              id: `${id}:1`,
+              kind: 'event',
+              event: 'CLAIM',
+              payload: {},
+              actor: { id: 'drv_A', role: 'operator' },
+              claimingOperatorId: 'drv_A',
+              startedAt: ts,
+              leaseExpiresAt: '2026-12-25T12:02:00.000Z',
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+              nextEffectIndex: 0,
+              attempt: 1,
+              effectsExecuted: [],
+              outcome: {
+                currentState: 'Assigned',
+                status: 'active',
+                operatorId: 'drv_A',
+                context: { operatorId: 'drv_A' },
+                history: [],
+                processedIdempotencyKeys: [],
+                updatedAt: ts,
+              },
+            },
+          });
+
+        const races = await Promise.allSettled([
+          adapter.compareAndSaveSession('tnt_1', pendingClaim('sess_cap_1'), 0, {
+            operatorClaim: { operatorId: 'drv_A', maxActiveSessions: 1 },
+          }),
+          adapter.compareAndSaveSession('tnt_1', pendingClaim('sess_cap_2'), 0, {
+            operatorClaim: { operatorId: 'drv_A', maxActiveSessions: 1 },
+          }),
+        ]);
+        const fulfilled = races.filter((r) => r.status === 'fulfilled');
+        const rejected = races.filter((r) => r.status === 'rejected');
+        expect(fulfilled).toHaveLength(1);
+        expect(fulfilled[0]?.status === 'fulfilled' && fulfilled[0].value).toBe(true);
+        expect(rejected).toHaveLength(1);
+        expect(rejected[0]?.status === 'rejected' && rejected[0].reason).toMatchObject({
+          code: 'OPERATOR_AT_CAPACITY',
+        });
+
+        // Self-exclusion: updating the winning session (id === session.id) still succeeds
+        const winnerId =
+          (await adapter.getSessionById('tnt_1', 'sess_cap_1'))?.revision === 1
+            ? 'sess_cap_1'
+            : 'sess_cap_2';
+        const loserId = winnerId === 'sess_cap_1' ? 'sess_cap_2' : 'sess_cap_1';
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession(winnerId, { revision: 2, operatorId: 'drv_A' }),
+            1,
+            { operatorClaim: { operatorId: 'drv_A', maxActiveSessions: 1 } },
+          ),
+        ).toBe(true);
+        // Loser remained untouched at revision 0
+        expect((await adapter.getSessionById('tnt_1', loserId))?.revision ?? 0).toBe(0);
+
+        // Stale expectedRevision returns false instead of throwing OPERATOR_AT_CAPACITY
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession(loserId, { revision: 2, operatorId: 'drv_A' }),
+            99,
+            { operatorClaim: { operatorId: 'drv_A', maxActiveSessions: 1 } },
+          ),
+        ).toBe(false);
+
+        // Legacy committed context.operatorId (without top-level operatorId) also counts
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_ctx_op', { context: { operatorId: 'drv_ctx' } }),
+        );
+        await expect(
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession(loserId, { revision: 1, operatorId: 'drv_ctx' }),
+            0,
+            { operatorClaim: { operatorId: 'drv_ctx', maxActiveSessions: 1 } },
+          ),
+        ).rejects.toMatchObject({ code: 'OPERATOR_AT_CAPACITY' });
+
+        // Concurrent new-session inserts (expectedRevision: null) with operatorClaim
+        const newRaces = await Promise.allSettled([
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_new_1', { operatorId: 'drv_new' }),
+            null,
+            { operatorClaim: { operatorId: 'drv_new', maxActiveSessions: 1 } },
+          ),
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_new_2', { operatorId: 'drv_new' }),
+            null,
+            { operatorClaim: { operatorId: 'drv_new', maxActiveSessions: 1 } },
+          ),
+        ]);
+        expect(newRaces.filter((r) => r.status === 'fulfilled' && r.value)).toHaveLength(1);
+        expect(newRaces.filter((r) => r.status === 'rejected')).toHaveLength(1);
+        const newErr = newRaces.find((r) => r.status === 'rejected');
+        expect(newErr?.status === 'rejected' && newErr.reason).toMatchObject({
+          code: 'OPERATOR_AT_CAPACITY',
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -1590,6 +1738,154 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         query: 'Null Identities',
       });
       expect(matchedNullRow.map((c) => c.id)).toEqual(['cust_null_identities']);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('enforces maxActiveSessionsPerOperator atomically in PostgreSQL (PGlite) including transitions with effects', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter({ now: () => '2026-12-25T12:00:00.000Z' });
+      const eventBus = new MemoryEventBusAdapter();
+
+      await storage.saveRuleSet('tnt_1', sampleRuleSet);
+      await storage.saveWorkflow('tnt_1', {
+        id: 'wf_claim_limit',
+        tenantId: 'tnt_1',
+        name: 'Claim Limit Flow',
+        version: 1,
+        initialState: 'Searching',
+        states: {
+          Searching: {
+            id: 'Searching',
+            label: 'Searching',
+            terminal: false,
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'CLAIM',
+                target: 'Assigned',
+                allowedActors: ['operator', 'admin'],
+                effects: [
+                  { type: 'ASSIGN_OPERATOR' },
+                  { type: 'CUSTOM', params: { name: 'afterAssign' } },
+                ],
+              },
+            ],
+          },
+          Assigned: {
+            id: 'Assigned',
+            label: 'Assigned',
+            terminal: false,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'COMPLETE',
+                target: 'Done',
+                allowedActors: ['operator', 'admin'],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      });
+      await storage.saveProduct('tnt_1', {
+        ...sampleProductA,
+        defaultWorkflowId: 'wf_claim_limit',
+      });
+
+      let firstEntered!: () => void;
+      const firstEnteredPromise = new Promise<void>((resolve) => {
+        firstEntered = resolve;
+      });
+      let releaseFirst!: () => void;
+      const releaseFirstPromise = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let enteredCount = 0;
+
+      const server = createKinetikServer({
+        storage,
+        payments,
+        eventBus,
+        maxActiveSessionsPerOperator: 1,
+        now: () => '2026-12-25T12:00:00.000Z',
+        customEffectHandlers: {
+          afterAssign: async ({ session }) => {
+            enteredCount += 1;
+            if (enteredCount === 1) {
+              firstEntered();
+              await releaseFirstPromise;
+            }
+            return { sessionId: session.id };
+          },
+        },
+        auth: {
+          verifyRequest: (request) => {
+            const user = request.headers.get('x-user') ?? 'cust_1';
+            return {
+              userId: user,
+              role: user.startsWith('drv_') ? 'operator' : 'customer',
+              tenantId: 'tnt_1',
+            };
+          },
+        },
+      });
+
+      const createSession = async () => {
+        const res = await server.app.request('/v1/checkout/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user': 'cust_1' },
+          body: JSON.stringify({ productId: 'prod_a' }),
+        });
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { data: { session: { id: string } } }).data.session.id;
+      };
+
+      const [s1, s2] = await Promise.all([createSession(), createSession()]);
+
+      const claim1Promise = server.app.request(`/v1/checkout/sessions/${s1}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user': 'drv_A' },
+        body: JSON.stringify({ event: 'CLAIM' }),
+      });
+
+      await firstEnteredPromise;
+
+      // While s1 is still paused inside afterAssign (operatorId not yet committed), s2 must see claimingOperatorId
+      const claim2Res = await server.app.request(`/v1/checkout/sessions/${s2}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user': 'drv_A' },
+        body: JSON.stringify({ event: 'CLAIM' }),
+      });
+      expect(claim2Res.status).toBe(409);
+      const claim2Body = (await claim2Res.json()) as { error?: { code: string } };
+      expect(claim2Body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+      releaseFirst();
+      const claim1Res = await claim1Promise;
+      expect(claim1Res.status).toBe(200);
+      expect((await storage.getSessionById('tnt_1', s1))?.operatorId).toBe('drv_A');
+      expect((await storage.getSessionById('tnt_1', s2))?.operatorId).toBeUndefined();
+
+      const idxRes = await db.execute<{ indexname: string }>(
+        sql`SELECT indexname FROM pg_indexes WHERE tablename = 'kinetik_sessions' AND indexname IN ('kinetik_sessions_active_operator_idx', 'kinetik_sessions_active_claiming_operator_idx') ORDER BY indexname`,
+      );
+      expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+        'kinetik_sessions_active_claiming_operator_idx',
+        'kinetik_sessions_active_operator_idx',
+      ]);
     } finally {
       await client.close();
     }

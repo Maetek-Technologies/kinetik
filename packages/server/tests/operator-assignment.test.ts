@@ -64,6 +64,21 @@ function makeAssignmentWorkflow(id = 'wf_assignment'): CheckoutWorkflow {
             effects: [{ type: 'ASSIGN_OPERATOR' }],
           },
           {
+            event: 'CLAIM_WITH_EFFECT',
+            target: 'Assigned',
+            allowedActors: ['operator', 'admin', 'system'],
+            effects: [
+              { type: 'ASSIGN_OPERATOR' },
+              { type: 'CUSTOM', params: { name: 'afterAssignHook' } },
+            ],
+          },
+          {
+            event: 'CLAIM_WITH_PARAM_OP',
+            target: 'Assigned',
+            allowedActors: ['admin', 'system'],
+            effects: [{ type: 'ASSIGN_OPERATOR', params: { operatorId: 'drv_A' } }],
+          },
+          {
             event: 'UNASSIGN_NOOP',
             target: 'Searching',
             allowedActors: ['admin', 'system'],
@@ -586,5 +601,183 @@ describe('UNASSIGN_OPERATOR effect and back-office reassignment', () => {
     expect(Object.hasOwn(finalSession, 'operatorId')).toBe(false);
     expect(finalSession.context.operatorId).toBeUndefined();
     expect(Object.hasOwn(finalSession.context, 'operatorId')).toBe(false);
+  });
+});
+
+describe('maxActiveSessionsPerOperator', () => {
+  it('accepts optional claimingOperatorId on PendingTransitionSchema and rejects empty strings', () => {
+    const basePending = {
+      id: 'cs_1:1',
+      kind: 'event' as const,
+      event: 'CLAIM',
+      payload: {},
+      actor: { id: 'drv_A', role: 'operator' as const },
+      claimingOperatorId: 'drv_A',
+      startedAt: '2026-12-25T00:00:00.000Z',
+      leaseExpiresAt: '2026-12-25T00:01:00.000Z',
+      effects: [{ type: 'ASSIGN_OPERATOR' as const }],
+      nextEffectIndex: 0,
+      attempt: 1,
+      effectsExecuted: [],
+      outcome: {
+        currentState: 'Assigned',
+        status: 'active' as const,
+        context: {},
+        history: [],
+        processedIdempotencyKeys: [],
+        updatedAt: '2026-12-25T00:00:00.000Z',
+      },
+    };
+    expect(PendingTransitionSchema.safeParse(basePending).success).toBe(true);
+    expect(
+      PendingTransitionSchema.safeParse({ ...basePending, claimingOperatorId: '' }).success,
+    ).toBe(false);
+  });
+
+  it('allows only 1 concurrent claim per operator when maxActiveSessionsPerOperator is 1', async () => {
+    const h = await createHarness({ maxActiveSessionsPerOperator: 1 });
+    const [c1, c2] = await Promise.all([
+      h.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_ride' }),
+      h.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_ride' }),
+    ]);
+    const s1 = c1.body.data.session?.id as string;
+    const s2 = c2.body.data.session?.id as string;
+
+    const [r1, r2] = await Promise.all([
+      h.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, { event: 'CLAIM' }),
+      h.req('drv_A', 'POST', `/v1/checkout/sessions/${s2}/events`, { event: 'CLAIM' }),
+    ]);
+    const results = [r1, r2];
+    const ok = results.filter((r) => r.status === 200);
+    const conflict = results.filter((r) => r.status === 409);
+    expect(ok).toHaveLength(1);
+    expect(conflict).toHaveLength(1);
+    expect(conflict[0]?.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    // A different operator can claim the remaining session
+    const winnerSessionId = r1.status === 200 ? s1 : s2;
+    const loserSessionId = r1.status === 200 ? s2 : s1;
+    const drvBClaim = await h.req(
+      'drv_B',
+      'POST',
+      `/v1/checkout/sessions/${loserSessionId}/events`,
+      {
+        event: 'CLAIM',
+      },
+    );
+    expect(drvBClaim.status).toBe(200);
+
+    // Self-exclusion: the operator already assigned to winnerSessionId can run REASSIGN on it
+    const selfReassign = await h.req(
+      'drv_A',
+      'POST',
+      `/v1/checkout/sessions/${winnerSessionId}/events`,
+      { event: 'REASSIGN' },
+    );
+    expect(selfReassign.status).toBe(200);
+
+    // Completing the active session frees capacity for drv_A
+    const completed = await h.req(
+      'drv_A',
+      'POST',
+      `/v1/checkout/sessions/${winnerSessionId}/events`,
+      { event: 'COMPLETE' },
+    );
+    expect(completed.status).toBe(200);
+
+    const c3 = await h.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_ride' });
+    const s3 = c3.body.data.session?.id as string;
+    const claim3 = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${s3}/events`, {
+      event: 'CLAIM',
+    });
+    expect(claim3.status).toBe(200);
+  });
+
+  it('enforces claimingOperatorId before commit when a transition has effects, and releases on rollback', async () => {
+    let enteredFirst!: () => void;
+    const enteredFirstPromise = new Promise<void>((resolve) => {
+      enteredFirst = resolve;
+    });
+    let releaseFirst!: () => void;
+    const releaseFirstPromise = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let shouldFail = false;
+
+    const h = await createHarness({
+      maxActiveSessionsPerOperator: 1,
+      customEffectHandlers: {
+        afterAssignHook: async ({ session }) => {
+          if (shouldFail) {
+            throw new KinetikError('CUSTOM_FAILURE', 'boom');
+          }
+          enteredFirst();
+          await releaseFirstPromise;
+          return { sessionId: session.id };
+        },
+      },
+    });
+
+    const [c1, c2] = await Promise.all([
+      h.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_ride' }),
+      h.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_ride' }),
+    ]);
+    const s1 = c1.body.data.session?.id as string;
+    const s2 = c2.body.data.session?.id as string;
+
+    const claim1Promise = h.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, {
+      event: 'CLAIM_WITH_EFFECT',
+    });
+    await enteredFirstPromise;
+
+    // Verify claimingOperatorId is persisted while operatorId is still unset
+    const midFlight = await h.storage.getSessionById(TENANT, s1);
+    expect(midFlight?.operatorId).toBeUndefined();
+    expect(midFlight?.pendingTransition?.claimingOperatorId).toBe('drv_A');
+
+    // Second claim by drv_A fails immediately with 409 OPERATOR_AT_CAPACITY
+    const claim2 = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'CLAIM_WITH_EFFECT',
+    });
+    expect(claim2.status).toBe(409);
+    expect(claim2.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    releaseFirst();
+    const claim1 = await claim1Promise;
+    expect(claim1.status).toBe(200);
+    expect(claim1.body.data.session?.operatorId).toBe('drv_A');
+
+    // Admin assignment via payload.operatorId and effect.params.operatorId also respects the limit
+    const adminPayloadAssign = await h.req('admin', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'CLAIM',
+      payload: { operatorId: 'drv_A' },
+    });
+    expect(adminPayloadAssign.status).toBe(409);
+    expect(adminPayloadAssign.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    const adminParamAssign = await h.req('admin', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'CLAIM_WITH_PARAM_OP',
+    });
+    expect(adminParamAssign.status).toBe(409);
+    expect(adminParamAssign.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    // Releasing s1 frees capacity; a failed claim on s2 clears claimingOperatorId so a retry succeeds
+    expect(
+      (await h.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, { event: 'RELEASE' }))
+        .status,
+    ).toBe(200);
+
+    shouldFail = true;
+    const failedClaim = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'CLAIM_WITH_EFFECT',
+    });
+    expect(failedClaim.status).toBeGreaterThanOrEqual(400);
+    expect((await h.storage.getSessionById(TENANT, s2))?.pendingTransition).toBeUndefined();
+
+    // Now drv_A can claim s1 again
+    const reclaim = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, {
+      event: 'CLAIM',
+    });
+    expect(reclaim.status).toBe(200);
   });
 });

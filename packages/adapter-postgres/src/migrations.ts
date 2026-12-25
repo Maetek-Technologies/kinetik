@@ -79,6 +79,12 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
     ON kinetik_sessions (tenant_id, state_timeout_at) WHERE state_timeout_at IS NOT NULL;`,
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_tenant_updated_id_idx
     ON kinetik_sessions (tenant_id, updated_at DESC, id DESC);`,
+  `CREATE INDEX IF NOT EXISTS kinetik_sessions_active_operator_idx
+    ON kinetik_sessions (tenant_id, coalesce(payload->>'operatorId', payload->'context'->>'operatorId'))
+    WHERE status = 'active' AND coalesce(payload->>'operatorId', payload->'context'->>'operatorId') IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS kinetik_sessions_active_claiming_operator_idx
+    ON kinetik_sessions (tenant_id, (payload->'pendingTransition'->>'claimingOperatorId'))
+    WHERE status = 'active' AND payload->'pendingTransition'->>'claimingOperatorId' IS NOT NULL;`,
   `CREATE TABLE IF NOT EXISTS kinetik_idempotency_keys (
     tenant_id text NOT NULL,
     scope text NOT NULL,

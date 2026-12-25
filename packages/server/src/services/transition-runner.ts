@@ -1,5 +1,6 @@
 import {
   type CheckoutSession,
+  type CompareAndSaveSessionOptions,
   KinetikError,
   type KinetikStreamEvent,
   type PaymentIntentStatus,
@@ -52,7 +53,12 @@ export type NewPendingTransition = Pick<
 export interface TransitionRunnerConfig
   extends Pick<
     KinetikServerConfig,
-    'storage' | 'payments' | 'eventBus' | 'customEffectHandlers' | 'resolveFinalMetrics'
+    | 'storage'
+    | 'payments'
+    | 'eventBus'
+    | 'customEffectHandlers'
+    | 'resolveFinalMetrics'
+    | 'maxActiveSessionsPerOperator'
   > {
   now: () => string;
   generateId: (prefix: string) => string;
@@ -201,11 +207,26 @@ export class TransitionRunner {
       return { session, effectsExecuted: [] };
     }
 
+    const hasAssignOperator = transition.effects.some(
+      (effect) => effect.type === 'ASSIGN_OPERATOR',
+    );
+    const intendedAssignee = hasAssignOperator
+      ? resolveAssignOperatorTarget(transition)
+      : undefined;
+    const operatorClaim =
+      intendedAssignee !== undefined && this.config.maxActiveSessionsPerOperator !== undefined
+        ? {
+            operatorId: intendedAssignee,
+            maxActiveSessions: this.config.maxActiveSessionsPerOperator,
+          }
+        : undefined;
+
     const claimed: CheckoutSession = {
       ...base,
       revision,
       pendingTransition: {
         ...transition,
+        ...(intendedAssignee !== undefined ? { claimingOperatorId: intendedAssignee } : {}),
         outcome: sanitizedOutcome,
         // The revision never repeats, so a later attempt can never reuse this attempt's keys.
         id: `${base.id}:${revision}`,
@@ -216,7 +237,7 @@ export class TransitionRunner {
       },
     };
     try {
-      await this.write(tenantId, claimed, expectedRevision);
+      await this.write(tenantId, claimed, expectedRevision, operatorClaim);
     } catch (error) {
       const blocksReassignConflict = transition.effects.some(
         (effect) =>
@@ -225,7 +246,6 @@ export class TransitionRunner {
       );
       if (error instanceof SessionConflictError && blocksReassignConflict) {
         const latest = await this.config.storage.getSessionById(tenantId, base.id);
-        const intendedAssignee = resolveAssignOperatorTarget(transition);
         const latestOperatorId =
           latest?.operatorId ??
           (typeof latest?.context.operatorId === 'string' && latest.context.operatorId.length > 0
@@ -600,12 +620,13 @@ export class TransitionRunner {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    operatorClaim?: CompareAndSaveSessionOptions['operatorClaim'],
   ): Promise<void> {
-    const saved = await this.config.storage.compareAndSaveSession(
-      tenantId,
-      session,
-      expectedRevision,
-    );
+    const saved = operatorClaim
+      ? await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision, {
+          operatorClaim,
+        })
+      : await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision);
     if (!saved) {
       throw new SessionConflictError(session.id);
     }

@@ -220,6 +220,7 @@ export {
 // Adapter Contracts
 export type {
   CapturePaymentInput,
+  CompareAndSaveSessionOptions,
   CreatePaymentHoldInput,
   CustomerPage,
   EnsurePaymentCustomerInput,

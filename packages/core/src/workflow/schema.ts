@@ -448,6 +448,8 @@ export const PendingTransitionSchema = z.object({
   event: z.string().optional(),
   payload: z.record(z.string(), z.unknown()),
   actor: WorkflowActorSchema,
+  /** Operator being claimed by an in-flight transition containing `ASSIGN_OPERATOR`. */
+  claimingOperatorId: z.string().min(1).optional(),
   idempotencyKey: z.string().optional(),
   requestHash: z.string().optional(),
   startedAt: z.string().min(1),

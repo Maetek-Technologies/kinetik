@@ -163,7 +163,8 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'VERSION_CONFLICT' ||
       err.code === 'OUT_OF_STOCK' ||
       err.code === 'IDENTITY_CONFLICT' ||
-      err.code === 'OPERATOR_ALREADY_ASSIGNED'
+      err.code === 'OPERATOR_ALREADY_ASSIGNED' ||
+      err.code === 'OPERATOR_AT_CAPACITY'
     ) {
       status = 409;
     }

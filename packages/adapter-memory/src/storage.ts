@@ -1,6 +1,7 @@
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type CompareAndSaveSessionOptions,
   type Customer,
   type CustomerIdentity,
   type CustomerPage,
@@ -227,12 +228,41 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    options?: CompareAndSaveSessionOptions,
   ): Promise<boolean> {
     const bucket = getOrCreateBucket(this.sessions, tenantId);
     const existing = bucket.get(session.id);
     const currentRevision = existing ? (existing.revision ?? 0) : null;
     if (currentRevision !== expectedRevision) {
       return false;
+    }
+    const operatorClaim = options?.operatorClaim;
+    if (operatorClaim !== undefined) {
+      let activeCount = 0;
+      for (const candidate of bucket.values()) {
+        if (candidate.id === session.id || candidate.status !== 'active') {
+          continue;
+        }
+        const assignedOperatorId = candidate.operatorId ?? candidate.context.operatorId;
+        const claimingOperatorId = candidate.pendingTransition?.claimingOperatorId;
+        if (
+          assignedOperatorId === operatorClaim.operatorId ||
+          claimingOperatorId === operatorClaim.operatorId
+        ) {
+          activeCount += 1;
+        }
+      }
+      if (activeCount >= operatorClaim.maxActiveSessions) {
+        throw new KinetikError(
+          'OPERATOR_AT_CAPACITY',
+          `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
+          {
+            operatorId: operatorClaim.operatorId,
+            maxActiveSessions: operatorClaim.maxActiveSessions,
+            activeSessionCount: activeCount,
+          },
+        );
+      }
     }
     bucket.set(session.id, deepClone(session));
     return true;

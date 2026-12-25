@@ -444,6 +444,7 @@ export class Kinetik {
       eventBus: config.eventBus,
       customEffectHandlers: config.customEffectHandlers,
       resolveFinalMetrics: config.resolveFinalMetrics,
+      maxActiveSessionsPerOperator: config.maxActiveSessionsPerOperator,
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,
