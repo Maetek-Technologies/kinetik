@@ -617,7 +617,7 @@ describe('Kinetik.Sheet', () => {
     proto.close = closeSpy;
 
     try {
-      const { unmount } = render(
+      const { rerender, unmount } = render(
         <Kinetik.TargetProvider target="mobile">
           <Kinetik.Sheet open={true} onClose={onClose} title="Trip Sheet" closeLabel="Dismiss">
             <p>Body</p>
@@ -626,15 +626,47 @@ describe('Kinetik.Sheet', () => {
       );
 
       expect(showModalSpy).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).toBeNull();
       const dialog = screen.getByRole('dialog', { name: 'Trip Sheet' });
+      expect(dialog.style.padding).toBe('0px');
+      const sheetBody = dialog.querySelector('[data-kinetik-sheet-body="true"]') as HTMLElement;
+      expect(sheetBody).not.toBeNull();
+      expect(sheetBody.style.paddingBottom).toBe('max(16px, env(safe-area-inset-bottom, 0px))');
+
       const closeBtn = screen.getByRole('button', { name: 'Dismiss' });
       expect(closeBtn.style.backgroundColor).toContain('var(--kinetik-color-');
       expect(closeBtn.style.border).toContain('var(--kinetik-color-');
 
+      // Re-rendering with a new inline onClose arrow must NOT close/reopen the native modal.
+      const secondOnClose = vi.fn();
+      rerender(
+        <Kinetik.TargetProvider target="mobile">
+          <Kinetik.Sheet
+            open={true}
+            onClose={() => secondOnClose()}
+            title="Trip Sheet"
+            closeLabel="Dismiss"
+          >
+            <p>Updated Body</p>
+          </Kinetik.Sheet>
+        </Kinetik.TargetProvider>,
+      );
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+      expect(closeSpy).toHaveBeenCalledTimes(0);
+
+      // Clicking inside the sheet body must NOT dismiss; clicking the dialog backdrop must call latest onClose.
+      fireEvent.click(sheetBody);
+      fireEvent.click(screen.getByText('Updated Body'));
+      expect(secondOnClose).toHaveBeenCalledTimes(0);
+
+      fireEvent.click(dialog);
+      expect(secondOnClose).toHaveBeenCalledTimes(1);
+
       const cancelEvent = new Event('cancel', { cancelable: true });
       dialog.dispatchEvent(cancelEvent);
       expect(cancelEvent.defaultPrevented).toBe(true);
-      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(secondOnClose).toHaveBeenCalledTimes(2);
+      expect(onClose).toHaveBeenCalledTimes(0);
 
       unmount();
       expect(closeSpy).toHaveBeenCalledTimes(1);

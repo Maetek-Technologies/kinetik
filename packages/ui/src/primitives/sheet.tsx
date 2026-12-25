@@ -29,6 +29,13 @@ export function KinetikSheet({
 }: KinetikSheetProps) {
   const { target: resolvedTarget, preset } = useKinetikTarget(target);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const supportsNativeModal =
+    resolvedTarget !== 'desktop' &&
+    typeof HTMLDialogElement !== 'undefined' &&
+    typeof HTMLDialogElement.prototype.showModal === 'function';
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') {
@@ -53,11 +60,11 @@ export function KinetikSheet({
 
     const handleCancel = (event: Event) => {
       event.preventDefault();
-      onClose();
+      onCloseRef.current();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
 
@@ -77,7 +84,7 @@ export function KinetikSheet({
         window.removeEventListener('keydown', handleKeyDown);
       }
     };
-  }, [open, resolvedTarget, onClose]);
+  }, [open, resolvedTarget]);
 
   if (!open) {
     return null;
@@ -146,21 +153,66 @@ export function KinetikSheet({
   }
 
   const sheetMode = resolvedTarget === 'mobile' ? 'bottom-sheet' : 'modal';
+  const paddingStyle = {
+    paddingTop: preset.containerPadding,
+    paddingRight: preset.containerPadding,
+    paddingBottom:
+      resolvedTarget === 'mobile'
+        ? 'max(16px, env(safe-area-inset-bottom, 0px))'
+        : preset.containerPadding,
+    paddingLeft: preset.containerPadding,
+  };
+  const baseDialogStyle =
+    resolvedTarget === 'mobile'
+      ? {
+          position: 'fixed' as const,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 50,
+          margin: 0,
+          width: '100%',
+          boxSizing: 'border-box' as const,
+          backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
+          color: 'var(--kinetik-color-text-primary, #0F172A)',
+          border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+          borderRadius: `${KINETIK_TOKENS.radius.lg} ${KINETIK_TOKENS.radius.lg} 0 0`,
+          boxShadow: KINETIK_TOKENS.elevation.lg,
+        }
+      : {
+          position: 'fixed' as const,
+          top: '50%',
+          left: '50%',
+          transform: 'translate(-50%, -50%)',
+          zIndex: 50,
+          margin: 0,
+          width: 'min(560px, calc(100vw - 32px))',
+          maxWidth: '100%',
+          boxSizing: 'border-box' as const,
+          backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
+          color: 'var(--kinetik-color-text-primary, #0F172A)',
+          border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+          borderRadius: KINETIK_TOKENS.radius.md,
+          boxShadow: KINETIK_TOKENS.elevation.lg,
+        };
 
   return (
     <>
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: aria-hidden backdrop; keyboard dismissal uses Escape and Close button */}
-      <div
-        aria-hidden="true"
-        data-kinetik-sheet-backdrop="true"
-        onClick={onClose}
-        style={{
-          position: 'fixed',
-          inset: 0,
-          zIndex: 49,
-          backgroundColor: 'rgba(15, 23, 42, 0.45)',
-        }}
-      />
+      {supportsNativeModal ? null : (
+        /* biome-ignore lint/a11y/useKeyWithClickEvents: aria-hidden backdrop; keyboard dismissal uses Escape and Close button */
+        <div
+          aria-hidden="true"
+          data-kinetik-sheet-backdrop="true"
+          onClick={onClose}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 49,
+            backgroundColor: 'rgba(15, 23, 42, 0.45)',
+          }}
+        />
+      )}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: native modal backdrop click; keyboard dismissal uses cancel/Escape and Close button */}
       <dialog
         ref={dialogRef}
         className={className}
@@ -169,56 +221,40 @@ export function KinetikSheet({
         data-kinetik-component="sheet"
         data-kinetik-target={resolvedTarget}
         data-kinetik-sheet-mode={sheetMode}
+        onClick={(event) => {
+          if (supportsNativeModal && event.target === event.currentTarget) {
+            onCloseRef.current();
+          }
+        }}
         style={
-          resolvedTarget === 'mobile'
-            ? {
-                position: 'fixed',
-                left: 0,
-                right: 0,
-                bottom: 0,
-                zIndex: 50,
-                margin: 0,
-                width: '100%',
-                boxSizing: 'border-box',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: KINETIK_TOKENS.spacing.sm,
-                paddingTop: preset.containerPadding,
-                paddingRight: preset.containerPadding,
-                paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
-                paddingLeft: preset.containerPadding,
-                backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
-                color: 'var(--kinetik-color-text-primary, #0F172A)',
-                border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
-                borderRadius: `${KINETIK_TOKENS.radius.lg} ${KINETIK_TOKENS.radius.lg} 0 0`,
-                boxShadow: KINETIK_TOKENS.elevation.lg,
-              }
+          supportsNativeModal
+            ? { ...baseDialogStyle, padding: 0 }
             : {
-                position: 'fixed',
-                top: '50%',
-                left: '50%',
-                transform: 'translate(-50%, -50%)',
-                zIndex: 50,
-                margin: 0,
-                width: 'min(560px, calc(100vw - 32px))',
-                maxWidth: '100%',
-                boxSizing: 'border-box',
+                ...baseDialogStyle,
                 display: 'flex',
                 flexDirection: 'column',
                 gap: KINETIK_TOKENS.spacing.sm,
-                paddingTop: preset.containerPadding,
-                paddingRight: preset.containerPadding,
-                paddingBottom: preset.containerPadding,
-                paddingLeft: preset.containerPadding,
-                backgroundColor: 'var(--kinetik-color-surface-elevated, #FFFFFF)',
-                color: 'var(--kinetik-color-text-primary, #0F172A)',
-                border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
-                borderRadius: KINETIK_TOKENS.radius.md,
-                boxShadow: KINETIK_TOKENS.elevation.lg,
+                ...paddingStyle,
               }
         }
       >
-        {sheetBody}
+        {supportsNativeModal ? (
+          <div
+            data-kinetik-sheet-body="true"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: KINETIK_TOKENS.spacing.sm,
+              width: '100%',
+              boxSizing: 'border-box',
+              ...paddingStyle,
+            }}
+          >
+            {sheetBody}
+          </div>
+        ) : (
+          sheetBody
+        )}
       </dialog>
     </>
   );
