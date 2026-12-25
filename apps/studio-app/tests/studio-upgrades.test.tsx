@@ -220,6 +220,24 @@ describe('Task 19: RuleSandbox pricing facts and Vehicle Tier binding', () => {
             },
           ],
         },
+        {
+          id: 'mod_late_night_env',
+          name: 'Late night env override credit',
+          phase: 'fees_and_taxes',
+          priority: 100,
+          enabled: true,
+          conditions: {
+            all: [{ fact: 'env.hourOfDay', operator: 'eq', value: 22 }],
+          },
+          actions: [
+            {
+              type: 'add_fixed',
+              code: 'LATE_NIGHT',
+              label: 'Late night env credit',
+              amountMinor: -100,
+            },
+          ],
+        },
       ],
     };
 
@@ -245,6 +263,13 @@ describe('Task 19: RuleSandbox pricing facts and Vehicle Tier binding', () => {
 
     // Credit -$2.00 lowers total from $18.13 -> $16.13
     expect(screen.getByText('$16.13')).toBeTruthy();
+
+    // Environment JSON hourOfDay overrides form default (14 -> 22), and array geofences is ignored
+    fireEvent.change(screen.getByLabelText('Environment Facts (JSON)'), {
+      target: { value: '{"region":"sf-downtown","hourOfDay":22,"geofences":["invalid"]}' },
+    });
+    expect(screen.getByText('$15.13')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
 
     // Invalid JSON shows inline alert instead of crashing
     fireEvent.change(screen.getByLabelText('Customer Attributes (JSON)'), {
@@ -318,7 +343,7 @@ describe('Task 19: RuleSandbox pricing facts and Vehicle Tier binding', () => {
 });
 
 describe('Task 19: App multi-product workspaces and legacy compatibility', () => {
-  it('supports Add Product, switching products independently, and optimistic concurrency conflict reporting with product slug', async () => {
+  it('supports Add Product, independent switching, and real multi-product optimistic concurrency conflict handling', async () => {
     const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T18:00:00Z' });
     const inProcessFetch: FetchLike = async (input, init) => {
       const { signal: _signal, ...rest } = init ?? {};
@@ -331,58 +356,92 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
       fetch: inProcessFetch,
     });
 
-    // Bump existing metroride-xl on server to v2 while metroride-standard stays v1
+    // Real server bump: metroride-xl advances to v2 while metroride-standard stays v1
     const productsOnServer = await adminClient.admin.listProducts();
-    const remoteXl = productsOnServer.find((p) => p.slug === 'metroride-xl');
-    if (remoteXl) {
-      await adminClient.admin.upsertProduct(
-        { ...remoteXl, name: 'Remote XL v2' },
-        { expectedVersion: remoteXl.version },
-      );
+    const remoteXl = productsOnServer.find((p) => p.id === metrorideXlProduct.id);
+    if (!remoteXl) {
+      throw new Error('Expected metroride-xl to exist on server');
     }
+    await adminClient.admin.upsertProduct(
+      { ...remoteXl, name: 'Remote XL v2' },
+      { expectedVersion: remoteXl.version },
+    );
 
     render(<App initialTab="product" publishClient={adminClient} />);
 
+    // Verify Add Product creates an independent variant without mutating the original
     const switcher = screen.getByTestId('product-switcher');
-    expect(within(switcher).getByRole('button', { name: /MetroRide Standard/i })).toBeTruthy();
-
-    // Add a second product and rename it
+    expect(within(switcher).getByRole('button', { name: 'MetroRide Standard' })).toBeTruthy();
     fireEvent.click(within(switcher).getByRole('button', { name: 'Add Product' }));
-    const nameInput = screen.getByLabelText('Name') as HTMLInputElement;
-    const slugInput = screen.getByLabelText('Slug') as HTMLInputElement;
-    expect(slugInput.value).not.toBe('metroride-standard');
-
-    // Switch slug to metroride-xl so it collides with remote v2 on publish
-    fireEvent.change(nameInput, { target: { value: 'MetroRide XL Local' } });
-    fireEvent.change(slugInput, { target: { value: 'metroride-xl' } });
-
-    // Switch back to MetroRide Standard -> its name is untouched
+    const clonedName = screen.getByLabelText('Name') as HTMLInputElement;
+    const clonedSlug = screen.getByLabelText('Slug') as HTMLInputElement;
+    expect(clonedSlug.value).not.toBe('metroride-standard');
+    fireEvent.change(clonedName, { target: { value: 'MetroRide Custom Variant' } });
     fireEvent.click(within(switcher).getByRole('button', { name: 'MetroRide Standard' }));
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('MetroRide Standard');
 
-    // Force a conflict on the second product via upsertProduct mock
-    const origUpsert = adminClient.admin.upsertProduct.bind(adminClient.admin);
-    vi.spyOn(adminClient.admin, 'upsertProduct').mockImplementation(async (prod, opts) => {
-      if (prod.slug === 'metroride-xl') {
-        const { KinetikClientError } = await import('@maetek/kinetik-client');
-        throw new KinetikClientError({
-          status: 409,
-          code: 'VERSION_CONFLICT',
-          message: 'Expected version 1, found 2',
-          details: { currentVersion: 2 },
-        });
-      }
-      return origUpsert(prod, opts);
+    // Import matching multi-product workspace: edited metroride-standard v1 + stale metroride-xl v1
+    const editedStandard = { ...metrorideStandardProduct, name: 'MetroRide Standard Edited' };
+    fireEvent.click(screen.getByRole('button', { name: 'Import JSON' }));
+    fireEvent.change(screen.getByLabelText('Workspace JSON'), {
+      target: {
+        value: JSON.stringify({
+          products: [editedStandard, metrorideXlProduct],
+          ruleSet: metrorideRuleSet,
+          workflow: metrorideWorkflow,
+        }),
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Load JSON' }));
+    await waitFor(() => {
+      expect(within(switcher).getByRole('button', { name: 'MetroRide XL' })).toBeTruthy();
     });
 
+    // Publish hits real partial save: metroride-standard saves to v2, metroride-xl conflicts (v1 vs v2)
     fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
-
     await waitFor(() => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
     });
     expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
       'Product (metroride-xl):',
     );
+    expect(
+      within(switcher)
+        .getByRole('button', { name: 'MetroRide Standard Edited' })
+        .getAttribute('title'),
+    ).toBe('metroride-standard (v2)');
+
+    // Reload Latest from Server pulls Remote XL v2 and clears conflict banner
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest from Server' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+      expect(within(switcher).getByRole('button', { name: 'Remote XL v2' })).toBeTruthy();
+    });
+
+    // Bump metroride-xl to v3 remotely, edit locally, trigger conflict, then Force Publish Overwrite -> v4
+    await adminClient.admin.upsertProduct(
+      { ...remoteXl, version: 2, name: 'Remote XL v3' },
+      { expectedVersion: 2 },
+    );
+    fireEvent.click(within(switcher).getByRole('button', { name: 'Remote XL v2' }));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Studio XL Forced' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+    });
+    expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+      'Product (metroride-xl):',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Force Publish Overwrite' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+      expect(screen.getByTestId('publish-status').textContent).toContain('Published');
+    });
+    const afterForce = await adminClient.admin.listProducts();
+    const forcedXl = afterForce.find((p) => p.id === metrorideXlProduct.id);
+    expect(forcedXl?.version).toBe(4);
+    expect(forcedXl?.name).toBe('Studio XL Forced');
   });
 
   it('accepts legacy single-product JSON import, share link, and localStorage payloads as well as multi-product bundles', async () => {
@@ -430,6 +489,24 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
       );
       const view2 = render(<App initialTab="product" />);
       expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Legacy Stored Ride');
+
+      // 2b. Legacy single-product JSON import via Import drawer
+      fireEvent.click(screen.getByRole('button', { name: 'Import JSON' }));
+      fireEvent.change(screen.getByLabelText('Workspace JSON'), {
+        target: {
+          value: JSON.stringify({
+            product: { ...metrorideStandardProduct, name: 'Legacy Imported Ride' },
+            ruleSet: metrorideRuleSet,
+            workflow: metrorideWorkflow,
+          }),
+        },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Load JSON' }));
+      await waitFor(() => {
+        expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe(
+          'Legacy Imported Ride',
+        );
+      });
 
       // 3. Multi-product JSON import
       fireEvent.click(screen.getByRole('button', { name: 'Import JSON' }));

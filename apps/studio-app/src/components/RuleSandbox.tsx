@@ -182,9 +182,14 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
             typeof parsedEnv.timestamp === 'string' && parsedEnv.timestamp.length > 0
               ? parsedEnv.timestamp
               : '2026-12-22T12:00:00Z',
-          hourOfDay,
+          hourOfDay:
+            typeof parsedEnv.hourOfDay === 'number' && Number.isFinite(parsedEnv.hourOfDay)
+              ? parsedEnv.hourOfDay
+              : hourOfDay,
           geofences:
-            parsedEnv.geofences && typeof parsedEnv.geofences === 'object'
+            parsedEnv.geofences !== null &&
+            typeof parsedEnv.geofences === 'object' &&
+            !Array.isArray(parsedEnv.geofences)
               ? (parsedEnv.geofences as Record<string, unknown>)
               : { downtown: METRORIDE_GEOFENCE },
           ...(parsedDemand !== undefined ? { demandRatio: parsedDemand } : {}),
