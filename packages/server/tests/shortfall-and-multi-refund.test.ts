@@ -1,6 +1,7 @@
 import { MemoryEventBusAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   KinetikError,
+  type KinetikStreamEvent,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   type WorkflowEffect,
@@ -9,6 +10,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
+import { executeEffects } from '../src/services/effect-executor';
 import { TENANT, setup } from './harness';
 
 const CARD = { paymentMethodId: 'pm_card_primary' };
@@ -1071,7 +1073,10 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
   });
 
   it('sets default 900s expiresAt and fallbackToShortfall with onFailure: record_shortfall and resolves after timeout via sweep/reconcile', async () => {
+    const eventBus = new MemoryEventBusAdapter();
+    const publishedEvents: KinetikStreamEvent[] = [];
     const t = await setupRideFlow({
+      eventBus,
       requiresAction: (input) => input.amountMinor === 2213,
       completeEffects: [
         { type: 'RECALCULATE_FINAL_QUOTE' },
@@ -1080,6 +1085,9 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       ],
     });
     const { sessionId } = await t.createAuthorizedRide(1414);
+    eventBus.subscribe(TENANT, sessionId, (event) => {
+      publishedEvents.push(event);
+    });
 
     const paused = await t.send(
       sessionId,
@@ -1128,13 +1136,44 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       'requires_action',
     );
 
-    // Live sweep cancels waiting shortfall PI and completes transition with shortfall recorded
+    // Capture lease and idempotencyKey seen when releaseHold runs during sweep
+    let leaseAtRelease: string | undefined;
+    let idempotencyKeyAtRelease: string | undefined;
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      const current = await t.storage.getSessionById(TENANT, sessionId);
+      leaseAtRelease = current?.pendingTransition?.leaseExpiresAt;
+      idempotencyKeyAtRelease = input.idempotencyKey;
+      return origRelease(input);
+    };
+    const pendingBeforeSweep = (await t.storage.getSessionById(TENANT, sessionId))
+      ?.pendingTransition;
+    const expectedCancelKey = `${pendingBeforeSweep?.id}:a${pendingBeforeSweep?.attempt}:COLLECT_PAYMENT_SHORTFALL:2:cancel_requires_action`;
+
+    // Live sweep cancels waiting shortfall PI under CAS lease and completes transition with shortfall recorded
     const swept = await t.server.sweep(TENANT);
     expect(swept.summary.reconciledResumedCount).toBe(1);
     expect(swept.reconciliation?.pendingTransitions[0]).toMatchObject({
       sessionId,
       outcome: 'resumed',
       newState: 'Completed',
+      reason: 'Shortfall requires_action timed out and was recorded as shortfall',
+    });
+    expect(Date.parse(leaseAtRelease ?? '')).toBeGreaterThan(Date.parse(swept.sweptAt));
+    expect(idempotencyKeyAtRelease).toBe(expectedCancelKey);
+
+    const shortfallReleasedEvent = publishedEvents.find(
+      (event) =>
+        event.type === 'payment.updated' &&
+        event.data.paymentIntentId === shortfallIntentId &&
+        event.data.status === 'released',
+    );
+    expect(shortfallReleasedEvent?.data).toMatchObject({
+      paymentIntentId: shortfallIntentId,
+      kind: 'shortfall',
+      status: 'released',
+      currency: 'USD',
+      reason: 'requires_action_fallback',
     });
 
     const finished = await t.get(sessionId, 'alice');
@@ -1331,6 +1370,64 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       paymentIntentId: primaryIntent?.id,
       capturedAmountMinor: 1414,
       shortfallMinor: 2213,
+    });
+  });
+
+  it('omits cancel_requires_action idempotencyKey when executeEffects is called without idempotencyKey', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    const releaseKeys: Array<string | undefined> = [];
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      releaseKeys.push(input.idempotencyKey);
+      return origRelease(input);
+    };
+
+    const result = await executeEffects({
+      tenantId: TENANT,
+      session: {
+        ...stored,
+        context: {
+          ...stored.context,
+          paymentShortfallMinor: 2213,
+        },
+      },
+      effects: [
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onRequiresAction: 'record_shortfall' } },
+      ],
+      payload: {},
+      actor: { id: 'admin', role: 'admin' },
+      timestamp: '2026-12-22T08:00:00.000Z',
+      now: () => '2026-12-22T08:00:00.000Z',
+      inventoryTtlSeconds: 900,
+      storage: t.storage,
+      payments: t.payments,
+      eventBus: new MemoryEventBusAdapter(),
+      generateId: (prefix) => `${prefix}_1`,
+    });
+
+    expect(releaseKeys).toEqual([undefined]);
+    expect(result.effectsExecuted[0]).toMatchObject({
+      type: 'COLLECT_PAYMENT_SHORTFALL',
+      status: 'skipped',
+      details: {
+        onRequiresAction: 'record_shortfall',
+        status: 'released',
+        shortfallMinor: 2213,
+      },
+    });
+    expect(result.pendingEvents[0]?.data).toMatchObject({
+      kind: 'shortfall',
+      status: 'released',
+      reason: 'requires_action_fallback',
     });
   });
 });

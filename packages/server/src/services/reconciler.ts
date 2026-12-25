@@ -10,7 +10,7 @@ import type {
   StorageAdapter,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import { CustomerActionRequiredError, cancelWaitingPayment } from './effect-executor';
+import { CustomerActionRequiredError } from './effect-executor';
 
 export const DEFAULT_MAX_AUTO_RESUME_AGE_HOURS = 20;
 export const DEFAULT_HOLD_WARNING_HOURS = 120;
@@ -176,25 +176,18 @@ export async function reconcileTenantSessions(
         }
 
         try {
-          const cancelResult = await cancelWaitingPayment({
-            payments: deps.payments,
-            tenantId,
-            sessionId: session.id,
-            paymentIntentId: pending.awaitingPayment.paymentIntentId,
-            idempotencyKey: `${pending.id}:a${pending.attempt}:cancel_requires_action`,
-            reason: 'requires_action_timeout',
-          });
           const finished = await deps.finishPending(session, pending);
           resumedSessionIds.add(session.id);
           resumedCount += 1;
+          const remainingShortfall = asNumber(finished.context.paymentShortfallMinor) ?? 0;
           pendingTransitions.push({
             ...baseItem,
             outcome: 'resumed',
             newState: finished.currentState,
             reason:
-              cancelResult.outcome === 'captured'
-                ? 'Late customer authentication captured before timeout'
-                : 'Shortfall requires_action timed out and was recorded as shortfall',
+              remainingShortfall > 0
+                ? 'Shortfall requires_action timed out and was recorded as shortfall'
+                : 'Late customer authentication captured before timeout',
           });
         } catch (error) {
           if (error instanceof CustomerActionRequiredError) {

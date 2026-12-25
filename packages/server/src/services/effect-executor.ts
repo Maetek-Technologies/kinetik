@@ -1168,7 +1168,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
                 tenantId,
                 sessionId: input.session.id,
                 paymentIntentId: error.paymentIntentId,
-                idempotencyKey: `${effectIdempotencyKey}:cancel_requires_action`,
+                ...(effectIdempotencyKey
+                  ? { idempotencyKey: `${effectIdempotencyKey}:cancel_requires_action` }
+                  : {}),
                 reason: 'requires_action_fallback',
               });
               if (cancelResult.outcome === 'captured') {
