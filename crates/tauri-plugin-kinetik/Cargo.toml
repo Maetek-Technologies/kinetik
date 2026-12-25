@@ -3,6 +3,9 @@ name = "tauri-plugin-kinetik"
 version = "0.1.0"
 description = "Shared Tauri v2 plugin providing a persistent, idempotent offline command queue for Kinetik operators."
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Maetek-Technologies/kinetik"
+readme = "README.md"
 links = "tauri-plugin-kinetik"
 
 [dependencies]

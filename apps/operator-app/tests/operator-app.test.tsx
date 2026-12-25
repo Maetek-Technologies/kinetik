@@ -9,7 +9,12 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
-import { createOfflineCommandQueue, flushOfflineQueue } from '../src/offline/queue';
+import {
+  createOfflineCommandQueue,
+  flushOfflineQueue,
+  isTauriRuntime,
+  tauriQueueBridge,
+} from '../src/offline/queue';
 
 afterEach(() => {
   cleanup();
@@ -75,6 +80,72 @@ describe('OfflineCommandQueue', () => {
     const secondFlush = await flushOfflineQueue(queue, mockClient);
     expect(secondFlush.flushed).toBe(2);
     expect(secondFlush.remaining).toBe(0);
+  });
+
+  it('auto-selects the Tauri bridge when __TAURI_INTERNALS__ is present and forwards IPC calls', async () => {
+    expect(isTauriRuntime()).toBe(false);
+
+    const cmd = {
+      idempotencyKey: 'k_tauri_1',
+      sessionId: 'sess_tauri',
+      kind: 'transition' as const,
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-22T08:00:00Z',
+      attempts: 0,
+    };
+    const status = { persistent: true, recoveryNotice: null };
+
+    const mockInvoke = vi.fn(async (commandName: string) => {
+      switch (commandName) {
+        case 'plugin:kinetik|enqueue_command':
+          return cmd;
+        case 'plugin:kinetik|list_commands':
+          return [cmd];
+        case 'plugin:kinetik|ack_command':
+          return true;
+        case 'plugin:kinetik|record_command_attempt':
+          return { ...cmd, attempts: 1, lastError: null };
+        case 'plugin:kinetik|clear_commands':
+          return 1;
+        case 'plugin:kinetik|get_queue_status':
+          return status;
+        default:
+          throw new Error(`Unexpected command: ${commandName}`);
+      }
+    });
+
+    const tauriWindow = window as unknown as {
+      __TAURI_INTERNALS__?: { invoke: typeof mockInvoke };
+    };
+    tauriWindow.__TAURI_INTERNALS__ = { invoke: mockInvoke };
+    try {
+      expect(isTauriRuntime()).toBe(true);
+      const queue = createOfflineCommandQueue();
+      expect(await queue.enqueue(cmd)).toEqual(cmd);
+      expect(await queue.list()).toEqual([cmd]);
+      await queue.recordAttempt('k_tauri_1');
+      expect(await queue.ack('k_tauri_1')).toBe(true);
+      expect(await queue.clear()).toBe(1);
+      expect(await tauriQueueBridge.getQueueStatus()).toEqual(status);
+
+      expect(mockInvoke).toHaveBeenCalledWith(
+        'plugin:kinetik|enqueue_command',
+        { command: cmd },
+        undefined,
+      );
+      expect(mockInvoke).toHaveBeenCalledWith(
+        'plugin:kinetik|record_command_attempt',
+        {
+          idempotencyKey: 'k_tauri_1',
+          lastError: null,
+        },
+        undefined,
+      );
+      expect(mockInvoke).toHaveBeenCalledWith('plugin:kinetik|get_queue_status', {}, undefined);
+    } finally {
+      Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+    }
   });
 });
 

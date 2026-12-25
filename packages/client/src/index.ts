@@ -11,12 +11,18 @@ export {
   type OfflineCommandQueue,
   type OfflineQueueBridge,
   type OfflineSyncErrorKind,
+  type QueueRecoveryNotice,
+  type QueueStatus,
   type QueuedCommandKind,
   type QueuedOperatorCommand,
+  type TauriInvokeFn,
+  type TauriOfflineQueueBridge,
   classifyOfflineSyncError,
   createOfflineCommandQueue,
+  createTauriOfflineQueueBridge,
   flushOfflineQueue,
   generateIdempotencyKey,
+  isTauriRuntime,
 } from './offline';
 export {
   parseSseChunk,

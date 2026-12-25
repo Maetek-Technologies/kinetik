@@ -5,12 +5,18 @@ import {
   type OfflineCommandQueue,
   type OfflineQueueBridge,
   type OfflineSyncErrorKind,
+  type QueueRecoveryNotice,
+  type QueueStatus,
   type QueuedCommandKind,
   type QueuedOperatorCommand,
+  type TauriInvokeFn,
+  type TauriOfflineQueueBridge,
   classifyOfflineSyncError,
   createOfflineCommandQueue as createClientOfflineCommandQueue,
+  createTauriOfflineQueueBridge,
   flushOfflineQueue,
   generateIdempotencyKey,
+  isTauriRuntime,
 } from '@maetek/kinetik-client';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -21,29 +27,20 @@ export {
   type OfflineCommandQueue,
   type OfflineQueueBridge,
   type OfflineSyncErrorKind,
+  type QueueRecoveryNotice,
+  type QueueStatus,
   type QueuedCommandKind,
   type QueuedOperatorCommand,
+  type TauriInvokeFn,
+  type TauriOfflineQueueBridge,
   classifyOfflineSyncError,
+  createTauriOfflineQueueBridge,
   flushOfflineQueue,
   generateIdempotencyKey,
+  isTauriRuntime,
 };
 
-export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-}
-
-const tauriQueueBridge: OfflineQueueBridge = {
-  enqueue: (command) =>
-    invoke<QueuedOperatorCommand>('plugin:kinetik|enqueue_command', { command }),
-  list: () => invoke<QueuedOperatorCommand[]>('plugin:kinetik|list_commands'),
-  ack: (idempotencyKey) => invoke<boolean>('plugin:kinetik|ack_command', { idempotencyKey }),
-  recordAttempt: (idempotencyKey, lastError) =>
-    invoke<QueuedOperatorCommand | null>('plugin:kinetik|record_command_attempt', {
-      idempotencyKey,
-      lastError: lastError ?? null,
-    }),
-  clear: () => invoke<number>('plugin:kinetik|clear_commands'),
-};
+export const tauriQueueBridge: TauriOfflineQueueBridge = createTauriOfflineQueueBridge(invoke);
 
 export function createOfflineCommandQueue(
   runtime: 'tauri' | 'web' = isTauriRuntime() ? 'tauri' : 'web',

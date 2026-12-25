@@ -25,6 +25,43 @@ export interface OfflineQueueBridge {
 
 export interface OfflineCommandQueue extends OfflineQueueBridge {}
 
+export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+export interface QueueRecoveryNotice {
+  recoveredAtMs: number;
+  backupPath: string | null;
+  reason: string;
+}
+
+export interface QueueStatus {
+  persistent: boolean;
+  recoveryNotice: QueueRecoveryNotice | null;
+}
+
+export interface TauriOfflineQueueBridge extends OfflineQueueBridge {
+  getQueueStatus(): Promise<QueueStatus>;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window === 'object' && window !== null && '__TAURI_INTERNALS__' in window;
+}
+
+export function createTauriOfflineQueueBridge(invoke: TauriInvokeFn): TauriOfflineQueueBridge {
+  return {
+    enqueue: (command) =>
+      invoke<QueuedOperatorCommand>('plugin:kinetik|enqueue_command', { command }),
+    list: () => invoke<QueuedOperatorCommand[]>('plugin:kinetik|list_commands'),
+    ack: (idempotencyKey) => invoke<boolean>('plugin:kinetik|ack_command', { idempotencyKey }),
+    recordAttempt: (idempotencyKey, lastError) =>
+      invoke<QueuedOperatorCommand | null>('plugin:kinetik|record_command_attempt', {
+        idempotencyKey,
+        lastError: lastError ?? null,
+      }),
+    clear: () => invoke<number>('plugin:kinetik|clear_commands'),
+    getQueueStatus: () => invoke<QueueStatus>('plugin:kinetik|get_queue_status'),
+  };
+}
+
 export interface DroppedOfflineCommand {
   command: QueuedOperatorCommand;
   code: string;

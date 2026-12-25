@@ -10,12 +10,16 @@ import {
   type FetchLike,
   KinetikClientError,
   type OfflineQueueBridge,
+  type QueueStatus,
   type QueuedOperatorCommand,
+  type TauriInvokeFn,
   classifyOfflineSyncError,
   createKinetikClient,
   createOfflineCommandQueue,
+  createTauriOfflineQueueBridge,
   flushOfflineQueue,
   generateIdempotencyKey,
+  isTauriRuntime,
 } from '../src/index';
 
 const TENANT_ID = 'tnt_offline_test';
@@ -918,5 +922,121 @@ describe('offline command queue sync', () => {
       status: 400,
       code: 'VALIDATION_ERROR',
     });
+  });
+
+  it('detects Tauri runtime via window.__TAURI_INTERNALS__ without throwing in Node', () => {
+    expect(isTauriRuntime()).toBe(false);
+
+    try {
+      vi.stubGlobal('window', {});
+      expect(isTauriRuntime()).toBe(false);
+
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      expect(isTauriRuntime()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('createTauriOfflineQueueBridge invokes all plugin commands with exact args and null mapping', async () => {
+    const cmd: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_tauri_1',
+      sessionId: 'sess_tauri_1',
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: { odometer: 120 },
+      createdAt: '2026-12-24T10:10:00Z',
+      attempts: 0,
+    };
+    const updatedCmd: QueuedOperatorCommand = {
+      ...cmd,
+      attempts: 1,
+      lastError: '503 Service Unavailable',
+    };
+    const recoveryStatus: QueueStatus = {
+      persistent: true,
+      recoveryNotice: {
+        recoveredAtMs: 1735050000000,
+        backupPath: '/app/data/kinetik_offline_queue.corrupt.1735050000000.json',
+        reason: 'corrupt json',
+      },
+    };
+    const cleanStatus: QueueStatus = {
+      persistent: false,
+      recoveryNotice: null,
+    };
+
+    const invokeMock = vi.fn(async (commandName: string, args?: Record<string, unknown>) => {
+      switch (commandName) {
+        case 'plugin:kinetik|enqueue_command':
+          return (args as { command: QueuedOperatorCommand }).command;
+        case 'plugin:kinetik|list_commands':
+          return [cmd];
+        case 'plugin:kinetik|ack_command':
+          return true;
+        case 'plugin:kinetik|record_command_attempt': {
+          const { lastError } = args as { idempotencyKey: string; lastError: string | null };
+          return lastError === null ? null : { ...cmd, attempts: 1, lastError };
+        }
+        case 'plugin:kinetik|clear_commands':
+          return 2;
+        case 'plugin:kinetik|get_queue_status':
+          return recoveryStatus;
+        default:
+          throw new Error(`Unexpected command: ${commandName}`);
+      }
+    });
+
+    const bridge = createTauriOfflineQueueBridge(invokeMock as unknown as TauriInvokeFn);
+
+    expect(await bridge.enqueue(cmd)).toEqual(cmd);
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'plugin:kinetik|enqueue_command', {
+      command: cmd,
+    });
+
+    expect(await bridge.list()).toEqual([cmd]);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'plugin:kinetik|list_commands');
+
+    expect(await bridge.ack('idem_tauri_1')).toBe(true);
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'plugin:kinetik|ack_command', {
+      idempotencyKey: 'idem_tauri_1',
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_1', '503 Service Unavailable')).toEqual(
+      updatedCmd,
+    );
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_1',
+      lastError: '503 Service Unavailable',
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_missing')).toBeNull();
+    expect(invokeMock).toHaveBeenNthCalledWith(5, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_missing',
+      lastError: null,
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_empty', '')).toEqual({
+      ...cmd,
+      attempts: 1,
+      lastError: '',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(6, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_empty',
+      lastError: '',
+    });
+
+    expect(await bridge.clear()).toBe(2);
+    expect(invokeMock).toHaveBeenNthCalledWith(7, 'plugin:kinetik|clear_commands');
+
+    expect(await bridge.getQueueStatus()).toEqual(recoveryStatus);
+    expect(invokeMock).toHaveBeenNthCalledWith(8, 'plugin:kinetik|get_queue_status');
+
+    invokeMock.mockResolvedValueOnce(cleanStatus);
+    expect(await bridge.getQueueStatus()).toEqual(cleanStatus);
+
+    // Passes into createOfflineCommandQueue cleanly
+    const queue = createOfflineCommandQueue(bridge);
+    expect(await queue.list()).toEqual([cmd]);
   });
 });
