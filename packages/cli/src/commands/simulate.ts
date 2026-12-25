@@ -2,12 +2,19 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   CartContextSchema,
+  type CheckoutSession,
   EnvironmentContextSchema,
+  KinetikError,
+  KinetikValidationError,
+  KinetikWorkflowError,
   type MonotonicityCheck,
+  type Product,
   type QuoteResult,
   type RuleInvariantReport,
   type RuleInvariantScenario,
   type RuleRegressionReport,
+  type ValidationIssue,
+  type WorkflowActor,
   type WorkflowEffect,
   checkRuleInvariants,
   compareRuleSetRegression,
@@ -15,6 +22,7 @@ import {
   evaluatePricing,
   transitionSession,
   validateProduct,
+  validateProductInputs,
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
@@ -61,6 +69,7 @@ export interface SimulatedTransitionStep {
 export interface WorkflowSimulationSummary {
   initialState: string;
   finalState: string;
+  operatorId?: string;
   steps: SimulatedTransitionStep[];
   requiredCustomEffects: string[];
   error?: {
@@ -78,6 +87,7 @@ export interface SimulateResult {
   regression?: RuleRegressionReport;
   error?: {
     message: string;
+    issues?: ValidationIssue[];
   };
 }
 
@@ -90,6 +100,85 @@ export interface SimulateCommandOptions {
   maxDeltaPercent?: number;
 }
 
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function isBackOfficeRole(role: WorkflowActor['role']): boolean {
+  return role === 'admin' || role === 'system';
+}
+
+function formatSimulationError(error: unknown): { message: string; issues?: ValidationIssue[] } {
+  if (error instanceof KinetikValidationError) {
+    const issueSummary = error.issues
+      .map(
+        (issue) => `${issue.code ?? 'VALIDATION_ERROR'} (${issue.path || '$'}): ${issue.message}`,
+      )
+      .join('; ');
+    return {
+      message: issueSummary ? `${error.message}: ${issueSummary}` : error.message,
+      issues: error.issues,
+    };
+  }
+  return {
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+/** Mirrors server `executeEffects` handling for operator assignment/unassignment. */
+function applyOperatorEffects(
+  session: CheckoutSession,
+  effects: readonly WorkflowEffect[],
+  actor: WorkflowActor,
+  payload: Record<string, unknown>,
+  fromState: string,
+): CheckoutSession {
+  let operatorId: string | null | undefined = session.operatorId;
+  let context: Record<string, unknown> = { ...session.context };
+
+  for (const effect of effects) {
+    if (effect.type === 'ASSIGN_OPERATOR') {
+      const assignee =
+        actor.role === 'operator'
+          ? asNonEmptyString(actor.id)
+          : (asNonEmptyString(payload.operatorId) ?? asNonEmptyString(effect.params?.operatorId));
+      if (!assignee) {
+        throw new KinetikWorkflowError(
+          'INVALID_TRANSITION_PAYLOAD',
+          'ASSIGN_OPERATOR requires operatorId in payload or effect params',
+          { fromState, actorRole: actor.role },
+        );
+      }
+
+      const existingOperatorId: string | undefined =
+        operatorId ?? asNonEmptyString(context.operatorId);
+      const allowBackOfficeReassign =
+        isBackOfficeRole(actor.role) && effect.params?.allowReassign !== false;
+      if (existingOperatorId && existingOperatorId !== assignee && !allowBackOfficeReassign) {
+        throw new KinetikError(
+          'OPERATOR_ALREADY_ASSIGNED',
+          `Checkout session "${session.id}" is already assigned to another operator`,
+          { sessionId: session.id },
+        );
+      }
+
+      operatorId = assignee;
+      context.operatorId = assignee;
+    } else if (effect.type === 'UNASSIGN_OPERATOR') {
+      operatorId = null;
+      const { operatorId: _removedOperatorId, ...nextContext } = context;
+      context = nextContext;
+    }
+  }
+
+  const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = session;
+  return {
+    ...sessionWithoutOperator,
+    ...(typeof operatorId === 'string' ? { operatorId } : {}),
+    context,
+  };
+}
+
 /**
  * Evaluates pricing rules and optional workflow transitions strictly in-process
  * using `@maetek/kinetik-core` with zero server startup.
@@ -100,6 +189,10 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
     const product = validateProduct(spec.product);
     const ruleSet = validateRuleSet(spec.ruleSet);
     const cart = CartContextSchema.parse(spec.cart);
+    const inputValidation = validateProductInputs(product, cart.inputs);
+    if (!inputValidation.success) {
+      throw inputValidation.error;
+    }
     const environment = EnvironmentContextSchema.parse(
       spec.environment ?? { timestamp: '2026-01-01T12:00:00.000Z' },
     );
@@ -166,7 +259,15 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
           idempotencyKey: step.idempotencyKey,
           timestamp: step.timestamp ?? timestamp,
         });
-        currentSession = result.session;
+        currentSession = result.replayed
+          ? result.session
+          : applyOperatorEffects(
+              result.session,
+              result.effectsToExecute,
+              step.actor,
+              step.payload ?? {},
+              fromState,
+            );
         steps.push({
           event: step.event,
           fromState,
@@ -181,6 +282,9 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
           workflowRun: {
             initialState: initialSession.currentState,
             finalState: currentSession.currentState,
+            ...(currentSession.operatorId !== undefined
+              ? { operatorId: currentSession.operatorId }
+              : {}),
             steps,
             requiredCustomEffects: customEffects.requiredCustomEffects,
             error: {
@@ -199,6 +303,9 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
       workflowRun: {
         initialState: initialSession.currentState,
         finalState: currentSession.currentState,
+        ...(currentSession.operatorId !== undefined
+          ? { operatorId: currentSession.operatorId }
+          : {}),
         steps,
         requiredCustomEffects: customEffects.requiredCustomEffects,
       },
@@ -207,9 +314,7 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
     return {
       ok: false,
       command: 'simulate',
-      error: {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: formatSimulationError(error),
     };
   }
 }
@@ -246,21 +351,39 @@ const InvariantInputSchema = z.object({
     .optional(),
 });
 
+function parseAndValidateScenarios(
+  product: Product,
+  rawScenarios: z.infer<typeof InvariantInputSchema>['scenarios'],
+): RuleInvariantScenario[] {
+  return rawScenarios.map((s) => {
+    const cart = CartContextSchema.parse(s.cart);
+    const inputValidation = validateProductInputs(product, cart.inputs);
+    if (!inputValidation.success) {
+      throw new KinetikValidationError(
+        `Invalid inputs for scenario "${s.id}" on product "${product.slug}"`,
+        inputValidation.error.issues,
+        { scenarioId: s.id, productId: product.id, archetype: product.archetype },
+      );
+    }
+    return {
+      id: s.id,
+      description: s.description,
+      cart,
+      environment: s.environment ? EnvironmentContextSchema.parse(s.environment) : undefined,
+      expectEligible: s.expectEligible,
+      minTotalMinor: s.minTotalMinor,
+      maxTotalMinor: s.maxTotalMinor,
+    };
+  });
+}
+
 /** Runs rule invariant checks across a scenario matrix strictly in-process. */
 export function runInvariantsInProcess(input: unknown): SimulateResult {
   try {
     const spec = InvariantInputSchema.parse(input);
     const product = validateProduct(spec.product);
     const ruleSet = validateRuleSet(spec.ruleSet);
-    const scenarios: RuleInvariantScenario[] = spec.scenarios.map((s) => ({
-      id: s.id,
-      description: s.description,
-      cart: CartContextSchema.parse(s.cart),
-      environment: s.environment ? EnvironmentContextSchema.parse(s.environment) : undefined,
-      expectEligible: s.expectEligible,
-      minTotalMinor: s.minTotalMinor,
-      maxTotalMinor: s.maxTotalMinor,
-    }));
+    const scenarios = parseAndValidateScenarios(product, spec.scenarios);
     const report = checkRuleInvariants(product, ruleSet, scenarios, {
       requireNonNegativeTotals: spec.options?.requireNonNegativeTotals,
       requireLineItemSumMatch: spec.options?.requireLineItemSumMatch,
@@ -275,9 +398,7 @@ export function runInvariantsInProcess(input: unknown): SimulateResult {
     return {
       ok: false,
       command: 'simulate',
-      error: {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: formatSimulationError(error),
     };
   }
 }
@@ -293,15 +414,7 @@ export function runRegressionInProcess(
     const product = validateProduct(spec.product);
     const baselineRuleSet = validateRuleSet(spec.ruleSet);
     const candidateRuleSet = validateRuleSet(candidateRuleSetDoc);
-    const scenarios: RuleInvariantScenario[] = spec.scenarios.map((s) => ({
-      id: s.id,
-      description: s.description,
-      cart: CartContextSchema.parse(s.cart),
-      environment: s.environment ? EnvironmentContextSchema.parse(s.environment) : undefined,
-      expectEligible: s.expectEligible,
-      minTotalMinor: s.minTotalMinor,
-      maxTotalMinor: s.maxTotalMinor,
-    }));
+    const scenarios = parseAndValidateScenarios(product, spec.scenarios);
     const report = compareRuleSetRegression(product, baselineRuleSet, candidateRuleSet, scenarios, {
       maxDeltaMinor: options?.maxDeltaMinor,
       maxDeltaPercent: options?.maxDeltaPercent,
@@ -315,9 +428,7 @@ export function runRegressionInProcess(
     return {
       ok: false,
       command: 'simulate',
-      error: {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: formatSimulationError(error),
     };
   }
 }
