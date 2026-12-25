@@ -7,6 +7,7 @@ import type {
   EnvironmentContext,
   GeoPoint,
   KinetikStreamEvent,
+  KinetikStreamEventType,
   PaymentIntentStatus,
   PricingAuditRecord,
   Product,
@@ -230,6 +231,11 @@ export interface StreamSessionOptions {
   maxRetries?: number;
   lastEventId?: string;
   signal?: AbortSignal;
+}
+
+export interface StreamTenantEventsOptions extends StreamSessionOptions {
+  /** Optional subset of event types to stream (`?types=a,b`). */
+  types?: readonly KinetikStreamEventType[];
 }
 
 export interface SessionSubscription {

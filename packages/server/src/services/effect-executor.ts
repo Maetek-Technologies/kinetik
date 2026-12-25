@@ -575,6 +575,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       pendingEvents.push(event);
     },
     subscribe: input.eventBus.subscribe.bind(input.eventBus),
+    subscribeTenant: input.eventBus.subscribeTenant.bind(input.eventBus),
   };
 
   const firstEffectIndex = input.firstEffectIndex ?? 0;

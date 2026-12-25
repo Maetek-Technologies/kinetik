@@ -734,6 +734,7 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
 
     const eventBus: MemoryEventBusAdapter = Object.assign(Object.create(baseBus), {
       subscribe: baseBus.subscribe.bind(baseBus),
+      subscribeTenant: baseBus.subscribeTenant.bind(baseBus),
       publish: async (event: Parameters<MemoryEventBusAdapter['publish']>[0]) => {
         if (
           event.type === 'payment.updated' &&

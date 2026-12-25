@@ -52,6 +52,7 @@ export type {
   SessionSubscription,
   StreamConnectionState,
   StreamSessionOptions,
+  StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
 } from './types';

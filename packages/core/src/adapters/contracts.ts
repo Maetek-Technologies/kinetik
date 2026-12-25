@@ -321,4 +321,5 @@ export type EventSubscriber = (event: KinetikStreamEvent) => void;
 export interface EventBusAdapter {
   publish(event: KinetikStreamEvent): Promise<void>;
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void;
+  subscribeTenant(tenantId: string, handler: EventSubscriber): () => void;
 }

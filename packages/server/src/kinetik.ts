@@ -2494,6 +2494,118 @@ export class Kinetik {
         },
       });
     });
+
+    // Real-time tenant-wide Server-Sent Events stream for admin/system operators
+    this.app.get('/v1/admin/events/stream', async (c) => {
+      const auth = c.get('auth');
+      if (!isBackOfficeRole(auth.role)) {
+        throw new HttpError(
+          403,
+          'ADMIN_REQUIRED',
+          'This endpoint requires the admin or system role',
+        );
+      }
+
+      const typesRaw = c.req.query('types')?.trim();
+      const allowedTypes = typesRaw
+        ? new Set(
+            typesRaw
+              .split(',')
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0),
+          )
+        : null;
+
+      const encoder = new TextEncoder();
+      let unsubscribe: (() => void) | null = null;
+      let closed = false;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          const cleanup = () => {
+            if (closed) {
+              return;
+            }
+            closed = true;
+            if (unsubscribe) {
+              unsubscribe();
+              unsubscribe = null;
+            }
+          };
+
+          const enqueueEvent = (event: {
+            id: string;
+            type: string;
+            timestamp: string;
+            sessionId: string;
+            tenantId: string;
+            data: Record<string, unknown>;
+          }) => {
+            if (closed) {
+              return;
+            }
+            try {
+              controller.enqueue(encoder.encode(formatSseFrame(event)));
+            } catch {
+              cleanup();
+            }
+          };
+
+          unsubscribe = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+            if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
+              return;
+            }
+            enqueueEvent(event);
+          });
+
+          try {
+            controller.enqueue(encoder.encode(': connected\n\n'));
+          } catch {
+            cleanup();
+          }
+
+          const signal = c.req.raw.signal;
+          if (signal.aborted) {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // stream already closed
+            }
+            return;
+          }
+
+          signal.addEventListener(
+            'abort',
+            () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // stream already closed
+              }
+            },
+            { once: true },
+          );
+        },
+        cancel: () => {
+          closed = true;
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    });
   }
 }
 

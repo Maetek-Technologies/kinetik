@@ -263,4 +263,69 @@ describe('MemoryEventBusAdapter', () => {
     expect(bus.getPublishedEvents('tnt_a', 'sess_1')).toHaveLength(2);
     expect(bus.getPublishedEvents('tnt_b', 'sess_1')).toHaveLength(0);
   });
+
+  it('delivers all tenant session events to subscribeTenant without leaking cross-tenant events', async () => {
+    const bus = new MemoryEventBusAdapter();
+    const tenantAReceived: string[] = [];
+    const tenantBReceived: string[] = [];
+    const sess1Received: string[] = [];
+
+    bus.subscribeTenant('tnt_a', () => {
+      throw new Error('tenant listener boom');
+    });
+    bus.subscribeTenant('tnt_a', (event) => {
+      event.data.mutated = true;
+    });
+    const unsubTenantA = bus.subscribeTenant('tnt_a', (event) => {
+      expect(event.data.mutated).toBeUndefined();
+      tenantAReceived.push(`${event.sessionId}:${event.id}`);
+    });
+    bus.subscribeTenant('tnt_b', (event) => {
+      tenantBReceived.push(`${event.sessionId}:${event.id}`);
+    });
+    bus.subscribe('tnt_a', 'sess_1', (event) => {
+      sess1Received.push(event.id);
+    });
+
+    await bus.publish({
+      id: 'evt_a1',
+      type: 'session.created',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:00Z',
+      data: { state: 'Quote' },
+    });
+    await bus.publish({
+      id: 'evt_a2',
+      type: 'dispatch.requested',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_2',
+      timestamp: '2026-12-24T12:00:01Z',
+      data: { channel: 'drivers' },
+    });
+    await bus.publish({
+      id: 'evt_b1',
+      type: 'session.created',
+      tenantId: 'tnt_b',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:02Z',
+      data: { state: 'Quote' },
+    });
+
+    unsubTenantA();
+    unsubTenantA(); // idempotent
+
+    await bus.publish({
+      id: 'evt_a3',
+      type: 'session.telemetry',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:03Z',
+      data: { speedKmh: 35 },
+    });
+
+    expect(tenantAReceived).toEqual(['sess_1:evt_a1', 'sess_2:evt_a2']);
+    expect(tenantBReceived).toEqual(['sess_1:evt_b1']);
+    expect(sess1Received).toEqual(['evt_a1', 'evt_a3']);
+  });
 });

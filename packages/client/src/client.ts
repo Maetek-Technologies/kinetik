@@ -45,6 +45,7 @@ import type {
   SessionAuditResponse,
   SessionSubscription,
   StreamSessionOptions,
+  StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
 } from './types';
@@ -603,6 +604,21 @@ export class KinetikClient {
 
   subscribeSession(sessionId: string, options: StreamSessionOptions): SessionSubscription {
     const url = `${this.baseUrl}/v1/checkout/sessions/${encodeURIComponent(sessionId)}/stream`;
+    return subscribeToSessionStream({
+      url,
+      fetchImpl: this.fetchImpl,
+      buildHeaders: () => this.buildHeaders(),
+      options,
+    });
+  }
+
+  subscribeTenantEvents(options: StreamTenantEventsOptions): SessionSubscription {
+    const query = new URLSearchParams();
+    if (options.types && options.types.length > 0) {
+      query.set('types', options.types.join(','));
+    }
+    const qs = query.toString();
+    const url = `${this.baseUrl}/v1/admin/events/stream${qs ? `?${qs}` : ''}`;
     return subscribeToSessionStream({
       url,
       fetchImpl: this.fetchImpl,

@@ -46,6 +46,7 @@ async function createRideEnv(
       await baseBus.publish(event);
     },
     subscribe: baseBus.subscribe.bind(baseBus),
+    subscribeTenant: baseBus.subscribeTenant.bind(baseBus),
   };
   const payments = new MemoryPaymentAdapter({
     requiresAction: options.requiresAction,

@@ -16,6 +16,7 @@ import {
   type RedisSubscriberLike,
   createNodeRedisSubscriberAdapter,
   formatRedisEventChannel,
+  formatRedisTenantEventChannel,
 } from '../src';
 
 interface MockSubscriberEntry {
@@ -558,5 +559,98 @@ describe('@maetek/kinetik-eventbus-redis', () => {
 
     await expect(bus.publish(makeEvent())).rejects.toMatchObject({ code: 'EVENT_BUS_CLOSED' });
     expect(() => bus.subscribe('tnt_nr', 'sess_nr', () => {})).toThrowError(/closed/i);
+  });
+
+  it('publishes to both session and tenant channels and dispatches subscribeTenant callbacks across instances', async () => {
+    const broker = new MockRedisBroker();
+    const errors: RedisEventBusErrorContext[] = [];
+    const pubB = broker.createPublisher();
+    const subA = broker.createIoRedisSubscriber();
+    const subB = broker.createIoRedisSubscriber();
+
+    const busA = new RedisEventBusAdapter({
+      publisher: broker.createPublisher(),
+      subscriber: subA.client,
+      channelPrefix: 'kinetik:events',
+      onError: (ctx) => errors.push(ctx),
+    });
+    const busB = new RedisEventBusAdapter({
+      publisher: pubB,
+      subscriber: subB.client,
+      channelPrefix: 'kinetik:events',
+      onError: (ctx) => errors.push(ctx),
+    });
+
+    const tenantChannelA = formatRedisTenantEventChannel('kinetik:events', 'tnt:alpha');
+    expect(tenantChannelA).toBe('kinetik:events:tenant:tnt%3Aalpha');
+
+    const tenantEvents: KinetikStreamEvent[] = [];
+    const session1Events: KinetikStreamEvent[] = [];
+    const otherTenantEvents: KinetikStreamEvent[] = [];
+
+    const unsubTenantA = busA.subscribeTenant('tnt:alpha', (event) => tenantEvents.push(event));
+    const unsubSess1 = busA.subscribe('tnt:alpha', 'sess_1', (event) => session1Events.push(event));
+    const unsubTenantB = busA.subscribeTenant('tnt:beta', (event) => otherTenantEvents.push(event));
+    await busA.flushSubscriptions();
+
+    await busB.publish(
+      makeEvent({
+        id: 'evt_alpha_1',
+        tenantId: 'tnt:alpha',
+        sessionId: 'sess_1',
+        type: 'session.created',
+      }),
+    );
+    await busB.publish(
+      makeEvent({
+        id: 'evt_alpha_2',
+        tenantId: 'tnt:alpha',
+        sessionId: 'sess_2',
+        type: 'dispatch.requested',
+      }),
+    );
+    await busB.publish(
+      makeEvent({
+        id: 'evt_beta_1',
+        tenantId: 'tnt:beta',
+        sessionId: 'sess_1',
+        type: 'session.transitioned',
+      }),
+    );
+
+    expect(pubB.publish).toHaveBeenCalledWith(
+      formatRedisEventChannel('kinetik:events', 'tnt:alpha', 'sess_1'),
+      expect.any(String),
+    );
+    expect(pubB.publish).toHaveBeenCalledWith(tenantChannelA, expect.any(String));
+
+    expect(tenantEvents.map((e) => `${e.sessionId}:${e.id}`)).toEqual([
+      'sess_1:evt_alpha_1',
+      'sess_2:evt_alpha_2',
+    ]);
+    expect(session1Events.map((e) => e.id)).toEqual(['evt_alpha_1']);
+    expect(otherTenantEvents.map((e) => e.id)).toEqual(['evt_beta_1']);
+
+    // Spoofed cross-tenant payload pushed onto tnt:alpha's tenant channel is rejected
+    await broker.publishRaw(
+      tenantChannelA,
+      JSON.stringify(
+        makeEvent({ id: 'evt_spoof_tenant', tenantId: 'tnt:beta', sessionId: 'sess_9' }),
+      ),
+    );
+    expect(tenantEvents).toHaveLength(2);
+    expect(otherTenantEvents).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.phase).toBe('deserialize');
+
+    unsubTenantA();
+    unsubSess1();
+    unsubTenantB();
+    await busA.flushSubscriptions();
+    expect(subA.getActiveSubscriptionCount(tenantChannelA)).toBe(0);
+    expect(busA.getActiveChannelCount()).toBe(0);
+
+    await busA.close();
+    await busB.close();
   });
 });

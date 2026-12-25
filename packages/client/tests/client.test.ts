@@ -536,4 +536,87 @@ describe('@maetek/kinetik-client', () => {
     expect(report.summary.scannedTimeoutCount).toBe(0);
     expect(report.reconciliation?.dryRun).toBe(true);
   });
+
+  it('streams tenant-wide events across sessions via subscribeTenantEvents with optional types filter', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const allTenantEvents: KinetikStreamEvent[] = [];
+    const dispatchOnlyEvents: KinetikStreamEvent[] = [];
+
+    const allSub = admin.subscribeTenantEvents({
+      onEvent: (event) => allTenantEvents.push(event),
+    });
+    const dispatchSub = admin.subscribeTenantEvents({
+      types: ['dispatch.requested'],
+      onEvent: (event) => dispatchOnlyEvents.push(event),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    const q1 = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 2 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const s1 = await customer.createSession({ quoteId: q1.quote.id });
+
+    const q2 = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const s2 = await customer.createSession({ quoteId: q2.quote.id });
+
+    await customer.dispatchEvent(s1.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card_1' },
+    });
+    await customer.dispatchEvent(s2.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card_2' },
+    });
+    await operator.publishTelemetry(s1.session.id, {
+      coordinates: PICKUP,
+      speedKmh: 25,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    allSub.close();
+    dispatchSub.close();
+    await Promise.all([allSub.done, dispatchSub.done]);
+
+    expect(new Set(allTenantEvents.map((e) => e.sessionId))).toEqual(
+      new Set([s1.session.id, s2.session.id]),
+    );
+    expect(allTenantEvents.map((e) => e.type)).toContain('payment.updated');
+    expect(allTenantEvents.map((e) => e.type)).toContain('dispatch.requested');
+    expect(allTenantEvents.map((e) => e.type)).toContain('session.transitioned');
+    expect(allTenantEvents.map((e) => e.type)).toContain('session.telemetry');
+
+    expect(dispatchOnlyEvents).toHaveLength(2);
+    expect(dispatchOnlyEvents.map((e) => e.sessionId)).toEqual([s1.session.id, s2.session.id]);
+    expect(dispatchOnlyEvents.every((e) => e.type === 'dispatch.requested')).toBe(true);
+
+    // Non-admin callers receive 403 error callback on subscribeTenantEvents
+    const customerErrors: unknown[] = [];
+    const forbiddenSub = customer.subscribeTenantEvents({
+      maxRetries: 0,
+      onEvent: () => {},
+      onError: (err) => customerErrors.push(err),
+    });
+    await forbiddenSub.done;
+    expect(customerErrors).toHaveLength(1);
+    expect(customerErrors[0]).toBeInstanceOf(KinetikClientError);
+    expect((customerErrors[0] as KinetikClientError).status).toBe(403);
+  });
 });
