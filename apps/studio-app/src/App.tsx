@@ -1,6 +1,7 @@
 import {
   type KinetikClient,
   KinetikClientError,
+  type SaveDefinitionRequestOptions,
   createKinetikClient,
 } from '@maetek/kinetik-client';
 import {
@@ -141,6 +142,43 @@ function loadInitialWorkspace(): StudioWorkspace {
   return defaultWorkspace();
 }
 
+class PublishConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PublishConflictError';
+  }
+}
+
+async function saveWithOptimisticConcurrency<T>(
+  label: string,
+  version: number,
+  saveFn: (opts: SaveDefinitionRequestOptions) => Promise<T>,
+  force: boolean,
+): Promise<T> {
+  if (force) {
+    return saveFn({ allowAutoIncrement: true });
+  }
+
+  try {
+    return await saveFn({ expectedVersion: version });
+  } catch (err) {
+    if (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT') {
+      if (err.details?.currentVersion === null) {
+        try {
+          return await saveFn({ expectedVersion: null });
+        } catch (retryErr) {
+          if (retryErr instanceof KinetikClientError && retryErr.code === 'VERSION_CONFLICT') {
+            throw new PublishConflictError(`${label}: ${retryErr.message}`);
+          }
+          throw retryErr;
+        }
+      }
+      throw new PublishConflictError(`${label}: ${err.message}`);
+    }
+    throw err;
+  }
+}
+
 export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [tab, setTab] = useState<StudioTab>(initialTab);
   const [initial] = useState<StudioWorkspace>(() => loadInitialWorkspace());
@@ -209,21 +247,27 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     try {
       const client = getClient();
 
-      const savedProduct = await client.admin.upsertProduct(
-        product,
-        force ? { allowAutoIncrement: true } : { expectedVersion: product.version },
+      const savedProduct = await saveWithOptimisticConcurrency(
+        'Product',
+        product.version,
+        (opts) => client.admin.upsertProduct(product, opts),
+        force,
       );
       setProduct(savedProduct);
 
-      const savedRuleSet = await client.admin.upsertRuleSet(
-        ruleSet,
-        force ? { allowAutoIncrement: true } : { expectedVersion: ruleSet.version },
+      const savedRuleSet = await saveWithOptimisticConcurrency(
+        'RuleSet',
+        ruleSet.version,
+        (opts) => client.admin.upsertRuleSet(ruleSet, opts),
+        force,
       );
       setRuleSet(savedRuleSet);
 
-      const savedWorkflow = await client.admin.upsertWorkflow(
-        workflow,
-        force ? { allowAutoIncrement: true } : { expectedVersion: workflow.version },
+      const savedWorkflow = await saveWithOptimisticConcurrency(
+        'Workflow',
+        workflow.version,
+        (opts) => client.admin.upsertWorkflow(workflow, opts),
+        force,
       );
       setWorkflow(savedWorkflow);
 
@@ -231,7 +275,9 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         `Published ${savedProduct.slug}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
-      if (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT') {
+      if (err instanceof PublishConflictError) {
+        setPublishConflict(err.message);
+      } else if (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT') {
         setPublishConflict(err.message);
       } else {
         setPublishError(err instanceof Error ? err.message : String(err));

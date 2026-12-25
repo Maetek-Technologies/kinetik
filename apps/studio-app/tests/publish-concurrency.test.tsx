@@ -129,10 +129,11 @@ describe('Studio optimistic concurrency on publish', () => {
     fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
     fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
 
-    // Conflict UI appears and remote v2 is NOT overwritten
+    // Conflict UI appears with Product label and remote v2 is NOT overwritten
     await waitFor(() => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
     });
+    expect(screen.getByTestId('publish-conflict-banner').textContent).toContain('Product:');
     expect(screen.getByRole('alert').textContent).toMatch(/conflict|version/i);
     expect(screen.getByRole('button', { name: 'Reload Latest from Server' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Force Publish Overwrite' })).toBeTruthy();
@@ -183,6 +184,7 @@ describe('Studio optimistic concurrency on publish', () => {
     await waitFor(() => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
     });
+    expect(screen.getByTestId('publish-conflict-banner').textContent).toContain('RuleSet:');
 
     // Click Force Publish Overwrite -> retries with { allowAutoIncrement: true } and publishes v3
     fireEvent.click(screen.getByRole('button', { name: 'Force Publish Overwrite' }));
@@ -228,5 +230,56 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Reload Latest from Server' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Force Publish Overwrite' })).toBeNull();
+  });
+
+  it('automatically retries with expectedVersion: null when publishing brand-new definitions (currentVersion: null)', async () => {
+    const adminClient = await createInProcessAdminClient();
+    const upsertProductSpy = vi.spyOn(adminClient.admin, 'upsertProduct');
+    const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
+    const upsertWorkflowSpy = vi.spyOn(adminClient.admin, 'upsertWorkflow');
+
+    render(<App initialTab="product" publishClient={adminClient} />);
+
+    // Switch to Coworking Pass template, which is not seeded in createMetroRideApp()
+    fireEvent.click(screen.getByRole('button', { name: 'Coworking Pass' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('publish-status').textContent).toContain(
+        'Published deskflow-day-pass',
+      );
+    });
+    expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+
+    expect(upsertProductSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ id: 'prod_deskflow_pass', version: 1 }),
+      { expectedVersion: 1 },
+    );
+    expect(upsertProductSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ id: 'prod_deskflow_pass', version: 1 }),
+      { expectedVersion: null },
+    );
+    expect(upsertRuleSetSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ id: 'rs_deskflow_pricing', version: 1 }),
+      { expectedVersion: 1 },
+    );
+    expect(upsertRuleSetSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ id: 'rs_deskflow_pricing', version: 1 }),
+      { expectedVersion: null },
+    );
+    expect(upsertWorkflowSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
+      { expectedVersion: 1 },
+    );
+    expect(upsertWorkflowSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
+      { expectedVersion: null },
+    );
   });
 });
