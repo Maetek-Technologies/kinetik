@@ -7,6 +7,7 @@ import {
   CheckoutWorkflowSchema,
   ClientTimestampSchema,
   RESERVED_CONTEXT_KEYS,
+  type SessionQuoteSummary,
   type TransitionHistoryEntry,
   type WorkflowActor,
   type WorkflowEffect,
@@ -20,6 +21,7 @@ export interface CreateCheckoutSessionParams {
   id: string;
   productId: string;
   quoteId?: string;
+  quoteSummary?: SessionQuoteSummary;
   customerId?: string;
   initialContext?: Record<string, unknown>;
   timestamp: string;
@@ -124,6 +126,7 @@ export function createCheckoutSession(
     workflowVersion: workflow.version,
     productId: params.productId,
     quoteId: params.quoteId,
+    ...(params.quoteSummary !== undefined ? { quoteSummary: params.quoteSummary } : {}),
     customerId: params.customerId,
     currentState: workflow.initialState,
     status: initialNode.terminal ? 'completed' : 'active',

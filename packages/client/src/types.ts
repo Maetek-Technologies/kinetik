@@ -1,7 +1,6 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
-  CurrencyCode,
   Customer,
   CustomerProfile,
   CustomerStatus,
@@ -17,7 +16,9 @@ import type {
   RuleSet,
   SaveDefinitionOptions,
   SavedAddress,
+  SessionQuoteSummary,
   SessionReplayResult,
+  SessionSummaryReport,
   StoredQuote,
   SweepReport,
   UiStep,
@@ -106,13 +107,10 @@ export interface GetQuoteResponse {
   quote: StoredQuote;
 }
 
-export interface SessionQuoteSummary {
-  id: string;
-  productSlug: string;
-  inputs: Record<string, unknown>;
-  subtotalMinor: number;
-  totalMinor: number;
-  currency: CurrencyCode;
+export type { SessionQuoteSummary };
+
+export interface SessionReportResponse {
+  report: SessionSummaryReport;
 }
 
 export interface EstimateQuoteRequest {

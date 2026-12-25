@@ -71,14 +71,23 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
     status text NOT NULL,
     state_timeout_at timestamptz,
     payload jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
   );`,
   'ALTER TABLE kinetik_sessions ADD COLUMN IF NOT EXISTS state_timeout_at timestamptz;',
+  'ALTER TABLE kinetik_sessions ADD COLUMN IF NOT EXISTS created_at timestamptz;',
+  `UPDATE kinetik_sessions
+    SET created_at = coalesce((payload->>'createdAt')::timestamptz, updated_at, now())
+    WHERE created_at IS NULL;`,
+  'ALTER TABLE kinetik_sessions ALTER COLUMN created_at SET DEFAULT now();',
+  'ALTER TABLE kinetik_sessions ALTER COLUMN created_at SET NOT NULL;',
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_timeout_idx
     ON kinetik_sessions (tenant_id, state_timeout_at) WHERE state_timeout_at IS NOT NULL;`,
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_tenant_updated_id_idx
     ON kinetik_sessions (tenant_id, updated_at DESC, id DESC);`,
+  `CREATE INDEX IF NOT EXISTS kinetik_sessions_tenant_created_id_idx
+    ON kinetik_sessions (tenant_id, created_at DESC, id DESC);`,
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_active_operator_idx
     ON kinetik_sessions (tenant_id, coalesce(payload->>'operatorId', payload->'context'->>'operatorId'))
     WHERE status = 'active' AND coalesce(payload->>'operatorId', payload->'context'->>'operatorId') IS NOT NULL;`,

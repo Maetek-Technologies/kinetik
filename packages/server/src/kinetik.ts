@@ -15,12 +15,18 @@ import {
   type KinetikStreamEvent,
   KinetikValidationError,
   KinetikWorkflowError,
+  type ListSessionsOptions,
+  type PaymentIntentStatus,
   type PendingTransition,
   RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
   type SaveDefinitionOptions,
   SavedAddressSchema,
+  SessionPaymentStatusSchema,
+  type SessionQuoteSummary,
+  type SessionSortBy,
+  type SessionSummaryGroupBy,
   type StockLevel,
   type StoredQuote,
   type SweepOptions,
@@ -64,7 +70,6 @@ import {
   type KinetikSweeperConfig,
   type PendingPayment,
   type SessionAction,
-  type SessionQuoteSummary,
   isBackOfficeRole,
 } from './types';
 
@@ -108,6 +113,112 @@ function parseOptionalClientTimestamp(raw: unknown): string | undefined {
     );
   }
   return parsed.data;
+}
+
+function parseOptionalIsoQueryBound(name: string, raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const parsed = ClientTimestampSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Query parameter "${name}" must be a valid ISO-8601 date-time string with timezone offset`,
+      {
+        issues: parsed.error.issues.map((issue) => ({
+          path: name,
+          message: issue.message,
+          code: issue.code,
+        })),
+      },
+    );
+  }
+  return parsed.data;
+}
+
+function parseSessionFilterQuery(
+  c: AppContext,
+): Omit<ListSessionsOptions, 'limit' | 'cursor' | 'dueTimeoutBefore'> {
+  const state = c.req.query('state')?.trim() || undefined;
+  const rawStates = (c.req.queries('states') ?? [])
+    .flatMap((entry) => entry.split(','))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const states = rawStates.length > 0 ? Array.from(new Set(rawStates)) : undefined;
+
+  const statusRaw = c.req.query('status')?.trim() || undefined;
+  if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "status" must be "active" or "completed"',
+    );
+  }
+
+  const paymentStatusRaw = c.req.query('paymentStatus')?.trim() || undefined;
+  let paymentStatus: PaymentIntentStatus | undefined;
+  if (paymentStatusRaw !== undefined) {
+    const parsedPayment = SessionPaymentStatusSchema.safeParse(paymentStatusRaw);
+    if (!parsedPayment.success) {
+      throw new HttpError(
+        400,
+        'INVALID_QUERY',
+        `Query parameter "paymentStatus" is invalid: "${paymentStatusRaw}"`,
+      );
+    }
+    paymentStatus = parsedPayment.data;
+  }
+
+  const hasPendingRaw = c.req.query('hasPendingTransition')?.trim() || undefined;
+  let hasPendingTransition: boolean | undefined;
+  if (hasPendingRaw === 'true') {
+    hasPendingTransition = true;
+  } else if (hasPendingRaw === 'false') {
+    hasPendingTransition = false;
+  } else if (hasPendingRaw !== undefined) {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "hasPendingTransition" must be "true" or "false"',
+    );
+  }
+
+  const sortByRaw = c.req.query('sortBy')?.trim() || undefined;
+  if (sortByRaw !== undefined && sortByRaw !== 'updatedAt' && sortByRaw !== 'createdAt') {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "sortBy" must be "updatedAt" or "createdAt"',
+    );
+  }
+  const sortBy: SessionSortBy | undefined = sortByRaw;
+
+  const createdAfter = parseOptionalIsoQueryBound('createdAfter', c.req.query('createdAfter'));
+  const createdBefore = parseOptionalIsoQueryBound('createdBefore', c.req.query('createdBefore'));
+  const updatedAfter = parseOptionalIsoQueryBound('updatedAfter', c.req.query('updatedAfter'));
+  const updatedBefore = parseOptionalIsoQueryBound('updatedBefore', c.req.query('updatedBefore'));
+
+  const customerId = c.req.query('customerId')?.trim() || undefined;
+  const operatorId = c.req.query('operatorId')?.trim() || undefined;
+  const productId = c.req.query('productId')?.trim() || undefined;
+
+  return {
+    ...(state !== undefined ? { state } : {}),
+    ...(states !== undefined ? { states } : {}),
+    ...(statusRaw !== undefined ? { status: statusRaw } : {}),
+    ...(customerId !== undefined ? { customerId } : {}),
+    ...(operatorId !== undefined ? { operatorId } : {}),
+    ...(productId !== undefined ? { productId } : {}),
+    ...(hasPendingTransition !== undefined ? { hasPendingTransition } : {}),
+    ...(paymentStatus !== undefined ? { paymentStatus } : {}),
+    ...(createdAfter !== undefined ? { createdAfter } : {}),
+    ...(createdBefore !== undefined ? { createdBefore } : {}),
+    ...(updatedAfter !== undefined ? { updatedAfter } : {}),
+    ...(updatedBefore !== undefined ? { updatedBefore } : {}),
+    ...(sortBy !== undefined ? { sortBy } : {}),
+  };
 }
 
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
@@ -1318,6 +1429,9 @@ export class Kinetik {
     session: CheckoutSession,
     preloadedQuote?: StoredQuote | null,
   ): Promise<SessionQuoteSummary | null> {
+    if (session.quoteSummary) {
+      return session.quoteSummary;
+    }
     if (!session.quoteId) {
       return null;
     }
@@ -1326,6 +1440,51 @@ export class Kinetik {
         ? preloadedQuote
         : await this.config.storage.getQuoteById(tenantId, session.quoteId);
     return quote ? toQuoteSummary(quote) : null;
+  }
+
+  private async hydrateSessionQuoteSummaries(
+    tenantId: string,
+    sessions: CheckoutSession[],
+  ): Promise<CheckoutSession[]> {
+    const missingQuoteIds = Array.from(
+      new Set(
+        sessions
+          .filter(
+            (session): session is CheckoutSession & { quoteId: string } =>
+              session.quoteSummary === undefined && typeof session.quoteId === 'string',
+          )
+          .map((session) => session.quoteId),
+      ),
+    );
+    if (missingQuoteIds.length === 0) {
+      return sessions;
+    }
+
+    const fetchedQuotes =
+      typeof this.config.storage.getQuotesByIds === 'function'
+        ? await this.config.storage.getQuotesByIds(tenantId, missingQuoteIds)
+        : (
+            await Promise.all(
+              missingQuoteIds.map((quoteId) => this.config.storage.getQuoteById(tenantId, quoteId)),
+            )
+          ).filter((quote): quote is StoredQuote => quote !== null);
+
+    if (fetchedQuotes.length === 0) {
+      return sessions;
+    }
+
+    const summaryByQuoteId = new Map<string, SessionQuoteSummary>();
+    for (const quote of fetchedQuotes) {
+      summaryByQuoteId.set(quote.id, toQuoteSummary(quote));
+    }
+
+    return sessions.map((session) => {
+      if (session.quoteSummary !== undefined || !session.quoteId) {
+        return session;
+      }
+      const summary = summaryByQuoteId.get(session.quoteId);
+      return summary ? { ...session, quoteSummary: summary } : session;
+    });
   }
 
   private async completeSessionCreation(
@@ -2164,6 +2323,27 @@ export class Kinetik {
       return c.json(success({ report }));
     });
 
+    // Reporting: server-side per-currency session totals & breakdowns
+    this.app.get('/v1/admin/reports/sessions', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
+      const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
+      if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
+        throw new HttpError(
+          400,
+          'INVALID_QUERY',
+          'Query parameter "groupBy" must be "operatorId" or "productId"',
+        );
+      }
+      const groupBy: SessionSummaryGroupBy | undefined = groupByRaw;
+      const report = await this.config.storage.summarizeSessions(auth.tenantId, {
+        ...filters,
+        ...(groupBy !== undefined ? { groupBy } : {}),
+      });
+      return c.json(success({ report }));
+    });
+
     // Catalog lookup
     this.app.get('/v1/catalog/products/:slug', async (c) => {
       const auth = c.get('auth');
@@ -2546,6 +2726,7 @@ export class Kinetik {
         id: sessionId ?? this.generateId('sess'),
         productId: product.id,
         quoteId,
+        ...(quote ? { quoteSummary: toQuoteSummary(quote) } : {}),
         customerId,
         initialContext,
         timestamp: nowIso,
@@ -2583,15 +2764,8 @@ export class Kinetik {
     // Session listing (tenant- and actor-scoped; customers can only list their own sessions)
     this.app.get('/v1/checkout/sessions', async (c) => {
       const auth = c.get('auth');
-      const state = c.req.query('state')?.trim() || undefined;
-      const statusRaw = c.req.query('status')?.trim() || undefined;
-      if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
-        throw new HttpError(
-          400,
-          'INVALID_QUERY',
-          'Query parameter "status" must be "active" or "completed"',
-        );
-      }
+      const filters = parseSessionFilterQuery(c);
+      const sortBy: SessionSortBy = filters.sortBy ?? 'updatedAt';
 
       const limitRaw = c.req.query('limit')?.trim() || undefined;
       let limit = 50;
@@ -2613,9 +2787,14 @@ export class Kinetik {
         decodeKeysetCursor(cursor);
       }
 
-      const requestedCustomerId = c.req.query('customerId')?.trim() || undefined;
-      const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
-      const operatorId = c.req.query('operatorId')?.trim() || undefined;
+      const customerId = auth.role === 'customer' ? auth.userId : filters.customerId;
+      const operatorId = filters.operatorId;
+      const queryOptions: Omit<ListSessionsOptions, 'limit' | 'cursor'> = {
+        ...filters,
+        customerId,
+        operatorId,
+        sortBy,
+      };
 
       if (
         auth.role === 'operator' &&
@@ -2632,16 +2811,17 @@ export class Kinetik {
 
       if (!mayFilter) {
         const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-          state,
-          status: statusRaw,
-          customerId,
-          operatorId,
+          ...queryOptions,
           limit,
           cursor,
         });
+        const sessions = await this.hydrateSessionQuoteSummaries(
+          auth.tenantId,
+          page.sessions.map((session) => withoutPending(session)),
+        );
         return c.json(
           success({
-            sessions: page.sessions.map((session) => withoutPending(session)),
+            sessions,
             nextCursor: page.nextCursor,
           }),
         );
@@ -2657,10 +2837,7 @@ export class Kinetik {
 
       for (let scan = 0; scan < maxPageScans; scan += 1) {
         const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-          state,
-          status: statusRaw,
-          customerId,
-          operatorId,
+          ...queryOptions,
           limit: batchLimit,
           cursor: pageCursor,
         });
@@ -2686,15 +2863,14 @@ export class Kinetik {
       const lastVisible = visible[visible.length - 1];
       let nextCursor: string | null = null;
       if (foundExtraVisible && lastVisible) {
-        nextCursor = encodeKeysetCursor(
-          new Date(lastVisible.updatedAt).toISOString(),
-          lastVisible.id,
-        );
+        const sortTime = sortBy === 'createdAt' ? lastVisible.createdAt : lastVisible.updatedAt;
+        nextCursor = encodeKeysetCursor(new Date(sortTime).toISOString(), lastVisible.id);
       } else if (!foundExtraVisible && lastStorageNextCursor !== null) {
         nextCursor = lastStorageNextCursor;
       }
 
-      return c.json(success({ sessions: visible, nextCursor }));
+      const sessions = await this.hydrateSessionQuoteSummaries(auth.tenantId, visible);
+      return c.json(success({ sessions, nextCursor }));
     });
 
     // Customer self-service routes

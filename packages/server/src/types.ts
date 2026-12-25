@@ -1,10 +1,10 @@
 import type {
   CheckoutSession,
-  CurrencyCode,
   EventBusAdapter,
   PaymentAdapter,
   PaymentIntentStatus,
   Product,
+  SessionQuoteSummary,
   StorageAdapter,
   StoredQuote,
   SweepOptions,
@@ -52,14 +52,7 @@ export interface ExecutedEffectRecord {
   details?: Record<string, unknown>;
 }
 
-export interface SessionQuoteSummary {
-  id: string;
-  productSlug: string;
-  inputs: Record<string, unknown>;
-  subtotalMinor: number;
-  totalMinor: number;
-  currency: CurrencyCode;
-}
+export type { SessionQuoteSummary };
 
 export interface EffectExecutionContext {
   tenantId: string;

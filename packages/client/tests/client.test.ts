@@ -869,4 +869,52 @@ describe('@maetek/kinetik-client', () => {
       code: 'INVALID_CURSOR',
     });
   });
+
+  it('forwards reporting filters and sortBy on listSessions and admin.getSessionReport', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customer.createSession({ quoteId: quote.id });
+
+    const filtered = await admin.listSessions({
+      states: ['Quote', 'Matched'],
+      productId: product.id,
+      createdAfter: '2026-12-22T00:00:00.000Z',
+      createdBefore: '2026-12-22T23:59:59.000Z',
+      updatedAfter: '2026-12-22T00:00:00.000Z',
+      updatedBefore: '2026-12-22T23:59:59.000Z',
+      sortBy: 'createdAt',
+      limit: 10,
+    });
+    expect(filtered.sessions.map((s) => s.id)).toEqual([session.id]);
+    expect(filtered.sessions[0]?.quoteSummary?.id).toBe(quote.id);
+
+    const report = await admin.admin.getSessionReport({
+      states: ['Quote'],
+      productId: product.id,
+      createdAfter: '2026-12-22T00:00:00.000Z',
+      groupBy: 'productId',
+    });
+    expect(report.count).toBe(1);
+    expect(report.byState.Quote).toBe(1);
+    expect(report.byCurrency.USD?.quotedTotalMinor).toBe(quote.result.totalMinor);
+    expect(report.groupBy).toBe('productId');
+    expect(report.groups?.[product.id]?.count).toBe(1);
+
+    await expect(customer.admin.getSessionReport()).rejects.toMatchObject({
+      status: 403,
+      code: 'ADMIN_REQUIRED',
+    });
+  });
 });

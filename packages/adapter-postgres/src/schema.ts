@@ -112,6 +112,7 @@ export const kinetikSessions = pgTable(
     status: text('status').notNull(),
     stateTimeoutAt: timestamp('state_timeout_at', { withTimezone: true }),
     payload: jsonb('payload').$type<CheckoutSession>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -122,6 +123,11 @@ export const kinetikSessions = pgTable(
     index('kinetik_sessions_tenant_updated_id_idx').on(
       table.tenantId,
       table.updatedAt.desc(),
+      table.id.desc(),
+    ),
+    index('kinetik_sessions_tenant_created_id_idx').on(
+      table.tenantId,
+      table.createdAt.desc(),
       table.id.desc(),
     ),
     index('kinetik_sessions_active_operator_idx')

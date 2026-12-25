@@ -14,10 +14,14 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SessionCurrencyTotals,
   type SessionPage,
+  type SessionSummaryBucket,
+  type SessionSummaryReport,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  type SummarizeSessionsOptions,
   decodeKeysetCursor,
   encodeKeysetCursor,
   isReservationActive,
@@ -38,6 +42,56 @@ function getOrCreateBucket<T>(
     store.set(tenantId, bucket);
   }
   return bucket;
+}
+
+function createEmptySummaryBucket(): SessionSummaryBucket {
+  return {
+    count: 0,
+    byStatus: {},
+    byState: {},
+    byPaymentStatus: {},
+    byCurrency: {},
+  };
+}
+
+function asFiniteNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function addSessionToBucket(
+  bucket: SessionSummaryBucket,
+  status: string,
+  state: string,
+  paymentStatus: string,
+  currency: string | null,
+  amounts: Omit<SessionCurrencyTotals, 'sessionCount' | 'netCapturedMinor'>,
+): void {
+  bucket.count += 1;
+  bucket.byStatus[status] = (bucket.byStatus[status] ?? 0) + 1;
+  bucket.byState[state] = (bucket.byState[state] ?? 0) + 1;
+  bucket.byPaymentStatus[paymentStatus] = (bucket.byPaymentStatus[paymentStatus] ?? 0) + 1;
+  if (currency !== null) {
+    let totals = bucket.byCurrency[currency];
+    if (!totals) {
+      totals = {
+        sessionCount: 0,
+        quotedTotalMinor: 0,
+        finalTotalMinor: 0,
+        capturedMinor: 0,
+        refundedMinor: 0,
+        shortfallMinor: 0,
+        netCapturedMinor: 0,
+      };
+      bucket.byCurrency[currency] = totals;
+    }
+    totals.sessionCount += 1;
+    totals.quotedTotalMinor += amounts.quotedTotalMinor;
+    totals.finalTotalMinor += amounts.finalTotalMinor;
+    totals.capturedMinor += amounts.capturedMinor;
+    totals.refundedMinor += amounts.refundedMinor;
+    totals.shortfallMinor += amounts.shortfallMinor;
+    totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
+  }
 }
 
 export class MemoryStorageAdapter implements StorageAdapter {
@@ -217,6 +271,21 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
+  async getQuotesByIds(tenantId: string, quoteIds: string[]): Promise<StoredQuote[]> {
+    const bucket = this.quotes.get(tenantId);
+    if (!bucket || quoteIds.length === 0) {
+      return [];
+    }
+    const results: StoredQuote[] = [];
+    for (const quoteId of new Set(quoteIds)) {
+      const found = bucket.get(quoteId);
+      if (found) {
+        results.push(deepClone(found));
+      }
+    }
+    return results;
+  }
+
   async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
     const bucket = getOrCreateBucket(this.sessions, tenantId);
     const cloned = deepClone(session);
@@ -281,6 +350,9 @@ export class MemoryStorageAdapter implements StorageAdapter {
     if (options.state !== undefined && session.currentState !== options.state) {
       return false;
     }
+    if (options.states !== undefined && !options.states.includes(session.currentState)) {
+      return false;
+    }
     if (options.status !== undefined && session.status !== options.status) {
       return false;
     }
@@ -291,6 +363,9 @@ export class MemoryStorageAdapter implements StorageAdapter {
       options.operatorId !== undefined &&
       (session.operatorId ?? session.context.operatorId) !== options.operatorId
     ) {
+      return false;
+    }
+    if (options.productId !== undefined && session.productId !== options.productId) {
       return false;
     }
     if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
@@ -304,6 +379,24 @@ export class MemoryStorageAdapter implements StorageAdapter {
       session.context.paymentStatus !== options.paymentStatus
     ) {
       return false;
+    }
+    if (options.createdAfter !== undefined || options.createdBefore !== undefined) {
+      const createdMs = Date.parse(session.createdAt);
+      if (options.createdAfter !== undefined && createdMs < Date.parse(options.createdAfter)) {
+        return false;
+      }
+      if (options.createdBefore !== undefined && createdMs > Date.parse(options.createdBefore)) {
+        return false;
+      }
+    }
+    if (options.updatedAfter !== undefined || options.updatedBefore !== undefined) {
+      const updatedMs = Date.parse(session.updatedAt);
+      if (options.updatedAfter !== undefined && updatedMs < Date.parse(options.updatedAfter)) {
+        return false;
+      }
+      if (options.updatedBefore !== undefined && updatedMs > Date.parse(options.updatedBefore)) {
+        return false;
+      }
     }
     if (dueBeforeMs !== undefined) {
       if (!session.stateTimeoutAt) {
@@ -336,13 +429,16 @@ export class MemoryStorageAdapter implements StorageAdapter {
     }
 
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const sortBy = options.sortBy ?? 'updatedAt';
+    const getSortTime = (session: CheckoutSession) =>
+      sortBy === 'createdAt' ? session.createdAt : session.updatedAt;
     const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
       if (!this.matchesSessionFilters(session, options)) {
         return false;
       }
       if (cursor !== undefined && cursorMs !== undefined) {
-        const sessionMs = Date.parse(session.updatedAt);
+        const sessionMs = Date.parse(getSortTime(session));
         if (sessionMs > cursorMs || (sessionMs === cursorMs && session.id >= cursor.id)) {
           return false;
         }
@@ -351,7 +447,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     });
 
     sessions.sort((a, b) => {
-      const timeCmp = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      const timeCmp = Date.parse(getSortTime(b)) - Date.parse(getSortTime(a));
       if (timeCmp !== 0) {
         return timeCmp;
       }
@@ -363,10 +459,94 @@ export class MemoryStorageAdapter implements StorageAdapter {
     const lastItem = pageItems[pageItems.length - 1];
     const nextCursor =
       hasMore && lastItem
-        ? encodeKeysetCursor(new Date(lastItem.updatedAt).toISOString(), lastItem.id)
+        ? encodeKeysetCursor(new Date(getSortTime(lastItem)).toISOString(), lastItem.id)
         : null;
 
     return { sessions: pageItems, nextCursor };
+  }
+
+  async summarizeSessions(
+    tenantId: string,
+    options: SummarizeSessionsOptions = {},
+  ): Promise<SessionSummaryReport> {
+    const dueBeforeMs =
+      options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
+    const overall = createEmptySummaryBucket();
+    const groups: Record<string, SessionSummaryBucket> | undefined =
+      options.groupBy !== undefined ? {} : undefined;
+
+    for (const session of this.sessions.get(tenantId)?.values() ?? []) {
+      if (!this.matchesSessionFilters(session, options, dueBeforeMs)) {
+        continue;
+      }
+      const paymentStatus =
+        typeof session.context.paymentStatus === 'string' &&
+        session.context.paymentStatus.length > 0
+          ? session.context.paymentStatus
+          : 'none';
+      const contextCurrency =
+        typeof session.context.currency === 'string' && session.context.currency.length > 0
+          ? session.context.currency
+          : null;
+      const summaryCurrency =
+        typeof session.quoteSummary?.currency === 'string' &&
+        session.quoteSummary.currency.length > 0
+          ? session.quoteSummary.currency
+          : null;
+      const currency = contextCurrency ?? summaryCurrency;
+
+      const quotedTotalMinor =
+        typeof session.context.quotedTotalMinor === 'number' &&
+        Number.isFinite(session.context.quotedTotalMinor)
+          ? session.context.quotedTotalMinor
+          : asFiniteNumber(session.quoteSummary?.totalMinor);
+      const amounts = {
+        quotedTotalMinor,
+        finalTotalMinor: asFiniteNumber(session.context.finalTotalMinor),
+        capturedMinor: asFiniteNumber(session.context.capturedAmountMinor),
+        refundedMinor: asFiniteNumber(session.context.refundedAmountMinor),
+        shortfallMinor: asFiniteNumber(session.context.paymentShortfallMinor),
+      };
+
+      addSessionToBucket(
+        overall,
+        session.status,
+        session.currentState,
+        paymentStatus,
+        currency,
+        amounts,
+      );
+
+      if (groups !== undefined && options.groupBy !== undefined) {
+        const rawGroupKey =
+          options.groupBy === 'productId'
+            ? session.productId
+            : typeof session.operatorId === 'string' && session.operatorId.length > 0
+              ? session.operatorId
+              : typeof session.context.operatorId === 'string' &&
+                  session.context.operatorId.length > 0
+                ? session.context.operatorId
+                : 'unassigned';
+        let groupBucket = groups[rawGroupKey];
+        if (!groupBucket) {
+          groupBucket = createEmptySummaryBucket();
+          groups[rawGroupKey] = groupBucket;
+        }
+        addSessionToBucket(
+          groupBucket,
+          session.status,
+          session.currentState,
+          paymentStatus,
+          currency,
+          amounts,
+        );
+      }
+    }
+
+    return {
+      ...overall,
+      ...(options.groupBy !== undefined ? { groupBy: options.groupBy, groups } : {}),
+    };
   }
 
   async listSessions(

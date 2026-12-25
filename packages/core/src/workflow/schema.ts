@@ -499,6 +499,17 @@ export const PendingTransitionSchema = z.object({
 
 export type PendingTransition = z.infer<typeof PendingTransitionSchema>;
 
+export const SessionQuoteSummarySchema = z.object({
+  id: z.string().min(1),
+  productSlug: z.string().min(1),
+  inputs: z.record(z.string(), z.unknown()),
+  subtotalMinor: z.number().int(),
+  totalMinor: z.number().int(),
+  currency: CurrencyCodeSchema,
+});
+
+export type SessionQuoteSummary = z.infer<typeof SessionQuoteSummarySchema>;
+
 export const CheckoutSessionSchema = z.object({
   id: z.string().min(1),
   tenantId: z.string().min(1),
@@ -506,6 +517,8 @@ export const CheckoutSessionSchema = z.object({
   workflowVersion: z.number().int().positive(),
   productId: z.string().min(1),
   quoteId: z.string().min(1).optional(),
+  /** Compact quote summary persisted at session creation for list/detail rendering without joins. */
+  quoteSummary: SessionQuoteSummarySchema.optional(),
   /** User who owns this session. Customers can only access sessions they own. */
   customerId: z.string().min(1).optional(),
   /** Assigned operator (e.g. driver or courier) fulfilling this session. */

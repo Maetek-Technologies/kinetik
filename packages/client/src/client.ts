@@ -9,7 +9,9 @@ import type {
   ReconciliationReport,
   RuleSet,
   SessionReplayResult,
+  SessionSummaryReport,
   StockLevel,
+  SummarizeSessionsOptions,
   SweepOptions,
   SweepReport,
   ValidationIssue,
@@ -49,6 +51,7 @@ import type {
   RequestOptions,
   SaveDefinitionRequestOptions,
   SessionAuditResponse,
+  SessionReportResponse,
   SessionSubscription,
   StreamSessionOptions,
   StreamTenantEventsOptions,
@@ -69,6 +72,57 @@ function defaultGenerateIdempotencyKey(): string {
 
 function normalizeBaseUrl(url: string): string {
   return url.replace(/\/+$/, '');
+}
+
+function appendSessionFilterParams(query: URLSearchParams, params?: ListSessionsOptions): void {
+  if (!params) {
+    return;
+  }
+  if (params.state !== undefined) {
+    query.set('state', params.state);
+  }
+  if (params.states !== undefined && params.states.length > 0) {
+    query.set('states', params.states.join(','));
+  }
+  if (params.status !== undefined) {
+    query.set('status', params.status);
+  }
+  if (params.customerId !== undefined) {
+    query.set('customerId', params.customerId);
+  }
+  if (params.operatorId !== undefined) {
+    query.set('operatorId', params.operatorId);
+  }
+  if (params.productId !== undefined) {
+    query.set('productId', params.productId);
+  }
+  if (params.hasPendingTransition !== undefined) {
+    query.set('hasPendingTransition', String(params.hasPendingTransition));
+  }
+  if (params.paymentStatus !== undefined) {
+    query.set('paymentStatus', params.paymentStatus);
+  }
+  if (params.createdAfter !== undefined) {
+    query.set('createdAfter', params.createdAfter);
+  }
+  if (params.createdBefore !== undefined) {
+    query.set('createdBefore', params.createdBefore);
+  }
+  if (params.updatedAfter !== undefined) {
+    query.set('updatedAfter', params.updatedAfter);
+  }
+  if (params.updatedBefore !== undefined) {
+    query.set('updatedBefore', params.updatedBefore);
+  }
+  if (params.sortBy !== undefined) {
+    query.set('sortBy', params.sortBy);
+  }
+  if (params.limit !== undefined) {
+    query.set('limit', String(params.limit));
+  }
+  if (params.cursor !== undefined) {
+    query.set('cursor', params.cursor);
+  }
 }
 
 interface EnvelopeSuccess<T> {
@@ -145,6 +199,9 @@ export interface KinetikAdminClient {
     options?: ReconciliationOptions & RequestOptions,
   ): Promise<ReconciliationReport>;
   sweep(options?: SweepOptions & RequestOptions): Promise<SweepReport>;
+  getSessionReport(
+    options?: SummarizeSessionsOptions & RequestOptions,
+  ): Promise<SessionSummaryReport>;
   replaySession(
     sessionId: string,
     input?: ReplaySessionRequest,
@@ -381,6 +438,20 @@ export class KinetikClient {
         });
         return res.report;
       },
+      getSessionReport: async (options) => {
+        const query = new URLSearchParams();
+        appendSessionFilterParams(query, options);
+        if (options?.groupBy !== undefined) {
+          query.set('groupBy', options.groupBy);
+        }
+        const qs = query.toString();
+        const res = await this.request<SessionReportResponse>(
+          'GET',
+          `/v1/admin/reports/sessions${qs ? `?${qs}` : ''}`,
+          { options },
+        );
+        return res.report;
+      },
       replaySession: async (sessionId, input, options) => {
         const res = await this.request<ReplaySessionResponse>(
           'POST',
@@ -577,24 +648,7 @@ export class KinetikClient {
     options?: RequestOptions,
   ): Promise<ListSessionsResponse> {
     const query = new URLSearchParams();
-    if (params?.state !== undefined) {
-      query.set('state', params.state);
-    }
-    if (params?.status !== undefined) {
-      query.set('status', params.status);
-    }
-    if (params?.customerId !== undefined) {
-      query.set('customerId', params.customerId);
-    }
-    if (params?.operatorId !== undefined) {
-      query.set('operatorId', params.operatorId);
-    }
-    if (params?.limit !== undefined) {
-      query.set('limit', String(params.limit));
-    }
-    if (params?.cursor !== undefined) {
-      query.set('cursor', params.cursor);
-    }
+    appendSessionFilterParams(query, params);
     const qs = query.toString();
     return this.request<ListSessionsResponse>('GET', `/v1/checkout/sessions${qs ? `?${qs}` : ''}`, {
       options,

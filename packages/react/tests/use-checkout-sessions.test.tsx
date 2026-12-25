@@ -78,4 +78,99 @@ describe('useCheckoutSessions', () => {
     });
     expect(result.current.sessions.map((s) => s.id).sort()).toEqual(['s_1', 's_3']);
   });
+
+  it('forwards cursor, sortBy, and reporting filters, appends pages via loadMore with id deduplication, and resets on filter changes', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const makeSess = (id: string, currentState = 'Active'): CheckoutSession => ({
+      id,
+      tenantId: 'tnt_hook_page',
+      workflowId: 'wf_1',
+      workflowVersion: 1,
+      productId: 'prod_1',
+      currentState,
+      status: 'active',
+      context: {},
+      history: [],
+      processedIdempotencyKeys: [],
+      createdAt: '2026-12-25T10:00:00.000Z',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+    });
+
+    const pages = new Map<string, { sessions: CheckoutSession[]; nextCursor: string | null }>([
+      ['cur_0', { sessions: [makeSess('s_1'), makeSess('s_2')], nextCursor: 'cur_1' }],
+      ['cur_1', { sessions: [makeSess('s_2'), makeSess('s_3')], nextCursor: null }],
+    ]);
+
+    const mockClient = {
+      listSessions: async (params: Record<string, unknown>) => {
+        calls.push(params);
+        const key = typeof params.cursor === 'string' ? params.cursor : 'cur_0';
+        return pages.get(key) ?? { sessions: [], nextCursor: null };
+      },
+    } as unknown as ReturnType<typeof createKinetikClient>;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={mockClient} tenantId="tnt_hook_page">
+        {children}
+      </KinetikProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ states }: { states: string[] }) =>
+        useCheckoutSessions({
+          states,
+          productId: 'prod_1',
+          createdAfter: '2026-12-25T00:00:00.000Z',
+          createdBefore: '2026-12-25T23:59:59.000Z',
+          sortBy: 'createdAt',
+          cursor: 'cur_0',
+          limit: 2,
+        }),
+      { wrapper, initialProps: { states: ['Active', 'Assigned'] } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(result.current.sessions.map((s) => s.id)).toEqual(['s_1', 's_2']);
+    expect(result.current.nextCursor).toBe('cur_1');
+    expect(result.current.hasMore).toBe(true);
+    expect(result.current.isLoadingMore).toBe(false);
+    expect(calls[0]).toMatchObject({
+      states: ['Active', 'Assigned'],
+      productId: 'prod_1',
+      createdAfter: '2026-12-25T00:00:00.000Z',
+      createdBefore: '2026-12-25T23:59:59.000Z',
+      sortBy: 'createdAt',
+      cursor: 'cur_0',
+      limit: 2,
+    });
+
+    await act(async () => {
+      await result.current.loadMore();
+    });
+
+    // s_2 appears on both pages and must be deduplicated cleanly
+    expect(result.current.sessions.map((s) => s.id)).toEqual(['s_1', 's_2', 's_3']);
+    expect(result.current.nextCursor).toBeNull();
+    expect(result.current.hasMore).toBe(false);
+    expect(result.current.isLoadingMore).toBe(false);
+    expect(calls[1]).toMatchObject({
+      cursor: 'cur_1',
+      sortBy: 'createdAt',
+      states: ['Active', 'Assigned'],
+      productId: 'prod_1',
+    });
+
+    // Changing states filter resets pagination back to initial cursor
+    rerender({ states: ['Completed'] });
+    await waitFor(() => {
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+    });
+    expect(calls[2]).toMatchObject({
+      states: ['Completed'],
+      cursor: 'cur_0',
+      sortBy: 'createdAt',
+    });
+  });
 });

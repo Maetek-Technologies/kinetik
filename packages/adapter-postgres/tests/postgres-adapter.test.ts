@@ -1264,6 +1264,285 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('supports states, date bounds, productId, stable sortBy createdAt paging, getQuotesByIds, and multi-currency summarizeSessions', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Requested',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+          ...overrides,
+        });
+
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('s_usd_1', {
+            productId: 'prod_ride',
+            operatorId: 'op_1',
+            currentState: 'Completed',
+            status: 'completed',
+            revision: 0,
+            createdAt: '2026-12-25T10:01:00.000Z',
+            updatedAt: '2026-12-25T10:01:00.000Z',
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 2000,
+              finalTotalMinor: 2500,
+              capturedAmountMinor: 2000,
+              refundedAmountMinor: 500,
+              paymentShortfallMinor: 500,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('s_usd_2', {
+            productId: 'prod_ride',
+            operatorId: 'op_1',
+            currentState: 'Cancelled',
+            status: 'completed',
+            createdAt: '2026-12-25T10:02:00.000Z',
+            updatedAt: '2026-12-25T10:02:00.000Z',
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 1500,
+              capturedAmountMinor: 300,
+              refundedAmountMinor: 300,
+              paymentStatus: 'refunded',
+            },
+          }),
+        );
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('s_eur_1', {
+            productId: 'prod_delivery',
+            currentState: 'Completed',
+            status: 'completed',
+            createdAt: '2026-12-25T10:02:00.000Z',
+            updatedAt: '2026-12-25T10:05:00.000Z',
+            context: {
+              currency: 'EUR',
+              quotedTotalMinor: 1200,
+              finalTotalMinor: 1400,
+              capturedAmountMinor: 1400,
+              refundedAmountMinor: 0,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('s_jpy_1', {
+            productId: 'prod_ride',
+            operatorId: 'op_2',
+            currentState: 'Active',
+            status: 'active',
+            createdAt: '2026-12-25T10:03:00.000Z',
+            updatedAt: '2026-12-25T10:06:00.000Z',
+            quoteSummary: {
+              id: 'qt_jpy',
+              productSlug: 'ride-jp',
+              inputs: { zone: 'shibuya' },
+              subtotalMinor: 1800,
+              totalMinor: 2100,
+              currency: 'JPY',
+            },
+            context: {
+              paymentStatus: 'authorized',
+            },
+          }),
+        );
+        // Cross-tenant distractor
+        await adapter.saveSession(
+          'tnt_2',
+          makeSession('s_other_tenant', {
+            tenantId: 'tnt_2',
+            productId: 'prod_ride',
+            currentState: 'Completed',
+            status: 'completed',
+            createdAt: '2026-12-25T10:02:00.000Z',
+            updatedAt: '2026-12-25T10:02:00.000Z',
+            context: { currency: 'USD', capturedAmountMinor: 99999, paymentStatus: 'captured' },
+          }),
+        );
+
+        // states filter (including empty set)
+        const closed = await adapter.listSessions('tnt_1', {
+          states: ['Completed', 'Cancelled'],
+          sortBy: 'createdAt',
+        });
+        expect(closed.map((s) => s.id)).toEqual(['s_usd_2', 's_eur_1', 's_usd_1']);
+        expect(await adapter.listSessions('tnt_1', { states: [] })).toEqual([]);
+
+        // productId + createdAfter/createdBefore + updatedAfter/updatedBefore (inclusive)
+        const prodFiltered = await adapter.listSessions('tnt_1', {
+          productId: 'prod_ride',
+          createdAfter: '2026-12-25T10:02:00.000Z',
+          createdBefore: '2026-12-25T10:03:00.000Z',
+          sortBy: 'createdAt',
+        });
+        expect(prodFiltered.map((s) => s.id)).toEqual(['s_jpy_1', 's_usd_2']);
+
+        const updatedFiltered = await adapter.listSessions('tnt_1', {
+          updatedAfter: '2026-12-25T10:02:00.000Z',
+          updatedBefore: '2026-12-25T10:05:00.000Z',
+          sortBy: 'updatedAt',
+        });
+        expect(updatedFiltered.map((s) => s.id)).toEqual(['s_eur_1', 's_usd_2']);
+
+        // Stable sortBy: 'createdAt' keyset paging unaffected by a later update/refund on page-2 row
+        const page1 = await adapter.listSessionsPage('tnt_1', {
+          sortBy: 'createdAt',
+          limit: 2,
+        });
+        expect(page1.sessions.map((s) => s.id)).toEqual(['s_jpy_1', 's_usd_2']);
+        expect(page1.nextCursor).not.toBeNull();
+
+        // Update s_usd_1 (on page 2) with a much later updatedAt via compareAndSaveSession
+        const updatedOk = await adapter.compareAndSaveSession(
+          'tnt_1',
+          {
+            ...makeSession('s_usd_1', {
+              productId: 'prod_ride',
+              operatorId: 'op_1',
+              currentState: 'Completed',
+              status: 'completed',
+              revision: 1,
+              createdAt: '2026-12-25T10:01:00.000Z',
+              updatedAt: '2026-12-25T12:00:00.000Z',
+              context: {
+                currency: 'USD',
+                quotedTotalMinor: 2000,
+                finalTotalMinor: 2500,
+                capturedAmountMinor: 2000,
+                refundedAmountMinor: 1000,
+                paymentShortfallMinor: 500,
+                paymentStatus: 'captured',
+              },
+            }),
+          },
+          0,
+        );
+        expect(updatedOk).toBe(true);
+
+        const page2 = await adapter.listSessionsPage('tnt_1', {
+          sortBy: 'createdAt',
+          limit: 2,
+          cursor: page1.nextCursor ?? undefined,
+        });
+        expect(page2.sessions.map((s) => s.id)).toEqual(['s_eur_1', 's_usd_1']);
+        expect(page2.nextCursor).toBeNull();
+
+        // Batch quote lookup (dedupes IDs, omits missing & cross-tenant)
+        const makeQuote = (id: string, tenantId: string): StoredQuote => ({
+          id,
+          tenantId,
+          productId: 'prod_a',
+          productSlug: 'ride-standard',
+          ruleSetId: 'rs_1',
+          ruleSetVersion: 1,
+          cartContext: { quantity: 1, inputs: { id } },
+          environmentContext: { timestamp: '2026-12-25T10:00:00.000Z' },
+          result: {
+            eligible: true,
+            currency: 'USD',
+            rejections: [],
+            lineItems: [],
+            subtotalMinor: 1000,
+            totalMinor: 1000,
+            phaseTotals: { base_rate: 1000, modifiers: 0, fees_and_taxes: 0 },
+            trace: [],
+            ruleSetId: 'rs_1',
+            ruleSetVersion: 1,
+            productId: 'prod_a',
+            evaluatedAt: '2026-12-25T10:00:00.000Z',
+          },
+          createdAt: '2026-12-25T10:00:00.000Z',
+          expiresAt: '2026-12-25T11:00:00.000Z',
+        });
+        await adapter.saveQuote('tnt_1', makeQuote('qt_1', 'tnt_1'));
+        await adapter.saveQuote('tnt_1', makeQuote('qt_2', 'tnt_1'));
+        await adapter.saveQuote('tnt_2', makeQuote('qt_3', 'tnt_2'));
+
+        expect(adapter.getQuotesByIds).toBeDefined();
+        expect(await adapter.getQuotesByIds?.('tnt_1', [])).toEqual([]);
+        const batchQuotes =
+          (await adapter.getQuotesByIds?.('tnt_1', [
+            'qt_1',
+            'qt_1',
+            'qt_2',
+            'qt_3',
+            'qt_missing',
+          ])) ?? [];
+        expect(batchQuotes.map((q) => q.id).sort()).toEqual(['qt_1', 'qt_2']);
+
+        // Multi-currency summarizeSessions with groupBy
+        const summary = await adapter.summarizeSessions('tnt_1', {
+          groupBy: 'operatorId',
+        });
+        expect(summary.count).toBe(4);
+        expect(summary.byStatus).toEqual({ completed: 3, active: 1 });
+        expect(summary.byState).toEqual({ Completed: 2, Cancelled: 1, Active: 1 });
+        expect(summary.byPaymentStatus).toEqual({ captured: 2, refunded: 1, authorized: 1 });
+        expect(summary.byCurrency).toEqual({
+          USD: {
+            sessionCount: 2,
+            quotedTotalMinor: 3500,
+            finalTotalMinor: 2500,
+            capturedMinor: 2300,
+            refundedMinor: 1300,
+            shortfallMinor: 500,
+            netCapturedMinor: 1000,
+          },
+          EUR: {
+            sessionCount: 1,
+            quotedTotalMinor: 1200,
+            finalTotalMinor: 1400,
+            capturedMinor: 1400,
+            refundedMinor: 0,
+            shortfallMinor: 0,
+            netCapturedMinor: 1400,
+          },
+          JPY: {
+            sessionCount: 1,
+            quotedTotalMinor: 2100,
+            finalTotalMinor: 0,
+            capturedMinor: 0,
+            refundedMinor: 0,
+            shortfallMinor: 0,
+            netCapturedMinor: 0,
+          },
+        });
+        expect(summary.groupBy).toBe('operatorId');
+        expect(summary.groups?.op_1?.count).toBe(2);
+        expect(summary.groups?.op_1?.byCurrency.USD?.netCapturedMinor).toBe(1000);
+        expect(summary.groups?.op_2?.byCurrency.JPY?.quotedTotalMinor).toBe(2100);
+        expect(summary.groups?.unassigned?.byCurrency.EUR?.capturedMinor).toBe(1400);
+
+        const byProduct = await adapter.summarizeSessions('tnt_1', {
+          states: ['Completed'],
+          groupBy: 'productId',
+        });
+        expect(byProduct.count).toBe(2);
+        expect(Object.keys(byProduct.groups ?? {}).sort()).toEqual(['prod_delivery', 'prod_ride']);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -1505,6 +1784,78 @@ describe('bootstrapKinetikSchema', () => {
           .sort((a, b) => a.name.localeCompare(b.name));
         expect(actualIndexes, `indexes mismatch for ${table.name}`).toEqual(expectedIndexes);
       }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('adds created_at column, backfills legacy kinetik_sessions rows from payload.createdAt, and creates index idempotently', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await db.execute(sql`
+        CREATE TABLE kinetik_sessions (
+          tenant_id text NOT NULL,
+          id text NOT NULL,
+          workflow_id text NOT NULL,
+          product_id text NOT NULL,
+          current_state text NOT NULL,
+          status text NOT NULL,
+          state_timeout_at timestamptz,
+          payload jsonb NOT NULL,
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (tenant_id, id)
+        );
+      `);
+      const legacyCreatedAt = '2026-01-15T08:30:45.000Z';
+      const legacyUpdatedAt = '2026-06-20T14:00:00.000Z';
+      await db.execute(sql`
+        INSERT INTO kinetik_sessions (tenant_id, id, workflow_id, product_id, current_state, status, payload, updated_at)
+        VALUES (
+          'tnt_legacy',
+          'sess_legacy_1',
+          'wf_1',
+          'prod_1',
+          'Completed',
+          'completed',
+          ${JSON.stringify({
+            id: 'sess_legacy_1',
+            tenantId: 'tnt_legacy',
+            workflowId: 'wf_1',
+            workflowVersion: 1,
+            productId: 'prod_1',
+            currentState: 'Completed',
+            status: 'completed',
+            context: {},
+            history: [],
+            processedIdempotencyKeys: [],
+            createdAt: legacyCreatedAt,
+            updatedAt: legacyUpdatedAt,
+          })}::jsonb,
+          ${legacyUpdatedAt}::timestamptz
+        );
+      `);
+
+      await bootstrapKinetikSchema(db);
+      await bootstrapKinetikSchema(db);
+
+      const rowRes = await db.execute<{ created_at: Date; is_nullable: string }>(sql`
+        SELECT s.created_at, c.is_nullable
+        FROM kinetik_sessions s
+        JOIN information_schema.columns c
+          ON c.table_schema = 'public' AND c.table_name = 'kinetik_sessions' AND c.column_name = 'created_at'
+        WHERE s.tenant_id = 'tnt_legacy' AND s.id = 'sess_legacy_1'
+      `);
+      expect(rowRes.rows).toHaveLength(1);
+      expect(rowRes.rows[0]?.is_nullable).toBe('NO');
+      expect(new Date(rowRes.rows[0]?.created_at ?? 0).toISOString()).toBe(legacyCreatedAt);
+
+      const idxRes = await db.execute<{ indexname: string; indexdef: string }>(sql`
+        SELECT indexname, indexdef FROM pg_indexes
+        WHERE tablename = 'kinetik_sessions' AND indexname = 'kinetik_sessions_tenant_created_id_idx'
+      `);
+      expect(idxRes.rows).toHaveLength(1);
+      expect(idxRes.rows[0]?.indexdef).toContain('(tenant_id, created_at DESC, id DESC)');
     } finally {
       await client.close();
     }

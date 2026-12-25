@@ -38,15 +38,32 @@ export interface ListProductsOptions {
   activeOnly?: boolean;
 }
 
+export type SessionSortBy = 'updatedAt' | 'createdAt';
+
+export type SessionSummaryGroupBy = 'operatorId' | 'productId';
+
 export interface ListSessionsOptions {
   state?: string;
+  /** Match sessions whose `currentState` is any of these values (combined with `state` if both set). */
+  states?: string[];
   status?: 'active' | 'completed';
   customerId?: string;
   operatorId?: string;
+  productId?: string;
   hasPendingTransition?: boolean;
   paymentStatus?: PaymentIntentStatus;
+  /** Inclusive ISO-8601 lower bound on `createdAt`. */
+  createdAfter?: string;
+  /** Inclusive ISO-8601 upper bound on `createdAt`. */
+  createdBefore?: string;
+  /** Inclusive ISO-8601 lower bound on `updatedAt`. */
+  updatedAfter?: string;
+  /** Inclusive ISO-8601 upper bound on `updatedAt`. */
+  updatedBefore?: string;
   /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
   dueTimeoutBefore?: string;
+  /** Keyset sort column. Default: `'updatedAt'`. */
+  sortBy?: SessionSortBy;
   limit?: number;
   cursor?: string;
 }
@@ -54,6 +71,43 @@ export interface ListSessionsOptions {
 export interface SessionPage {
   sessions: CheckoutSession[];
   nextCursor: string | null;
+}
+
+export interface SummarizeSessionsOptions
+  extends Omit<ListSessionsOptions, 'limit' | 'cursor' | 'sortBy'> {
+  groupBy?: SessionSummaryGroupBy;
+}
+
+export interface SessionCurrencyTotals {
+  /** Number of matching sessions attributed to this currency. */
+  sessionCount: number;
+  /** Sum of `context.quotedTotalMinor` (falling back to `quoteSummary.totalMinor`). */
+  quotedTotalMinor: number;
+  /** Sum of `context.finalTotalMinor`. */
+  finalTotalMinor: number;
+  /** Sum of `context.capturedAmountMinor`. */
+  capturedMinor: number;
+  /** Sum of `context.refundedAmountMinor`. */
+  refundedMinor: number;
+  /** Sum of `context.paymentShortfallMinor`. */
+  shortfallMinor: number;
+  /** `capturedMinor - refundedMinor`. */
+  netCapturedMinor: number;
+}
+
+export interface SessionSummaryBucket {
+  count: number;
+  byStatus: Record<string, number>;
+  byState: Record<string, number>;
+  byPaymentStatus: Record<string, number>;
+  /** Per-currency monetary aggregates; minor units are never summed across currencies. */
+  byCurrency: Record<string, SessionCurrencyTotals>;
+}
+
+export interface SessionSummaryReport extends SessionSummaryBucket {
+  groupBy?: SessionSummaryGroupBy;
+  /** Present when `groupBy` is requested. Missing `operatorId` values are grouped under `'unassigned'`. */
+  groups?: Record<string, SessionSummaryBucket>;
 }
 
 export interface ListCustomersOptions {
@@ -133,6 +187,8 @@ export interface StorageAdapter {
 
   saveQuote(tenantId: string, quote: StoredQuote): Promise<StoredQuote>;
   getQuoteById(tenantId: string, quoteId: string): Promise<StoredQuote | null>;
+  /** Optional batch quote lookup. Missing or cross-tenant quote IDs are omitted. */
+  getQuotesByIds?(tenantId: string, quoteIds: string[]): Promise<StoredQuote[]>;
 
   /** Unconditional upsert, for seeding and imports. The server uses compareAndSaveSession. */
   saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession>;
@@ -151,8 +207,13 @@ export interface StorageAdapter {
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
-  /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(updatedAt DESC, id DESC)`. */
+  /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(${sortBy} DESC, id DESC)`. */
   listSessionsPage(tenantId: string, options?: ListSessionsOptions): Promise<SessionPage>;
+  /** Computes server-side session counts and per-currency monetary aggregates for matching sessions. */
+  summarizeSessions(
+    tenantId: string,
+    options?: SummarizeSessionsOptions,
+  ): Promise<SessionSummaryReport>;
 
   getIdempotencyRecord(
     tenantId: string,
