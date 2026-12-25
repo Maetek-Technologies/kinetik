@@ -4,7 +4,7 @@ import {
   type ValidationIssue,
   validateProductInputs,
 } from '@maetek/kinetik-core';
-import { type ComponentType, type FormEvent, useId, useState } from 'react';
+import { type ComponentType, type FormEvent, useId, useRef, useState } from 'react';
 
 export interface ProductFieldControlProps {
   id: string;
@@ -23,6 +23,7 @@ export type CustomProductFieldComponents = Record<string, ComponentType<ProductF
 
 export interface DynamicProductConfiguratorProps {
   product: Product;
+  values?: Record<string, unknown>;
   initialValues?: Record<string, unknown>;
   customFieldComponents?: CustomProductFieldComponents;
   onChange?: (values: Record<string, unknown>) => void;
@@ -86,6 +87,7 @@ function resolveCustomFieldComponent(
 
 export function DynamicProductConfigurator({
   product,
+  values: controlledValues,
   initialValues,
   customFieldComponents,
   onChange,
@@ -95,19 +97,32 @@ export function DynamicProductConfigurator({
   className,
 }: DynamicProductConfiguratorProps) {
   const formId = useId();
-  const [values, setValues] = useState<Record<string, unknown>>(() =>
+  const isControlled = controlledValues !== undefined;
+  const [internalValues, setInternalValues] = useState<Record<string, unknown>>(() =>
     buildInitialState(product, initialValues),
   );
+  const currentValues = isControlled ? controlledValues : internalValues;
+  // Track latest values synchronously so back-to-back updates in the same tick compose without
+  // losing earlier changes, while keeping onChange outside setState updaters for StrictMode.
+  const valuesRef = useRef<Record<string, unknown>>(currentValues);
+  const lastControlledRef = useRef<Record<string, unknown> | undefined>(controlledValues);
+  if (isControlled && lastControlledRef.current !== controlledValues) {
+    valuesRef.current = controlledValues;
+    lastControlledRef.current = controlledValues;
+  }
   const [errors, setErrors] = useState<ValidationIssue[]>([]);
 
   const updateField = (key: string, nextValue: unknown) => {
-    const next = { ...values };
+    const next = { ...valuesRef.current };
     if (nextValue === undefined) {
       delete next[key];
     } else {
       next[key] = nextValue;
     }
-    setValues(next);
+    valuesRef.current = next;
+    if (!isControlled) {
+      setInternalValues(next);
+    }
     setErrors((prev) =>
       prev.filter((issue) => issue.path !== key && !issue.path.startsWith(`${key}.`)),
     );
@@ -116,7 +131,7 @@ export function DynamicProductConfigurator({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const validation = validateProductInputs(product, values);
+    const validation = validateProductInputs(product, currentValues);
     if (!validation.success) {
       setErrors(validation.error.issues);
       return;
@@ -150,7 +165,7 @@ export function DynamicProductConfigurator({
         const fieldId = `${formId}-${key}`;
         const widget = schema['x-kinetik-widget'];
         const fieldError = getFieldError(key);
-        const currentValue = values[key];
+        const currentValue = currentValues[key];
 
         const CustomField = resolveCustomFieldComponent(
           customFieldComponents,
@@ -190,8 +205,12 @@ export function DynamicProductConfigurator({
           ) as { lat?: number; lng?: number };
 
           const updateCoordinateAxis = (axis: 'lat' | 'lng', raw: string) => {
+            const latestCoords =
+              typeof valuesRef.current[key] === 'object' && valuesRef.current[key] !== null
+                ? (valuesRef.current[key] as { lat?: number; lng?: number })
+                : {};
             const parsed = raw === '' ? undefined : Number(raw);
-            const nextCoords = { ...coords, [axis]: parsed };
+            const nextCoords = { ...latestCoords, [axis]: parsed };
             if (nextCoords.lat === undefined && nextCoords.lng === undefined) {
               updateField(key, undefined);
             } else {

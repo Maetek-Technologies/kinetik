@@ -7,6 +7,8 @@ export interface KinetikPageProps {
   subtitle?: string;
   sidebar?: ReactNode;
   defaultSidebarOpen?: boolean;
+  hideSidebarLabel?: string;
+  showSidebarLabel?: string;
   headerActions?: ReactNode;
   footer?: ReactNode;
   bottomSheet?: ReactNode;
@@ -26,6 +28,8 @@ export function KinetikPage({
   subtitle,
   sidebar,
   defaultSidebarOpen = true,
+  hideSidebarLabel = 'Hide Sidebar',
+  showSidebarLabel = 'Show Sidebar',
   headerActions,
   footer,
   bottomSheet,
@@ -33,7 +37,7 @@ export function KinetikPage({
   className,
   children,
 }: KinetikPageProps) {
-  const { target: resolvedTarget, preset, accentHex } = useKinetikTarget(target);
+  const { target: resolvedTarget, preset } = useKinetikTarget(target);
   const [sidebarOpen, setSidebarOpen] = useState(defaultSidebarOpen);
 
   if (resolvedTarget === 'desktop') {
@@ -71,10 +75,10 @@ export function KinetikPage({
                 style={{
                   minHeight: preset.controlMinHeight,
                   padding: `0 ${KINETIK_TOKENS.spacing.sm}`,
-                  borderColor: accentHex,
+                  borderColor: 'var(--kinetik-color-brand-primary)',
                 }}
               >
-                {sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}
+                {sidebarOpen ? hideSidebarLabel : showSidebarLabel}
               </button>
             ) : null}
             <div>

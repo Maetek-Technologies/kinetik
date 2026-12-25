@@ -112,6 +112,37 @@ describe('KinetikTargetProvider & detectKinetikTarget', () => {
     expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#FF5500');
     expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
   });
+
+  it('KinetikTargetProvider brand prop overrides --kinetik-color-brand-primary and --kinetik-color-brand-foreground', () => {
+    const { container, rerender } = render(
+      <KinetikTargetProvider target="web" brand={{ primary: '#16A34A', foreground: '#FFFFFF' }}>
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#16A34A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#FFFFFF');
+    expect(screen.getByTestId('target-readout').textContent).toBe('web:light:#16A34A');
+
+    // Auto-selects contrasting foreground when only brand.primary is provided
+    rerender(
+      <KinetikTargetProvider target="web" brand={{ primary: '#1E293B' }}>
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#1E293B');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#F8FAFC');
+
+    // Light brand color gets dark ink foreground automatically
+    rerender(
+      <KinetikTargetProvider target="desktop" brand={{ primary: '#FDE047' }}>
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#FDE047');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
+  });
 });
 
 describe('Kinetik.Page', () => {
@@ -129,12 +160,33 @@ describe('Kinetik.Page', () => {
 
     const toggle = screen.getByRole('button', { name: 'Hide Sidebar' });
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle.style.borderColor).toBe('var(--kinetik-color-brand-primary)');
 
     fireEvent.click(toggle);
     expect(document.querySelector('[data-kinetik-slot="sidebar"]')).toBeNull();
     expect(screen.getByRole('button', { name: 'Show Sidebar' }).getAttribute('aria-expanded')).toBe(
       'false',
     );
+  });
+
+  it('supports custom hideSidebarLabel and showSidebarLabel on desktop', () => {
+    render(
+      <Kinetik.TargetProvider target="desktop" brand={{ primary: '#16A34A' }}>
+        <Kinetik.Page
+          title="Studio"
+          sidebar={<nav>Filters</nav>}
+          hideSidebarLabel="Collapse Panel"
+          showSidebarLabel="Expand Panel"
+        >
+          <p>Workbench</p>
+        </Kinetik.Page>
+      </Kinetik.TargetProvider>,
+    );
+
+    const toggle = screen.getByRole('button', { name: 'Collapse Panel' });
+    expect(toggle.style.borderColor).toBe('var(--kinetik-color-brand-primary)');
+    fireEvent.click(toggle);
+    expect(screen.getByRole('button', { name: 'Expand Panel' })).toBeTruthy();
   });
 
   it('omits desktop sidebar and renders bottomSheet slot on mobile', () => {
@@ -546,6 +598,59 @@ describe('Kinetik.Sheet', () => {
     expect(desktopSheet.getAttribute('data-kinetik-sheet-mode')).toBe('docked-inspector');
     expect(desktopSheet.hasAttribute('aria-modal')).toBe(false);
   });
+
+  it('calls showModal(), handles cancel event, styles Close button, and supports closeLabel', () => {
+    const onClose = vi.fn();
+    const proto = HTMLDialogElement.prototype as HTMLDialogElement & {
+      showModal?: () => void;
+      close?: () => void;
+    };
+    const originalShowModal = proto.showModal;
+    const originalClose = proto.close;
+    const showModalSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    const closeSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+    });
+    proto.showModal = showModalSpy;
+    proto.close = closeSpy;
+
+    try {
+      const { unmount } = render(
+        <Kinetik.TargetProvider target="mobile">
+          <Kinetik.Sheet open={true} onClose={onClose} title="Trip Sheet" closeLabel="Dismiss">
+            <p>Body</p>
+          </Kinetik.Sheet>
+        </Kinetik.TargetProvider>,
+      );
+
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+      const dialog = screen.getByRole('dialog', { name: 'Trip Sheet' });
+      const closeBtn = screen.getByRole('button', { name: 'Dismiss' });
+      expect(closeBtn.style.backgroundColor).toContain('var(--kinetik-color-');
+      expect(closeBtn.style.border).toContain('var(--kinetik-color-');
+
+      const cancelEvent = new Event('cancel', { cancelable: true });
+      dialog.dispatchEvent(cancelEvent);
+      expect(cancelEvent.defaultPrevented).toBe(true);
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      unmount();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalShowModal === undefined) {
+        Reflect.deleteProperty(proto, 'showModal');
+      } else {
+        proto.showModal = originalShowModal;
+      }
+      if (originalClose === undefined) {
+        Reflect.deleteProperty(proto, 'close');
+      } else {
+        proto.close = originalClose;
+      }
+    }
+  });
 });
 
 describe('Kinetik.StatusBanner', () => {
@@ -566,7 +671,26 @@ describe('Kinetik.StatusBanner', () => {
 
     const banner = screen.getByRole('alert');
     expect(banner.getAttribute('data-kinetik-banner-mode')).toBe('offline-banner');
-    expect(document.querySelector('[data-kinetik-queue-count="3"]')?.textContent).toBe('3 queued');
+    const pill = document.querySelector('[data-kinetik-queue-count="3"]') as HTMLElement;
+    expect(pill?.textContent).toBe('3 queued');
+    expect(pill.style.whiteSpace).toBe('nowrap');
+    expect(pill.style.flexShrink).toBe('0');
+
+    rerender(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.StatusBanner
+          status="offline"
+          message="Offline"
+          pendingQueueCount={2}
+          queuedLabel="en attente"
+          actionLabel="Retry Sync"
+          onAction={onRetry}
+        />
+      </Kinetik.TargetProvider>,
+    );
+    expect(document.querySelector('[data-kinetik-queue-count="2"]')?.textContent).toBe(
+      '2 en attente',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry Sync' }));
     expect(onRetry).toHaveBeenCalledTimes(1);

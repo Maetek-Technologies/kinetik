@@ -1,11 +1,12 @@
 import { KINETIK_TOKENS, type KinetikUiTarget } from '@maetek/kinetik-tokens';
-import { type ReactNode, useEffect } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import { useKinetikTarget } from '../target-provider';
 
 export interface KinetikSheetProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  closeLabel?: string;
   target?: KinetikUiTarget;
   className?: string;
   children: ReactNode;
@@ -21,26 +22,62 @@ export function KinetikSheet({
   open,
   onClose,
   title,
+  closeLabel = 'Close',
   target,
   className,
   children,
 }: KinetikSheetProps) {
   const { target: resolvedTarget, preset } = useKinetikTarget(target);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') {
       return undefined;
     }
+    const dialog = resolvedTarget === 'desktop' ? null : dialogRef.current;
+    const useNativeModal = Boolean(dialog && typeof dialog.showModal === 'function');
+
+    if (dialog) {
+      if (useNativeModal) {
+        if (!dialog.open) {
+          dialog.showModal();
+        }
+        // Fallback for minimal dialog mocks in test environments that do not set `open`.
+        if (!dialog.hasAttribute('open')) {
+          dialog.setAttribute('open', '');
+        }
+      } else if (!dialog.hasAttribute('open')) {
+        dialog.setAttribute('open', '');
+      }
+    }
+
+    const handleCancel = (event: Event) => {
+      event.preventDefault();
+      onClose();
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
+
+    if (dialog && useNativeModal) {
+      dialog.addEventListener('cancel', handleCancel);
+    } else {
+      window.addEventListener('keydown', handleKeyDown);
+    }
+
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
+      if (dialog && useNativeModal) {
+        dialog.removeEventListener('cancel', handleCancel);
+        if (typeof dialog.close === 'function' && (dialog.open || dialog.hasAttribute('open'))) {
+          dialog.close();
+        }
+      } else {
+        window.removeEventListener('keydown', handleKeyDown);
+      }
     };
-  }, [open, onClose]);
+  }, [open, resolvedTarget, onClose]);
 
   if (!open) {
     return null;
@@ -59,16 +96,22 @@ export function KinetikSheet({
         <h2 style={{ margin: 0, fontSize: KINETIK_TOKENS.typography.headingSm }}>{title}</h2>
         <button
           type="button"
-          aria-label="Close"
+          aria-label={closeLabel}
           onClick={onClose}
           style={{
             minHeight: preset.controlMinHeight,
             minWidth: resolvedTarget === 'mobile' ? KINETIK_TOKENS.touch.minTarget : undefined,
             padding: `0 ${KINETIK_TOKENS.spacing.sm}`,
+            backgroundColor: 'var(--kinetik-color-surface-subtle, #F1F5F9)',
+            color: 'var(--kinetik-color-text-primary, #0F172A)',
+            border: '1px solid var(--kinetik-color-border-default, #CBD5E1)',
+            borderRadius: KINETIK_TOKENS.radius.sm,
+            font: 'inherit',
+            fontWeight: 500,
             cursor: 'pointer',
           }}
         >
-          Close
+          {closeLabel}
         </button>
       </div>
       <div>{children}</div>
@@ -119,7 +162,7 @@ export function KinetikSheet({
         }}
       />
       <dialog
-        open
+        ref={dialogRef}
         className={className}
         aria-modal="true"
         aria-label={title}

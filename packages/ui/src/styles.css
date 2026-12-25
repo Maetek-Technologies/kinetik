@@ -183,7 +183,7 @@
   gap: var(--kinetik-spacing-sm, 8px);
 }
 
-[data-kinetik-component="quote-receipt-card"] [data-kinetik-line-items="true"] li {
+[data-kinetik-component="quote-receipt-card"] [data-kinetik-line-items] li {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -233,13 +233,13 @@
   color: var(--kinetik-color-text-primary);
 }
 
-[data-kinetik-component="quote-receipt-card"] dl > div:last-child {
+[data-kinetik-component="quote-receipt-card"] dl[data-kinetik-summary="total"] > div {
   padding-top: var(--kinetik-spacing-xs, 4px);
   border-top: 1px dashed var(--kinetik-color-border-default);
   font-weight: 700;
 }
 
-[data-kinetik-component="quote-receipt-card"] dl > div:last-child dt {
+[data-kinetik-component="quote-receipt-card"] dl[data-kinetik-summary="total"] > div dt {
   color: var(--kinetik-color-text-primary);
 }
 

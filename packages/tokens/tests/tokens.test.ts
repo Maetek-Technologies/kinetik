@@ -62,9 +62,10 @@ describe('@maetek/kinetik-tokens', () => {
     expect(css).toContain('--kinetik-touch-min-target: 48px;');
     expect(css).toContain('[data-kinetik-theme="dark"] {');
     expect(css).toContain('--kinetik-color-surface-canvas: #020617;');
-    expect(css).toContain('[data-kinetik-target="web"]');
-    expect(css).toContain('[data-kinetik-target="desktop"]');
-    expect(css).toContain('[data-kinetik-target="mobile"]');
+    expect(css).toContain('[data-kinetik-target="web"]:not([data-kinetik-component])');
+    expect(css).toContain('[data-kinetik-target="desktop"]:not([data-kinetik-component])');
+    expect(css).toContain('[data-kinetik-target="mobile"]:not([data-kinetik-component])');
+    expect(css).not.toMatch(/\[data-kinetik-target="(?:web|desktop|mobile)"\]\s*\{/);
     expect(css).toContain('--kinetik-control-min-height: 48px;');
 
     const rootOnly = emitCssVariables({ includeDarkTheme: false, includeTargets: false });

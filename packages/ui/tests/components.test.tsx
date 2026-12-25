@@ -9,10 +9,12 @@ import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
 import type { CheckoutWorkflow, OnDemandService, QuoteResult, RuleSet } from '@maetek/kinetik-core';
 import { KinetikProvider } from '@maetek/kinetik-react';
 import { createKinetikServer } from '@maetek/kinetik-server';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CheckoutOrchestrator,
+  type CustomProductFieldComponents,
   DynamicProductConfigurator,
   QuoteReceiptCard,
   formatMinorUnits,
@@ -632,6 +634,358 @@ describe('@maetek/kinetik-ui components', () => {
     });
     expect(screen.queryByRole('alert')).toBeNull();
     expect(secrets).toHaveLength(2);
+    unmount();
+  });
+
+  it('DynamicProductConfigurator supports controlled values prop and composes back-to-back same-tick updates without losing the first change', () => {
+    const onChange = vi.fn();
+    const stableCustomFields: CustomProductFieldComponents = {
+      origin: ({ onChange: setOrigin }) => (
+        <button type="button" onClick={() => setOrigin({ lat: 37.71, lng: -122.41 })}>
+          Pick Origin
+        </button>
+      ),
+      destination: ({ onChange: setDest }) => (
+        <button type="button" onClick={() => setDest({ lat: 37.79, lng: -122.4 })}>
+          Pick Destination
+        </button>
+      ),
+    };
+
+    function ControlledHarness() {
+      const [values, setValues] = useState<Record<string, unknown>>({
+        vehicleTier: 'standard',
+        passengerCount: 1,
+      });
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() =>
+              setValues((prev) => ({
+                ...prev,
+                origin: { lat: 37.77, lng: -122.42 },
+                vehicleTier: 'xl',
+              }))
+            }
+          >
+            External Fill
+          </button>
+          <DynamicProductConfigurator
+            product={rideProduct}
+            values={values}
+            onChange={(next) => {
+              onChange(next);
+              setValues(next);
+            }}
+            customFieldComponents={stableCustomFields}
+          />
+        </>
+      );
+    }
+
+    render(
+      <StrictMode>
+        <ControlledHarness />
+      </StrictMode>,
+    );
+
+    expect((screen.getByLabelText(/Vehicle Tier/) as HTMLSelectElement).value).toBe('standard');
+    fireEvent.click(screen.getByRole('button', { name: 'External Fill' }));
+    expect((screen.getByLabelText(/Vehicle Tier/) as HTMLSelectElement).value).toBe('xl');
+
+    // Fire origin + destination updates back-to-back in the same React tick before re-render
+    const originBtn = screen.getByRole('button', { name: 'Pick Origin' });
+    const destBtn = screen.getByRole('button', { name: 'Pick Destination' });
+    const tierSelect = screen.getByLabelText(/Vehicle Tier/);
+    onChange.mockClear();
+    act(() => {
+      originBtn.click();
+      destBtn.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({
+      origin: { lat: 37.71, lng: -122.41 },
+      destination: { lat: 37.79, lng: -122.4 },
+      vehicleTier: 'xl',
+      passengerCount: 1,
+    });
+
+    fireEvent.change(tierSelect, { target: { value: 'standard' } });
+    expect(onChange).toHaveBeenCalledTimes(3);
+    expect(onChange).toHaveBeenLastCalledWith({
+      origin: { lat: 37.71, lng: -122.41 },
+      destination: { lat: 37.79, lng: -122.4 },
+      vehicleTier: 'standard',
+      passengerCount: 1,
+    });
+
+    // Uncontrolled mode also composes same-tick coordinate axis updates without losing lat
+    const uncontrolledOnChange = vi.fn();
+    render(
+      <StrictMode>
+        <DynamicProductConfigurator
+          product={rideProduct}
+          initialValues={{ vehicleTier: 'standard', passengerCount: 1 }}
+          onChange={uncontrolledOnChange}
+        />
+      </StrictMode>,
+    );
+    const latInputs = screen.getAllByLabelText('Latitude');
+    const lngInputs = screen.getAllByLabelText('Longitude');
+    act(() => {
+      fireEvent.change(latInputs[0] as HTMLElement, { target: { value: '37.77' } });
+      fireEvent.change(lngInputs[0] as HTMLElement, { target: { value: '-122.42' } });
+    });
+    expect(uncontrolledOnChange).toHaveBeenCalledTimes(2);
+    expect(uncontrolledOnChange).toHaveBeenLastCalledWith({
+      origin: { lat: 37.77, lng: -122.42 },
+      vehicleTier: 'standard',
+      passengerCount: 1,
+    });
+  });
+
+  it('QuoteReceiptCard renders base_rate and modifiers above Subtotal, and fees_and_taxes between Subtotal and Total', () => {
+    const breakdown: QuoteResult = {
+      eligible: true,
+      currency: 'USD',
+      rejections: [],
+      lineItems: [
+        {
+          code: 'AIRPORT_FEE',
+          label: 'Airport Fee',
+          amountMinor: 308,
+          ruleId: 'r_fee',
+          ruleName: 'Fee',
+          phase: 'fees_and_taxes',
+        },
+        {
+          code: 'BASE_FARE',
+          label: 'Base Fare',
+          amountMinor: 800,
+          ruleId: 'r_base',
+          ruleName: 'Base',
+          phase: 'base_rate',
+        },
+        {
+          code: 'PEAK_SURGE',
+          label: 'Peak Surge',
+          amountMinor: 238,
+          ruleId: 'r_mod',
+          ruleName: 'Surge',
+          phase: 'modifiers',
+        },
+      ],
+      subtotalMinor: 1038,
+      totalMinor: 1346,
+      phaseTotals: { base_rate: 800, modifiers: 238, fees_and_taxes: 308 },
+      trace: [],
+      ruleSetId: 'rs_order',
+      ruleSetVersion: 1,
+      productId: 'prod_ride',
+      evaluatedAt: '2026-12-22T08:00:00Z',
+    };
+
+    const { container } = render(<QuoteReceiptCard breakdown={breakdown} />);
+    const base = screen.getByText('Base Fare');
+    const surge = screen.getByText('Peak Surge');
+    const subtotal = screen.getByText('Subtotal');
+    const fee = screen.getByText('Airport Fee');
+    const total = screen.getByText('Total');
+
+    const follows = (a: Node, b: Node) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+    expect(follows(base, subtotal)).toBe(true);
+    expect(follows(surge, subtotal)).toBe(true);
+    expect(follows(subtotal, fee)).toBe(true);
+    expect(follows(fee, total)).toBe(true);
+    expect(container.textContent).toContain('$10.38');
+    expect(container.textContent).toContain('$13.46');
+  });
+
+  it('CheckoutOrchestrator humanizes state names, hides raw telemetry JSON by default, and replaces raw pm_default_card input', async () => {
+    const storage = new MemoryStorageAdapter();
+    const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+    const eventBus = new MemoryEventBusAdapter();
+    const receivedPayloads: Array<Record<string, unknown>> = [];
+
+    const flow: CheckoutWorkflow = {
+      id: 'wf_defaults',
+      tenantId: 'tnt_ui',
+      name: 'Defaults Flow',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          terminal: false,
+          uiStepSchema: { stepType: 'payment_authorization', title: 'Pay' },
+          transitions: [
+            {
+              event: 'AUTHORIZE_PAYMENT',
+              target: 'DriverEnRoute',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                required: ['paymentMethodId'],
+                properties: { paymentMethodId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        DriverEnRoute: {
+          id: 'DriverEnRoute',
+          label: 'Driver En Route',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'COMPLETE',
+              target: 'Completed',
+              allowedActors: ['customer'],
+              effects: [],
+            },
+          ],
+        },
+        Completed: {
+          id: 'Completed',
+          label: 'Completed',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    await storage.saveProduct('tnt_ui', { ...rideProduct, defaultWorkflowId: 'wf_defaults' });
+    await storage.saveRuleSet('tnt_ui', rideRuleSet);
+    await storage.saveWorkflow('tnt_ui', flow);
+
+    const server = createKinetikServer({
+      storage,
+      payments,
+      eventBus,
+      now: () => '2026-12-22T08:00:00Z',
+      auth: { verifyRequest: () => ({ userId: 'u_1', role: 'customer', tenantId: 'tnt_ui' }) },
+    });
+    const serverFetch: FetchLike = async (input, init) => {
+      const { signal: _signal, ...rest } = init ?? {};
+      if (
+        init?.method === 'POST' &&
+        typeof init.body === 'string' &&
+        input.toString().includes('/events')
+      ) {
+        receivedPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return server.fetch(new Request(input, rest));
+    };
+    const client = createKinetikClient({
+      baseUrl: 'http://kinetik.local',
+      tenantId: 'tnt_ui',
+      fetch: serverFetch,
+    });
+    const { quote } = await client.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: {
+        origin: { lat: 37.7749, lng: -122.4194 },
+        destination: { lat: 37.7897, lng: -122.4014 },
+        vehicleTier: 'standard',
+        passengerCount: 2,
+      },
+    });
+    const { session } = await client.createSession({ quoteId: quote.id });
+
+    // Default: no raw Payment Method ID input and no pm_default_card text
+    const { unmount: unmountDefault } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} defaultPaymentMethodId="pm_saved_visa" />
+      </KinetikProvider>,
+    );
+    await screen.findByRole('button', { name: 'Authorize payment' });
+    expect(screen.queryByLabelText(/Payment Method ID/)).toBeNull();
+    expect(document.body.textContent).not.toContain('pm_default_card');
+    expect(document.body.textContent).not.toContain('pm_saved_visa');
+    expect(document.querySelector('[data-kinetik-payment-method-summary="true"]')).not.toBeNull();
+    unmountDefault();
+
+    // showPaymentMethodInput restores explicit input
+    const { unmount: unmountInput } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          defaultPaymentMethodId="pm_saved_visa"
+          showPaymentMethodInput
+        />
+      </KinetikProvider>,
+    );
+    const pmInput = (await screen.findByLabelText(/Payment Method ID/)) as HTMLInputElement;
+    expect(pmInput.value).toBe('pm_saved_visa');
+    unmountInput();
+
+    // renderPaymentMethod customizes payment section and advances to DriverEnRoute
+    const { rerender, unmount } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          defaultPaymentMethodId="pm_custom_1"
+          renderPaymentMethod={({ paymentMethodId, setPaymentMethodId }) => (
+            <button type="button" onClick={() => setPaymentMethodId('pm_chosen_card')}>
+              Selected: {paymentMethodId}
+            </button>
+          )}
+        />
+      </KinetikProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Selected: pm_custom_1' }));
+    expect(screen.getByRole('button', { name: 'Selected: pm_chosen_card' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize payment' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Driver en route')).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('DriverEnRoute');
+    expect(receivedPayloads.at(-1)?.payload).toEqual({ paymentMethodId: 'pm_chosen_card' });
+
+    // State name override via labels.stateNames
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          labels={{ stateNames: { DriverEnRoute: 'On the way' } }}
+        />
+      </KinetikProvider>,
+    );
+    expect(screen.getByText('On the way')).toBeTruthy();
+
+    // Publish telemetry and verify raw JSON is hidden by default and shown with showRawTelemetry
+    await eventBus.publish({
+      id: 'evt_tel_1',
+      tenantId: 'tnt_ui',
+      sessionId: session.id,
+      type: 'session.telemetry',
+      timestamp: '2026-12-22T08:01:00Z',
+      data: { lat: 37.7812, lng: -122.4099 },
+    });
+
+    await waitFor(() => {
+      const tel = document.querySelector('[data-kinetik-telemetry="true"]');
+      expect(tel).not.toBeNull();
+      expect(tel?.textContent).not.toContain('37.7812');
+    });
+
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} showRawTelemetry />
+      </KinetikProvider>,
+    );
+    await waitFor(() => {
+      const tel = document.querySelector('[data-kinetik-telemetry="true"]');
+      expect(tel?.textContent).toContain('37.7812');
+    });
     unmount();
   });
 });
