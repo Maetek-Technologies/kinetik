@@ -15,7 +15,7 @@ Always pass `--json` when invoking `kinetik` CLI commands programmatically so st
 - `kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] --json` — Emits CSS custom properties, W3C JSON, TypeScript snapshots, SwiftUI, Jetpack Compose, and canonical SVG brand marks.
 - `kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] --json` — Scaffolds shared business logic, target-adapted React TSX components, and validated screen archetype JSON manifests.
 - `kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] --json` — Validates workspace manifests, products, rulesets, workflows (including graph and custom-effect checks), and layout archetypes with structured issue paths.
-- `kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json> [--max-delta-minor <n>] [--max-delta-percent <n>]] --json` — Evaluates pricing rules, workflow state transitions, chaos failure/retry single-charge safety, invariant matrices, or candidate ruleset regressions in-process via `@maetek/kinetik-core`.
+- `kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json> [--max-delta-minor <n>] [--max-delta-percent <n>]] --json` — Evaluates pricing rules, workflow state transitions (applying `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` effects and cross-validating inputs via `validateProductInputs`, including `serviceTiers`), chaos failure/retry single-charge safety, invariant matrices, or candidate ruleset regressions in-process via `@maetek/kinetik-core`.
 - `kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] --json` — Replays pinned session quotes locally or against a live server and exports cryptographic pricing audit records.
 - `kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] --json` — Inspects or resumes interrupted payment transitions on a live server.
 - `kinetik mcp [--api-url <url>] [--token <token>] [--tenant <id>]` — Starts the newline-delimited JSON-RPC 2.0 MCP server over stdio (also reads `KINETIK_API_URL`, `KINETIK_API_TOKEN`, and `KINETIK_TENANT_ID`).
@@ -38,15 +38,15 @@ Connect any MCP-capable agent to `kinetik mcp` for grounded introspection. File-
 
 ### Read-Only Live Inspection Tools (4)
 
-Requires `--api-url` / `KINETIK_API_URL` (and `--token` / `KINETIK_API_TOKEN` for authenticated endpoints) configured when launching `kinetik mcp`. `apiUrl` is never passed as a per-call tool argument.
+Requires `--api-url` / `KINETIK_API_URL` (and `--token` / `KINETIK_API_TOKEN` for authenticated endpoints) configured when launching `kinetik mcp`. `apiUrl` is never passed as a per-call tool argument. Prefer an `'auditor'` role token for read-only live MCP access (mutations return `403`, `availableTransitions` is `[]`, and payment `clientSecret` values are withheld). Network errors return `MCP_LIVE_API_UNREACHABLE` with URL credentials, query strings, hash fragments, Bearer headers, and configured token/secret values redacted.
 
-- `kinetik_live_list_sessions` (`status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `tenantId?`)
+- `kinetik_live_list_sessions` (`status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `includeFullDetails?`, `tenantId?` — compact summaries by default with `limit: 20`; set `includeFullDetails: true` or call `kinetik_live_get_session` for full payloads)
 - `kinetik_live_get_session` (`sessionId`, `tenantId?`)
 - `kinetik_live_get_session_audit` (`sessionId`, `tenantId?`)
-- `kinetik_live_reconcile_preview` (`maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?` — strictly read-only, always enforces `dryRun: true`)
+- `kinetik_live_reconcile_preview` (`maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?` — calls `GET /v1/admin/reconciliation` with no `dryRun` input arg; strictly read-only and returns `{ ok: true, dryRun: true, report }`)
 
 ### Resources (3)
 
 - `kinetik://tokens/w3c`
 - `kinetik://archetypes/rules`
-- `kinetik://ui/taxonomy`
+- `kinetik://ui/taxonomy` (compile-time exhaustive `KINETIK_UI_TAXONOMY` covering all `@maetek/kinetik-ui` props, including `brand`, `hideSidebarLabel`/`showSidebarLabel`, `closeLabel`, `queuedLabel`, `values`, `defaultPaymentMethodId`, `showPaymentMethodInput`, `showRawTelemetry`, and `renderPaymentMethod`)

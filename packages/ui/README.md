@@ -4,20 +4,20 @@ Schema-driven and target-adaptive React UI primitives, commerce components, and 
 
 ## Commerce Components
 
-- `<DynamicProductConfigurator />` — renders interactive controls directly from `Product.inputSchema` (`coordinates`, `tier_select`, `stepper`, `boolean`, `date-time`, `string`, `number`) with `customFieldComponents` overrides, unpicked coordinates left `undefined`, and `@maetek/kinetik-core` validation.
-- `<QuoteReceiptCard />` — displays auditable itemized `QuoteResult` line items, surge badges, eligibility rejections (`showRejectionCodes` default `false`, preserving `data-kinetik-rejection`), `emptyMessage`/`loadingMessage`, and minor-unit formatted currency totals.
-- `<CheckoutOrchestrator />` — renders checkout state machine steps dynamically from `UiStepType` with `customStepComponents` overrides (receiving `pendingPayment`), disabled submit during pending verification, humanized/overridable labels, and optimistic transition locking.
+- `<DynamicProductConfigurator />` — renders interactive controls directly from `Product.inputSchema` (`coordinates`, `tier_select`, `stepper`, `boolean`, `date-time`, `string`, `number`) with controlled `values` (or uncontrolled `initialValues`), same-tick change batching, `customFieldComponents` overrides, unpicked coordinates left `undefined`, and `@maetek/kinetik-core` validation.
+- `<QuoteReceiptCard />` — displays auditable itemized `QuoteResult` line items (with `fees_and_taxes` rendered below **Subtotal** and above **Total**), surge badges, eligibility rejections (`showRejectionCodes` default `false`, preserving `data-kinetik-rejection`), `emptyMessage`/`loadingMessage`, and minor-unit formatted currency totals.
+- `<CheckoutOrchestrator />` — renders checkout state machine steps dynamically from `UiStepType` with `customStepComponents` overrides (receiving `pendingPayment`), customer-ready defaults (`showRawTelemetry` default `false`, `showPaymentMethodInput` default `false` displaying `labels.paymentMethodSummary`, `defaultPaymentMethodId`, `renderPaymentMethod`), disabled submit during pending verification, humanized/overridable labels (including `labels.stateNames`), and optimistic transition locking.
 - Optional base stylesheet: `import '@maetek/kinetik-ui/styles.css'` (`"sideEffects": ["*.css"]`) styled purely via `--kinetik-*` CSS custom properties.
 
 ## Adaptive Target Primitives (`Kinetik.*`)
 
-Wrap your app in `<KinetikTargetProvider target="web" | "desktop" | "mobile" theme="light" | "dark">` (or omit `target` for runtime auto-detection via `detectKinetikTarget()`) so `@maetek/kinetik-tokens` CSS variables cascade automatically:
+Wrap your app in `<KinetikTargetProvider target="web" | "desktop" | "mobile" theme="light" | "dark" brand={{ primary?, foreground? }}>` (or omit `target` for runtime auto-detection via `detectKinetikTarget()`) so `@maetek/kinetik-tokens` CSS variables cascade automatically; omitting `brand.foreground` automatically picks a contrasting `#0F172A` or `#F8FAFC` foreground when `brand.primary` is set:
 
-- `<Kinetik.Page />` — desktop split pane with collapsible sidebar, mobile touch stack with `max(16px, env(safe-area-inset-bottom, 0px))` safe-area padding and `bottomSheet` slot, or web responsive container.
+- `<Kinetik.Page />` — desktop split pane with collapsible sidebar (`hideSidebarLabel`/`showSidebarLabel`, brand CSS variable styling), mobile touch stack with `max(16px, env(safe-area-inset-bottom, 0px))` safe-area padding and `bottomSheet` slot, or web responsive container.
 - `<Kinetik.DataGrid />` — desktop high-density multi-sort keyboard-navigable table (`ArrowDown`/`ArrowUp` real DOM focus; inner interactive control guard) with export button, mobile `>= 48px` touch list with swipe actions, or web responsive table.
 - `<Kinetik.Action />` — uses CSS custom properties (`--kinetik-color-brand-foreground`, WCAG AA `>= 4.5:1`), supports `type="submit"` and optional `onClick`, adapting across desktop (`<kbd>` shortcut hint), mobile (`>= 48px` CTA / FAB pill), and web.
-- `<Kinetik.Sheet />` — desktop non-modal docked inspector (`<aside role="region">`), mobile fixed bottom drawer with safe-area padding, or web centered modal dialog (`aria-modal="true"`) with `Escape` close support.
-- `<Kinetik.StatusBanner />` — desktop footer strip, mobile offline banner with queued command count, or web toast notification.
+- `<Kinetik.Sheet />` — desktop non-modal docked inspector (`<aside role="region">`), mobile fixed bottom drawer with safe-area padding, or web centered modal `<dialog>` (`aria-modal="true"`) using native `showModal()`/`::backdrop` with `closeLabel` (default `"Close"`), backdrop-click dismissal, and `cancel`/`Escape` close support.
+- `<Kinetik.StatusBanner />` — desktop footer strip, mobile offline banner with nowrap queued command pill (`queuedLabel`, default `"queued"`), or web toast notification.
 
 ## Zero-React Layout Archetype Contracts (`@maetek/kinetik-ui/archetypes`)
 

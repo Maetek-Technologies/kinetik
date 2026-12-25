@@ -5,9 +5,9 @@ Headless React provider and hooks connecting web and Tauri v2 applications to `@
 - `<KinetikProvider client={client} tenantId="..." />`
 - `useCustomer(options?)` (loads authenticated customer profile and saved addresses, exposing `customer`, `isLoading`, `isUpdating`, `error`, `refresh()`, and `updateProfile()`)
 - `useProduct(slug)`
-- `useQuote(productSlug, inputs, options?)` (debounced live pricing + `estimateOnly` anonymous mode + structured eligibility rejections)
+- `useQuote(productSlug, inputs, options?)` (debounced live pricing + `estimateOnly` anonymous mode + structured eligibility rejections; synchronously clears stale state on input change while pending debounce/fetch so `quote: null`, `breakdown: null`, `rejections: []`, `error: null`, and `isLoading: true` are returned immediately)
 - `useCheckoutSession(sessionId, options?)` (auto-reconnecting SSE, reconnect snapshot drift reload, scoped stream vs. action error clearing, `mergeHydratedTelemetry`, idempotent `dispatchEvent` with optimistic transition lock, plus `pendingPayment` & `confirmPayment()` for 3-D Secure)
-- `useCheckoutSessions(options?)` (tenant- & actor-scoped listing with `state`, `status`, `customerId`, `operatorId`, `limit`, `cursor`, `refresh()`, and optional `pollIntervalMs` for dispatch queues and trip history)
+- `useCheckoutSessions(options?)` (tenant- & actor-scoped listing with reporting filters `state`, `states`, `status`, `customerId`, `operatorId`, `productId`, `hasPendingTransition`, `paymentStatus`, `createdAfter`, `createdBefore`, `updatedAfter`, `updatedBefore`, `sortBy`, `limit`, paging via `cursor`/`nextCursor`/`hasMore`/`isLoadingMore`/`loadMore()`, stale-cursor reload guard with ID deduplication, `refresh()`, and optional `pollIntervalMs` for dispatch queues and trip history)
 
 ## License
 

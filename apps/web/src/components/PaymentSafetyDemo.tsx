@@ -142,7 +142,9 @@ export function PaymentSafetyDemo() {
           webhooks, <code>kinetik.sweep()</code> / <code>POST /v1/admin/sweep</code>, or the opt-in{' '}
           <code>startSweeper()</code> timer. Because Stripe may expire stored idempotency keys after
           24 hours, transitions older than <code>maxAutoResumeAgeHours</code> (default 20 hours) are
-          flagged for manual reconciliation rather than auto-resumed.
+          flagged for manual reconciliation rather than auto-resumed. Timed-out 3-D Secure shortfall
+          challenges (default 900 seconds when <code>onFailure: &apos;record_shortfall&apos;</code>)
+          are cancelled under a CAS lease before verifying provider status.
         </p>
       </div>
     </section>

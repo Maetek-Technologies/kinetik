@@ -57,15 +57,15 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
       },
       {
         name: '@maetek/kinetik-server',
-        desc: 'Web-Standard Hono HTTP/SSE server & side-effect executor.',
+        desc: 'Web-Standard Hono HTTP/SSE server, auditor role, operator caps, replayable streams & side-effect executor.',
       },
       {
         name: '@maetek/kinetik-adapter-memory',
-        desc: 'In-memory storage, payment & event bus adapters.',
+        desc: 'In-memory storage, payment & event bus adapters with bounded Last-Event-ID replay.',
       },
       {
         name: '@maetek/kinetik-client',
-        desc: 'Isomorphic fetch + SSE SDK with idle watchdog, estimates, cursor pagination & offline queue sync.',
+        desc: 'Isomorphic fetch + SSE SDK with operator/admin streams, idle watchdog, estimates, cursor pagination & Tauri offline queue bridge.',
       },
     ],
   },
@@ -75,15 +75,15 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
     items: [
       {
         name: '@maetek/kinetik-adapter-postgres',
-        desc: 'Drizzle ORM + PostgreSQL & PostGIS SQL helpers.',
+        desc: 'Drizzle ORM + PostgreSQL, atomic operator locks, reporting aggregates & PostGIS SQL helpers.',
       },
       {
         name: '@maetek/kinetik-payment-stripe',
-        desc: 'Stripe PaymentIntents holds, opt-in incremental auth & overcapture, shortfall capture, refunds & webhooks.',
+        desc: 'Stripe PaymentIntents holds, opt-in incremental auth & overcapture, shortfall capture, refunds, sanitized non-card errors & webhooks.',
       },
       {
         name: '@maetek/kinetik-eventbus-redis',
-        desc: 'Distributed multi-instance SSE fan-out via Redis pub/sub.',
+        desc: 'Distributed multi-instance SSE fan-out via Redis pub/sub with optional Redis Streams replay.',
       },
     ],
   },
@@ -93,7 +93,7 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
     items: [
       {
         name: '@maetek/kinetik-react',
-        desc: 'Headless hooks: useCustomer, useProduct, useQuote, useCheckoutSession, useCheckoutSessions.',
+        desc: 'Headless hooks: useCustomer, useProduct, useQuote, useCheckoutSession, paginated useCheckoutSessions.',
       },
       {
         name: '@maetek/kinetik-ui',
@@ -572,8 +572,8 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
                     <span className="tag">studio.kinetik.build</span>
                     <h3>Kinetik Studio</h3>
                     <p className="muted">
-                      Visual Product Builder, local Rule Sandbox, Workflow Graph editor, and
-                      embedded mobile simulator.
+                      Multi-product builder with version conflict checks, local Rule Sandbox,
+                      Workflow Graph editor, and embedded mobile simulator.
                     </p>
                   </article>
                   <article className="panel">

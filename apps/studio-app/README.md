@@ -4,11 +4,12 @@
 
 Desktop-first Tauri v2 & web authoring workspace for visually configuring Kinetik commerce schemas:
 
+- **Multi-Product Workspaces & Templates:** Switch between starter templates (`?template=<id>`), add/remove multiple products in a shared workspace (`products` / `activeProductIndex`), import single- or multi-product JSON bundles, share links via `#state=`, and copy snippets from **Use this in my app**.
 - **Product Builder:** Edit `Product` metadata and custom `inputSchema` fields with live `<DynamicProductConfigurator />` preview.
-- **Rule Sandbox:** Toggle rules, adjust peak surge factors, test geofences/tiers locally in real time via `@maetek/kinetik-core`'s `evaluatePricing()`, and inspect the full execution trace.
-- **Workflow Graph Editor:** Visual SVG state graph with live structural diagnostics from `validateWorkflowGraph()`.
-- **Mobile Simulator:** Embedded ephemeral `@maetek/kinetik-server` phone preview running `<CheckoutOrchestrator />`.
-- **Export & Publish:** Export the complete JSON bundle or publish directly to `http://localhost:4000` / `https://api.kinetik.build` with `allowAutoIncrement` version syncing across `If-Match`/`ETag` optimistic concurrency.
+- **Rule Sandbox:** Toggle, add, edit, or delete rules across all 4 phases, adjust peak surge factors, test geofences/tiers plus **Pricing Facts & Context** (promo codes, `demandRatio`, custom customer attributes JSON, and environment facts JSON honoring `hourOfDay` and object `geofences` maps) locally via `@maetek/kinetik-core`'s `evaluatePricing()`, and inspect the full execution trace.
+- **Workflow Graph Editor:** Visual SVG state graph with live structural diagnostics from `validateWorkflowGraph()`, `admin` actor transition authoring, and declarative state `timeout` editing (`afterSeconds`, `event`, and `⏱` node badges).
+- **Mobile Simulator:** Embedded ephemeral `@maetek/kinetik-server` phone preview running `<CheckoutOrchestrator />` with `Customer`/`Driver`/`System`/`Admin` actor switching, a **Trigger Timeout / Sweep** button (advancing the simulated clock past `stateTimeoutAt` and calling `server.sweep()`), and a warning banner when unregistered `CUSTOM` effects run as stubs.
+- **Publish with Optimistic Concurrency:** Publish directly to `http://localhost:4000` / `https://api.kinetik.build` using `expectedVersion` (`If-Match`) with automatic create-only retry (`expectedVersion: null`) when the server reports `currentVersion === null` on `VERSION_CONFLICT`, plus a conflict banner offering **Reload Latest from Server** or **Force Publish Overwrite** (`allowAutoIncrement: true`).
 
 ## Commands
 

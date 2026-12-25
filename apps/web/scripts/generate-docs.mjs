@@ -47,7 +47,8 @@ const PAGE_SPECS = [
     slug: 'concepts/payment-safety',
     group: 'concepts',
     title: 'Transitions & Payment Safety',
-    summary: 'Compare-and-swap claims, pending journals, derived idempotency keys, and versions.',
+    summary:
+      'Trust model, read-only auditor role, CAS claims, pending journals, idempotency keys, and versions.',
     sources: [
       { level: 3, match: 'Trust Model' },
       { level: 3, match: 'Workflow & Ruleset Versions' },
@@ -79,7 +80,8 @@ const PAGE_SPECS = [
     slug: 'tutorials/production-adapters',
     group: 'tutorials',
     title: 'Production & Custom Adapters',
-    summary: 'Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub SSE fan-out.',
+    summary:
+      'Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub (with optional Streams replay).',
     sources: [{ level: 2, match: '5. Production & Custom Adapters' }],
   },
   {
@@ -117,7 +119,7 @@ const PAGE_SPECS = [
     group: 'recipes',
     title: 'Cancellation Fees',
     summary:
-      'Release holds within the free grace window and charge a fee afterward via CUSTOM effects.',
+      'Release holds within the free grace window and charge cancellation or no-show fees via APPLY_CANCELLATION_POLICY (or CUSTOM effects).',
     sources: [{ level: 3, match: 'Recipe: Cancellation Fees' }],
   },
   {
@@ -147,7 +149,8 @@ const PAGE_SPECS = [
     slug: 'reference/rest-and-sse',
     group: 'reference',
     title: 'REST & SSE API Reference',
-    summary: 'HTTP routes, Server-Sent Events streams, and idempotency semantics.',
+    summary:
+      'HTTP routes, admin/operator SSE streams with Last-Event-ID replay, and idempotency semantics.',
     sources: [{ level: 3, match: 'REST & SSE Endpoint Reference' }],
   },
   {

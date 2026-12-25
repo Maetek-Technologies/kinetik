@@ -13,7 +13,7 @@ Multi-platform **W3C Design Tokens**, brand SVG marks, ANSI CLI badges, and CSS 
 import '@maetek/kinetik-tokens/tokens.css';
 ```
 
-Apply `data-kinetik-target="web" | "desktop" | "mobile"` and optional `data-kinetik-theme="dark"` on your root element.
+Apply `data-kinetik-target="web" | "desktop" | "mobile"` and optional `data-kinetik-theme="dark"` on your root element. Emitted target rules are scoped with `:not([data-kinetik-component])` so child `Kinetik.*` primitives inherit brand CSS custom properties from `<KinetikTargetProvider>` instead of overriding them.
 
 ### TypeScript, Brand Marks & Native Emitters
 

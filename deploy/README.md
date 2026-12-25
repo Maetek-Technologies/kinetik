@@ -37,9 +37,12 @@ Zone SSL/TLS mode is set to **Full (strict)**. Traefik's Cloudflare DNS-01 ACME 
 - `KINETIK_ADMIN_TOKEN` (required in production, `>= 16` chars)
 - `KINETIK_OPERATOR_TOKEN` (optional)
 - `KINETIK_CUSTOMER_TOKEN` (optional)
+- `SWEEPER_INTERVAL_MS` (optional; defaults to `30000` ms, set `0` to disable periodic recovery/timeout sweeps)
 - `CORS_ORIGINS=https://kinetik.build,https://www.kinetik.build,https://docs.kinetik.build,https://studio.kinetik.build`
 - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (optional)
 - `OIDC_ISSUER`, `OIDC_JWKS_URI`, `OIDC_AUDIENCE`, `OIDC_PROVIDER` (optional; enables `RS256`/`ES256` OIDC/JWKS customer authentication via `createOidcJwksVerifier`)
+
+> **Read-only MCP tokens:** For live `kinetik mcp` inspection, prefer a bearer token assigned the `'auditor'` role (read-only across `/v1/admin/*` reads, sessions, quotes, and admin SSE; mutations return `403` and payment `clientSecret` values are withheld) instead of sharing `KINETIK_ADMIN_TOKEN`. Note that `examples/rideshare-reference/src/server.ts` only binds `KINETIK_ADMIN_TOKEN`, `KINETIK_OPERATOR_TOKEN`, and `KINETIK_CUSTOMER_TOKEN` by default — register `'auditor'` tokens in your server's static/OIDC auth config.
 
 ## Monitoring (Uptime Kuma)
 

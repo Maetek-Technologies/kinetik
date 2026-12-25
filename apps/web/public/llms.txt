@@ -22,13 +22,13 @@ pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-mem
 
 - [Overview & Architecture](https://docs.kinetik.build/docs/concepts/architecture): How Kinetik separates products, rules, workflows, and pluggable adapters.
 - [Domain Modeling (@maetek/kinetik-core)](https://docs.kinetik.build/docs/concepts/domain-modeling): Product schemas, 4-phase deterministic pricing, state machines, and money/geo helpers.
-- [Transitions & Payment Safety](https://docs.kinetik.build/docs/concepts/payment-safety): Compare-and-swap claims, pending journals, derived idempotency keys, and versions.
+- [Transitions & Payment Safety](https://docs.kinetik.build/docs/concepts/payment-safety): Trust model, read-only auditor role, CAS claims, pending journals, idempotency keys, and versions.
 - [Customers & Multi-IdP Auth](https://docs.kinetik.build/docs/concepts/customers-and-auth): Link Clerk, Auth0, Entra ID, Cognito, or custom OIDC tokens to one canonical customer.
 
 ## Tutorials
 
 - [Building a Backend Server](https://docs.kinetik.build/docs/tutorials/backend-server): Configure @maetek/kinetik-server, auth, inventory, 3-D Secure, and error envelopes.
-- [Production & Custom Adapters](https://docs.kinetik.build/docs/tutorials/production-adapters): Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub SSE fan-out.
+- [Production & Custom Adapters](https://docs.kinetik.build/docs/tutorials/production-adapters): Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub (with optional Streams replay).
 - [Frontend & Tauri v2 Clients](https://docs.kinetik.build/docs/tutorials/frontend-and-tauri): Build web, desktop, and mobile apps with client SDK, React hooks, UI, and offline queue.
 - [Local Apps, Studio & Reference Demo](https://docs.kinetik.build/docs/tutorials/studio-and-demo): Run MetroRide, Customer/Operator apps, Studio, and the local docs portal.
 
@@ -36,14 +36,14 @@ pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-mem
 
 - [Surge Pricing](https://docs.kinetik.build/docs/recipes/surge-pricing): Add peak-hour multipliers with deterministic rounding and rule-by-rule quote traces.
 - [Deposits & Payment Holds](https://docs.kinetik.build/docs/recipes/deposits-and-holds): Hold buffered pre-auth amounts, handle Stripe limits, and track shortfallMinor.
-- [Cancellation Fees](https://docs.kinetik.build/docs/recipes/cancellation-fees): Release holds within the free grace window and charge a fee afterward via CUSTOM effects.
+- [Cancellation Fees](https://docs.kinetik.build/docs/recipes/cancellation-fees): Release holds within the free grace window and charge cancellation or no-show fees via APPLY_CANCELLATION_POLICY (or CUSTOM effects).
 - [3-D Secure Authentication](https://docs.kinetik.build/docs/recipes/3d-secure): Resume SCA challenges via clientSecret, Stripe.js, webhooks, or safe abandonment.
 - [Limited Stock & Inventory Holds](https://docs.kinetik.build/docs/recipes/limited-stock): Reserve, commit, and release SKU quantities atomically to prevent overselling.
 - [Adding Kinetik to a Next.js App](https://docs.kinetik.build/docs/recipes/nextjs): Mount kinetik.fetch in an App Router route handler and consume quotes with React hooks.
 
 ## API Reference
 
-- [REST & SSE API Reference](https://docs.kinetik.build/docs/reference/rest-and-sse): HTTP routes, Server-Sent Events streams, and idempotency semantics.
+- [REST & SSE API Reference](https://docs.kinetik.build/docs/reference/rest-and-sse): HTTP routes, admin/operator SSE streams with Last-Event-ID replay, and idempotency semantics.
 - [Built-in & Custom Effects](https://docs.kinetik.build/docs/reference/effects): Declarative workflow side effects executed atomically by the transition runner.
 - [CLI & MCP Reference (@maetek/kinetik-cli)](https://docs.kinetik.build/docs/reference/cli-and-mcp): Machine-readable --json CLI commands and 13 stdio MCP server tools (design-time + live read-only) for coding agents.
 

@@ -4,7 +4,7 @@ Runnable two-sided ride-share reference implementation showcasing:
 - **Standard** and **XL** `on_demand_service` product definitions with custom JSON Schema inputs (`origin`, `destination`, `vehicleTier`, `passengerCount`).
 - Deterministic 4-phase pricing rules: downtown geofence eligibility, passenger capacity checks, base + per-mile + per-minute rates, peak-hour `1.35x` surge, `10%` Platinum loyalty discount (`customer.loyaltyTier === 'platinum'`), minimum fare floors, platform fee, and municipal transit tax.
 - Seeded demo customer (`metrorideDemoCustomer`: `Alex Rivera`, `gold` tier, `paymentCustomers: {}` auto-provisioned on first payment hold, saved addresses *Home (Mission)* and *Work (Financial District)*).
-- 5-stage stateful checkout workflow: `Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip → Refunded` (terminal-to-terminal `REFUND`), showcasing self-claim/dispatch `ASSIGN_OPERATOR`, declarative `PreAuthHold` `timeout` (`300s` `DISPATCH_TIMEOUT`), `valueFromFact` assigned-driver guards on `TRIP_STARTED`/`TRIP_COMPLETED`/`CANCEL`, chained `COLLECT_PAYMENT_SHORTFALL` over the multi-intent `context.paymentIntents` ledger, and cancellation fee policy (`metroride_cancel_with_policy`: free within `120s` or on operator cancel; `$5.00` fee captured on late customer cancel after `DispatchMatch`).
+- 5-stage stateful checkout workflow: `Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip → Refunded` (terminal-to-terminal `REFUND`), showcasing self-claim/dispatch `ASSIGN_OPERATOR`, declarative `PreAuthHold` `timeout` (`300s` `DISPATCH_TIMEOUT`), `valueFromFact` assigned-driver guards on `TRIP_STARTED`/`TRIP_COMPLETED`/`CANCEL`, chained `COLLECT_PAYMENT_SHORTFALL` over the multi-intent `context.paymentIntents` ledger, and cancellation fee policy (`metroride_cancel_with_policy`: free within `120s` or on operator cancel; `$5.00` Standard / `$7.00` XL fee captured on late customer cancel in `DispatchMatch`).
 - Live SSE session streaming, dispatch queue discovery (`listSessions`), and operator GPS telemetry via `@maetek/kinetik-client`.
 - **Production server (`src/server.ts`, deployed at `https://api.kinetik.build`):** Supports PostgreSQL (`DATABASE_URL` via `@maetek/kinetik-adapter-postgres`), locked-down production auth (`NODE_ENV=production` disables demo tokens), optional OIDC/JWKS identity verification (`OIDC_ISSUER` + `OIDC_JWKS_URI`), `CORS_ORIGINS`, optional Stripe test/live mode (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`), and graceful `SIGTERM` shutdown.
 
@@ -34,7 +34,7 @@ pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard, XL & pro
 | `OIDC_JWKS_URI` | Optional remote JWKS URL for RS256/ES256 token verification |
 | `OIDC_AUDIENCE` | Optional expected JWT `aud` claim |
 | `OIDC_PROVIDER` | Optional logical provider name stored on `CustomerIdentity.provider` (default `oidc`) |
-| `SWEEPER_INTERVAL_MS` | Optional positive interval (ms) to start periodic `kinetik.startSweeper()` recovery/timeout sweeps (disabled when unset/`0`) |
+| `SWEEPER_INTERVAL_MS` | Optional interval (ms) for periodic `kinetik.startSweeper()` recovery/timeout sweeps (default `30000`; set `0` to disable) |
 
 ## Local Demo Bearer Tokens (non-production only)
 
