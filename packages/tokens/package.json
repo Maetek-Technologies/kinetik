@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-tokens",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Kinetik design tokens in W3C format, with output for CSS, SwiftUI, Jetpack Compose and terminals.",
   "type": "module",
   "license": "MIT",
