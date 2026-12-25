@@ -137,6 +137,12 @@ const workflow: CheckoutWorkflow = {
       uiStepSchema: { stepType: 'live_fulfillment' },
       transitions: [
         {
+          event: 'CLAIM',
+          target: 'Matched',
+          allowedActors: ['operator'],
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
+        },
+        {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator'],
@@ -289,6 +295,7 @@ describe('@maetek/kinetik-client', () => {
     expect(replayAuth.replayed).toBe(true);
     expect(harness.payments.listIntents(TENANT_ID)).toHaveLength(1);
 
+    await operator.dispatchEvent(session.id, { event: 'CLAIM' });
     await operator.publishTelemetry(session.id, {
       coordinates: PICKUP,
       heading: 90,
@@ -586,6 +593,7 @@ describe('@maetek/kinetik-client', () => {
       event: 'AUTHORIZE',
       payload: { paymentMethodId: 'pm_card_2' },
     });
+    await operator.dispatchEvent(s1.session.id, { event: 'CLAIM' });
     await operator.publishTelemetry(s1.session.id, {
       coordinates: PICKUP,
       speedKmh: 25,

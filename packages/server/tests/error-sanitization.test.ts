@@ -85,4 +85,68 @@ describe('500 error sanitization', () => {
     expect(mapped.body.ok).toBe(false);
     expect(mapped.body.error.code).toBe('PAYMENT_CONFIGURATION_ERROR');
   });
+
+  it('returns sanitized 500 JSON envelope without unhandled rejection when onError throws or rejects', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      // 1) Synchronously throwing onError
+      const syncThrowHook = vi.fn(() => {
+        throw new Error('sentry transport crashed synchronously');
+      });
+      const tSync = await setup({ config: { onError: syncThrowHook } });
+      tSync.storage.getSessionById = async () => {
+        throw new Error('DB secret password=supersecret');
+      };
+
+      const resSync = await tSync.call('alice', 'GET', '/v1/checkout/sessions/sess_boom_sync');
+      const bodySync = resSync.body as unknown as {
+        ok: boolean;
+        error: { code: string; message: string };
+      };
+      expect(resSync.status).toBe(500);
+      expect(bodySync).toEqual({
+        ok: false,
+        error: {
+          code: 'INTERNAL_ERROR',
+          message: 'An unexpected internal error occurred',
+        },
+      });
+      expect(syncThrowHook).toHaveBeenCalledTimes(1);
+
+      // 2) Async-rejecting onError
+      const asyncRejectHook = vi.fn(async () => {
+        await Promise.resolve();
+        throw new Error('async telemetry sink rejected');
+      });
+      const tAsync = await setup({ config: { onError: asyncRejectHook } });
+      tAsync.storage.getSessionById = async () => {
+        throw new Error('DB secret password=supersecret2');
+      };
+
+      const resAsync = await tAsync.call('alice', 'GET', '/v1/checkout/sessions/sess_boom_async');
+      const bodyAsync = resAsync.body as unknown as {
+        ok: boolean;
+        error: { code: string; message: string };
+      };
+      expect(resAsync.status).toBe(500);
+      expect(bodyAsync).toEqual({
+        ok: false,
+        error: {
+          code: 'INTERNAL_ERROR',
+          message: 'An unexpected internal error occurred',
+        },
+      });
+      expect(asyncRejectHook).toHaveBeenCalledTimes(1);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

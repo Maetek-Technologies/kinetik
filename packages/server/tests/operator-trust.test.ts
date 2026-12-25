@@ -671,4 +671,64 @@ describe('operator trust, ASSIGN_OPERATOR, and initialContext enforcement', () =
     expect(adminRefund.status).toBe(200);
     expect(adminRefund.body.data.session?.context.refundedAmountMinor).toBe(750);
   });
+
+  it('rejects operator telemetry on unassigned claimable sessions in assigned_only mode while allowing assigned and tenant_wide operators', async () => {
+    const h = await createHarness();
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    expect(created.status).toBe(201);
+    const sessionId = created.body.data.session?.id as string;
+
+    // Session is in OfferOpen (claimable by any operator), so GET succeeds...
+    expect((await h.req('drv_A', 'GET', `/v1/checkout/sessions/${sessionId}`)).status).toBe(200);
+
+    // ...but unassigned operator posting telemetry gets 404 SESSION_NOT_FOUND
+    const unassignedTelemetry = await h.req(
+      'drv_A',
+      'POST',
+      `/v1/checkout/sessions/${sessionId}/telemetry`,
+      { coordinates: { lat: 37.7749, lng: -122.4194 } },
+    );
+    expect(unassignedTelemetry.status).toBe(404);
+    expect(unassignedTelemetry.body.error?.code).toBe('SESSION_NOT_FOUND');
+
+    // Once drv_A claims the session, drv_A can post telemetry (202), while drv_B still gets 404
+    expect(
+      (
+        await h.req('drv_A', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    const assignedTelemetry = await h.req(
+      'drv_A',
+      'POST',
+      `/v1/checkout/sessions/${sessionId}/telemetry`,
+      { coordinates: { lat: 37.7755, lng: -122.418 } },
+    );
+    expect(assignedTelemetry.status).toBe(202);
+    const otherOperatorTelemetry = await h.req(
+      'drv_B',
+      'POST',
+      `/v1/checkout/sessions/${sessionId}/telemetry`,
+      { coordinates: { lat: 37.7755, lng: -122.418 } },
+    );
+    expect(otherOperatorTelemetry.status).toBe(404);
+
+    // In explicit tenant_wide mode, an unassigned operator can post telemetry
+    const wideHarness = await createHarness({ operatorSessionAccess: 'tenant_wide' });
+    const wideSessionId = (
+      await wideHarness.req('alice', 'POST', '/v1/checkout/sessions', {
+        productId: 'prod_ride',
+      })
+    ).body.data.session?.id as string;
+    const wideTelemetry = await wideHarness.req(
+      'drv_B',
+      'POST',
+      `/v1/checkout/sessions/${wideSessionId}/telemetry`,
+      { coordinates: { lat: 37.78, lng: -122.41 } },
+    );
+    expect(wideTelemetry.status).toBe(202);
+  });
 });

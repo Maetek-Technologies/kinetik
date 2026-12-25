@@ -85,6 +85,18 @@ export async function sweepTenant(
         : DEFAULT_SWEEP_TIMEOUT_LIMIT;
   const timeoutLimit = Math.max(1, Math.min(Math.floor(rawTimeoutLimit), 500));
 
+  if (!skipReconciliation) {
+    if (options.maxAutoResumeAgeHours !== undefined) {
+      validatePositiveFiniteNumber(options.maxAutoResumeAgeHours, 'maxAutoResumeAgeHours');
+    }
+    if (options.holdWarningHours !== undefined) {
+      validatePositiveFiniteNumber(options.holdWarningHours, 'holdWarningHours');
+    }
+    if (options.limit !== undefined) {
+      validatePositiveFiniteNumber(options.limit, 'limit');
+    }
+  }
+
   const sweptAt = deps.now();
   const nowMs = Date.parse(sweptAt);
 

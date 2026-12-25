@@ -655,4 +655,58 @@ describe('declarative state timeouts and unified kinetik.sweep() engine', () => 
     expect((await t.get(sRide)).body.data.session.currentState).toBe('Cancelled');
     expect((await t.get(sShoe)).body.data.session.currentState).toBe('Paid');
   });
+
+  it('validates maxAutoResumeAgeHours and holdWarningHours upfront before firing Phase-1 due timeouts', async () => {
+    const t = await setup();
+    await t.storage.saveWorkflow(TENANT, makeTimedDispatchWorkflow());
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'ride',
+        tenantId: TENANT,
+        slug: 'ride',
+        name: 'Ride',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'default',
+        defaultWorkflowId: 'wf_timed_ride',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+        },
+      }),
+    );
+
+    const quoted = await t.quote({ productId: 'ride' });
+    const sessionId = (await t.create({ quoteId: quoted.body.data.quote.id })).body.data.session.id;
+    expect((await t.send(sessionId, 'AUTHORIZE', { paymentMethodId: 'pm_1' })).status).toBe(200);
+    t.advance(305);
+
+    // Invalid maxAutoResumeAgeHours via HTTP -> 400 without mutating the overdue session
+    const badAgeRes = await t.call('admin', 'POST', '/v1/admin/sweep', {
+      maxAutoResumeAgeHours: 0,
+    });
+    expect(badAgeRes.status).toBe(400);
+    expect((badAgeRes.body as unknown as { error: { code: string } }).error.code).toBe(
+      'INVALID_SWEEP_OPTIONS',
+    );
+    expect((await t.get(sessionId)).body.data.session.currentState).toBe('PreAuthHold');
+
+    // Invalid holdWarningHours via programmatic sweep() -> throws 400 without mutating the overdue session
+    await expect(t.server.sweep(TENANT, { holdWarningHours: -5 })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_SWEEP_OPTIONS',
+    });
+    expect((await t.get(sessionId)).body.data.session.currentState).toBe('PreAuthHold');
+
+    // Invalid limit when timeoutLimit is valid -> throws 400 without mutating the overdue session
+    await expect(t.server.sweep(TENANT, { timeoutLimit: 10, limit: 0 })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_SWEEP_OPTIONS',
+    });
+    expect((await t.get(sessionId)).body.data.session.currentState).toBe('PreAuthHold');
+  });
 });

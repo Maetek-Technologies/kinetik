@@ -133,7 +133,7 @@
 [data-kinetik-component="dynamic-product-configurator"] > button[type="submit"],
 [data-kinetik-component="checkout-orchestrator"] [data-kinetik-payment-action="true"] button,
 [data-kinetik-component="checkout-orchestrator"] [data-kinetik-step] button:first-child {
-  color: var(--kinetik-color-brand-foreground);
+  color: var(--kinetik-color-brand-foreground, var(--kinetik-color-text-inverse, #f8fafc));
   background-color: var(--kinetik-color-brand-primary);
   border-color: var(--kinetik-color-brand-primary);
 }

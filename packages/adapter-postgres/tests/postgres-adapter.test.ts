@@ -1525,6 +1525,75 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       await client.close();
     }
   });
+
+  it('handles JSON null identities safely during customer query search without scalar crash', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const ts = '2026-12-25T00:00:00.000Z';
+
+      // Insert a legacy/malformed customer row whose JSONB payload has `"identities": null`
+      await db.execute(
+        sql`INSERT INTO kinetik_customers (tenant_id, id, status, email, payload, created_at, updated_at)
+            VALUES (
+              'tnt_1',
+              'cust_null_identities',
+              'active',
+              'nullid@example.com',
+              ${JSON.stringify({
+                id: 'cust_null_identities',
+                tenantId: 'tnt_1',
+                status: 'active',
+                profile: { displayName: 'Null Identities User', email: 'nullid@example.com' },
+                identities: null,
+                attributes: {},
+                paymentCustomers: {},
+                savedAddresses: [],
+                createdAt: ts,
+                updatedAt: ts,
+              })}::jsonb,
+              ${ts}::timestamptz,
+              ${ts}::timestamptz
+            )`,
+      );
+
+      await storage.saveCustomer('tnt_1', {
+        id: 'cust_valid_identities',
+        tenantId: 'tnt_1',
+        status: 'active',
+        profile: { displayName: 'Casey Valid' },
+        identities: [
+          {
+            provider: 'oidc',
+            subject: 'sub_casey',
+            email: 'casey.sso@example.com',
+            emailVerified: true,
+            linkedAt: ts,
+          },
+        ],
+        attributes: {},
+        paymentCustomers: {},
+        savedAddresses: [],
+        createdAt: ts,
+        updatedAt: ts,
+      });
+
+      const unmatchedPage = await storage.listCustomersPage('tnt_1', {
+        query: 'casey.sso@example.com',
+      });
+      expect(unmatchedPage.customers.map((c) => c.id)).toEqual(['cust_valid_identities']);
+
+      const matchedNullRow = await storage.listCustomers('tnt_1', {
+        query: 'Null Identities',
+      });
+      expect(matchedNullRow.map((c) => c.id)).toEqual(['cust_null_identities']);
+    } finally {
+      await client.close();
+    }
+  });
 });
 
 describe('PostGIS SQL helpers', () => {

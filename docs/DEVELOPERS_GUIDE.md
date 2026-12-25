@@ -384,7 +384,7 @@ export interface KinetikServerConfig {
 
 ### Trust Model
 
-- **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. Operators can access every session in the tenant unless `authorizeSession` narrows that, for example to the assigned driver.
+- **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. By default (`operatorSessionAccess: 'assigned_only'`), operators can only access sessions assigned to their `userId` (`session.operatorId`) or unassigned sessions in a state offering an `operator`-permitted `ASSIGN_OPERATOR` transition (live telemetry additionally requires assignment); set `operatorSessionAccess: 'tenant_wide'` to opt into tenant-wide operator access, and use `authorizeSession` to narrow session access further.
 - **Customers cannot set prices.** They are limited to the product's default ruleset and workflow, and cannot extend the quote TTL. `metrics`, `environment` and `customer` facts come from `resolvePricingContext`. Without a resolver, sending them returns `403 UNTRUSTED_PRICING_INPUT`. Product `inputs` and `metadata` are still customer-controlled, so do not base a discount on them alone.
 - **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@maetek/kinetik-core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
 

@@ -547,7 +547,14 @@ describe('@maetek/kinetik-ui components', () => {
     expect(css).toContain('[data-kinetik-component="quote-receipt-card"]');
     expect(css).toContain('[data-kinetik-component="checkout-orchestrator"]');
     expect(css).toContain('var(--kinetik-color-');
-    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(css).toContain(
+      'var(--kinetik-color-brand-foreground, var(--kinetik-color-text-inverse, #f8fafc))',
+    );
+    let withoutVarCalls = css;
+    while (/var\([^()]*\)/.test(withoutVarCalls)) {
+      withoutVarCalls = withoutVarCalls.replace(/var\([^()]*\)/g, 'VAR_REF');
+    }
+    expect(withoutVarCalls).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
   it('drives CheckoutOrchestrator transitions and supports customStepComponents overrides', async () => {

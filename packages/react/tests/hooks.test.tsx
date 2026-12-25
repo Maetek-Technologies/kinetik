@@ -132,6 +132,12 @@ const workflow: CheckoutWorkflow = {
       uiStepSchema: { stepType: 'awaiting_assignment', title: 'Finding driver' },
       transitions: [
         {
+          event: 'CLAIM',
+          target: 'PreAuthHold',
+          allowedActors: ['operator', 'system'],
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
+        },
+        {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator', 'system'],
@@ -319,8 +325,9 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(result.current.session?.currentState).toBe('PreAuthHold');
     expect(result.current.currentStep?.stepType).toBe('awaiting_assignment');
 
-    // Operator sends telemetry ping over live SSE
+    // Operator claims session and sends telemetry ping over live SSE
     await act(async () => {
+      await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
       await operatorClient.publishTelemetry(session.id, {
         coordinates: PICKUP,
         etaSeconds: 120,
@@ -394,7 +401,8 @@ describe('@maetek/kinetik-react hooks', () => {
       payload: { paymentMethodId: 'pm_card' },
     });
 
-    // Publish telemetry BEFORE mounting useCheckoutSession
+    // Claim session and publish telemetry BEFORE mounting useCheckoutSession
+    await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
     await operatorClient.publishTelemetry(session.id, {
       coordinates: PICKUP,
       heading: 135,

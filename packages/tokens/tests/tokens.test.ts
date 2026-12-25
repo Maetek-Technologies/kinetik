@@ -68,6 +68,14 @@ describe('@maetek/kinetik-tokens', () => {
     expect(css).toContain('--kinetik-control-min-height: 48px;');
 
     const rootOnly = emitCssVariables({ includeDarkTheme: false, includeTargets: false });
+    expect(rootOnly).toContain('--kinetik-color-brand-primary: #0052FF;');
+    expect(rootOnly).toContain('--kinetik-color-brand-foreground: #F8FAFC;');
+    expect(
+      computeContrastRatio(
+        KINETIK_TOKENS.color.brand.foreground,
+        KINETIK_TOKENS.color.brand.primary,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
     expect(rootOnly).not.toContain('[data-kinetik-theme="dark"]');
     expect(rootOnly).not.toContain('[data-kinetik-target="mobile"]');
   });

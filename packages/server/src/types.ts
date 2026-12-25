@@ -129,6 +129,7 @@ export interface KinetikCorsConfig {
   origins?: '*' | readonly string[];
   allowMethods?: readonly string[];
   allowHeaders?: readonly string[];
+  exposeHeaders?: readonly string[];
   maxAge?: number;
 }
 
@@ -226,7 +227,10 @@ export interface KinetikServerConfig {
    * Optional callback invoked when a request fails with an unhandled 500 error.
    * Receives the raw error and request context before a sanitized response is sent.
    */
-  onError?: (error: unknown, context: { method: string; path: string; tenantId?: string }) => void;
+  onError?: (
+    error: unknown,
+    context: { method: string; path: string; tenantId?: string },
+  ) => void | Promise<void>;
 }
 
 export interface ApiSuccessEnvelope<T> {

@@ -135,6 +135,7 @@ const DEFAULT_CORS_HEADERS = [
   'If-Match',
   'Last-Event-ID',
 ] as const;
+const DEFAULT_CORS_EXPOSE_HEADERS = ['ETag', 'X-Idempotency-Replayed'] as const;
 
 function parseIfMatchHeader(raw: string | undefined): number | undefined {
   if (raw === undefined) {
@@ -557,7 +558,7 @@ export class Kinetik {
             if (sweeperConfig.onSweepError) {
               sweeperConfig.onSweepError(error, tenantId);
             } else {
-              this.config.onError?.(error, { method: 'SWEEP', path: 'sweeper', tenantId });
+              this.notifyOnError(error, { method: 'SWEEP', path: 'sweeper', tenantId });
             }
           }
         }
@@ -581,10 +582,22 @@ export class Kinetik {
     }
   }
 
+  private notifyOnError(
+    error: unknown,
+    context: { method: string; path: string; tenantId?: string },
+  ): void {
+    try {
+      Promise.resolve(this.config.onError?.(error, context)).catch(() => {});
+    } catch {
+      // Ignore errors thrown synchronously by user-provided onError callbacks.
+    }
+  }
+
   private canOperatorAccessSession(
     workflow: CheckoutWorkflow | null,
     session: CheckoutSession,
     auth: KinetikAuthContext,
+    action: SessionAction,
   ): boolean {
     if (this.config.operatorSessionAccess === 'tenant_wide') {
       return true;
@@ -594,6 +607,9 @@ export class Kinetik {
       (typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
         ? session.context.operatorId
         : undefined);
+    if (action === 'telemetry') {
+      return assignedOperatorId !== undefined && assignedOperatorId === auth.userId;
+    }
     if (assignedOperatorId !== undefined) {
       return assignedOperatorId === auth.userId;
     }
@@ -643,7 +659,11 @@ export class Kinetik {
           ? clean.context.operatorId
           : undefined);
       let workflow: CheckoutWorkflow | null = null;
-      if (this.config.operatorSessionAccess !== 'tenant_wide' && assignedOperatorId === undefined) {
+      if (
+        this.config.operatorSessionAccess !== 'tenant_wide' &&
+        action !== 'telemetry' &&
+        assignedOperatorId === undefined
+      ) {
         const cacheKey = `${clean.workflowId}:${clean.workflowVersion}`;
         if (workflowCache?.has(cacheKey)) {
           workflow = workflowCache.get(cacheKey) ?? null;
@@ -652,7 +672,7 @@ export class Kinetik {
           workflowCache?.set(cacheKey, workflow);
         }
       }
-      allowed = this.canOperatorAccessSession(workflow, clean, auth);
+      allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
     }
     if (allowed && this.config.authorizeSession) {
       allowed = await this.config.authorizeSession({ auth, session: clean, action });
@@ -1276,7 +1296,7 @@ export class Kinetik {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
       if (mapped.status === 500) {
-        this.config.onError?.(err, {
+        this.notifyOnError(err, {
           method: c.req.method,
           path: c.req.path,
           tenantId: c.get('auth')?.tenantId,
@@ -1309,6 +1329,10 @@ export class Kinetik {
           : null;
       const allowMethods = (corsCfg.allowMethods ?? DEFAULT_CORS_METHODS).join(', ');
       const allowHeaders = (corsCfg.allowHeaders ?? DEFAULT_CORS_HEADERS).join(', ');
+      const exposeHeaderList = (corsCfg.exposeHeaders ?? DEFAULT_CORS_EXPOSE_HEADERS).filter(
+        Boolean,
+      );
+      const exposeHeaders = exposeHeaderList.join(', ');
       const maxAge = String(corsCfg.maxAge ?? 86_400);
 
       this.app.use('*', async (c, next) => {
@@ -1337,6 +1361,27 @@ export class Kinetik {
 
         if (allowedOrigin !== null) {
           c.res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+          if (exposeHeaderList.length > 0) {
+            const existingExpose = c.res.headers.get('Access-Control-Expose-Headers');
+            if (!existingExpose) {
+              c.res.headers.set('Access-Control-Expose-Headers', exposeHeaders);
+            } else {
+              const seen = new Set(
+                existingExpose
+                  .split(',')
+                  .map((v) => v.trim().toLowerCase())
+                  .filter(Boolean),
+              );
+              const merged = [existingExpose];
+              for (const header of exposeHeaderList) {
+                if (!seen.has(header.toLowerCase())) {
+                  seen.add(header.toLowerCase());
+                  merged.push(header);
+                }
+              }
+              c.res.headers.set('Access-Control-Expose-Headers', merged.join(', '));
+            }
+          }
           if (origin !== null) {
             const existingVary = c.res.headers.get('Vary');
             if (!existingVary) {

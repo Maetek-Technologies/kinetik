@@ -1089,7 +1089,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
           OR EXISTS (
             SELECT 1
             FROM jsonb_array_elements(
-              coalesce(${kinetikCustomers.payload}->'identities', '[]'::jsonb)
+              CASE WHEN jsonb_typeof(${kinetikCustomers.payload}->'identities') = 'array' THEN ${kinetikCustomers.payload}->'identities' ELSE '[]'::jsonb END
             ) AS elem
             WHERE elem->>'email' ILIKE ${pattern} ESCAPE '\\'
           )

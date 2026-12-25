@@ -40,6 +40,11 @@ export const KINETIK_W3C_TOKENS = {
         $type: 'color',
         $description: 'Primary Kinetik brand accent (defaults to Desktop blue).',
       },
+      foreground: {
+        $value: '#F8FAFC',
+        $type: 'color',
+        $description: 'Foreground text color paired with the default primary brand accent.',
+      },
       web: {
         $value: BRAND_PALETTE.web,
         $type: 'color',
@@ -284,6 +289,7 @@ export const KINETIK_TOKENS = {
   color: {
     brand: {
       primary: KINETIK_W3C_TOKENS.color.brand.primary.$value,
+      foreground: KINETIK_W3C_TOKENS.color.brand.foreground.$value,
       web: KINETIK_W3C_TOKENS.color.brand.web.$value,
       desktop: KINETIK_W3C_TOKENS.color.brand.desktop.$value,
       mobile: KINETIK_W3C_TOKENS.color.brand.mobile.$value,
