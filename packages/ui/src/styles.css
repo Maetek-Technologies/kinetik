@@ -1,0 +1,265 @@
+/* Optional base stylesheet for @maetek/kinetik-ui commerce components.
+ * All colors derive strictly from --kinetik-* custom properties injected by
+ * <KinetikTargetProvider> or @maetek/kinetik-tokens/tokens.css.
+ */
+
+[data-kinetik-target] {
+  font-family: var(--kinetik-typography-font-sans, system-ui, -apple-system, sans-serif);
+  color: var(--kinetik-color-text-primary);
+}
+
+[data-kinetik-component="dynamic-product-configurator"],
+[data-kinetik-component="quote-receipt-card"],
+[data-kinetik-component="checkout-orchestrator"] {
+  box-sizing: border-box;
+  font-family: var(--kinetik-typography-font-sans, system-ui, -apple-system, sans-serif);
+  font-size: var(--kinetik-typography-body-md, 15px);
+  line-height: 1.5;
+  color: var(--kinetik-color-text-primary);
+  background-color: var(--kinetik-color-surface-elevated);
+  border: 1px solid var(--kinetik-color-border-subtle);
+  border-radius: var(--kinetik-radius-md, 10px);
+  padding: var(--kinetik-container-padding, var(--kinetik-spacing-md, 16px));
+  box-shadow: var(--kinetik-elevation-sm, none);
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-md, 16px);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] *,
+[data-kinetik-component="quote-receipt-card"] *,
+[data-kinetik-component="checkout-orchestrator"] * {
+  box-sizing: border-box;
+}
+
+[data-kinetik-component="dynamic-product-configurator"] h3,
+[data-kinetik-component="quote-receipt-card"] h3,
+[data-kinetik-component="checkout-orchestrator"] h3 {
+  margin: 0;
+  font-size: var(--kinetik-typography-heading-md, 20px);
+  font-weight: 600;
+  color: var(--kinetik-color-text-primary);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] p,
+[data-kinetik-component="quote-receipt-card"] p,
+[data-kinetik-component="checkout-orchestrator"] p {
+  margin: 0;
+  color: var(--kinetik-color-text-secondary);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] [data-kinetik-field] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-xs, 4px);
+}
+
+[data-kinetik-component="dynamic-product-configurator"]
+  fieldset[data-kinetik-widget="coordinates"] {
+  margin: 0;
+  padding: var(--kinetik-spacing-sm, 8px) var(--kinetik-spacing-md, 16px);
+  border: 1px solid var(--kinetik-color-border-default);
+  border-radius: var(--kinetik-radius-sm, 6px);
+  background-color: var(--kinetik-color-surface-subtle);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--kinetik-spacing-sm, 8px);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] legend,
+[data-kinetik-component="dynamic-product-configurator"] label,
+[data-kinetik-component="checkout-orchestrator"] label {
+  font-size: var(--kinetik-typography-body-sm, 13px);
+  font-weight: 500;
+  color: var(--kinetik-color-text-secondary);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] [data-kinetik-widget="checkbox"] label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--kinetik-spacing-sm, 8px);
+  font-size: var(--kinetik-typography-body-md, 15px);
+  color: var(--kinetik-color-text-primary);
+  cursor: pointer;
+}
+
+[data-kinetik-component="dynamic-product-configurator"] input:not([type="checkbox"]),
+[data-kinetik-component="dynamic-product-configurator"] select,
+[data-kinetik-component="checkout-orchestrator"] input {
+  width: 100%;
+  min-height: var(--kinetik-control-min-height, 40px);
+  padding: var(--kinetik-spacing-xs, 4px) var(--kinetik-spacing-sm, 8px);
+  font: inherit;
+  color: var(--kinetik-color-text-primary);
+  background-color: var(--kinetik-color-surface-canvas);
+  border: 1px solid var(--kinetik-color-border-default);
+  border-radius: var(--kinetik-radius-sm, 6px);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] input:focus-visible,
+[data-kinetik-component="dynamic-product-configurator"] select:focus-visible,
+[data-kinetik-component="checkout-orchestrator"] input:focus-visible,
+[data-kinetik-component="dynamic-product-configurator"] button:focus-visible,
+[data-kinetik-component="checkout-orchestrator"] button:focus-visible {
+  outline: 2px solid var(--kinetik-color-brand-primary);
+  outline-offset: 2px;
+}
+
+[data-kinetik-component="dynamic-product-configurator"] [data-kinetik-widget="stepper"] > div {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--kinetik-spacing-xs, 4px);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] [data-kinetik-widget="stepper"] input {
+  width: 5rem;
+  text-align: center;
+}
+
+[data-kinetik-component="dynamic-product-configurator"] button,
+[data-kinetik-component="checkout-orchestrator"] button {
+  appearance: none;
+  min-height: var(--kinetik-control-min-height, 40px);
+  padding: var(--kinetik-spacing-sm, 8px) var(--kinetik-spacing-md, 16px);
+  font: inherit;
+  font-weight: 600;
+  color: var(--kinetik-color-text-primary);
+  background-color: var(--kinetik-color-surface-subtle);
+  border: 1px solid var(--kinetik-color-border-default);
+  border-radius: var(--kinetik-radius-sm, 6px);
+  cursor: pointer;
+}
+
+[data-kinetik-component="dynamic-product-configurator"] > button[type="submit"],
+[data-kinetik-component="checkout-orchestrator"] [data-kinetik-payment-action="true"] button,
+[data-kinetik-component="checkout-orchestrator"] [data-kinetik-step] button:first-child {
+  color: var(--kinetik-color-brand-foreground);
+  background-color: var(--kinetik-color-brand-primary);
+  border-color: var(--kinetik-color-brand-primary);
+}
+
+[data-kinetik-component="dynamic-product-configurator"] button:disabled,
+[data-kinetik-component="checkout-orchestrator"] button:disabled,
+[data-kinetik-component="dynamic-product-configurator"] input:disabled,
+[data-kinetik-component="dynamic-product-configurator"] select:disabled,
+[data-kinetik-component="checkout-orchestrator"] input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+[data-kinetik-component="checkout-orchestrator"] [data-kinetik-step] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-sm, 8px);
+}
+
+[data-kinetik-component="checkout-orchestrator"] [data-kinetik-step] > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--kinetik-spacing-sm, 8px);
+  margin-top: var(--kinetik-spacing-xs, 4px);
+}
+
+[data-kinetik-component="checkout-orchestrator"] [data-kinetik-payment-action="true"] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-sm, 8px);
+  padding: var(--kinetik-spacing-md, 16px);
+  border: 1px solid var(--kinetik-color-status-warning);
+  border-radius: var(--kinetik-radius-sm, 6px);
+  background-color: color-mix(
+    in srgb,
+    var(--kinetik-color-status-warning) 12%,
+    var(--kinetik-color-surface-elevated)
+  );
+}
+
+[data-kinetik-component="quote-receipt-card"] ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-sm, 8px);
+}
+
+[data-kinetik-component="quote-receipt-card"] [data-kinetik-line-items="true"] li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--kinetik-spacing-md, 16px);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-kinetik-component="quote-receipt-card"] [data-kinetik-badge="surge"] {
+  display: inline-block;
+  margin-left: var(--kinetik-spacing-xs, 4px);
+  padding: 2px var(--kinetik-spacing-sm, 8px);
+  font-size: var(--kinetik-typography-body-sm, 13px);
+  font-weight: 700;
+  color: var(--kinetik-color-text-primary);
+  background-color: color-mix(
+    in srgb,
+    var(--kinetik-color-status-warning) 20%,
+    var(--kinetik-color-surface-elevated)
+  );
+  border: 1px solid var(--kinetik-color-status-warning);
+  border-radius: var(--kinetik-radius-full, 9999px);
+}
+
+[data-kinetik-component="quote-receipt-card"] dl {
+  margin: 0;
+  padding-top: var(--kinetik-spacing-sm, 8px);
+  border-top: 1px solid var(--kinetik-color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--kinetik-spacing-xs, 4px);
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--kinetik-spacing-md, 16px);
+}
+
+[data-kinetik-component="quote-receipt-card"] dt {
+  color: var(--kinetik-color-text-secondary);
+}
+
+[data-kinetik-component="quote-receipt-card"] dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--kinetik-color-text-primary);
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div:last-child {
+  padding-top: var(--kinetik-spacing-xs, 4px);
+  border-top: 1px dashed var(--kinetik-color-border-default);
+  font-weight: 700;
+}
+
+[data-kinetik-component="quote-receipt-card"] dl > div:last-child dt {
+  color: var(--kinetik-color-text-primary);
+}
+
+[data-kinetik-component="quote-receipt-card"][role="alert"],
+[data-kinetik-component="checkout-orchestrator"][role="alert"],
+[data-kinetik-component="dynamic-product-configurator"] [role="alert"],
+[data-kinetik-component="checkout-orchestrator"] [role="alert"] {
+  color: var(--kinetik-color-text-primary);
+  border-color: var(--kinetik-color-status-error);
+  background-color: color-mix(
+    in srgb,
+    var(--kinetik-color-status-error) 12%,
+    var(--kinetik-color-surface-elevated)
+  );
+}
+
+[data-kinetik-component="dynamic-product-configurator"] [role="alert"],
+[data-kinetik-component="checkout-orchestrator"] [role="alert"] {
+  padding: var(--kinetik-spacing-xs, 4px) var(--kinetik-spacing-sm, 8px);
+  border: 1px solid var(--kinetik-color-status-error);
+  border-radius: var(--kinetik-radius-sm, 6px);
+  font-size: var(--kinetik-typography-body-sm, 13px);
+}

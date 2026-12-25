@@ -57,6 +57,7 @@ export type UiStep = z.infer<typeof UiStepSchema>;
 
 export const WorkflowTransitionSchema = z.object({
   event: z.string().min(1),
+  label: z.string().min(1).optional(),
   target: z.string().min(1),
   allowedActors: z.array(WorkflowActorRoleSchema).min(1),
   guard: ConditionGroupSchema.optional(),

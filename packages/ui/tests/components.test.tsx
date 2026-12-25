@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   MemoryEventBusAdapter,
   MemoryPaymentAdapter,
@@ -154,16 +156,33 @@ const rideWorkflow: CheckoutWorkflow = {
   },
 };
 
-async function createCheckout(requiresAction = false) {
+async function createCheckout(requiresAction = false, authorizeLabel?: string) {
   const storage = new MemoryStorageAdapter();
   const payments = new MemoryPaymentAdapter({
     now: () => '2026-12-22T08:00:00Z',
     requiresAction: () => requiresAction,
   });
   const eventBus = new MemoryEventBusAdapter();
+  const quoteNode = rideWorkflow.states.Quote;
+  const workflowToSave: CheckoutWorkflow =
+    authorizeLabel && quoteNode
+      ? {
+          ...rideWorkflow,
+          states: {
+            ...rideWorkflow.states,
+            Quote: {
+              ...quoteNode,
+              transitions: quoteNode.transitions.map((t) => ({
+                ...t,
+                label: authorizeLabel,
+              })),
+            },
+          },
+        }
+      : rideWorkflow;
   await storage.saveProduct('tnt_ui', rideProduct);
   await storage.saveRuleSet('tnt_ui', rideRuleSet);
-  await storage.saveWorkflow('tnt_ui', rideWorkflow);
+  await storage.saveWorkflow('tnt_ui', workflowToSave);
 
   const server = createKinetikServer({
     storage,
@@ -284,7 +303,251 @@ describe('@maetek/kinetik-ui components', () => {
         ]}
       />,
     );
-    expect(screen.getByRole('alert').textContent).toContain('PICKUP_OUT_OF_GEOFENCE');
+    expect(screen.getByRole('alert').textContent).toContain('Pickup is outside the service zone.');
+    expect(screen.getByRole('alert').textContent).not.toContain('PICKUP_OUT_OF_GEOFENCE');
+  });
+
+  it('DynamicProductConfigurator renders customFieldComponents matched by key, widget, or format and leaves unpicked coordinates undefined', () => {
+    const onSubmit = vi.fn();
+    const observedInitialValues: Record<string, unknown> = {};
+
+    const productWithWaypoint: OnDemandService = {
+      ...rideProduct,
+      inputSchema: {
+        ...rideProduct.inputSchema,
+        properties: {
+          ...rideProduct.inputSchema.properties,
+          waypoint: {
+            type: 'object',
+            format: 'coordinates',
+            title: 'Waypoint',
+            properties: {
+              lat: { type: 'number', minimum: -90, maximum: 90 },
+              lng: { type: 'number', minimum: -180, maximum: 180 },
+            },
+            required: ['lat', 'lng'],
+          },
+        },
+      },
+    };
+
+    // First verify built-in coordinates inputs do not pre-fill { lat: 0, lng: 0 }
+    const { unmount: unmountBuiltIn } = render(
+      <DynamicProductConfigurator
+        product={rideProduct}
+        initialValues={{ vehicleTier: 'standard', passengerCount: 1 }}
+        onSubmit={onSubmit}
+        submitLabel="Request Ride"
+      />,
+    );
+
+    const latInputs = screen.getAllByLabelText('Latitude') as HTMLInputElement[];
+    expect(latInputs[0]?.value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: 'Request Ride' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('alert').length).toBeGreaterThan(0);
+    unmountBuiltIn();
+
+    // Now verify customFieldComponents matching by key ('origin'), widget ('map_pin'), and format ('coordinates')
+    render(
+      <DynamicProductConfigurator
+        product={productWithWaypoint}
+        initialValues={{ vehicleTier: 'standard', passengerCount: 2 }}
+        onSubmit={onSubmit}
+        submitLabel="Confirm Route"
+        customFieldComponents={{
+          origin: ({ name, label, value, onChange }) => {
+            if (!(name in observedInitialValues)) {
+              observedInitialValues[name] = value;
+            }
+            return (
+              <button
+                type="button"
+                data-testid="custom-key-origin"
+                onClick={() => onChange({ lat: 37.7749, lng: -122.4194 })}
+              >
+                Key Picker: {label} ({value ? 'picked' : 'unset'})
+              </button>
+            );
+          },
+          map_pin: ({ name, label, value, onChange }) => {
+            if (!(name in observedInitialValues)) {
+              observedInitialValues[name] = value;
+            }
+            return (
+              <button
+                type="button"
+                data-testid={`custom-widget-${name}`}
+                onClick={() => onChange({ lat: 37.7897, lng: -122.4014 })}
+              >
+                Widget Picker: {label} ({value ? 'picked' : 'unset'})
+              </button>
+            );
+          },
+          coordinates: ({ name, label, value, onChange }) => {
+            if (!(name in observedInitialValues)) {
+              observedInitialValues[name] = value;
+            }
+            return (
+              <button
+                type="button"
+                data-testid={`custom-format-${name}`}
+                onClick={() => onChange({ lat: 37.781, lng: -122.411 })}
+              >
+                Format Picker: {label} ({value ? 'picked' : 'unset'})
+              </button>
+            );
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId('custom-key-origin').textContent).toContain('unset');
+    expect(screen.getByTestId('custom-widget-destination').textContent).toContain('unset');
+    expect(screen.getByTestId('custom-format-waypoint').textContent).toContain('unset');
+    expect(observedInitialValues).toEqual({
+      origin: undefined,
+      destination: undefined,
+      waypoint: undefined,
+    });
+
+    // Submitting with unpicked required coordinates fails validation
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Route' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('alert').length).toBeGreaterThan(0);
+
+    // Pick coordinates via custom controls and submit
+    fireEvent.click(screen.getByTestId('custom-key-origin'));
+    fireEvent.click(screen.getByTestId('custom-widget-destination'));
+    fireEvent.click(screen.getByTestId('custom-format-waypoint'));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Route' }));
+
+    expect(onSubmit).toHaveBeenCalledWith({
+      origin: { lat: 37.7749, lng: -122.4194 },
+      destination: { lat: 37.7897, lng: -122.4014 },
+      waypoint: { lat: 37.781, lng: -122.411 },
+      vehicleTier: 'standard',
+      passengerCount: 2,
+    });
+  });
+
+  it('QuoteReceiptCard hides internal rejection codes by default while preserving data-kinetik-rejection and custom emptyMessage', () => {
+    const rejections = [
+      {
+        code: 'PICKUP_OUT_OF_GEOFENCE',
+        message: 'Pickup is outside the service zone.',
+        ruleId: 'elig_1',
+        ruleName: 'Geofence',
+      },
+    ];
+
+    const { container, rerender } = render(
+      <QuoteReceiptCard emptyMessage="Select pickup and dropoff to preview fare." />,
+    );
+    expect(screen.getByText('Select pickup and dropoff to preview fare.')).toBeTruthy();
+
+    rerender(<QuoteReceiptCard isLoading loadingMessage="Fetching real-time pricing..." />);
+    expect(screen.getByText('Fetching real-time pricing...')).toBeTruthy();
+
+    rerender(<QuoteReceiptCard rejections={rejections} />);
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('Pickup is outside the service zone.');
+    expect(alert.textContent).not.toContain('PICKUP_OUT_OF_GEOFENCE');
+    expect(
+      container.querySelector('[data-kinetik-rejection="PICKUP_OUT_OF_GEOFENCE"]'),
+    ).not.toBeNull();
+
+    rerender(<QuoteReceiptCard rejections={rejections} showRejectionCodes />);
+    expect(screen.getByRole('alert').textContent).toContain(
+      'PICKUP_OUT_OF_GEOFENCE: Pickup is outside the service zone.',
+    );
+  });
+
+  it('CheckoutOrchestrator passes pendingPayment to custom steps, disables default payment submit while pendingPayment is active, and humanizes screaming-snake event labels', async () => {
+    const { client, session, payments } = await createCheckout(true);
+
+    const { rerender, unmount } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          onPaymentAction={async ({ paymentIntentId }) => {
+            payments.completeCustomerAction('tnt_ui', paymentIntentId, 'succeeded');
+          }}
+        />
+      </KinetikProvider>,
+    );
+
+    // Screaming-snake AUTHORIZE_PAYMENT is humanized to "Authorize payment"
+    const authorizeBtn = (await screen.findByRole('button', {
+      name: 'Authorize payment',
+    })) as HTMLButtonElement;
+    expect(authorizeBtn.disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeNull();
+
+    // Triggering payment enters requires_action -> pendingPayment becomes active
+    fireEvent.click(authorizeBtn);
+    await screen.findByRole('button', { name: 'Verify payment' });
+
+    // Default payment submit button is disabled while pendingPayment is active
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Rerender with custom payment_authorization step and custom labels to verify pendingPayment forwarding
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session.id}
+          labels={{
+            verifyPayment: 'Authenticate card',
+            transitions: { CANCEL: 'Cancel ride request' },
+          }}
+          onPaymentAction={async ({ paymentIntentId }) => {
+            payments.completeCustomerAction('tnt_ui', paymentIntentId, 'succeeded');
+          }}
+          customStepComponents={{
+            payment_authorization: ({ pendingPayment }) => (
+              <div data-testid="custom-payment-step">
+                Pending PI: {pendingPayment ? pendingPayment.paymentIntentId : 'none'}
+              </div>
+            ),
+          }}
+        />
+      </KinetikProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('custom-payment-step').textContent).toMatch(/Pending PI: pi_/);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Authenticate card' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Finding a driver')).toBeTruthy();
+    });
+    // Cancel transition in PreAuthHold respects labels.transitions override
+    expect(screen.getByRole('button', { name: 'Cancel ride request' })).toBeTruthy();
+    unmount();
+
+    // Also verify WorkflowTransition.label takes precedence over humanized event name
+    const labeled = await createCheckout(false, 'Pay & Request Driver');
+    const { unmount: unmountLabeled } = render(
+      <KinetikProvider client={labeled.client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={labeled.session.id} />
+      </KinetikProvider>,
+    );
+    expect(await screen.findByRole('button', { name: 'Pay & Request Driver' })).toBeTruthy();
+    unmountLabeled();
+  });
+
+  it('ships optional base stylesheet using --kinetik-* custom properties without hardcoded hex colors', () => {
+    const cssPath = resolve(__dirname, '../src/styles.css');
+    expect(existsSync(cssPath)).toBe(true);
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('[data-kinetik-component="dynamic-product-configurator"]');
+    expect(css).toContain('[data-kinetik-component="quote-receipt-card"]');
+    expect(css).toContain('[data-kinetik-component="checkout-orchestrator"]');
+    expect(css).toContain('var(--kinetik-color-');
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
   it('drives CheckoutOrchestrator transitions and supports customStepComponents overrides', async () => {
@@ -313,7 +576,7 @@ describe('@maetek/kinetik-ui components', () => {
     });
     expect(screen.getByText(/\$23\.68/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize payment' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('custom-radar').textContent).toContain('PreAuthHold');
@@ -347,7 +610,7 @@ describe('@maetek/kinetik-ui components', () => {
       </KinetikProvider>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Authorize payment' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Verify payment' }));
     await waitFor(() => {
       expect(screen.getByRole('alert').textContent).toBe('Authentication failed');
@@ -355,7 +618,7 @@ describe('@maetek/kinetik-ui components', () => {
     expect(screen.queryByRole('button', { name: 'Verify payment' })).toBeNull();
 
     result = 'succeeded';
-    fireEvent.click(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize payment' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Verify payment' }));
     await waitFor(() => {
       expect(screen.getByText('Finding a driver')).toBeTruthy();

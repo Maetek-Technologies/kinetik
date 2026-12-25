@@ -17,13 +17,17 @@ export {
 } from './archetypes';
 export {
   CheckoutOrchestrator,
+  type CheckoutOrchestratorLabels,
   type CheckoutOrchestratorProps,
   type CheckoutStepComponentProps,
   type CustomStepComponents,
+  humanizeEvent,
 } from './checkout-orchestrator';
 export {
+  type CustomProductFieldComponents,
   DynamicProductConfigurator,
   type DynamicProductConfiguratorProps,
+  type ProductFieldControlProps,
 } from './dynamic-product-configurator';
 export { formatMinorUnits } from './format-money';
 export {
@@ -44,6 +48,7 @@ export {
 } from './primitives';
 export {
   QuoteReceiptCard,
+  type QuoteReceiptCardLabels,
   type QuoteReceiptCardProps,
 } from './quote-receipt-card';
 export {

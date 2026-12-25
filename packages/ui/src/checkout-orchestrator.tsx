@@ -22,6 +22,7 @@ export interface CheckoutStepComponentProps {
   latestTelemetry: KinetikStreamEvent | null;
   connectionState: StreamConnectionState;
   isTransitioning: boolean;
+  pendingPayment: PendingPayment | null;
   dispatchEvent: (
     event: string,
     payload?: Record<string, unknown>,
@@ -33,9 +34,23 @@ export type CustomStepComponents = Partial<
   Record<UiStepType, ComponentType<CheckoutStepComponentProps>>
 >;
 
+export interface CheckoutOrchestratorLabels {
+  loading?: string;
+  empty?: string;
+  paymentActionPrompt?: string;
+  verifyPayment?: string;
+  paymentMethodLabel?: string;
+  amountPrefix?: string;
+  statePrefix?: string;
+  totalChargedPrefix?: string;
+  stepTitles?: Partial<Record<UiStepType, string>>;
+  transitions?: Record<string, string>;
+}
+
 export interface CheckoutOrchestratorProps {
   sessionId: string;
   customStepComponents?: CustomStepComponents;
+  labels?: CheckoutOrchestratorLabels;
   locale?: string;
   stream?: boolean;
   className?: string;
@@ -47,15 +62,40 @@ export interface CheckoutOrchestratorProps {
   onPaymentAction?: (payment: PendingPayment & { clientSecret: string }) => Promise<void>;
 }
 
+export function humanizeEvent(event: string): string {
+  const normalized = event
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-\s]+/g, ' ')
+    .toLowerCase();
+  if (!normalized) {
+    return event;
+  }
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+function resolveTransitionLabel(
+  transition: WorkflowTransition,
+  labels?: CheckoutOrchestratorLabels,
+): string {
+  const override =
+    labels?.transitions && Object.hasOwn(labels.transitions, transition.event)
+      ? labels.transitions[transition.event]
+      : undefined;
+  return override ?? transition.label ?? humanizeEvent(transition.event);
+}
+
 function PaymentActionPrompt({
   payment,
   disabled,
+  labels,
   onPaymentAction,
   confirmPayment,
   onError,
 }: {
   payment: PendingPayment;
   disabled: boolean;
+  labels?: CheckoutOrchestratorLabels;
   onPaymentAction: CheckoutOrchestratorProps['onPaymentAction'];
   confirmPayment: () => Promise<unknown>;
   onError: (message: string | null) => void;
@@ -87,9 +127,9 @@ function PaymentActionPrompt({
 
   return (
     <div data-kinetik-payment-action="true">
-      <p>Your bank needs you to verify this payment.</p>
+      <p>{labels?.paymentActionPrompt ?? 'Your bank needs you to verify this payment.'}</p>
       <button type="button" disabled={disabled || isVerifying} onClick={() => void verify()}>
-        Verify payment
+        {labels?.verifyPayment ?? 'Verify payment'}
       </button>
     </div>
   );
@@ -100,26 +140,39 @@ function DefaultPaymentAuthorizationStep({
   currentStep,
   availableTransitions,
   isTransitioning,
+  pendingPayment,
   dispatchEvent,
-}: CheckoutStepComponentProps) {
+  labels,
+  locale,
+}: CheckoutStepComponentProps & {
+  labels?: CheckoutOrchestratorLabels;
+  locale?: string;
+}) {
   const [paymentMethodId, setPaymentMethodId] = useState('pm_default_card');
   const quotedTotal =
     typeof session.context.quotedTotalMinor === 'number' ? session.context.quotedTotalMinor : null;
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
+  const hasPendingPayment = Boolean(pendingPayment);
 
   return (
     <div data-kinetik-step="payment_authorization">
-      <h3>{currentStep.title ?? 'Payment Authorization'}</h3>
+      <h3>
+        {currentStep.title ?? labels?.stepTitles?.payment_authorization ?? 'Payment Authorization'}
+      </h3>
       {currentStep.description ? <p>{currentStep.description}</p> : null}
       {quotedTotal !== null ? (
-        <p data-kinetik-amount="true">Amount: {formatMinorUnits(quotedTotal, currency)}</p>
+        <p data-kinetik-amount="true">
+          {labels?.amountPrefix ?? 'Amount'}: {formatMinorUnits(quotedTotal, currency, locale)}
+        </p>
       ) : null}
-      <label htmlFor={`pm-${session.id}`}>Payment Method ID</label>
+      <label htmlFor={`pm-${session.id}`}>
+        {labels?.paymentMethodLabel ?? 'Payment Method ID'}
+      </label>
       <input
         id={`pm-${session.id}`}
         type="text"
         value={paymentMethodId}
-        disabled={isTransitioning}
+        disabled={isTransitioning || hasPendingPayment}
         onChange={(e) => setPaymentMethodId(e.target.value)}
       />
       <div>
@@ -129,7 +182,7 @@ function DefaultPaymentAuthorizationStep({
             <button
               key={transition.event}
               type="button"
-              disabled={isTransitioning}
+              disabled={isTransitioning || (!isCancel && hasPendingPayment)}
               onClick={() => {
                 // Failures are shown by the orchestrator.
                 dispatchEvent(transition.event, isCancel ? undefined : { paymentMethodId }).catch(
@@ -137,7 +190,7 @@ function DefaultPaymentAuthorizationStep({
                 );
               }}
             >
-              {transition.event}
+              {resolveTransitionLabel(transition, labels)}
             </button>
           );
         })}
@@ -152,8 +205,14 @@ function DefaultStepView({
   availableTransitions,
   latestTelemetry,
   isTransitioning,
+  pendingPayment,
   dispatchEvent,
-}: CheckoutStepComponentProps) {
+  labels,
+  locale,
+}: CheckoutStepComponentProps & {
+  labels?: CheckoutOrchestratorLabels;
+  locale?: string;
+}) {
   const defaultTitleByType: Record<UiStepType, string> = {
     collect_inputs: 'Review Details',
     payment_authorization: 'Payment Authorization',
@@ -172,13 +231,18 @@ function DefaultStepView({
         ? session.context.capturedAmountMinor
         : null;
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
+  const hasPendingPayment = Boolean(pendingPayment);
 
   return (
     <div data-kinetik-step={currentStep.stepType}>
-      <h3>{currentStep.title ?? defaultTitleByType[currentStep.stepType]}</h3>
+      <h3>
+        {currentStep.title ??
+          labels?.stepTitles?.[currentStep.stepType] ??
+          defaultTitleByType[currentStep.stepType]}
+      </h3>
       {currentStep.description ? <p>{currentStep.description}</p> : null}
       <p>
-        State: <strong>{session.currentState}</strong>
+        {labels?.statePrefix ?? 'State'}: <strong>{session.currentState}</strong>
       </p>
       {latestTelemetry ? (
         <p data-kinetik-telemetry="true">
@@ -187,23 +251,27 @@ function DefaultStepView({
       ) : null}
       {finalCharge !== null ? (
         <p data-kinetik-final-charge="true">
-          Total charged: {formatMinorUnits(finalCharge, currency)}
+          {labels?.totalChargedPrefix ?? 'Total charged'}:{' '}
+          {formatMinorUnits(finalCharge, currency, locale)}
         </p>
       ) : null}
       {availableTransitions.length > 0 ? (
         <div>
-          {availableTransitions.map((transition) => (
-            <button
-              key={transition.event}
-              type="button"
-              disabled={isTransitioning}
-              onClick={() => {
-                dispatchEvent(transition.event).catch(() => {});
-              }}
-            >
-              {transition.event}
-            </button>
-          ))}
+          {availableTransitions.map((transition) => {
+            const isCancel = transition.event === 'CANCEL';
+            return (
+              <button
+                key={transition.event}
+                type="button"
+                disabled={isTransitioning || (!isCancel && hasPendingPayment)}
+                onClick={() => {
+                  dispatchEvent(transition.event).catch(() => {});
+                }}
+              >
+                {resolveTransitionLabel(transition, labels)}
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>
@@ -213,6 +281,8 @@ function DefaultStepView({
 export function CheckoutOrchestrator({
   sessionId,
   customStepComponents,
+  labels,
+  locale,
   stream = true,
   className,
   onEvent,
@@ -228,7 +298,7 @@ export function CheckoutOrchestrator({
         data-kinetik-component="checkout-orchestrator"
         aria-busy="true"
       >
-        <p>Loading checkout session...</p>
+        <p>{labels?.loading ?? 'Loading checkout session...'}</p>
       </section>
     );
   }
@@ -244,7 +314,7 @@ export function CheckoutOrchestrator({
   if (!state.session || !state.currentStep) {
     return (
       <section className={className} data-kinetik-component="checkout-orchestrator">
-        <p>No active checkout session.</p>
+        <p>{labels?.empty ?? 'No active checkout session.'}</p>
       </section>
     );
   }
@@ -259,6 +329,7 @@ export function CheckoutOrchestrator({
     latestTelemetry: state.latestTelemetry,
     connectionState: state.connectionState,
     isTransitioning: state.isTransitioning,
+    pendingPayment: state.pendingPayment,
     dispatchEvent: state.dispatchEvent,
   };
 
@@ -276,6 +347,7 @@ export function CheckoutOrchestrator({
         <PaymentActionPrompt
           payment={state.pendingPayment}
           disabled={state.isTransitioning}
+          labels={labels}
           onPaymentAction={onPaymentAction}
           confirmPayment={state.confirmPayment}
           onError={setActionError}
@@ -284,9 +356,9 @@ export function CheckoutOrchestrator({
       {CustomComponent ? (
         <CustomComponent {...stepProps} />
       ) : stepType === 'payment_authorization' ? (
-        <DefaultPaymentAuthorizationStep {...stepProps} />
+        <DefaultPaymentAuthorizationStep {...stepProps} labels={labels} locale={locale} />
       ) : (
-        <DefaultStepView {...stepProps} />
+        <DefaultStepView {...stepProps} labels={labels} locale={locale} />
       )}
     </section>
   );

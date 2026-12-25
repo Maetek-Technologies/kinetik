@@ -4,11 +4,27 @@ import {
   type ValidationIssue,
   validateProductInputs,
 } from '@maetek/kinetik-core';
-import { type FormEvent, useId, useState } from 'react';
+import { type ComponentType, type FormEvent, useId, useState } from 'react';
+
+export interface ProductFieldControlProps {
+  id: string;
+  name: string;
+  label: string;
+  schema: JsonSchemaProperty;
+  value: unknown;
+  onChange: (nextValue: unknown) => void;
+  required: boolean;
+  disabled: boolean;
+  error?: string;
+  product: Product;
+}
+
+export type CustomProductFieldComponents = Record<string, ComponentType<ProductFieldControlProps>>;
 
 export interface DynamicProductConfiguratorProps {
   product: Product;
   initialValues?: Record<string, unknown>;
+  customFieldComponents?: CustomProductFieldComponents;
   onChange?: (values: Record<string, unknown>) => void;
   onSubmit?: (values: Record<string, unknown>) => void;
   submitLabel?: string;
@@ -32,12 +48,10 @@ function buildInitialState(
 ): Record<string, unknown> {
   const state: Record<string, unknown> = {};
   for (const [key, prop] of Object.entries(product.inputSchema.properties)) {
-    if (initialValues && Object.hasOwn(initialValues, key)) {
+    if (initialValues && Object.hasOwn(initialValues, key) && initialValues[key] !== undefined) {
       state[key] = initialValues[key];
     } else if (prop.default !== undefined) {
       state[key] = prop.default;
-    } else if (prop.format === 'coordinates') {
-      state[key] = { lat: 0, lng: 0 };
     } else if (prop.type === 'boolean') {
       state[key] = false;
     } else if (prop.type === 'integer' || prop.type === 'number') {
@@ -49,9 +63,31 @@ function buildInitialState(
   return state;
 }
 
+function resolveCustomFieldComponent(
+  customFieldComponents: CustomProductFieldComponents | undefined,
+  key: string,
+  widget: string | undefined,
+  format: string | undefined,
+): ComponentType<ProductFieldControlProps> | undefined {
+  if (!customFieldComponents) {
+    return undefined;
+  }
+  if (Object.hasOwn(customFieldComponents, key)) {
+    return customFieldComponents[key];
+  }
+  if (widget && Object.hasOwn(customFieldComponents, widget)) {
+    return customFieldComponents[widget];
+  }
+  if (format && Object.hasOwn(customFieldComponents, format)) {
+    return customFieldComponents[format];
+  }
+  return undefined;
+}
+
 export function DynamicProductConfigurator({
   product,
   initialValues,
+  customFieldComponents,
   onChange,
   onSubmit,
   submitLabel = 'Continue',
@@ -65,7 +101,12 @@ export function DynamicProductConfigurator({
   const [errors, setErrors] = useState<ValidationIssue[]>([]);
 
   const updateField = (key: string, nextValue: unknown) => {
-    const next = { ...values, [key]: nextValue };
+    const next = { ...values };
+    if (nextValue === undefined) {
+      delete next[key];
+    } else {
+      next[key] = nextValue;
+    }
     setValues(next);
     setErrors((prev) =>
       prev.filter((issue) => issue.path !== key && !issue.path.startsWith(`${key}.`)),
@@ -111,12 +152,52 @@ export function DynamicProductConfigurator({
         const fieldError = getFieldError(key);
         const currentValue = values[key];
 
+        const CustomField = resolveCustomFieldComponent(
+          customFieldComponents,
+          key,
+          widget,
+          schema.format,
+        );
+
+        if (CustomField) {
+          return (
+            <div
+              key={key}
+              data-kinetik-field={key}
+              data-kinetik-widget={widget ?? schema.format ?? 'custom'}
+              data-kinetik-custom-field="true"
+            >
+              <CustomField
+                id={fieldId}
+                name={key}
+                label={label}
+                schema={schema}
+                value={currentValue}
+                onChange={(nextValue) => updateField(key, nextValue)}
+                required={required}
+                disabled={disabled}
+                error={fieldError}
+                product={product}
+              />
+              {fieldError ? <p role="alert">{fieldError}</p> : null}
+            </div>
+          );
+        }
+
         if (schema.format === 'coordinates' || widget === 'map_pin') {
           const coords = (
-            typeof currentValue === 'object' && currentValue !== null
-              ? currentValue
-              : { lat: 0, lng: 0 }
+            typeof currentValue === 'object' && currentValue !== null ? currentValue : {}
           ) as { lat?: number; lng?: number };
+
+          const updateCoordinateAxis = (axis: 'lat' | 'lng', raw: string) => {
+            const parsed = raw === '' ? undefined : Number(raw);
+            const nextCoords = { ...coords, [axis]: parsed };
+            if (nextCoords.lat === undefined && nextCoords.lng === undefined) {
+              updateField(key, undefined);
+            } else {
+              updateField(key, nextCoords);
+            }
+          };
 
           return (
             <fieldset key={key} data-kinetik-field={key} data-kinetik-widget="coordinates">
@@ -132,12 +213,7 @@ export function DynamicProductConfigurator({
                   step="any"
                   value={coords.lat ?? ''}
                   disabled={disabled}
-                  onChange={(e) =>
-                    updateField(key, {
-                      ...coords,
-                      lat: e.target.value === '' ? undefined : Number(e.target.value),
-                    })
-                  }
+                  onChange={(e) => updateCoordinateAxis('lat', e.target.value)}
                 />
               </div>
               <div>
@@ -148,12 +224,7 @@ export function DynamicProductConfigurator({
                   step="any"
                   value={coords.lng ?? ''}
                   disabled={disabled}
-                  onChange={(e) =>
-                    updateField(key, {
-                      ...coords,
-                      lng: e.target.value === '' ? undefined : Number(e.target.value),
-                    })
-                  }
+                  onChange={(e) => updateCoordinateAxis('lng', e.target.value)}
                 />
               </div>
               {fieldError ? <p role="alert">{fieldError}</p> : null}
