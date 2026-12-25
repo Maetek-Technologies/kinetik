@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-get-queue-status"
+description = "Enables the get_queue_status command without any pre-configured scope."
+commands.allow = ["get_queue_status"]
+
+[[permission]]
+identifier = "deny-get-queue-status"
+description = "Denies the get_queue_status command without any pre-configured scope."
+commands.deny = ["get_queue_status"]

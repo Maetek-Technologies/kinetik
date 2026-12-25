@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "ack_command",
     "record_command_attempt",
     "clear_commands",
+    "get_queue_status",
 ];
 
 fn main() {
