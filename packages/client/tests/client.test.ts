@@ -619,4 +619,46 @@ describe('@maetek/kinetik-client', () => {
     expect(customerErrors[0]).toBeInstanceOf(KinetikClientError);
     expect((customerErrors[0] as KinetikClientError).status).toBe(403);
   });
+
+  it('retrieves stored quotes via getQuote and exposes quoteSummary on createSession and getSession', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const quoteInputs = { origin: PICKUP, destination: DROPOFF, vehicleTier: 'xl' };
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: quoteInputs,
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+
+    const fetchedQuote = await customer.getQuote(quote.id);
+    expect(fetchedQuote.quote.id).toBe(quote.id);
+    expect(fetchedQuote.quote.cartContext.inputs).toEqual(quoteInputs);
+
+    // Unassigned operator before session exists gets 404 QUOTE_NOT_FOUND
+    await expect(operator.getQuote(quote.id)).rejects.toMatchObject({
+      status: 404,
+      code: 'QUOTE_NOT_FOUND',
+    });
+
+    const created = await customer.createSession({ quoteId: quote.id });
+    expect(created.quoteSummary).toEqual({
+      id: quote.id,
+      productSlug: 'city-ride',
+      inputs: quoteInputs,
+      subtotalMinor: 1000,
+      totalMinor: 1000,
+      currency: 'USD',
+    });
+
+    const fetchedSession = await customer.getSession(created.session.id);
+    expect(fetchedSession.quoteSummary).toEqual(created.quoteSummary);
+  });
 });

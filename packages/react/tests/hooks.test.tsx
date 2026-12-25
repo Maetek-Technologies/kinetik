@@ -373,4 +373,78 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(confirmed.session.currentState).toBe('PreAuthHold');
     });
   });
+
+  it('hydrates latestTelemetry immediately from persisted session.latestTelemetry on initial load and session.snapshot', async () => {
+    const { customerClient, operatorClient, wrapper } = await createTestEnv();
+
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    await customerClient.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+
+    // Publish telemetry BEFORE mounting useCheckoutSession
+    await operatorClient.publishTelemetry(session.id, {
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+
+    // 1. Mount without SSE (stream: false) -> hydrates latestTelemetry from client.getSession
+    const { result: nonStreamResult, unmount: unmountNonStream } = renderHook(
+      () => useCheckoutSession(session.id, { stream: false }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(nonStreamResult.current.isLoading).toBe(false);
+    });
+    expect(nonStreamResult.current.latestTelemetry?.type).toBe('session.telemetry');
+    expect(nonStreamResult.current.latestTelemetry?.sessionId).toBe(session.id);
+    expect(nonStreamResult.current.latestTelemetry?.data).toMatchObject({
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+    unmountNonStream();
+
+    // 2. Mount with SSE (stream: true) while getSession is pending -> hydrates directly from SSE session.snapshot
+    let releaseGetSession!: () => void;
+    const holdGetSession = new Promise<void>((resolve) => {
+      releaseGetSession = resolve;
+    });
+    const origGetSession = customerClient.getSession.bind(customerClient);
+    vi.spyOn(customerClient, 'getSession').mockImplementationOnce(async (id, opts) => {
+      await holdGetSession;
+      return origGetSession(id, opts);
+    });
+
+    const { result: streamResult } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(streamResult.current.connectionState).toBe('open');
+      expect(streamResult.current.latestTelemetry?.type).toBe('session.telemetry');
+    });
+    expect(streamResult.current.isLoading).toBe(true);
+    expect(streamResult.current.latestTelemetry?.data).toMatchObject({
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+
+    releaseGetSession();
+    await waitFor(() => {
+      expect(streamResult.current.isLoading).toBe(false);
+    });
+    expect(streamResult.current.quoteSummary?.inputs).toEqual({
+      origin: PICKUP,
+      destination: DROPOFF,
+      vehicleTier: 'standard',
+    });
+  });
 });

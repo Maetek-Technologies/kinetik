@@ -1,5 +1,6 @@
 import type {
   CheckoutSession,
+  CurrencyCode,
   EventBusAdapter,
   PaymentAdapter,
   PaymentIntentStatus,
@@ -49,6 +50,15 @@ export interface ExecutedEffectRecord {
   type: WorkflowEffectType;
   status: 'executed' | 'skipped';
   details?: Record<string, unknown>;
+}
+
+export interface SessionQuoteSummary {
+  id: string;
+  productSlug: string;
+  inputs: Record<string, unknown>;
+  subtotalMinor: number;
+  totalMinor: number;
+  currency: CurrencyCode;
 }
 
 export interface EffectExecutionContext {

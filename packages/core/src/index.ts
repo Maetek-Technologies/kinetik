@@ -161,6 +161,8 @@ export {
   type SessionPaymentKind,
   SessionPaymentKindSchema,
   SessionPaymentStatusSchema,
+  type SessionTelemetrySnapshot,
+  SessionTelemetrySnapshotSchema,
   type TransitionHistoryEntry,
   TransitionHistoryEntrySchema,
   type UiStep,

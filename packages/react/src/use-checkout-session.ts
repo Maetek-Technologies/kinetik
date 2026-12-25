@@ -4,6 +4,7 @@ import {
   KinetikClientError,
   type PendingPayment,
   type RequestOptions,
+  type SessionQuoteSummary,
   type StreamConnectionState,
 } from '@maetek/kinetik-client';
 import type {
@@ -26,6 +27,7 @@ export interface UseCheckoutSessionResult {
   availableTransitions: WorkflowTransition[];
   /** Set while a payment waits for the customer to authenticate. */
   pendingPayment: PendingPayment | null;
+  quoteSummary: SessionQuoteSummary | null;
   latestTelemetry: KinetikStreamEvent | null;
   streamEvents: KinetikStreamEvent[];
   connectionState: StreamConnectionState;
@@ -51,6 +53,47 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+function telemetryEventFromSession(
+  incomingSession: CheckoutSession,
+  snapshotEventId?: string,
+): KinetikStreamEvent | null {
+  const persisted = incomingSession.latestTelemetry;
+  if (!persisted) {
+    return null;
+  }
+  return {
+    id: snapshotEventId ?? `telemetry_${incomingSession.id}_${persisted.timestamp}`,
+    type: 'session.telemetry',
+    tenantId: incomingSession.tenantId,
+    sessionId: incomingSession.id,
+    timestamp: persisted.timestamp,
+    data: persisted.data,
+  };
+}
+
+function mergeHydratedTelemetry(
+  prev: KinetikStreamEvent | null,
+  incomingSession: CheckoutSession,
+  snapshotEventId?: string,
+): KinetikStreamEvent | null {
+  const hydrated = telemetryEventFromSession(incomingSession, snapshotEventId);
+  if (prev && prev.sessionId !== incomingSession.id) {
+    return hydrated;
+  }
+  if (!hydrated) {
+    return prev;
+  }
+  if (!prev) {
+    return hydrated;
+  }
+  const prevMs = Date.parse(prev.timestamp);
+  const nextMs = Date.parse(hydrated.timestamp);
+  if (Number.isFinite(prevMs) && Number.isFinite(nextMs)) {
+    return nextMs > prevMs ? hydrated : prev;
+  }
+  return hydrated.timestamp > prev.timestamp ? hydrated : prev;
+}
+
 export function useCheckoutSession(
   sessionId: string | null | undefined,
   options: UseCheckoutSessionOptions = {},
@@ -64,6 +107,7 @@ export function useCheckoutSession(
   const [currentStep, setCurrentStep] = useState<UiStep | null>(null);
   const [availableTransitions, setAvailableTransitions] = useState<WorkflowTransition[]>([]);
   const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null);
+  const [quoteSummary, setQuoteSummary] = useState<SessionQuoteSummary | null>(null);
   const [latestTelemetry, setLatestTelemetry] = useState<KinetikStreamEvent | null>(null);
   const [streamEvents, setStreamEvents] = useState<KinetikStreamEvent[]>([]);
   const [connectionState, setConnectionState] = useState<StreamConnectionState>('closed');
@@ -78,6 +122,7 @@ export function useCheckoutSession(
         setCurrentStep(null);
         setAvailableTransitions([]);
         setPendingPayment(null);
+        setQuoteSummary(null);
         setLatestTelemetry(null);
         setStreamEvents([]);
         setError(null);
@@ -95,6 +140,8 @@ export function useCheckoutSession(
           setCurrentStep(res.currentStep);
           setAvailableTransitions(res.availableTransitions);
           setPendingPayment(res.pendingPayment);
+          setQuoteSummary(res.quoteSummary ?? null);
+          setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, res.session));
         }
       } catch (err) {
         if (!signal?.aborted && !isAbortError(err)) {
@@ -128,7 +175,9 @@ export function useCheckoutSession(
       onEvent: (event) => {
         setStreamEvents((prev) => [...prev, event]);
         if (event.type === 'session.snapshot' && event.data.session) {
-          setSession(event.data.session as CheckoutSession);
+          const snapshotSession = event.data.session as CheckoutSession;
+          setSession(snapshotSession);
+          setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, snapshotSession, event.id));
         } else if (event.type === 'session.telemetry') {
           setLatestTelemetry(event);
         } else if (
@@ -205,6 +254,8 @@ export function useCheckoutSession(
         setCurrentStep(res.currentStep);
         setAvailableTransitions(res.availableTransitions);
         setPendingPayment(res.pendingPayment);
+        setQuoteSummary(res.quoteSummary ?? null);
+        setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, res.session));
         return res;
       } catch (err) {
         const normalized = err instanceof Error ? err : new Error(String(err));
@@ -227,6 +278,7 @@ export function useCheckoutSession(
     currentStep,
     availableTransitions,
     pendingPayment,
+    quoteSummary,
     latestTelemetry,
     streamEvents,
     connectionState,

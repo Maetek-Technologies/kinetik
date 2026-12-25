@@ -428,6 +428,13 @@ export const SessionPaymentEntrySchema = z.object({
 
 export type SessionPaymentEntry = z.infer<typeof SessionPaymentEntrySchema>;
 
+export const SessionTelemetrySnapshotSchema = z.object({
+  timestamp: z.string().min(1),
+  data: z.record(z.string(), z.unknown()),
+});
+
+export type SessionTelemetrySnapshot = z.infer<typeof SessionTelemetrySnapshotSchema>;
+
 /**
  * Journal of a transition whose side effects have started but whose outcome is not committed yet.
  * It is persisted before any effect runs, so a crash or timeout can be resumed with the same
@@ -464,6 +471,7 @@ export const PendingTransitionSchema = z.object({
     operatorId: z.string().min(1).optional(),
     stateEnteredAt: z.string().min(1).optional(),
     stateTimeoutAt: z.string().min(1).nullable().optional(),
+    latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
     context: z.record(z.string(), z.unknown()),
     history: z.array(TransitionHistoryEntrySchema),
     processedIdempotencyKeys: z.array(z.string()),
@@ -493,6 +501,8 @@ export const CheckoutSessionSchema = z.object({
   stateEnteredAt: z.string().min(1).optional(),
   /** ISO-8601 deadline when `currentState`'s declarative timeout becomes due, or null if none. */
   stateTimeoutAt: z.string().min(1).nullable().optional(),
+  /** Most recent operator/driver telemetry ping persisted for snapshot and reload hydration. */
+  latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
   context: z.record(z.string(), z.unknown()),
   history: z.array(TransitionHistoryEntrySchema),
   processedIdempotencyKeys: z.array(z.string()),

@@ -30,6 +30,7 @@ import type {
   EstimateQuoteResponse,
   FetchLike,
   GetCustomerResponse,
+  GetQuoteResponse,
   GetSessionResponse,
   HealthResponse,
   KinetikClientConfig,
@@ -453,6 +454,12 @@ export class KinetikClient {
   ): Promise<CreateQuoteResponse> {
     return this.request<CreateQuoteResponse>('POST', '/v1/quotes', {
       body: input,
+      options,
+    });
+  }
+
+  async getQuote(quoteId: string, options?: RequestOptions): Promise<GetQuoteResponse> {
+    return this.request<GetQuoteResponse>('GET', `/v1/quotes/${encodeURIComponent(quoteId)}`, {
       options,
     });
   }

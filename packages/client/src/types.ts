@@ -1,6 +1,7 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
+  CurrencyCode,
   Customer,
   CustomerProfile,
   CustomerStatus,
@@ -98,6 +99,19 @@ export interface CreateQuoteResponse {
   quote: StoredQuote;
 }
 
+export interface GetQuoteResponse {
+  quote: StoredQuote;
+}
+
+export interface SessionQuoteSummary {
+  id: string;
+  productSlug: string;
+  inputs: Record<string, unknown>;
+  subtotalMinor: number;
+  totalMinor: number;
+  currency: CurrencyCode;
+}
+
 export interface EstimateQuoteRequest {
   tenantId?: string;
   productSlug?: string;
@@ -134,6 +148,7 @@ export interface CreateSessionResponse {
   currentStep: UiStep | null;
   availableTransitions: WorkflowTransition[];
   effectsExecuted: ExecutedEffectSummary[];
+  quoteSummary: SessionQuoteSummary | null;
 }
 
 export interface GetSessionResponse {
@@ -141,6 +156,7 @@ export interface GetSessionResponse {
   currentStep: UiStep | null;
   availableTransitions: WorkflowTransition[];
   pendingPayment: PendingPayment | null;
+  quoteSummary: SessionQuoteSummary | null;
 }
 
 export interface ListSessionsResponse {
