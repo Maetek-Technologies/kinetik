@@ -73,12 +73,47 @@ function serializeCustomerMetadata(
   return result;
 }
 
+const CARD_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  insufficient_funds: 'Your card has insufficient funds. Please try another payment method.',
+  expired_card: 'Your card has expired. Please use a different card.',
+  incorrect_cvc: "Your card's security code (CVC) is incorrect. Please check and try again.",
+  invalid_cvc: "Your card's security code (CVC) is invalid. Please check and try again.",
+  incorrect_number: 'Your card number is incorrect. Please check and try again.',
+  invalid_number: 'Your card number is invalid. Please check and try again.',
+  invalid_expiry_month: "Your card's expiration month is invalid. Please check and try again.",
+  invalid_expiry_year: "Your card's expiration year is invalid. Please check and try again.",
+  incorrect_zip: "Your card's postal code failed validation. Please check and try again.",
+  authentication_required: 'Additional authentication is required for this card. Please try again.',
+  processing_error: 'An error occurred while processing your card. Please try again.',
+  card_velocity_exceeded: 'Your card has exceeded its spending or transaction limit.',
+  currency_not_supported: 'Your card does not support this currency. Please use a different card.',
+  card_declined: 'Your card was declined. Please try another payment method.',
+};
+
+const DEFAULT_CARD_ERROR_MESSAGE = 'Your card was declined. Please try another payment method.';
+
+function getStripeErrorType(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const err = error as { type?: unknown };
+  return typeof err.type === 'string' ? err.type : undefined;
+}
+
 function getStripeErrorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) {
     return undefined;
   }
   const err = error as { code?: unknown; type?: unknown };
   return typeof err.code === 'string' ? err.code : undefined;
+}
+
+function getStripeDeclineCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const err = error as { decline_code?: unknown };
+  return typeof err.decline_code === 'string' ? err.decline_code : undefined;
 }
 
 function getStripeStatusCode(error: unknown): number | undefined {
@@ -89,16 +124,58 @@ function getStripeStatusCode(error: unknown): number | undefined {
   return typeof err.statusCode === 'number' ? err.statusCode : undefined;
 }
 
+function attachCause(error: KinetikError, cause: unknown): KinetikError {
+  if (cause !== undefined) {
+    Object.defineProperty(error, 'cause', {
+      value: cause,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return error;
+}
+
+function buildStripeErrorDetails(
+  operation: string,
+  code: string | undefined,
+  statusCode: number | undefined,
+  declineCode?: string,
+): Record<string, unknown> {
+  return {
+    operation,
+    ...(code ? { stripeCode: code } : {}),
+    ...(declineCode ? { declineCode } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+  };
+}
+
+function isStripeCardError(error: unknown, type: string | undefined): boolean {
+  return type === 'StripeCardError' || error instanceof Stripe.errors.StripeCardError;
+}
+
+function getSafeCardErrorMessage(
+  code: string | undefined,
+  declineCode: string | undefined,
+): string {
+  if (declineCode && Object.hasOwn(CARD_ERROR_MESSAGES, declineCode)) {
+    return CARD_ERROR_MESSAGES[declineCode] as string;
+  }
+  if (code && Object.hasOwn(CARD_ERROR_MESSAGES, code)) {
+    return CARD_ERROR_MESSAGES[code] as string;
+  }
+  return DEFAULT_CARD_ERROR_MESSAGE;
+}
+
 /**
  * True when Stripe may have carried out the request even though we got an error: connection
  * failures, 5xx, concurrent use of an idempotency key, and errors we cannot identify.
  */
 function isIndeterminateStripeError(
-  error: unknown,
+  type: string | undefined,
   code: string | undefined,
   statusCode: number | undefined,
 ): boolean {
-  const type = (error as { type?: unknown } | null)?.type;
   if (type === 'StripeConnectionError' || type === 'StripeAPIError') {
     return true;
   }
@@ -112,38 +189,72 @@ function mapStripeError(operation: string, error: unknown): KinetikError {
   if (error instanceof KinetikError) {
     return error;
   }
+  const type = getStripeErrorType(error);
   const code = getStripeErrorCode(error);
+  const declineCode = getStripeDeclineCode(error);
   const statusCode = getStripeStatusCode(error);
-  const message = error instanceof Error ? error.message : `Stripe ${operation} failed`;
+  const rawMessage = error instanceof Error ? error.message : '';
 
   if (code === 'resource_missing' || statusCode === 404) {
-    return new KinetikError('PAYMENT_NOT_FOUND', message, {
-      operation,
-      stripeCode: code,
-    });
+    return attachCause(
+      new KinetikError(
+        'PAYMENT_NOT_FOUND',
+        'Payment resource was not found',
+        buildStripeErrorDetails(operation, code, statusCode),
+      ),
+      error,
+    );
   }
 
-  if (statusCode === 400 && /not eligible for the requested card features/i.test(message)) {
-    return new KinetikError('PAYMENT_CONFIGURATION_ERROR', message, {
-      operation,
-      stripeCode: code,
-      statusCode,
-    });
+  if (statusCode === 400 && /not eligible for the requested card features/i.test(rawMessage)) {
+    return attachCause(
+      new KinetikError(
+        'PAYMENT_CONFIGURATION_ERROR',
+        'Payment provider account is not eligible for the requested card features',
+        buildStripeErrorDetails(operation, code, statusCode),
+      ),
+      error,
+    );
   }
 
-  if (isIndeterminateStripeError(error, code, statusCode)) {
-    return new KinetikError('PAYMENT_INDETERMINATE', message, {
-      operation,
-      stripeCode: code,
-      statusCode,
-    });
+  if (type === 'StripeAuthenticationError' || type === 'StripePermissionError') {
+    return attachCause(
+      new KinetikError(
+        'PAYMENT_CONFIGURATION_ERROR',
+        'Payment provider authentication failed',
+        buildStripeErrorDetails(operation, code, statusCode),
+      ),
+      error,
+    );
   }
 
-  return new KinetikError('PAYMENT_FAILED', message, {
-    operation,
-    stripeCode: code,
-    statusCode,
-  });
+  if (isIndeterminateStripeError(type, code, statusCode)) {
+    return attachCause(
+      new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        'Payment provider request could not be confirmed; please retry',
+        buildStripeErrorDetails(operation, code, statusCode),
+      ),
+      error,
+    );
+  }
+
+  if (isStripeCardError(error, type)) {
+    return new KinetikError(
+      'PAYMENT_FAILED',
+      getSafeCardErrorMessage(code, declineCode),
+      buildStripeErrorDetails(operation, code, statusCode, declineCode),
+    );
+  }
+
+  return attachCause(
+    new KinetikError(
+      'PAYMENT_FAILED',
+      'Payment could not be processed',
+      buildStripeErrorDetails(operation, code, statusCode),
+    ),
+    error,
+  );
 }
 
 function extractRefundedAmount(intent: StripePaymentIntentLike, fallback = 0): number {
@@ -265,10 +376,11 @@ export class StripePaymentAdapter implements PaymentAdapter {
     }
     const current = await this.client.paymentIntents.retrieve(intent.id);
     if (current.status === 'processing') {
-      throw new KinetikError('PAYMENT_INDETERMINATE', 'Stripe is still processing this payment', {
-        operation,
-        paymentIntentId: intent.id,
-      });
+      throw new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        'Payment provider is still processing this payment',
+        { operation },
+      );
     }
     return current;
   }
@@ -286,8 +398,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
     if (operation === 'createHold' && intent.status === 'succeeded') {
       throw new KinetikError(
         'PAYMENT_INDETERMINATE',
-        'Stripe hold settled immediately instead of requiring capture; manual reconciliation required',
-        { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
+        'Payment hold settled immediately instead of requiring capture; manual reconciliation required',
+        { operation, stripeStatus: intent.status },
       );
     }
     try {
@@ -298,8 +410,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
     }
     throw new KinetikError(
       'PAYMENT_FAILED',
-      `Stripe payment did not complete (status "${intent.status}")`,
-      { operation, paymentIntentId: intent.id, stripeStatus: intent.status },
+      `Payment did not complete (status "${intent.status}")`,
+      { operation, stripeStatus: intent.status },
     );
   }
 
@@ -347,10 +459,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
         });
         const intentTenantId = current.metadata?.[TENANT_META_KEY];
         if (intentTenantId && intentTenantId !== input.tenantId) {
-          throw new KinetikError(
-            'PAYMENT_NOT_FOUND',
-            `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
-          );
+          throw new KinetikError('PAYMENT_NOT_FOUND', 'Payment intent not found');
         }
 
         // Already captured on an earlier interrupted attempt (e.g. response lost before commit).
@@ -484,31 +593,37 @@ export class StripePaymentAdapter implements PaymentAdapter {
         }
 
         if (incrementDeclinedError) {
-          throw new KinetikError(
-            'PAYMENT_INCREMENT_DECLINED',
-            `Incremental authorization declined for ${input.amountMinor} (authorized ${current.amount}): ${incrementDeclinedError.message}`,
-            {
-              operation: 'incrementAuthorization',
-              paymentIntentId: input.paymentIntentId,
-              authorizedAmountMinor: current.amount,
-              requestedAmountMinor: input.amountMinor,
-              stripeCode: incrementDeclinedError.details?.stripeCode,
-            },
+          throw attachCause(
+            new KinetikError(
+              'PAYMENT_INCREMENT_DECLINED',
+              `Incremental authorization declined for ${input.amountMinor} (authorized ${current.amount})`,
+              {
+                operation: 'incrementAuthorization',
+                authorizedAmountMinor: current.amount,
+                requestedAmountMinor: input.amountMinor,
+                ...(incrementDeclinedError.details?.stripeCode
+                  ? { stripeCode: incrementDeclinedError.details.stripeCode }
+                  : {}),
+              },
+            ),
+            incrementDeclinedError.cause,
           );
         }
 
-        throw new KinetikError(
-          'PAYMENT_INCREMENT_UNAVAILABLE',
-          `Cannot capture ${input.amountMinor} above authorized hold ${current.amount}; incremental authorization and overcapture are unavailable`,
-          {
-            operation: 'capture',
-            paymentIntentId: input.paymentIntentId,
-            authorizedAmountMinor: current.amount,
-            requestedAmountMinor: input.amountMinor,
-            ...(overcaptureError?.details?.stripeCode
-              ? { stripeCode: overcaptureError.details.stripeCode }
-              : {}),
-          },
+        throw attachCause(
+          new KinetikError(
+            'PAYMENT_INCREMENT_UNAVAILABLE',
+            `Cannot capture ${input.amountMinor} above authorized hold ${current.amount}; incremental authorization and overcapture are unavailable`,
+            {
+              operation: 'capture',
+              authorizedAmountMinor: current.amount,
+              requestedAmountMinor: input.amountMinor,
+              ...(overcaptureError?.details?.stripeCode
+                ? { stripeCode: overcaptureError.details.stripeCode }
+                : {}),
+            },
+          ),
+          overcaptureError?.cause,
         );
       }
 

@@ -1292,10 +1292,25 @@ export class Kinetik {
     };
   }
 
+  private shouldReportError(err: unknown, status: number): boolean {
+    if (status >= 500) {
+      return true;
+    }
+    if (err instanceof KinetikError) {
+      if (err.code === 'PAYMENT_CONFIGURATION_ERROR' || err.code === 'PAYMENT_INDETERMINATE') {
+        return true;
+      }
+      if (err.code.startsWith('PAYMENT_') && err.cause !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private registerErrorHandling(): void {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
-      if (mapped.status === 500) {
+      if (this.shouldReportError(err, mapped.status)) {
         this.notifyOnError(err, {
           method: c.req.method,
           path: c.req.path,

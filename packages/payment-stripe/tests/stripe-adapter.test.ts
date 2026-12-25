@@ -1400,3 +1400,370 @@ describe('StripePaymentAdapter.parseWebhook', () => {
     );
   });
 });
+
+describe('StripePaymentAdapter error sanitization', () => {
+  const holdInput = {
+    tenantId: 'tnt_secret_tenant',
+    sessionId: 'sess_abc123',
+    amountMinor: 2500,
+    currency: 'USD' as const,
+    paymentMethodId: 'pm_secret_card',
+    idempotencyKey: 'sess_abc123:CREATE_PAYMENT_HOLD:0',
+  };
+
+  it.each([
+    [
+      'StripeInvalidRequestError (resource_missing)',
+      () =>
+        stripeHttpError('No such customer: cus_leak999 on pi_leak888', {
+          type: 'StripeInvalidRequestError',
+          code: 'resource_missing',
+          statusCode: 404,
+        }),
+      'PAYMENT_NOT_FOUND',
+      404,
+    ],
+    [
+      'StripeInvalidRequestError (400)',
+      () =>
+        stripeHttpError(
+          'Cannot confirm pi_leak888 with pm_leak777 for cus_leak999 (sess_abc123:CREATE_PAYMENT_HOLD:0)',
+          {
+            type: 'StripeInvalidRequestError',
+            code: 'payment_intent_invalid_parameter',
+            statusCode: 400,
+          },
+        ),
+      'PAYMENT_FAILED',
+      402,
+    ],
+    [
+      'StripeIdempotencyError',
+      () =>
+        stripeHttpError(
+          'Keys for idempotent requests can only be used with the same parameters they were first used with (sess_abc123:CREATE_PAYMENT_HOLD:0)',
+          {
+            type: 'StripeIdempotencyError',
+            code: 'idempotency_error',
+            statusCode: 400,
+          },
+        ),
+      'PAYMENT_FAILED',
+      402,
+    ],
+    [
+      'StripeAPIError',
+      () =>
+        stripeHttpError('Internal Stripe failure on pi_leak888 for cus_leak999', {
+          type: 'StripeAPIError',
+          code: 'api_error',
+          statusCode: 500,
+        }),
+      'PAYMENT_INDETERMINATE',
+      503,
+    ],
+    [
+      'StripeConnectionError',
+      () =>
+        stripeHttpError('Connection reset talking to Stripe for pm_leak777', {
+          type: 'StripeConnectionError',
+          code: 'connection_error',
+          statusCode: 0,
+        }),
+      'PAYMENT_INDETERMINATE',
+      503,
+    ],
+    [
+      'StripeAuthenticationError',
+      () =>
+        stripeHttpError('Invalid API Key provided: sk_live_leak123 for cus_leak999', {
+          type: 'StripeAuthenticationError',
+          code: 'invalid_api_key',
+          statusCode: 401,
+        }),
+      'PAYMENT_CONFIGURATION_ERROR',
+      502,
+    ],
+  ])(
+    'sanitizes %s while preserving raw error on non-enumerable cause',
+    async (_label, makeError, expectedCode, expectedStatus) => {
+      const { client } = createMockStripeClient();
+      const rawError = makeError();
+      client.paymentIntents.create = vi.fn(async () => {
+        throw rawError;
+      });
+      const adapter = new StripePaymentAdapter({ client });
+
+      let thrown: unknown;
+      try {
+        await adapter.createHold(holdInput);
+      } catch (err) {
+        thrown = err;
+      }
+
+      expect(thrown).toBeInstanceOf(KinetikError);
+      const err = thrown as KinetikError;
+      expect(err.code).toBe(expectedCode);
+      expect(err.cause).toBe(rawError);
+      expect(Object.keys(err)).not.toContain('cause');
+      expect(JSON.stringify(err)).not.toContain('cause');
+
+      const mapped = mapErrorToHttp(err);
+      expect(mapped.status).toBe(expectedStatus);
+      const serialized = JSON.stringify(mapped.body);
+      expect(serialized).not.toContain('cus_leak999');
+      expect(serialized).not.toContain('pi_leak888');
+      expect(serialized).not.toContain('pm_leak777');
+      expect(serialized).not.toContain('sk_live_leak123');
+      expect(serialized).not.toContain('sess_abc123:CREATE_PAYMENT_HOLD:0');
+      expect(serialized).not.toContain(rawError.message);
+      expect(serialized).not.toContain('cause');
+    },
+  );
+
+  it('sanitizes StripeConnectionError even when statusCode is undefined', async () => {
+    const { client } = createMockStripeClient();
+    const rawError = Object.assign(new Error('socket hang up for pm_leak777'), {
+      type: 'StripeConnectionError',
+    });
+    client.paymentIntents.create = vi.fn(async () => {
+      throw rawError;
+    });
+    const adapter = new StripePaymentAdapter({ client });
+
+    let thrown: unknown;
+    try {
+      await adapter.createHold(holdInput);
+    } catch (err) {
+      thrown = err;
+    }
+
+    const err = thrown as KinetikError;
+    expect(err.code).toBe('PAYMENT_INDETERMINATE');
+    expect(err.cause).toBe(rawError);
+    expect(JSON.stringify(mapErrorToHttp(err).body)).not.toContain('pm_leak777');
+    expect(JSON.stringify(mapErrorToHttp(err).body)).not.toContain('socket hang up');
+  });
+
+  it.each([
+    [{ code: 'card_declined', decline_code: 'insufficient_funds' }, /insufficient funds/i],
+    [{ code: 'insufficient_funds' }, /insufficient funds/i],
+    [{ code: 'expired_card' }, /expired/i],
+    [{ code: 'incorrect_cvc' }, /security code|cvc/i],
+    [{ code: 'incorrect_number' }, /card number/i],
+    [{ code: 'authentication_required' }, /authentication/i],
+    [{ code: 'processing_error' }, /processing/i],
+    [{ code: 'card_declined' }, /declined/i],
+  ])(
+    'maps genuine StripeCardError %j to a customer-safe message scrubbed of internal IDs',
+    async (fields, messagePattern) => {
+      const { client } = createMockStripeClient();
+      const rawError = Object.assign(
+        new Error(
+          'Declined for cus_leak999 pi_leak888 pm_leak777 sess_abc123:CREATE_PAYMENT_HOLD:0',
+        ),
+        {
+          type: 'StripeCardError',
+          statusCode: 402,
+          ...fields,
+        },
+      );
+      client.paymentIntents.create = vi.fn(async () => {
+        throw rawError;
+      });
+      const adapter = new StripePaymentAdapter({ client });
+
+      let thrown: unknown;
+      try {
+        await adapter.createHold(holdInput);
+      } catch (err) {
+        thrown = err;
+      }
+
+      expect(thrown).toBeInstanceOf(KinetikError);
+      const err = thrown as KinetikError;
+      expect(err.code).toBe('PAYMENT_FAILED');
+      expect(err.message).toMatch(messagePattern);
+      expect(err.cause).toBeUndefined();
+
+      const serialized = JSON.stringify(mapErrorToHttp(err).body);
+      expect(serialized).not.toContain('cus_leak999');
+      expect(serialized).not.toContain('pi_leak888');
+      expect(serialized).not.toContain('pm_leak777');
+      expect(serialized).not.toContain('sess_abc123:CREATE_PAYMENT_HOLD:0');
+    },
+  );
+
+  it('never leaks tenant IDs, paymentIntentId, or raw increment errors in hardcoded adapter messages', async () => {
+    const { client } = createMockStripeClient({
+      cardProfiles: {
+        pm_decline_inc: {
+          supportsIncrement: true,
+          declineIncrement: true,
+        },
+      },
+    });
+    const adapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: true,
+      onExceededHold: 'fail',
+      now: () => '2026-12-22T12:00:00Z',
+    });
+
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_owner',
+      sessionId: 'sess_owner',
+      amountMinor: 2000,
+      currency: 'USD',
+      paymentMethodId: 'pm_decline_inc',
+    });
+
+    // 1) Cross-tenant capture mismatch must not leak tenantId or paymentIntentId
+    let tenantErr: unknown;
+    try {
+      await adapter.capture({
+        tenantId: 'tnt_other_secret',
+        sessionId: 'sess_other',
+        paymentIntentId: hold.id,
+        amountMinor: 2000,
+        currency: 'USD',
+      });
+    } catch (err) {
+      tenantErr = err;
+    }
+    expect(tenantErr).toBeInstanceOf(KinetikError);
+    expect((tenantErr as KinetikError).code).toBe('PAYMENT_NOT_FOUND');
+    expect(JSON.stringify(mapErrorToHttp(tenantErr).body)).not.toContain(hold.id);
+    expect(JSON.stringify(mapErrorToHttp(tenantErr).body)).not.toContain('tnt_other_secret');
+
+    // 2) Declined incremental auth (StripeCardError) must not leak paymentIntentId or raw message
+    client.paymentIntents.incrementAuthorization = vi.fn(async () => {
+      throw Object.assign(new Error('Raw issuer prose referencing cus_leak999 and pi_leak888'), {
+        type: 'StripeCardError',
+        code: 'card_declined',
+        statusCode: 402,
+      });
+    });
+    let incCardErr: unknown;
+    try {
+      await adapter.capture({
+        tenantId: 'tnt_owner',
+        sessionId: 'sess_owner',
+        paymentIntentId: hold.id,
+        amountMinor: 3000,
+        currency: 'USD',
+      });
+    } catch (err) {
+      incCardErr = err;
+    }
+    expect((incCardErr as KinetikError).code).toBe('PAYMENT_INCREMENT_DECLINED');
+    const incCardSerialized = JSON.stringify(mapErrorToHttp(incCardErr).body);
+    expect(incCardSerialized).not.toContain(hold.id);
+    expect(incCardSerialized).not.toContain('cus_leak999');
+    expect(incCardSerialized).not.toContain('Raw issuer prose');
+    expect((incCardErr as KinetikError).cause).toBeUndefined();
+
+    // 3) Non-card incremental auth failure must propagate raw cause without leaking message or PI ID
+    const rawIncError = stripeHttpError(
+      'Invalid incremental param for pi_leak888 (sess_owner:CAPTURE_PAYMENT:0)',
+      {
+        type: 'StripeInvalidRequestError',
+        code: 'payment_intent_invalid_parameter',
+        statusCode: 400,
+      },
+    );
+    client.paymentIntents.incrementAuthorization = vi.fn(async () => {
+      throw rawIncError;
+    });
+    let incOpErr: unknown;
+    try {
+      await adapter.capture({
+        tenantId: 'tnt_owner',
+        sessionId: 'sess_owner',
+        paymentIntentId: hold.id,
+        amountMinor: 3000,
+        currency: 'USD',
+      });
+    } catch (err) {
+      incOpErr = err;
+    }
+    expect((incOpErr as KinetikError).code).toBe('PAYMENT_INCREMENT_DECLINED');
+    expect((incOpErr as KinetikError).cause).toBe(rawIncError);
+    expect(JSON.stringify(mapErrorToHttp(incOpErr).body)).not.toContain(hold.id);
+    expect(JSON.stringify(mapErrorToHttp(incOpErr).body)).not.toContain('pi_leak888');
+    expect(JSON.stringify(mapErrorToHttp(incOpErr).body)).not.toContain('sess_owner');
+
+    // 4) PAYMENT_INCREMENT_UNAVAILABLE must not leak paymentIntentId
+    const unavailableAdapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: false,
+      onExceededHold: 'fail',
+    });
+    let unavailErr: unknown;
+    try {
+      await unavailableAdapter.capture({
+        tenantId: 'tnt_owner',
+        sessionId: 'sess_owner',
+        paymentIntentId: hold.id,
+        amountMinor: 3000,
+        currency: 'USD',
+      });
+    } catch (err) {
+      unavailErr = err;
+    }
+    expect((unavailErr as KinetikError).code).toBe('PAYMENT_INCREMENT_UNAVAILABLE');
+    expect(JSON.stringify(mapErrorToHttp(unavailErr).body)).not.toContain(hold.id);
+  });
+
+  it('omits paymentIntentId from settle and requireCreated error details', async () => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.create = vi.fn(async () => ({
+      id: 'pi_leak_settle',
+      amount: 1000,
+      amount_received: 0,
+      currency: 'usd',
+      status: 'processing',
+      payment_method: 'pm_1',
+      created: 1766390400,
+    }));
+    client.paymentIntents.retrieve = vi.fn(async () => ({
+      id: 'pi_leak_settle',
+      amount: 1000,
+      amount_received: 0,
+      currency: 'usd',
+      status: 'processing',
+      payment_method: 'pm_1',
+      created: 1766390400,
+    }));
+    const adapter = new StripePaymentAdapter({ client });
+
+    let processingErr: unknown;
+    try {
+      await adapter.createHold(holdInput);
+    } catch (err) {
+      processingErr = err;
+    }
+    expect((processingErr as KinetikError).code).toBe('PAYMENT_INDETERMINATE');
+    expect(JSON.stringify(mapErrorToHttp(processingErr).body)).not.toContain('pi_leak_settle');
+
+    client.paymentIntents.create = vi.fn(async () => ({
+      id: 'pi_leak_succeeded',
+      amount: 1000,
+      amount_received: 1000,
+      currency: 'usd',
+      status: 'succeeded',
+      payment_method: 'pm_1',
+      created: 1766390400,
+    }));
+    let unexpectedSucceededErr: unknown;
+    try {
+      await adapter.createHold(holdInput);
+    } catch (err) {
+      unexpectedSucceededErr = err;
+    }
+    expect((unexpectedSucceededErr as KinetikError).code).toBe('PAYMENT_INDETERMINATE');
+    expect(JSON.stringify(mapErrorToHttp(unexpectedSucceededErr).body)).not.toContain(
+      'pi_leak_succeeded',
+    );
+  });
+});

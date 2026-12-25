@@ -149,4 +149,124 @@ describe('500 error sanitization', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('forwards operational payment errors and upstream causes to onError while keeping HTTP JSON sanitized', async () => {
+    const rawInvalidReq = new Error(
+      'No such customer: cus_secret999 (sess_1:CREATE_PAYMENT_HOLD:0)',
+    );
+    const wrappedOperational = new KinetikError(
+      'PAYMENT_FAILED',
+      'Payment could not be processed',
+      { operation: 'capture', stripeCode: 'idempotency_error', statusCode: 400 },
+    );
+    Object.defineProperty(wrappedOperational, 'cause', {
+      value: rawInvalidReq,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+
+    const configError = new KinetikError(
+      'PAYMENT_CONFIGURATION_ERROR',
+      'Payment provider authentication failed',
+      { operation: 'capture', statusCode: 401 },
+    );
+    const rawAuthError = new Error('Invalid API key sk_live_secret');
+    Object.defineProperty(configError, 'cause', {
+      value: rawAuthError,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+
+    const indeterminateError = new KinetikError(
+      'PAYMENT_INDETERMINATE',
+      'Payment provider request could not be confirmed; please retry',
+      { operation: 'capture', statusCode: 500 },
+    );
+
+    const cardDecline = new KinetikError(
+      'PAYMENT_FAILED',
+      'Your card has insufficient funds. Please try another payment method.',
+      { operation: 'capture', stripeCode: 'card_declined', declineCode: 'insufficient_funds' },
+    );
+
+    const cases: Array<{
+      label: string;
+      thrown: KinetikError;
+      expectedStatus: number;
+      expectedCode: string;
+      expectOnError: boolean;
+      expectedCause?: Error;
+      forbiddenSubstrings: string[];
+    }> = [
+      {
+        label: 'PAYMENT_FAILED with upstream cause',
+        thrown: wrappedOperational,
+        expectedStatus: 402,
+        expectedCode: 'PAYMENT_FAILED',
+        expectOnError: true,
+        expectedCause: rawInvalidReq,
+        forbiddenSubstrings: ['cus_secret999', 'CREATE_PAYMENT_HOLD', 'cause'],
+      },
+      {
+        label: 'PAYMENT_CONFIGURATION_ERROR',
+        thrown: configError,
+        expectedStatus: 502,
+        expectedCode: 'PAYMENT_CONFIGURATION_ERROR',
+        expectOnError: true,
+        expectedCause: rawAuthError,
+        forbiddenSubstrings: ['sk_live_secret', 'cause'],
+      },
+      {
+        label: 'PAYMENT_INDETERMINATE',
+        thrown: indeterminateError,
+        expectedStatus: 503,
+        expectedCode: 'PAYMENT_INDETERMINATE',
+        expectOnError: true,
+        forbiddenSubstrings: ['cause'],
+      },
+      {
+        label: 'routine PAYMENT_FAILED card decline without cause',
+        thrown: cardDecline,
+        expectedStatus: 402,
+        expectedCode: 'PAYMENT_FAILED',
+        expectOnError: false,
+        forbiddenSubstrings: ['cause'],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const onError = vi.fn();
+      const t = await setup({
+        config: { onError },
+        fail: () => testCase.thrown,
+      });
+      const { id } = await t.session();
+      const res = await t.send(id, 'PAY', { paymentMethodId: 'pm_1' });
+      const serialized = JSON.stringify(res.body);
+
+      expect(res.status, testCase.label).toBe(testCase.expectedStatus);
+      expect(res.body.error.code, testCase.label).toBe(testCase.expectedCode);
+      for (const forbidden of testCase.forbiddenSubstrings) {
+        expect(serialized, testCase.label).not.toContain(forbidden);
+      }
+
+      if (testCase.expectOnError) {
+        expect(onError, testCase.label).toHaveBeenCalledTimes(1);
+        const [reportedErr, ctx] = onError.mock.calls[0] ?? [];
+        expect(reportedErr, testCase.label).toBe(testCase.thrown);
+        if (testCase.expectedCause) {
+          expect((reportedErr as Error).cause, testCase.label).toBe(testCase.expectedCause);
+        }
+        expect(ctx, testCase.label).toEqual({
+          method: 'POST',
+          path: `/v1/checkout/sessions/${id}/events`,
+          tenantId: TENANT,
+        });
+      } else {
+        expect(onError, testCase.label).not.toHaveBeenCalled();
+      }
+    }
+  });
 });
