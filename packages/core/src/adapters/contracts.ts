@@ -48,6 +48,12 @@ export interface ListSessionsOptions {
   /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
   dueTimeoutBefore?: string;
   limit?: number;
+  cursor?: string;
+}
+
+export interface SessionPage {
+  sessions: CheckoutSession[];
+  nextCursor: string | null;
 }
 
 export interface ListCustomersOptions {
@@ -124,6 +130,8 @@ export interface StorageAdapter {
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
+  /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(updatedAt DESC, id DESC)`. */
+  listSessionsPage(tenantId: string, options?: ListSessionsOptions): Promise<SessionPage>;
 
   getIdempotencyRecord(
     tenantId: string,

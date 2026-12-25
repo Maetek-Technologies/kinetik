@@ -718,4 +718,42 @@ describe('@maetek/kinetik-client', () => {
       code: 'WORKFLOW_NOT_FOUND',
     });
   });
+
+  it('paginates listSessions with cursor and nextCursor and surfaces 400 INVALID_CURSOR', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const { quote } = await customer.createQuote({
+        productSlug: 'city-ride',
+        inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+        metrics: { distanceMiles: 2 + i },
+        environment: { geofences: { downtown: GEOFENCE } },
+      });
+      const { session } = await customer.createSession({ quoteId: quote.id });
+      createdIds.push(session.id);
+    }
+
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await customer.listSessions({ limit: 2, cursor });
+      collected.push(...page.sessions.map((s) => s.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    expect(collected).toHaveLength(5);
+    expect(new Set(collected)).toEqual(new Set(createdIds));
+
+    await expect(customer.listSessions({ cursor: '%%%bad%%%' })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_CURSOR',
+    });
+  });
 });

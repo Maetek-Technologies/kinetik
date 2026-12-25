@@ -77,6 +77,8 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
   'ALTER TABLE kinetik_sessions ADD COLUMN IF NOT EXISTS state_timeout_at timestamptz;',
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_timeout_idx
     ON kinetik_sessions (tenant_id, state_timeout_at) WHERE state_timeout_at IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS kinetik_sessions_tenant_updated_id_idx
+    ON kinetik_sessions (tenant_id, updated_at DESC, id DESC);`,
   `CREATE TABLE IF NOT EXISTS kinetik_idempotency_keys (
     tenant_id text NOT NULL,
     scope text NOT NULL,

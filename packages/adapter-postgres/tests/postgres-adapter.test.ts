@@ -749,6 +749,109 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('paginates 125 sessions without skipping or duplicating rows including tied updatedAt timestamps', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const base: CheckoutSession = {
+          id: 'sess_base',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Quote',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-24T00:00:00.000Z',
+          updatedAt: '2026-12-24T00:00:00.000Z',
+        };
+
+        // 25 distinct timestamps x 5 tied sessions each = 125 sessions
+        const seededIds: string[] = [];
+        for (let i = 0; i < 125; i += 1) {
+          const bucket = Math.floor(i / 5);
+          const minute = String(bucket).padStart(2, '0');
+          // Mix 'Z' and '.000Z' forms for the exact same instant to verify SQL/memory parity
+          const updatedAt =
+            i % 2 === 0 ? `2026-12-24T12:${minute}:00.000Z` : `2026-12-24T12:${minute}:00Z`;
+          const id = `sess_${String(i).padStart(3, '0')}`;
+          seededIds.push(id);
+          const session: CheckoutSession = {
+            ...base,
+            id,
+            status: i % 10 === 0 ? 'completed' : 'active',
+            revision: 1,
+            updatedAt,
+          };
+          if (i % 3 === 0) {
+            await adapter.compareAndSaveSession('tnt_1', session, null);
+          } else {
+            await adapter.saveSession('tnt_1', session);
+          }
+        }
+
+        // Distractor in another tenant must never appear
+        await adapter.saveSession('tnt_2', {
+          ...base,
+          id: 'sess_999',
+          tenantId: 'tnt_2',
+          updatedAt: '2026-12-24T12:24:00.000Z',
+        });
+
+        // Page size 17 forces page boundaries right through the middle of 5-way tied timestamps
+        const collected: CheckoutSession[] = [];
+        let cursor: string | undefined;
+        let pageCount = 0;
+        do {
+          pageCount += 1;
+          expect(pageCount).toBeLessThanOrEqual(10);
+          const page = await adapter.listSessionsPage('tnt_1', { limit: 17, cursor });
+          collected.push(...page.sessions);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+
+        expect(collected).toHaveLength(125);
+        expect(new Set(collected.map((s) => s.id)).size).toBe(125);
+
+        for (let i = 1; i < collected.length; i += 1) {
+          const prev = collected[i - 1];
+          const curr = collected[i];
+          if (!prev || !curr) {
+            throw new Error('Expected collected sessions');
+          }
+          const prevMs = Date.parse(prev.updatedAt);
+          const currMs = Date.parse(curr.updatedAt);
+          expect(prevMs).toBeGreaterThanOrEqual(currMs);
+          if (prevMs === currMs) {
+            expect(prev.id > curr.id).toBe(true);
+          }
+        }
+
+        // Filtered pagination (active only: 125 - 13 = 112 sessions)
+        const activeCollected: string[] = [];
+        let activeCursor: string | undefined;
+        do {
+          const page = await adapter.listSessionsPage('tnt_1', {
+            status: 'active',
+            limit: 25,
+            cursor: activeCursor,
+          });
+          activeCollected.push(...page.sessions.map((s) => s.id));
+          activeCursor = page.nextCursor ?? undefined;
+        } while (activeCursor !== undefined);
+        expect(activeCollected).toHaveLength(112);
+        expect(new Set(activeCollected).size).toBe(112);
+
+        // Malformed cursor throws INVALID_CURSOR
+        await expect(
+          adapter.listSessionsPage('tnt_1', { cursor: '%%%malformed%%%' }),
+        ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -1159,6 +1262,12 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       );
       expect(idxRes.rows).toHaveLength(1);
       expect(idxRes.rows[0]?.indexdef).toContain('state_timeout_at IS NOT NULL');
+
+      const keysetIdxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_sessions' AND indexname = 'kinetik_sessions_tenant_updated_id_idx'`,
+      );
+      expect(keysetIdxRes.rows).toHaveLength(1);
+      expect(keysetIdxRes.rows[0]?.indexdef).toContain('(tenant_id, updated_at DESC, id DESC)');
 
       const due = await storage.listSessions('tnt_1', {
         dueTimeoutBefore: '2026-12-24T10:05:00.000Z',

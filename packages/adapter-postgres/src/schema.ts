@@ -119,6 +119,11 @@ export const kinetikSessions = pgTable(
     index('kinetik_sessions_timeout_idx')
       .on(table.tenantId, table.stateTimeoutAt)
       .where(sql`state_timeout_at IS NOT NULL`),
+    index('kinetik_sessions_tenant_updated_id_idx').on(
+      table.tenantId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
   ],
 );
 

@@ -15,6 +15,7 @@ export type {
   ListCustomersOptions,
   ListSessionsOptions,
   SaveDefinitionOptions,
+  SessionPage,
   SweepOptions,
   SweepReport,
   SweepSummary,

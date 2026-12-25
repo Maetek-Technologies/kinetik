@@ -164,6 +164,7 @@ export interface GetSessionResponse {
 
 export interface ListSessionsResponse {
   sessions: CheckoutSession[];
+  nextCursor: string | null;
 }
 
 export interface ListRuleSetVersionsResponse {

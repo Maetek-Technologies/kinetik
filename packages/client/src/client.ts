@@ -584,6 +584,9 @@ export class KinetikClient {
     if (params?.limit !== undefined) {
       query.set('limit', String(params.limit));
     }
+    if (params?.cursor !== undefined) {
+      query.set('cursor', params.cursor);
+    }
     const qs = query.toString();
     return this.request<ListSessionsResponse>('GET', `/v1/checkout/sessions${qs ? `?${qs}` : ''}`, {
       options,

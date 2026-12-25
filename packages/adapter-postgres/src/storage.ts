@@ -12,9 +12,12 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SessionPage,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -590,11 +593,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.payload ?? null;
   }
 
-  async listSessions(
-    tenantId: string,
-    options: ListSessionsOptions = {},
-  ): Promise<CheckoutSession[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+  private buildSessionFilterConditions(tenantId: string, options: ListSessionsOptions) {
     const conditions = [eq(kinetikSessions.tenantId, tenantId)];
 
     if (options.state !== undefined) {
@@ -627,15 +626,73 @@ export class PostgresStorageAdapter implements StorageAdapter {
       conditions.push(lte(kinetikSessions.stateTimeoutAt, new Date(options.dueTimeoutBefore)));
     }
 
+    return conditions;
+  }
+
+  async listSessionsPage(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<SessionPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    if (options.dueTimeoutBefore !== undefined) {
+      if (cursor !== undefined) {
+        throw new KinetikError(
+          'INVALID_CURSOR',
+          'Cursor pagination cannot be combined with dueTimeoutBefore',
+        );
+      }
+      return {
+        sessions: await this.listSessions(tenantId, options),
+        nextCursor: null,
+      };
+    }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const conditions = this.buildSessionFilterConditions(tenantId, options);
+    if (cursor !== undefined) {
+      conditions.push(
+        sql`(${kinetikSessions.updatedAt}, ${kinetikSessions.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
+      );
+    }
+
+    const rows = await this.db
+      .select({
+        id: kinetikSessions.id,
+        updatedAt: kinetikSessions.updatedAt,
+        payload: kinetikSessions.payload,
+      })
+      .from(kinetikSessions)
+      .where(and(...conditions))
+      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeKeysetCursor(lastRow.updatedAt.toISOString(), lastRow.id) : null;
+
+    return {
+      sessions: pageRows.map((row) => row.payload),
+      nextCursor,
+    };
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    if (options.dueTimeoutBefore === undefined) {
+      return (await this.listSessionsPage(tenantId, options)).sessions;
+    }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const conditions = this.buildSessionFilterConditions(tenantId, options);
     const rows = await this.db
       .select({ payload: kinetikSessions.payload })
       .from(kinetikSessions)
       .where(and(...conditions))
-      .orderBy(
-        ...(options.dueTimeoutBefore !== undefined
-          ? [asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id)]
-          : [desc(kinetikSessions.updatedAt), desc(kinetikSessions.id)]),
-      )
+      .orderBy(asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id))
       .limit(limit);
 
     return rows.map((row) => row.payload);

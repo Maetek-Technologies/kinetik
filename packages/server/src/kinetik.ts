@@ -27,6 +27,8 @@ import {
   buildPricingAuditRecord,
   canTransition,
   createCheckoutSession,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
   evaluatePricing,
   findReservedContextKeys,
   formatSlotSku,
@@ -2128,35 +2130,94 @@ export class Kinetik {
         limit = Math.min(parsed, 100);
       }
 
+      const rawCursor = c.req.query('cursor');
+      const cursor = rawCursor !== undefined && rawCursor !== '' ? rawCursor : undefined;
+      if (cursor !== undefined) {
+        decodeKeysetCursor(cursor);
+      }
+
       const requestedCustomerId = c.req.query('customerId')?.trim() || undefined;
       const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
       const operatorId = c.req.query('operatorId')?.trim() || undefined;
 
-      const fetchLimit =
-        auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide'
-          ? Math.min(500, Math.max(limit * 4, 100))
-          : limit;
-
-      const sessions = await this.config.storage.listSessions(auth.tenantId, {
-        state,
-        status: statusRaw,
-        customerId,
-        operatorId,
-        limit: fetchLimit,
-      });
-
-      const workflowCache = new Map<string, CheckoutWorkflow | null>();
-      const visible: CheckoutSession[] = [];
-      for (const session of sessions) {
-        if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
-          visible.push(withoutPending(session));
-          if (visible.length >= limit) {
-            break;
-          }
-        }
+      if (
+        auth.role === 'operator' &&
+        this.config.operatorSessionAccess !== 'tenant_wide' &&
+        operatorId !== undefined &&
+        operatorId !== auth.userId
+      ) {
+        return c.json(success({ sessions: [], nextCursor: null }));
       }
 
-      return c.json(success({ sessions: visible }));
+      const mayFilter =
+        Boolean(this.config.authorizeSession) ||
+        (auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide');
+
+      if (!mayFilter) {
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          state,
+          status: statusRaw,
+          customerId,
+          operatorId,
+          limit,
+          cursor,
+        });
+        return c.json(
+          success({
+            sessions: page.sessions.map((session) => withoutPending(session)),
+            nextCursor: page.nextCursor,
+          }),
+        );
+      }
+
+      const batchLimit = Math.min(500, Math.max(limit * 4, 50));
+      const maxPageScans = 20;
+      const workflowCache = new Map<string, CheckoutWorkflow | null>();
+      const visible: CheckoutSession[] = [];
+      let pageCursor: string | undefined = cursor;
+      let foundExtraVisible = false;
+      let lastStorageNextCursor: string | null = null;
+
+      for (let scan = 0; scan < maxPageScans; scan += 1) {
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          state,
+          status: statusRaw,
+          customerId,
+          operatorId,
+          limit: batchLimit,
+          cursor: pageCursor,
+        });
+        lastStorageNextCursor = page.nextCursor;
+
+        for (const session of page.sessions) {
+          if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
+            if (visible.length < limit) {
+              visible.push(withoutPending(session));
+            } else {
+              foundExtraVisible = true;
+              break;
+            }
+          }
+        }
+
+        if (foundExtraVisible || page.nextCursor === null) {
+          break;
+        }
+        pageCursor = page.nextCursor;
+      }
+
+      const lastVisible = visible[visible.length - 1];
+      let nextCursor: string | null = null;
+      if (foundExtraVisible && lastVisible) {
+        nextCursor = encodeKeysetCursor(
+          new Date(lastVisible.updatedAt).toISOString(),
+          lastVisible.id,
+        );
+      } else if (!foundExtraVisible && lastStorageNextCursor !== null) {
+        nextCursor = lastStorageNextCursor;
+      }
+
+      return c.json(success({ sessions: visible, nextCursor }));
     });
 
     // Customer self-service routes

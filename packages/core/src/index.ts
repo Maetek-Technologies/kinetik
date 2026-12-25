@@ -238,6 +238,7 @@ export type {
   PaymentWebhookRequest,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
+  SessionPage,
   StorageAdapter,
   StoredQuote,
 } from './adapters/contracts';
@@ -264,6 +265,11 @@ export type {
   SweepTimeoutOutcome,
 } from './reconciliation/types';
 export { canonicalJson } from './primitives/canonical-json';
+export {
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+  type KeysetCursor,
+} from './primitives/cursor';
 export {
   type SaveDefinitionOptions,
   planProductVersion,

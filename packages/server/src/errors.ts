@@ -125,7 +125,9 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
 
   if (err instanceof KinetikError) {
     let status = 400;
-    if (
+    if (err.code === 'INVALID_CURSOR') {
+      status = 400;
+    } else if (
       err.code === 'PAYMENT_FAILED' ||
       err.code === 'PAYMENT_ACTION_REQUIRED' ||
       err.code === 'PAYMENT_INCREMENT_UNAVAILABLE' ||

@@ -12,9 +12,12 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SessionPage,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
   isReservationActive,
   planProductVersion,
   planReservation,
@@ -239,70 +242,123 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
-  async listSessions(
+  private matchesSessionFilters(
+    session: CheckoutSession,
+    options: ListSessionsOptions,
+    dueBeforeMs?: number,
+  ): boolean {
+    if (options.state !== undefined && session.currentState !== options.state) {
+      return false;
+    }
+    if (options.status !== undefined && session.status !== options.status) {
+      return false;
+    }
+    if (options.customerId !== undefined && session.customerId !== options.customerId) {
+      return false;
+    }
+    if (
+      options.operatorId !== undefined &&
+      (session.operatorId ?? session.context.operatorId) !== options.operatorId
+    ) {
+      return false;
+    }
+    if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
+      return false;
+    }
+    if (options.hasPendingTransition === false && session.pendingTransition !== undefined) {
+      return false;
+    }
+    if (
+      options.paymentStatus !== undefined &&
+      session.context.paymentStatus !== options.paymentStatus
+    ) {
+      return false;
+    }
+    if (dueBeforeMs !== undefined) {
+      if (!session.stateTimeoutAt) {
+        return false;
+      }
+      const timeoutMs = Date.parse(session.stateTimeoutAt);
+      if (!Number.isFinite(timeoutMs) || timeoutMs > dueBeforeMs) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async listSessionsPage(
     tenantId: string,
     options: ListSessionsOptions = {},
-  ): Promise<CheckoutSession[]> {
+  ): Promise<SessionPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    if (options.dueTimeoutBefore !== undefined) {
+      if (cursor !== undefined) {
+        throw new KinetikError(
+          'INVALID_CURSOR',
+          'Cursor pagination cannot be combined with dueTimeoutBefore',
+        );
+      }
+      return {
+        sessions: await this.listSessions(tenantId, options),
+        nextCursor: null,
+      };
+    }
+
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
-    const dueBeforeMs =
-      options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
+    const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
-      if (options.state !== undefined && session.currentState !== options.state) {
+      if (!this.matchesSessionFilters(session, options)) {
         return false;
       }
-      if (options.status !== undefined && session.status !== options.status) {
-        return false;
-      }
-      if (options.customerId !== undefined && session.customerId !== options.customerId) {
-        return false;
-      }
-      if (
-        options.operatorId !== undefined &&
-        (session.operatorId ?? session.context.operatorId) !== options.operatorId
-      ) {
-        return false;
-      }
-      if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
-        return false;
-      }
-      if (options.hasPendingTransition === false && session.pendingTransition !== undefined) {
-        return false;
-      }
-      if (
-        options.paymentStatus !== undefined &&
-        session.context.paymentStatus !== options.paymentStatus
-      ) {
-        return false;
-      }
-      if (dueBeforeMs !== undefined) {
-        if (!session.stateTimeoutAt) {
-          return false;
-        }
-        const timeoutMs = Date.parse(session.stateTimeoutAt);
-        if (!Number.isFinite(timeoutMs) || timeoutMs > dueBeforeMs) {
+      if (cursor !== undefined && cursorMs !== undefined) {
+        const sessionMs = Date.parse(session.updatedAt);
+        if (sessionMs > cursorMs || (sessionMs === cursorMs && session.id >= cursor.id)) {
           return false;
         }
       }
       return true;
     });
 
-    if (dueBeforeMs !== undefined) {
-      sessions.sort((a, b) => {
-        const timeCmp = Date.parse(a.stateTimeoutAt ?? '') - Date.parse(b.stateTimeoutAt ?? '');
-        if (timeCmp !== 0) {
-          return timeCmp;
-        }
-        return a.id.localeCompare(b.id);
-      });
-    } else {
-      sessions.sort((a, b) => {
-        const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
-        if (timeCmp !== 0) {
-          return timeCmp;
-        }
-        return b.id.localeCompare(a.id);
-      });
+    sessions.sort((a, b) => {
+      const timeCmp = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      if (timeCmp !== 0) {
+        return timeCmp;
+      }
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    });
+
+    const hasMore = sessions.length > limit;
+    const pageItems = sessions.slice(0, limit).map((session) => deepClone(session));
+    const lastItem = pageItems[pageItems.length - 1];
+    const nextCursor =
+      hasMore && lastItem
+        ? encodeKeysetCursor(new Date(lastItem.updatedAt).toISOString(), lastItem.id)
+        : null;
+
+    return { sessions: pageItems, nextCursor };
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    if (options.dueTimeoutBefore === undefined) {
+      return (await this.listSessionsPage(tenantId, options)).sessions;
     }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const dueBeforeMs = Date.parse(options.dueTimeoutBefore);
+    const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) =>
+      this.matchesSessionFilters(session, options, dueBeforeMs),
+    );
+
+    sessions.sort((a, b) => {
+      const timeCmp = Date.parse(a.stateTimeoutAt ?? '') - Date.parse(b.stateTimeoutAt ?? '');
+      if (timeCmp !== 0) {
+        return timeCmp;
+      }
+      return a.id.localeCompare(b.id);
+    });
 
     return sessions.slice(0, limit).map((session) => deepClone(session));
   }
