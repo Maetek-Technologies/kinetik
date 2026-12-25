@@ -14,6 +14,8 @@ export type ProductArchetype = z.infer<typeof ProductArchetypeSchema>;
 export const CancellationPolicySchema = z.object({
   freeWindowSeconds: z.number().int().min(0),
   feeMinor: MinorUnitsSchema.min(0),
+  noShowFeeMinor: MinorUnitsSchema.min(0).optional(),
+  noShowWaitSeconds: z.number().int().min(0).optional(),
 });
 
 export type CancellationPolicy = z.infer<typeof CancellationPolicySchema>;

@@ -16,6 +16,7 @@ import {
   type SessionPaymentKind,
   type StorageAdapter,
   type WorkflowActor,
+  type WorkflowActorRole,
   type WorkflowEffect,
   evaluatePricing,
 } from '@maetek/kinetik-core';
@@ -93,6 +94,50 @@ function asString(value: unknown): string | undefined {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const VALID_ACTOR_ROLES: ReadonlySet<string> = new Set<WorkflowActorRole>([
+  'customer',
+  'operator',
+  'system',
+  'admin',
+]);
+
+function parseActorRoles(value: unknown, paramName: string): WorkflowActorRole[] {
+  if (!Array.isArray(value)) {
+    throw new KinetikError(
+      'INVALID_EFFECT_PARAMS',
+      `APPLY_CANCELLATION_POLICY ${paramName} must be an array of actor roles`,
+      { [paramName]: value },
+    );
+  }
+  const roles: WorkflowActorRole[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !VALID_ACTOR_ROLES.has(item)) {
+      throw new KinetikError(
+        'INVALID_EFFECT_PARAMS',
+        `APPLY_CANCELLATION_POLICY ${paramName} contains invalid actor role "${String(item)}"`,
+        { [paramName]: value },
+      );
+    }
+    roles.push(item as WorkflowActorRole);
+  }
+  return roles;
+}
+
+function parseOptionalNonNegativeIntParam(value: unknown, paramName: string): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = asNonNegativeInt(value);
+  if (parsed === undefined) {
+    throw new KinetikError(
+      'INVALID_EFFECT_PARAMS',
+      `APPLY_CANCELLATION_POLICY ${paramName} must be a non-negative integer`,
+      { [paramName]: value },
+    );
+  }
+  return parsed;
 }
 
 /** Resolves an already-stored PSP customer reference from `Customer.paymentCustomers`. */
@@ -1334,6 +1379,278 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           type: effect.type,
           status: 'executed',
           details: { paymentIntentId: intent.id, status: intent.status },
+        });
+        break;
+      }
+
+      case 'APPLY_CANCELLATION_POLICY': {
+        const modeRaw = effect.params?.mode;
+        if (modeRaw !== undefined && modeRaw !== 'cancel' && modeRaw !== 'no_show') {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'APPLY_CANCELLATION_POLICY mode must be "cancel" or "no_show"',
+            { mode: modeRaw },
+          );
+        }
+        const mode: 'cancel' | 'no_show' = modeRaw === 'no_show' ? 'no_show' : 'cancel';
+
+        const chargeActors: WorkflowActorRole[] =
+          effect.params?.chargeActors !== undefined
+            ? parseActorRoles(effect.params.chargeActors, 'chargeActors')
+            : mode === 'no_show'
+              ? ['customer', 'operator', 'system', 'admin']
+              : ['customer'];
+
+        const referenceStateRaw = effect.params?.referenceState;
+        if (
+          referenceStateRaw !== undefined &&
+          (typeof referenceStateRaw !== 'string' || referenceStateRaw.length === 0)
+        ) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'APPLY_CANCELLATION_POLICY referenceState must be a non-empty string',
+            { referenceState: referenceStateRaw },
+          );
+        }
+        const referenceState = referenceStateRaw;
+
+        const paramFreeWindowSeconds = parseOptionalNonNegativeIntParam(
+          effect.params?.freeWindowSeconds,
+          'freeWindowSeconds',
+        );
+        const paramFeeMinor = parseOptionalNonNegativeIntParam(effect.params?.feeMinor, 'feeMinor');
+        const paramNoShowFeeMinor = parseOptionalNonNegativeIntParam(
+          effect.params?.noShowFeeMinor,
+          'noShowFeeMinor',
+        );
+        const paramNoShowWaitSeconds = parseOptionalNonNegativeIntParam(
+          effect.params?.noShowWaitSeconds,
+          'noShowWaitSeconds',
+        );
+
+        const paymentIntentId = asString(context.paymentIntentId);
+        if (!paymentIntentId) {
+          context.cancellationFeeMinor = 0;
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: {
+              reason: 'No paymentIntentId on session context',
+              mode,
+              cancellationFeeMinor: 0,
+            },
+          });
+          break;
+        }
+
+        const product = await storage.getProductById(tenantId, input.session.productId);
+        const productPolicy =
+          product &&
+          (product.archetype === 'on_demand_service' || product.archetype === 'time_slot_resource')
+            ? product.fulfillmentConfig.cancellationPolicy
+            : undefined;
+
+        const freeWindowSeconds = paramFreeWindowSeconds ?? productPolicy?.freeWindowSeconds ?? 0;
+        const feeMinor = paramFeeMinor ?? productPolicy?.feeMinor ?? 0;
+        const noShowFeeMinor = paramNoShowFeeMinor ?? productPolicy?.noShowFeeMinor;
+        const noShowWaitSeconds = paramNoShowWaitSeconds ?? productPolicy?.noShowWaitSeconds;
+
+        const lastHistoryEntry = input.session.history[input.session.history.length - 1];
+        const currentEntryAppended =
+          lastHistoryEntry !== undefined &&
+          lastHistoryEntry.toState === input.session.currentState &&
+          lastHistoryEntry.timestamp === timestamp;
+        const priorHistory = currentEntryAppended
+          ? input.session.history.slice(0, -1)
+          : input.session.history;
+
+        let anchorTimestamp: string;
+        if (referenceState) {
+          const match = [...priorHistory]
+            .reverse()
+            .find((entry) => entry.toState === referenceState);
+          anchorTimestamp =
+            match?.timestamp ??
+            (input.session.history[0]?.fromState === referenceState
+              ? input.session.createdAt
+              : timestamp);
+        } else if (mode === 'no_show') {
+          const originState = currentEntryAppended ? lastHistoryEntry.fromState : undefined;
+          const originEntry = originState
+            ? [...priorHistory].reverse().find((entry) => entry.toState === originState)
+            : priorHistory[priorHistory.length - 1];
+          anchorTimestamp =
+            originEntry?.timestamp ??
+            (currentEntryAppended ? input.session.createdAt : input.session.stateEnteredAt) ??
+            input.session.createdAt;
+        } else {
+          const holdEffectEntry = [...priorHistory]
+            .reverse()
+            .find((entry) =>
+              entry.effectsEmitted.some((emitted) => emitted.type === 'CREATE_PAYMENT_HOLD'),
+            );
+          const legacyHoldEntry = priorHistory.find((entry) => entry.toState === 'PreAuthHold');
+          anchorTimestamp =
+            holdEffectEntry?.timestamp ?? legacyHoldEntry?.timestamp ?? input.session.createdAt;
+        }
+
+        // Always measure elapsed time against authoritative server receipt timestamp.
+        const nowMs = Date.parse(timestamp);
+        const anchorMs = Date.parse(anchorTimestamp);
+        const elapsedSeconds =
+          Number.isFinite(nowMs) && Number.isFinite(anchorMs)
+            ? Math.max(0, (nowMs - anchorMs) / 1000)
+            : 0;
+
+        const actorRole: WorkflowActorRole =
+          input.actor?.role ?? lastHistoryEntry?.actor.role ?? 'customer';
+        const actorIsChargeable = chargeActors.includes(actorRole);
+
+        const applicableFeeMinor = mode === 'no_show' ? (noShowFeeMinor ?? feeMinor) : feeMinor;
+        const withinGraceWindow =
+          mode === 'no_show'
+            ? noShowWaitSeconds !== undefined && elapsedSeconds < noShowWaitSeconds
+            : elapsedSeconds <= freeWindowSeconds;
+
+        const existingEntry = findPaymentEntry(context, paymentIntentId);
+        const authorizedAmountMinor =
+          existingEntry?.authorizedAmountMinor ?? asNonNegativeInt(context.authorizedAmountMinor);
+        const cappedFeeMinor =
+          authorizedAmountMinor !== undefined
+            ? Math.min(applicableFeeMinor, authorizedAmountMinor)
+            : applicableFeeMinor;
+        const cappedAtAuthorized =
+          authorizedAmountMinor !== undefined && applicableFeeMinor > authorizedAmountMinor;
+        const shouldCharge = actorIsChargeable && !withinGraceWindow && cappedFeeMinor > 0;
+
+        const explicitReason = asString(payload.reason) ?? asString(effect.params?.reason);
+
+        if (shouldCharge) {
+          const currency = (asString(context.currency) ??
+            product?.baseCurrency ??
+            'USD') as CurrencyCode;
+          const captureReason =
+            explicitReason ?? (mode === 'no_show' ? 'no_show_fee' : 'cancellation_fee');
+          const intent = await payments.capture({
+            tenantId,
+            sessionId: input.session.id,
+            paymentIntentId,
+            amountMinor: cappedFeeMinor,
+            currency,
+            idempotencyKey: effectIdempotencyKey ? `${effectIdempotencyKey}:capture` : undefined,
+            metadata: {
+              quoteId: input.session.quoteId,
+              effectIndex: i,
+              cancellationMode: mode,
+              reason: captureReason,
+            },
+          });
+          requireStatus('capture', intent, ['captured']);
+
+          context.paymentIntentId = intent.id;
+          upsertPaymentEntry(
+            context,
+            entryFromIntent(intent, existingEntry?.kind ?? 'hold', existingEntry),
+          );
+          context.cancellationFeeMinor = intent.capturedAmountMinor;
+          syncAggregatePaymentFields(context);
+          if (hasReservation()) {
+            await inventory.unlock();
+          }
+
+          await eventBus.publish({
+            id: generateId('evt'),
+            type: 'payment.updated',
+            tenantId,
+            sessionId: input.session.id,
+            timestamp,
+            data: {
+              paymentIntentId: intent.id,
+              status: intent.status,
+              capturedAmountMinor: intent.capturedAmountMinor,
+              cancellationFeeMinor: intent.capturedAmountMinor,
+              currency: intent.currency,
+              reason: captureReason,
+              mode,
+            },
+          });
+
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'executed',
+            details: {
+              action: 'charged_fee',
+              mode,
+              paymentIntentId: intent.id,
+              status: intent.status,
+              capturedAmountMinor: intent.capturedAmountMinor,
+              cancellationFeeMinor: intent.capturedAmountMinor,
+              requestedFeeMinor: applicableFeeMinor,
+              elapsedSeconds,
+              anchorTimestamp,
+              ...(cappedAtAuthorized ? { cappedAtAuthorized: true, authorizedAmountMinor } : {}),
+            },
+          });
+          break;
+        }
+
+        const releaseReason =
+          explicitReason ??
+          (!actorIsChargeable
+            ? 'cancelled_by_non_chargeable_actor'
+            : mode === 'no_show'
+              ? 'no_show_within_wait_window'
+              : applicableFeeMinor === 0
+                ? 'cancelled_without_fee'
+                : 'cancelled_within_free_window');
+        const intent = await payments.releaseHold({
+          tenantId,
+          sessionId: input.session.id,
+          paymentIntentId,
+          idempotencyKey: effectIdempotencyKey ? `${effectIdempotencyKey}:release` : undefined,
+          reason: releaseReason,
+        });
+        requireStatus('release', intent, ['released']);
+
+        upsertPaymentEntry(
+          context,
+          entryFromIntent(intent, existingEntry?.kind ?? 'hold', existingEntry),
+        );
+        context.cancellationFeeMinor = 0;
+        syncAggregatePaymentFields(context);
+        if (hasReservation()) {
+          await inventory.unlock();
+        }
+
+        await eventBus.publish({
+          id: generateId('evt'),
+          type: 'payment.updated',
+          tenantId,
+          sessionId: input.session.id,
+          timestamp,
+          data: {
+            paymentIntentId: intent.id,
+            status: intent.status,
+            cancellationFeeMinor: 0,
+            currency: intent.currency,
+            reason: releaseReason,
+            mode,
+          },
+        });
+
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          details: {
+            action: 'released',
+            mode,
+            paymentIntentId: intent.id,
+            status: intent.status,
+            cancellationFeeMinor: 0,
+            elapsedSeconds,
+            anchorTimestamp,
+            reason: releaseReason,
+          },
         });
         break;
       }

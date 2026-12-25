@@ -1010,10 +1010,79 @@ const authorizeTransition = {
 
 ### Recipe: Cancellation Fees
 
-Charge a fee only when a customer cancels after a free grace window — otherwise release the full payment hold. Register a `CUSTOM` effect handler on `createKinetikServer`:
+Charge a cancellation or no-show fee directly from your product's `fulfillmentConfig.cancellationPolicy` using the built-in `APPLY_CANCELLATION_POLICY` effect. It measures elapsed time strictly against the authoritative server `timestamp`, caps charges at `authorizedAmountMinor`, updates `paymentIntents`, `paymentStatus`, `capturedAmountMinor`, and the server-reserved `cancellationFeeMinor`, emits `payment.updated`, and stays compatible with subsequent `REFUND_PAYMENT` transitions.
 
 ```ts
+import type { OnDemandService, WorkflowTransition } from '@maetek/kinetik-core';
+
+const rideServiceProduct: OnDemandService = {
+  id: 'prod_ride_city',
+  tenantId: 'tnt_acme',
+  slug: 'ride-city',
+  name: 'City Ride',
+  version: 1,
+  baseCurrency: 'USD',
+  active: true,
+  archetype: 'on_demand_service',
+  inputSchema: { type: 'object', properties: {} },
+  fulfillmentConfig: {
+    requiresOperatorMatch: true,
+    requiresOriginDestination: true,
+    supportsLiveMetering: true,
+    cancellationPolicy: {
+      freeWindowSeconds: 120,
+      feeMinor: 500, // $5.00 customer cancellation fee after 2 min
+      noShowFeeMinor: 800, // $8.00 rider no-show fee (defaults to feeMinor when omitted)
+      noShowWaitSeconds: 300, // Wait 5 min in the current state before charging a no-show fee
+    },
+  },
+};
+
+const cancellationTransitions: WorkflowTransition[] = [
+  {
+    event: 'CANCEL',
+    target: 'Cancelled',
+    allowedActors: ['customer', 'operator', 'admin'],
+    // Defaults: mode: 'cancel', chargeActors: ['customer']
+    effects: [{ type: 'APPLY_CANCELLATION_POLICY' }],
+  },
+  {
+    event: 'NO_SHOW',
+    target: 'NoShow',
+    allowedActors: ['operator', 'admin'],
+    // Defaults in no_show mode: charges all actors once noShowWaitSeconds has elapsed
+    effects: [{ type: 'APPLY_CANCELLATION_POLICY', params: { mode: 'no_show' } }],
+  },
+];
+```
+
+- `mode: 'cancel'` (default) releases the hold when `elapsedSeconds <= freeWindowSeconds` or when triggered by an actor not in `chargeActors` (default `['customer']`). It anchors elapsed time at the most recent `CREATE_PAYMENT_HOLD` transition (or `params.referenceState` when specified).
+- `mode: 'no_show'` charges `noShowFeeMinor ?? feeMinor` even when triggered by an `operator` or `admin`, anchored at entry into the state where `NO_SHOW` was dispatched (or `params.referenceState`). When `noShowWaitSeconds` is set and has not elapsed yet, it releases the hold with `cancellationFeeMinor: 0`.
+- You can override `freeWindowSeconds`, `feeMinor`, `noShowFeeMinor`, `noShowWaitSeconds`, `chargeActors`, and `referenceState` per transition in `effect.params`. Because `APPLY_CANCELLATION_POLICY` is an external effect, Kinetik journals and executes it with a deterministic `idempotencyKey`.
+
+If you need bespoke fee math (for example, dynamic tiers or external waivers), register a `CUSTOM` effect handler on `createKinetikServer` and make sure it updates `paymentIntents`, `paymentStatus`, `capturedAmountMinor`, and `cancellationFeeMinor` and emits `payment.updated` so audits and later `REFUND_PAYMENT` effects stay consistent:
+
+```ts
+import type { PaymentIntentRecord, SessionPaymentEntry } from '@maetek/kinetik-core';
 import { createKinetikServer } from '@maetek/kinetik-server';
+
+function updateLedger(context: Record<string, unknown>, record: PaymentIntentRecord): void {
+  const existing = Array.isArray(context.paymentIntents)
+    ? (context.paymentIntents as SessionPaymentEntry[])
+    : [];
+  context.paymentIntents = existing.map((entry) =>
+    entry.paymentIntentId === record.id
+      ? {
+          ...entry,
+          status: record.status,
+          authorizedAmountMinor: record.authorizedAmountMinor,
+          capturedAmountMinor: record.capturedAmountMinor,
+          refundedAmountMinor: record.refundedAmountMinor,
+          updatedAt: record.updatedAt,
+        }
+      : entry,
+  );
+}
 
 const server = createKinetikServer({
   storage,
@@ -1021,46 +1090,104 @@ const server = createKinetikServer({
   eventBus,
   auth,
   customEffectHandlers: {
-    cancel_with_policy: async ({ tenantId, session, payments: pmt, timestamp, idempotencyKey }) => {
+    cancel_with_policy: async ({
+      tenantId,
+      session,
+      effect,
+      payments: pmt,
+      eventBus: bus,
+      generateId,
+      timestamp,
+      idempotencyKey,
+    }) => {
       const paymentIntentId = String(session.context.paymentIntentId ?? '');
-      const holdEntry = session.history.find((entry) => entry.toState === 'PreAuthHold');
-      const elapsedSeconds = holdEntry
-        ? (Date.parse(timestamp) - Date.parse(holdEntry.timestamp)) / 1000
-        : 0;
-
-      const freeWindowSeconds = 120;
-      const cancellationFeeMinor = 500; // $5.00
-
       if (!paymentIntentId) {
-        return { action: 'skipped', reason: 'no_payment_intent' };
+        session.context.cancellationFeeMinor = 0;
+        return { action: 'skipped', reason: 'no_payment_intent', cancellationFeeMinor: 0 };
       }
 
-      if (elapsedSeconds <= freeWindowSeconds) {
-        await pmt.releaseHold({
+      const mode = effect.params?.mode === 'no_show' ? 'no_show' : 'cancel';
+      const lastEntry = session.history[session.history.length - 1];
+      const holdEntry = session.history.find((entry) => entry.toState === 'PreAuthHold');
+      const anchor = holdEntry?.timestamp ?? session.createdAt;
+      const elapsedSeconds = Math.max(0, (Date.parse(timestamp) - Date.parse(anchor)) / 1000);
+
+      const freeWindowSeconds = 120;
+      const feeMinor = mode === 'no_show' ? 800 : 500;
+      const authorizedAmountMinor =
+        typeof session.context.authorizedAmountMinor === 'number'
+          ? session.context.authorizedAmountMinor
+          : feeMinor;
+      const chargeMinor = Math.min(feeMinor, authorizedAmountMinor);
+      const shouldCharge =
+        chargeMinor > 0 &&
+        (mode === 'no_show' ||
+          (lastEntry?.actor.role === 'customer' && elapsedSeconds > freeWindowSeconds));
+
+      if (!shouldCharge) {
+        const released = await pmt.releaseHold({
           tenantId,
           sessionId: session.id,
           paymentIntentId,
           idempotencyKey: idempotencyKey ? `${idempotencyKey}:release` : undefined,
           reason: 'cancelled_within_free_window',
         });
-        return { action: 'released', feeMinor: 0 };
+        updateLedger(session.context, released);
+        session.context.paymentStatus = released.status;
+        session.context.cancellationFeeMinor = 0;
+        await bus.publish({
+          id: generateId('evt'),
+          type: 'payment.updated',
+          tenantId,
+          sessionId: session.id,
+          timestamp,
+          data: {
+            paymentIntentId: released.id,
+            status: released.status,
+            cancellationFeeMinor: 0,
+            currency: released.currency,
+          },
+        });
+        return { action: 'released', mode, cancellationFeeMinor: 0 };
       }
 
-      await pmt.capture({
+      const captured = await pmt.capture({
         tenantId,
         sessionId: session.id,
         paymentIntentId,
-        amountMinor: cancellationFeeMinor,
-        currency: 'USD',
+        amountMinor: chargeMinor,
+        currency: String(session.context.currency ?? 'USD'),
         idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_fee` : undefined,
       });
-      return { action: 'charged_fee', feeMinor: cancellationFeeMinor };
+      updateLedger(session.context, captured);
+      session.context.paymentStatus = captured.status;
+      session.context.capturedAmountMinor = captured.capturedAmountMinor;
+      session.context.cancellationFeeMinor = captured.capturedAmountMinor;
+      await bus.publish({
+        id: generateId('evt'),
+        type: 'payment.updated',
+        tenantId,
+        sessionId: session.id,
+        timestamp,
+        data: {
+          paymentIntentId: captured.id,
+          status: captured.status,
+          capturedAmountMinor: captured.capturedAmountMinor,
+          cancellationFeeMinor: captured.capturedAmountMinor,
+          currency: captured.currency,
+        },
+      });
+      return {
+        action: 'charged_fee',
+        mode,
+        cancellationFeeMinor: captured.capturedAmountMinor,
+      };
     },
   },
 });
 ```
 
-Reference the handler inside your workflow's `CANCEL` transition with `effects: [{ type: 'CUSTOM', params: { name: 'cancel_with_policy' } }]`. Because `CUSTOM` is classified as an external effect, Kinetik journals and executes it with a deterministic `idempotencyKey`.
+Reference the handler inside your workflow's `CANCEL` or `NO_SHOW` transition with `effects: [{ type: 'CUSTOM', params: { name: 'cancel_with_policy' } }]` (or `params: { name: 'cancel_with_policy', mode: 'no_show' }`). Because `CUSTOM` is classified as an external effect, Kinetik journals and executes it with a deterministic `idempotencyKey`.
 
 ### Recipe: 3-D Secure Authentication
 
