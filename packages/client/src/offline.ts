@@ -50,9 +50,14 @@ const TRANSIENT_CONFLICT_CODES = new Set([
   'REQUEST_IN_PROGRESS',
   'SESSION_CONFLICT',
 ]);
+const NON_KINETIK_ERROR_CODES = new Set(['INVALID_RESPONSE', 'REQUEST_FAILED']);
 
 export function classifyOfflineSyncError(error: unknown): OfflineSyncErrorKind {
   if (!(error instanceof KinetikClientError)) {
+    return 'transient';
+  }
+
+  if (NON_KINETIK_ERROR_CODES.has(error.code)) {
     return 'transient';
   }
 
@@ -193,7 +198,7 @@ export async function flushOfflineQueue(
         const code = err instanceof KinetikClientError ? err.code : 'PERMANENT_ERROR';
         await queue.ack(command.idempotencyKey);
         dropped.push({ command, code, message });
-        if (dropSessionOnPermanentError) {
+        if (dropSessionOnPermanentError && command.kind === 'transition') {
           droppedSessions.set(command.sessionId, { code, message });
         }
         continue;

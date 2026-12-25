@@ -484,9 +484,9 @@ export class KinetikClient {
       signal: params.options?.signal,
     });
 
-    let payload: ApiEnvelope<T>;
+    let rawPayload: unknown;
     try {
-      payload = (await response.json()) as ApiEnvelope<T>;
+      rawPayload = await response.json();
     } catch {
       throw new KinetikClientError({
         status: response.status,
@@ -495,8 +495,15 @@ export class KinetikClient {
       });
     }
 
-    if (!response.ok || !payload.ok) {
-      if (!payload.ok && payload.error) {
+    const payload = rawPayload as ApiEnvelope<T> | null | undefined;
+    if (!response.ok || !payload || payload.ok !== true) {
+      if (
+        payload &&
+        payload.ok === false &&
+        payload.error &&
+        typeof payload.error.code === 'string' &&
+        typeof payload.error.message === 'string'
+      ) {
         throw new KinetikClientError({
           status: response.status,
           code: payload.error.code,
