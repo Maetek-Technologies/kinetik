@@ -475,6 +475,9 @@ importers:
       '@maetek/kinetik-adapter-memory':
         specifier: workspace:*
         version: link:../adapter-memory
+      '@maetek/kinetik-client':
+        specifier: workspace:*
+        version: link:../client
       '@maetek/kinetik-core':
         specifier: workspace:*
         version: link:../core

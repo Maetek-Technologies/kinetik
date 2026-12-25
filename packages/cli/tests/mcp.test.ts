@@ -1,12 +1,24 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import {
+  type StoredQuote,
+  createCheckoutSession,
+  evaluatePricing,
+  validateProduct,
+  validateRuleSet,
+  validateWorkflow,
+} from '@maetek/kinetik-core';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   KINETIK_UI_TAXONOMY,
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_VERSION,
   MCP_TOOLS,
+  type McpRuntimeConfig,
   handleMcpRequest,
+  handleMcpRequestAsync,
   runCli,
   startMcpStdioServer,
 } from '../src';
@@ -355,5 +367,583 @@ describe('kinetik mcp server', () => {
     expect(JSON.parse(lines[3] ?? '{}').error.code).toBe(-32600);
     expect(JSON.parse(lines[4] ?? '{}').error.code).toBe(-32700);
     expect(JSON.parse(lines[5] ?? '{}')).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
+  });
+
+  const tempDirs: string[] = [];
+  function makeTempDir(): string {
+    const dir = mkdtempSync(path.join(tmpdir(), 'kinetik-mcp-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('accepts *Path file inputs for validate and simulate MCP tools', () => {
+    const dir = makeTempDir();
+    const productPath = path.join(dir, 'product.json');
+    const ruleSetPath = path.join(dir, 'ruleset.json');
+    const candidateRuleSetPath = path.join(dir, 'candidate-ruleset.json');
+    const workflowPath = path.join(dir, 'workflow.json');
+    const screenPath = path.join(dir, 'screen.json');
+    const scenariosPath = path.join(dir, 'scenarios.json');
+    const sessionPath = path.join(dir, 'session.json');
+    const quotePath = path.join(dir, 'quote.json');
+
+    const candidateRuleSet = {
+      ...sampleRuleSet,
+      version: 2,
+      rules: [
+        {
+          ...sampleRuleSet.rules[0],
+          actions: [
+            {
+              type: 'add_per_unit',
+              code: 'UNIT',
+              label: 'Unit',
+              fact: 'inputs.qty',
+              rateMinor: 1500,
+            },
+          ],
+        },
+      ],
+    };
+
+    const validScreen = {
+      id: 'checkout-web',
+      title: 'Checkout',
+      target: 'web',
+      patterns: ['progressive_disclosure', 'responsive_breakpoints'],
+      components: ['DynamicProductConfigurator', 'QuoteReceiptCard'],
+    };
+
+    const scenarios = [
+      { id: 'one', cart: { quantity: 1, inputs: { qty: 1 } }, expectEligible: true },
+      { id: 'two', cart: { quantity: 1, inputs: { qty: 3 } }, expectEligible: true },
+    ];
+
+    const validatedProduct = validateProduct(sampleProduct);
+    const validatedRuleSet = validateRuleSet(sampleRuleSet);
+    const validatedWorkflow = validateWorkflow(sampleWorkflow);
+    const cart = { quantity: 1, inputs: { qty: 2 } };
+    const env = { timestamp: '2026-12-24T12:00:00.000Z' };
+    const quoteResult = evaluatePricing(validatedProduct, cart, env, validatedRuleSet);
+    const storedQuote: StoredQuote = {
+      id: 'qt_path_1',
+      tenantId: 't1',
+      productId: validatedProduct.id,
+      productSlug: validatedProduct.slug,
+      ruleSetId: validatedRuleSet.id,
+      ruleSetVersion: validatedRuleSet.version,
+      cartContext: cart,
+      environmentContext: env,
+      result: quoteResult,
+      createdAt: env.timestamp,
+      expiresAt: '2026-12-24T12:15:00.000Z',
+    };
+    const { session } = createCheckoutSession(validatedWorkflow, {
+      id: 'sess_path_1',
+      productId: validatedProduct.id,
+      quoteId: storedQuote.id,
+      timestamp: env.timestamp,
+    });
+
+    writeFileSync(productPath, JSON.stringify(sampleProduct));
+    writeFileSync(ruleSetPath, JSON.stringify(sampleRuleSet));
+    writeFileSync(candidateRuleSetPath, JSON.stringify(candidateRuleSet));
+    writeFileSync(workflowPath, JSON.stringify(sampleWorkflow));
+    writeFileSync(screenPath, JSON.stringify(validScreen));
+    writeFileSync(scenariosPath, JSON.stringify(scenarios));
+    writeFileSync(sessionPath, JSON.stringify(session));
+    writeFileSync(quotePath, JSON.stringify(storedQuote));
+
+    const validateDomainRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_validate_domain',
+        arguments: { kind: 'product', documentPath: productPath },
+      },
+    });
+    expect((validateDomainRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(parseToolText(validateDomainRes).valid).toBe(true);
+
+    const validateScreenRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_validate_screen',
+        arguments: { screenPath },
+      },
+    });
+    expect((validateScreenRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(parseToolText(validateScreenRes).valid).toBe(true);
+
+    const simPricingRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 32,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_pricing',
+        arguments: {
+          productPath,
+          ruleSetPath,
+          cart: { inputs: { qty: 3 } },
+        },
+      },
+    });
+    expect((parseToolText(simPricingRes).quote as { totalMinor: number }).totalMinor).toBe(3000);
+
+    const simWorkflowRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 33,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          productPath,
+          ruleSetPath,
+          workflowPath,
+          cart: { inputs: { qty: 2 } },
+          events: [{ event: 'FINISH', actor: { id: 'u1', role: 'customer' } }],
+        },
+      },
+    });
+    expect((parseToolText(simWorkflowRes).workflowRun as { finalState: string }).finalState).toBe(
+      'Done',
+    );
+
+    const invRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 34,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          productPath,
+          ruleSetPath,
+          scenariosPath,
+        },
+      },
+    });
+    expect((parseToolText(invRes).invariants as { ok: boolean }).ok).toBe(true);
+
+    const replayRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 35,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_replay_pricing',
+        arguments: {
+          sessionPath,
+          quotePath,
+          productPath,
+          pinnedRuleSetPath: ruleSetPath,
+          candidateRuleSetPath,
+        },
+      },
+    });
+    const replayPayload = parseToolText(replayRes).replay as {
+      initialQuote: { deterministicMatch: boolean };
+      candidateComparison: { initialQuote: { deltaMinor: number } };
+    };
+    expect(replayPayload.initialQuote.deterministicMatch).toBe(true);
+    expect(replayPayload.candidateComparison.initialQuote.deltaMinor).toBe(1000);
+  });
+
+  it('omits full traces by default on kinetik_check_rule_invariants and includes them when includeTraces: true or scenario fails', () => {
+    const defaultInvRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          scenarios: [{ id: 'pass_1', cart: { inputs: { qty: 2 } }, expectEligible: true }],
+        },
+      },
+    });
+    const defaultInv = parseToolText(defaultInvRes).invariants as {
+      ok: boolean;
+      results: Array<{ scenarioId: string; result: Record<string, unknown> }>;
+    };
+    expect(defaultInv.ok).toBe(true);
+    expect(defaultInv.results[0]?.result.trace).toBeUndefined();
+
+    const withTracesInvRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          scenarios: [{ id: 'pass_1', cart: { inputs: { qty: 2 } }, expectEligible: true }],
+          includeTraces: true,
+        },
+      },
+    });
+    const withTracesInv = parseToolText(withTracesInvRes).invariants as {
+      results: Array<{ scenarioId: string; result: { trace?: unknown[] } }>;
+    };
+    expect(Array.isArray(withTracesInv.results[0]?.result.trace)).toBe(true);
+    expect(withTracesInv.results[0]?.result.trace?.length).toBeGreaterThan(0);
+
+    const mixedInvRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          scenarios: [
+            { id: 'pass_scenario', cart: { inputs: { qty: 1 } }, maxTotalMinor: 5000 },
+            { id: 'fail_scenario', cart: { inputs: { qty: 3 } }, maxTotalMinor: 1000 },
+          ],
+        },
+      },
+    });
+    expect((mixedInvRes?.result as { isError?: boolean }).isError).toBe(true);
+    const mixedInv = parseToolText(mixedInvRes).invariants as {
+      ok: boolean;
+      results: Array<{ scenarioId: string; result: { trace?: unknown[] } }>;
+    };
+    expect(mixedInv.ok).toBe(false);
+    const passEntry = mixedInv.results.find((r) => r.scenarioId === 'pass_scenario');
+    const failEntry = mixedInv.results.find((r) => r.scenarioId === 'fail_scenario');
+    expect(passEntry?.result.trace).toBeUndefined();
+    expect(Array.isArray(failEntry?.result.trace)).toBe(true);
+    expect(failEntry?.result.trace?.length).toBeGreaterThan(0);
+
+    // Workflow quote output also omits trace by default and includes it when includeTraces: true
+    const wfDefault = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 43,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          cart: { inputs: { qty: 2 } },
+          workflow: sampleWorkflow,
+          events: [{ event: 'FINISH', actor: { id: 'u1', role: 'customer' } }],
+        },
+      },
+    });
+    expect((parseToolText(wfDefault).quote as Record<string, unknown>).trace).toBeUndefined();
+
+    const wfWithTraces = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 44,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          cart: { inputs: { qty: 2 } },
+          workflow: sampleWorkflow,
+          events: [{ event: 'FINISH', actor: { id: 'u1', role: 'customer' } }],
+          includeTraces: true,
+        },
+      },
+    });
+    expect(Array.isArray((parseToolText(wfWithTraces).quote as { trace?: unknown[] }).trace)).toBe(
+      true,
+    );
+  });
+
+  it('lists all 13 MCP tools (9 design-time + 4 read-only live tools)', () => {
+    expect(MCP_TOOLS).toHaveLength(13);
+    const listRes = handleMcpRequest({ jsonrpc: '2.0', id: 50, method: 'tools/list' });
+    const toolNames = (listRes?.result as { tools: Array<{ name: string }> }).tools.map(
+      (t) => t.name,
+    );
+    expect(toolNames).toEqual([
+      'kinetik_list_tokens',
+      'kinetik_list_components',
+      'kinetik_get_archetype_rules',
+      'kinetik_validate_screen',
+      'kinetik_validate_domain',
+      'kinetik_simulate_pricing',
+      'kinetik_simulate_workflow',
+      'kinetik_replay_pricing',
+      'kinetik_check_rule_invariants',
+      'kinetik_live_list_sessions',
+      'kinetik_live_get_session',
+      'kinetik_live_get_session_audit',
+      'kinetik_live_reconcile_preview',
+    ]);
+  });
+
+  it('returns clear isError configuration message when live MCP tool is called without apiUrl', async () => {
+    const res = await handleMcpRequestAsync({
+      jsonrpc: '2.0',
+      id: 60,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_live_get_session',
+        arguments: { sessionId: 'sess_missing_url' },
+      },
+    });
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res);
+    expect(payload.ok).toBe(false);
+    expect(String(payload.error)).toMatch(/--api-url|KINETIK_API_URL|apiUrl/);
+
+    // Also ensure stdio server returns isError: true rather than crashing when unconfigured
+    const input = Readable.from([
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: { name: 'kinetik_live_get_session', arguments: { sessionId: 'sess_missing_url' } },
+      })}\n`,
+      `${JSON.stringify({ jsonrpc: '2.0', id: 62, method: 'ping' })}\n`,
+    ]);
+    const output = new PassThrough();
+    let collected = '';
+    output.on('data', (chunk: Buffer) => {
+      collected += chunk.toString('utf8');
+    });
+
+    await startMcpStdioServer({ input, output });
+    output.end();
+
+    const lines = collected.trim().split('\n');
+    expect(lines).toHaveLength(2);
+    const first = JSON.parse(lines[0] ?? '{}') as { result?: { isError?: boolean } };
+    expect(first.result?.isError).toBe(true);
+    expect(JSON.parse(lines[1] ?? '{}')).toEqual({ jsonrpc: '2.0', id: 62, result: {} });
+  });
+
+  it('executes all 4 read-only live tools via mock fetchImpl and forces dryRun: true on kinetik_live_reconcile_preview', async () => {
+    const recordedCalls: Array<{ url: string; method: string; headers: Headers; body?: string }> =
+      [];
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      recordedCalls.push({ url, method, headers, body });
+
+      const parsedUrl = new URL(url);
+      if (method === 'GET' && parsedUrl.pathname === '/v1/checkout/sessions') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              sessions: [{ id: 'sess_1', currentState: 'Open' }],
+              nextCursor: 'cur_2',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'GET' && parsedUrl.pathname === '/v1/checkout/sessions/sess_1') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              session: { id: 'sess_1', currentState: 'Open', paymentIntents: [] },
+              currentStep: { stepType: 'collect_inputs' },
+              availableTransitions: [],
+              pendingPayment: null,
+              quoteSummary: {
+                id: 'qt_1',
+                productSlug: 'item',
+                inputs: { qty: 2 },
+                subtotalMinor: 2000,
+                totalMinor: 2000,
+                currency: 'USD',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'GET' && parsedUrl.pathname === '/v1/checkout/sessions/sess_1/audit') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              audit: {
+                sessionId: 'sess_1',
+                quoteId: 'qt_1',
+                integrity: { canonicalDigest: 'sha256_abc123' },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (
+        (method === 'POST' && parsedUrl.pathname === '/v1/admin/reconciliation/run') ||
+        (method === 'GET' && parsedUrl.pathname === '/v1/admin/reconciliation')
+      ) {
+        const parsedBody = body ? (JSON.parse(body) as { dryRun?: boolean }) : { dryRun: true };
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              report: {
+                tenantId: 't1',
+                dryRun: parsedBody.dryRun === true,
+                evaluatedAt: '2026-12-24T12:00:00.000Z',
+                summary: {
+                  scannedPendingCount: 1,
+                  resumedCount: 0,
+                  manualInterventionCount: 0,
+                  expiringHoldCount: 0,
+                  shortfallCount: 0,
+                },
+                pendingTransitions: [],
+                expiringHolds: [],
+                shortfalls: [],
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const runtimeConfig: McpRuntimeConfig = {
+      apiUrl: 'https://api.kinetik.test',
+      token: 'tok_live_readonly',
+      tenantId: 't1',
+      fetchImpl: mockFetch,
+    };
+
+    const listRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 70,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_list_sessions',
+          arguments: { status: 'active', state: 'Open', limit: 5 },
+        },
+      },
+      runtimeConfig,
+    );
+    expect((listRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    const listPayload = parseToolText(listRes);
+    expect(listPayload.nextCursor).toBe('cur_2');
+    expect((listPayload.sessions as Array<{ id: string }>)[0]?.id).toBe('sess_1');
+
+    const getRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 71,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      runtimeConfig,
+    );
+    expect((getRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect((parseToolText(getRes).session as { id: string }).id).toBe('sess_1');
+
+    const auditRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 72,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session_audit',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      runtimeConfig,
+    );
+    expect((auditRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(
+      (
+        parseToolText(auditRes).audit as {
+          integrity: { canonicalDigest: string };
+        }
+      ).integrity.canonicalDigest,
+    ).toBe('sha256_abc123');
+
+    // Explicitly attempt to pass dryRun: false — tool MUST force dryRun: true
+    const reconcileRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 73,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_reconcile_preview',
+          arguments: { dryRun: false, limit: 10, holdWarningHours: 12 },
+        },
+      },
+      runtimeConfig,
+    );
+    expect((reconcileRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    const reconcilePayload = parseToolText(reconcileRes);
+    expect((reconcilePayload.report as { dryRun: boolean }).dryRun).toBe(true);
+
+    const reconcileCall = recordedCalls[3];
+    expect(reconcileCall?.headers.get('authorization')).toBe('Bearer tok_live_readonly');
+    expect(reconcileCall?.body).toBeDefined();
+    expect(JSON.parse(reconcileCall?.body ?? '{}')).toMatchObject({
+      dryRun: true,
+      limit: 10,
+      holdWarningHours: 12,
+    });
+
+    // Verify runner.ts parses --api-url / --token and KINETIK_API_URL / KINETIK_API_TOKEN fallback
+    let capturedConfig: McpRuntimeConfig | undefined;
+    const cliCodeFlags = await runCli(
+      ['mcp', '--api-url', 'https://flags.kinetik.test', '--token', 'tok_flag'],
+      {
+        startMcp: async (cfg) => {
+          capturedConfig = cfg;
+        },
+      },
+    );
+    expect(cliCodeFlags).toBe(0);
+    expect(capturedConfig).toMatchObject({
+      apiUrl: 'https://flags.kinetik.test',
+      token: 'tok_flag',
+    });
+
+    let capturedEnvConfig: McpRuntimeConfig | undefined;
+    const cliCodeEnv = await runCli(['mcp'], {
+      env: {
+        KINETIK_API_URL: 'https://env.kinetik.test',
+        KINETIK_API_TOKEN: 'tok_env',
+      },
+      startMcp: async (cfg) => {
+        capturedEnvConfig = cfg;
+      },
+    });
+    expect(cliCodeEnv).toBe(0);
+    expect(capturedEnvConfig).toMatchObject({
+      apiUrl: 'https://env.kinetik.test',
+      token: 'tok_env',
+    });
   });
 });

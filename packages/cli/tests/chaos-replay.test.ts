@@ -224,8 +224,8 @@ describe('CLI chaos simulation, invariants, replay, and new MCP tools', () => {
     expect(JSON.parse(outReg.join('')).regression.violationCount).toBe(2);
   });
 
-  it('runs kinetik replay --input and exposes 9 MCP tools including replay & invariants', async () => {
-    expect(MCP_TOOLS).toHaveLength(9);
+  it('runs kinetik replay --input and exposes 13 MCP tools including replay & invariants', async () => {
+    expect(MCP_TOOLS).toHaveLength(13);
 
     const cart = { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } };
     const env = { timestamp: '2026-12-24T12:00:00.000Z' };

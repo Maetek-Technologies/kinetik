@@ -75,9 +75,12 @@ export {
   MCP_SERVER_NAME,
   MCP_SERVER_VERSION,
   MCP_TOOLS,
+  type McpRuntimeConfig,
   type McpStdioOptions,
   type McpToolDefinition,
   handleMcpRequest,
+  handleMcpRequestAsync,
+  loadJsonOrPath,
   startMcpStdioServer,
 } from './mcp';
 export { type CliIo, runCli } from './runner';

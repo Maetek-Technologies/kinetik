@@ -44,6 +44,7 @@
   },
   "dependencies": {
     "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@maetek/kinetik-client": "workspace:*",
     "@maetek/kinetik-core": "workspace:*",
     "@maetek/kinetik-server": "workspace:*",
     "@maetek/kinetik-tokens": "workspace:*",
