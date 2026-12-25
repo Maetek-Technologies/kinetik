@@ -155,6 +155,51 @@ describe('MemoryPaymentAdapter', () => {
     ).rejects.toThrow('Card declined');
   });
 
+  it('releases requires_action intents and returns captured status if already captured', async () => {
+    const payments = new MemoryPaymentAdapter({
+      requiresAction: (input) => input.paymentMethodId === 'pm_3ds',
+    });
+
+    const waiting = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3ds_cancel',
+      paymentMethodId: 'pm_3ds',
+      amountMinor: 1200,
+      currency: 'USD',
+    });
+    expect(waiting.status).toBe('requires_action');
+
+    const canceled = await payments.releaseHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3ds_cancel',
+      paymentIntentId: waiting.id,
+      reason: 'requires_action_timeout',
+    });
+    expect(canceled.status).toBe('released');
+    expect(canceled.clientSecret).toBeUndefined();
+    expect(() => payments.completeCustomerAction('tnt_a', waiting.id, 'succeeded')).toThrow(
+      KinetikError,
+    );
+
+    const captured = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_already_captured',
+      paymentMethodId: 'pm_ok',
+      amountMinor: 900,
+      currency: 'USD',
+    });
+    expect(captured.status).toBe('captured');
+
+    const releaseResult = await payments.releaseHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_already_captured',
+      paymentIntentId: captured.id,
+      reason: 'requires_action_timeout',
+    });
+    expect(releaseResult.status).toBe('captured');
+    expect((await payments.getPaymentIntent('tnt_a', captured.id))?.status).toBe('captured');
+  });
+
   it('caps capture at authorized hold and reports shortfallMinor by default', async () => {
     const payments = new MemoryPaymentAdapter({
       now: () => '2026-12-24T12:00:00Z',

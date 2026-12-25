@@ -12,6 +12,7 @@ import {
   type WorkflowActor,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
+import { hasExternalProgress } from './transition-runner';
 
 export const DEFAULT_SWEEP_TIMEOUT_LIMIT = 200;
 
@@ -166,20 +167,33 @@ export async function sweepTenant(
       }
 
       const timeoutSpec = node.timeout;
-      if (fresh.pendingTransition && !fresh.pendingTransition.awaitingPayment) {
-        const leased = deps.isLeased
-          ? deps.isLeased(fresh.pendingTransition)
-          : Date.parse(fresh.pendingTransition.leaseExpiresAt) > nowMs;
-        skippedTimeoutCount += 1;
-        timeouts.push({
-          sessionId: fresh.id,
-          fromState: fresh.currentState,
-          event: timeoutSpec.event,
-          stateTimeoutAt: timeoutAt,
-          outcome: leased ? 'skipped_raced' : 'skipped_pending',
-          reason: leased ? 'TRANSITION_IN_PROGRESS' : 'PENDING_TRANSITION_DEFERRED_TO_RECONCILER',
-        });
-        continue;
+      if (fresh.pendingTransition) {
+        const hasAwaitingPayment = fresh.pendingTransition.awaitingPayment !== undefined;
+        const canAttemptAbandon =
+          hasAwaitingPayment &&
+          fresh.pendingTransition.kind === 'event' &&
+          !fresh.pendingTransition.awaitingPayment?.fallbackToShortfall &&
+          !fresh.pendingTransition.awaitingPayment?.expiresAt &&
+          !hasExternalProgress(fresh.pendingTransition);
+        if (!canAttemptAbandon) {
+          const leased = deps.isLeased
+            ? deps.isLeased(fresh.pendingTransition)
+            : Date.parse(fresh.pendingTransition.leaseExpiresAt) > nowMs;
+          skippedTimeoutCount += 1;
+          timeouts.push({
+            sessionId: fresh.id,
+            fromState: fresh.currentState,
+            event: timeoutSpec.event,
+            stateTimeoutAt: timeoutAt,
+            outcome: leased ? 'skipped_raced' : 'skipped_pending',
+            reason: leased
+              ? 'TRANSITION_IN_PROGRESS'
+              : hasAwaitingPayment
+                ? 'AWAITING_PAYMENT_DEFERRED_TO_RECONCILER'
+                : 'PENDING_TRANSITION_DEFERRED_TO_RECONCILER',
+          });
+          continue;
+        }
       }
 
       if (dryRun) {

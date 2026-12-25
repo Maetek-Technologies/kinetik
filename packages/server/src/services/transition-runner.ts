@@ -83,7 +83,35 @@ export function withoutPending(session: CheckoutSession): CheckoutSession {
   return rest;
 }
 
-function hasExternalProgress(pending: PendingTransition): boolean {
+const PAYMENT_LEDGER_CONTEXT_KEYS = [
+  'paymentIntentId',
+  'paymentStatus',
+  'authorizedAmountMinor',
+  'capturedAmountMinor',
+  'refundedAmountMinor',
+  'paymentShortfallMinor',
+  'currency',
+  'paymentIntents',
+] as const;
+
+function mirrorPaymentLedger(
+  baseContext: Record<string, unknown>,
+  outcomeContext: Record<string, unknown>,
+): Record<string, unknown> {
+  const next = { ...baseContext };
+  for (const key of PAYMENT_LEDGER_CONTEXT_KEYS) {
+    if (Object.hasOwn(outcomeContext, key)) {
+      if (outcomeContext[key] === undefined) {
+        delete next[key];
+      } else {
+        next[key] = outcomeContext[key];
+      }
+    }
+  }
+  return next;
+}
+
+export function hasExternalProgress(pending: PendingTransition): boolean {
   return (
     pending.effectsExecuted.some(
       (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
@@ -230,6 +258,14 @@ export class TransitionRunner {
     options: { requireRollback?: boolean } = {},
   ): Promise<CheckoutSession> {
     const requireRollback = options.requireRollback ?? true;
+    if (hasExternalProgress(pending)) {
+      throw new HttpError(
+        409,
+        'TRANSITION_PENDING',
+        `The unfinished "${pending.event ?? 'create'}" transition cannot be replaced; earlier external effects have already run`,
+        { details: { event: pending.event, paymentIntentId } },
+      );
+    }
     const { payments } = this.config;
     const claimed = await this.claim(tenantId, session, pending);
     let status: PaymentIntentStatus | undefined;
@@ -296,6 +332,7 @@ export class TransitionRunner {
             effects: [effect],
             firstEffectIndex: index,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
+            awaitedPayment: pending.awaitingPayment,
             payload: pending.payload,
             actor: pending.actor,
             transitionId: pending.id,
@@ -311,6 +348,7 @@ export class TransitionRunner {
               };
               const next: CheckoutSession = {
                 ...current,
+                context: mirrorPaymentLedger(current.context, progressContext),
                 revision: (current.revision ?? 0) + 1,
                 pendingTransition: pending,
               };
@@ -367,6 +405,7 @@ export class TransitionRunner {
         if (EXTERNAL_EFFECTS.has(effect.type) && index + 1 < pending.effects.length) {
           const next = {
             ...current,
+            context: mirrorPaymentLedger(current.context, pending.outcome.context),
             revision: (current.revision ?? 0) + 1,
             pendingTransition: pending,
           };
@@ -383,7 +422,18 @@ export class TransitionRunner {
       await this.write(tenantId, committed, current.revision ?? 0);
     } catch (error) {
       if (error instanceof CustomerActionRequiredError) {
-        const awaitingPayment = { paymentIntentId: error.paymentIntentId };
+        const existingAwaiting =
+          pending.awaitingPayment?.paymentIntentId === error.paymentIntentId
+            ? pending.awaitingPayment
+            : undefined;
+        const expiresAt = error.awaitingOptions?.expiresAt ?? existingAwaiting?.expiresAt;
+        const fallbackToShortfall =
+          error.awaitingOptions?.fallbackToShortfall ?? existingAwaiting?.fallbackToShortfall;
+        const awaitingPayment = {
+          paymentIntentId: error.paymentIntentId,
+          ...(expiresAt ? { expiresAt } : {}),
+          ...(fallbackToShortfall !== undefined ? { fallbackToShortfall } : {}),
+        };
         const persisted = await this.recordFailure(
           tenantId,
           current,
