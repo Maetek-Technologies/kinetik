@@ -390,7 +390,7 @@ export interface KinetikServerConfig {
   }) => Promise<Record<string, unknown>> | Record<string, unknown>;
   allowClientPricingContext?: boolean;    // Simulators and tests only. Default: false
   operatorSessionAccess?: 'assigned_only' | 'tenant_wide'; // Default: 'assigned_only'
-  maxActiveSessionsPerOperator?: number;  // Optional atomic active-session cap on ASSIGN_OPERATOR (409 OPERATOR_AT_CAPACITY)
+  maxActiveSessionsPerOperator?: number;  // Optional positive-integer atomic active-session cap on ASSIGN_OPERATOR (INVALID_CONFIG otherwise; 409 OPERATOR_AT_CAPACITY on overflow)
   authorizeSession?: (
     request: SessionAuthorizationRequest,
   ) => boolean | Promise<boolean>;         // Narrows session access further
@@ -405,14 +405,14 @@ export interface KinetikServerConfig {
   onError?: (
     error: unknown,
     context: { method: string; path: string; tenantId?: string },
-  ) => void | Promise<void>;              // Invoked before sending sanitized 500 JSON or operational payment failures (raw cause attached)
+  ) => void | Promise<void>;              // Invoked before sending sanitized 500 JSON, operational payment failures, or WEBHOOK_SIGNATURE_INVALID (raw cause attached)
 }
 ```
 
 ### Trust Model
 
 - **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. By default (`operatorSessionAccess: 'assigned_only'`), operators can only access sessions assigned to their `userId` (`session.operatorId`) or unassigned sessions in a state offering an `operator`-permitted `ASSIGN_OPERATOR` transition (live telemetry additionally requires assignment); set `operatorSessionAccess: 'tenant_wide'` to opt into tenant-wide operator access, and use `authorizeSession` to narrow session access further.
-- **Auditors are strictly read-only.** `KinetikAuthRole` extends `WorkflowActorRole` with `'auditor'`. `isAuditReadRole(role)` matches `'admin' | 'system' | 'auditor'` (used for `GET /v1/admin/events/stream` and `GET /v1/quotes/:quoteId`), `/v1/admin/*` read routes allow `'admin'` and `'auditor'`, and `isBackOfficeRole(role)` (`admin` | `system`) never includes `'auditor'`. Mutations fail with `403 ADMIN_REQUIRED` (admin routes) or `403 READ_ONLY_ROLE` (other mutation routes), and `GET /v1/checkout/sessions/:sessionId` returns `availableTransitions: []`.
+- **Auditors are strictly read-only.** `KinetikAuthRole` extends `WorkflowActorRole` with `'auditor'`. `isAuditReadRole(role)` matches `'admin' | 'system' | 'auditor'` (used for `GET /v1/admin/events/stream` and `GET /v1/quotes/:quoteId`), `/v1/admin/*` read routes allow `'admin'` and `'auditor'`, and `isBackOfficeRole(role)` (`admin` | `system`) never includes `'auditor'`. `createMultiIdpAuth` skips customer lookup and auto-provisioning for `'auditor'` identities even if `customerId` is set. Mutations fail with `403 ADMIN_REQUIRED` (admin routes) or `403 READ_ONLY_ROLE` (other mutation routes), and `GET /v1/checkout/sessions/:sessionId` returns `availableTransitions: []`.
 - **Customers cannot set prices.** They are limited to the product's default ruleset and workflow, and cannot extend the quote TTL. `metrics`, `environment` and `customer` facts come from `resolvePricingContext`. Without a resolver, sending them returns `403 UNTRUSTED_PRICING_INPUT`. Product `inputs` and `metadata` are still customer-controlled, so do not base a discount on them alone.
 - **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@maetek/kinetik-core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
 
@@ -720,7 +720,7 @@ const stripeEvent = payments.verifyWebhookEvent(
 );
 ```
 
-> **Stripe limits:** Incremental authorization and overcapture are **opt-in (`false` by default)** because ordinary Stripe accounts reject `request_incremental_authorization` / `request_overcapture` with HTTP 400 (`"not eligible for the requested card features"`), which Kinetik surfaces as HTTP `502 PAYMENT_CONFIGURATION_ERROR`. Non-card Stripe errors return sanitized messages with the raw Stripe error preserved on a non-enumerable `cause` property (forwarded to the server's `onError` hook). For standard accounts, leave both `false`, add a hold buffer on `CREATE_PAYMENT_HOLD` (e.g., `params: { holdBufferPercent: 20 }`), and chain `COLLECT_PAYMENT_SHORTFALL` after `CAPTURE_PAYMENT` (with `ensureCustomer` auto-provisioning `paymentCustomers.stripe`). Increases on IC+ accounts do **not** extend the standard hold window (~7 days for online cards). When `onExceededHold: 'capture_authorized'` caps a capture at the authorized amount, Kinetik persists `session.context.paymentShortfallMinor` and emits `shortfallMinor` on `payment.updated` SSE events so shortfalls are never silent. An indeterminate error (`PAYMENT_INDETERMINATE`) never triggers a lower-amount fallback.
+> **Stripe limits:** Incremental authorization and overcapture are **opt-in (`false` by default)** because ordinary Stripe accounts reject `request_incremental_authorization` / `request_overcapture` with HTTP 400 (`"not eligible for the requested card features"`), which Kinetik surfaces as HTTP `502 PAYMENT_CONFIGURATION_ERROR`. Non-card Stripe errors return sanitized messages with the raw Stripe error preserved on a non-enumerable `cause` property (forwarded to the server's `onError` hook); `verifyWebhookEvent` similarly throws sanitized `WEBHOOK_SIGNATURE_INVALID` (`"Invalid webhook signature."`) with the raw error attached on a non-enumerable `cause`. For standard accounts, leave both `false`, add a hold buffer on `CREATE_PAYMENT_HOLD` (e.g., `params: { holdBufferPercent: 20 }`), and chain `COLLECT_PAYMENT_SHORTFALL` after `CAPTURE_PAYMENT` (with `ensureCustomer` auto-provisioning `paymentCustomers.stripe`). Increases on IC+ accounts do **not** extend the standard hold window (~7 days for online cards). When `onExceededHold: 'capture_authorized'` caps a capture at the authorized amount, Kinetik persists `session.context.paymentShortfallMinor` and emits `shortfallMinor` on `payment.updated` SSE events so shortfalls are never silent. An indeterminate error (`PAYMENT_INDETERMINATE`) never triggers a lower-amount fallback.
 
 ### Implementing Custom Adapters
 
@@ -1362,7 +1362,7 @@ function QuoteSummary() {
 | App / Example | Command | Port / Output |
 | --- | --- | --- |
 | Reference Demo Script | `pnpm --filter @maetek/kinetik-example-rideshare demo` | CLI two-sided XL ride walkthrough |
-| Reference API Server | `pnpm --filter @maetek/kinetik-example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_rider`, `metroride_driver`) |
+| Reference API Server | `pnpm --filter @maetek/kinetik-example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_auditor`, `metroride_rider`, `metroride_driver`) |
 | Customer App (Web / Tauri) | `pnpm --filter @maetek/kinetik-customer-app dev` | `http://localhost:1420` (Demo Mode + Driver Simulator) |
 | Operator App (Web / Tauri) | `pnpm --filter @maetek/kinetik-operator-app dev` | `http://localhost:1421` (Tunnel Offline Queue Demo) |
 | Kinetik Studio (Web / Tauri) | `pnpm --filter @maetek/kinetik-studio-app dev` | `http://localhost:1422` (Product Builder, Rule Sandbox, Graph Editor, Mobile Simulator) |
