@@ -454,4 +454,205 @@ describe('declarative state timeouts and unified kinetik.sweep() engine', () => 
     const updated = await storage.getSessionById(TENANT, sessionId);
     expect(updated?.currentState).toBe('Cancelled');
   });
+
+  it('defers non-awaitingPayment pending timeout transitions to reconciler so age-window and definitive-failure guards apply', async () => {
+    let releaseBehavior: 'indeterminate' | 'definitive' | 'ok' = 'indeterminate';
+    let releaseCalls = 0;
+    const t = await setup({
+      wrapPayments: (payments) => {
+        const origRelease = payments.releaseHold.bind(payments);
+        payments.releaseHold = async (input) => {
+          releaseCalls += 1;
+          if (releaseBehavior === 'indeterminate') {
+            throw new KinetikError('PAYMENT_INDETERMINATE', 'provider timeout');
+          }
+          if (releaseBehavior === 'definitive') {
+            throw new KinetikError('PAYMENT_DECLINED', 'already settled');
+          }
+          return origRelease(input);
+        };
+        return payments;
+      },
+    });
+
+    await t.storage.saveWorkflow(TENANT, makeTimedDispatchWorkflow());
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'ride',
+        tenantId: TENANT,
+        slug: 'ride',
+        name: 'Ride',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'default',
+        defaultWorkflowId: 'wf_timed_ride',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+        },
+      }),
+    );
+
+    // Session 1: DISPATCH_TIMEOUT crashes with PAYMENT_INDETERMINATE, then ages past 20h window
+    const q1 = await t.quote({ productId: 'ride' });
+    const s1 = (await t.create({ quoteId: q1.body.data.quote.id })).body.data.session.id;
+    expect((await t.send(s1, 'AUTHORIZE', { paymentMethodId: 'pm_1' })).status).toBe(200);
+
+    // Session 2: DISPATCH_TIMEOUT fails definitively (e.g. non-retriable provider error)
+    const q2 = await t.quote({ productId: 'ride' });
+    const s2 = (await t.create({ quoteId: q2.body.data.quote.id })).body.data.session.id;
+    expect((await t.send(s2, 'AUTHORIZE', { paymentMethodId: 'pm_2' })).status).toBe(200);
+
+    t.advance(301);
+
+    // First sweep: s1 fails indeterminate; skip reconciliation so we can age s1 past 20h
+    const first = await t.server.sweep(TENANT, { skipReconciliation: true, timeoutLimit: 1 });
+    expect(first.timeouts).toHaveLength(1);
+    expect(first.timeouts[0]?.outcome).toBe('failed');
+    const stuckPendingId = first.timeouts[0]?.sessionId as string;
+    const otherSessionId = stuckPendingId === s1 ? s2 : s1;
+
+    // Seed a definitive-failure pendingTransition on the second session for the same timeout event
+    const otherStored = await t.storage.getSessionById(TENANT, otherSessionId);
+    expect(otherStored).not.toBeNull();
+    if (otherStored) {
+      await t.storage.saveSession(TENANT, {
+        ...otherStored,
+        revision: (otherStored.revision ?? 0) + 1,
+        pendingTransition: {
+          id: `${otherSessionId}:99`,
+          kind: 'event',
+          event: 'DISPATCH_TIMEOUT',
+          payload: { cancellationReason: 'no_driver_available' },
+          actor: { id: 'system:timeout', role: 'system' },
+          startedAt: '2026-12-22T08:05:01.000Z',
+          leaseExpiresAt: '2026-12-22T08:05:01.000Z',
+          effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+          nextEffectIndex: 0,
+          attempt: 2,
+          lastFailure: 'definitive',
+          effectsExecuted: [],
+          outcome: {
+            currentState: 'Cancelled',
+            status: 'completed',
+            stateEnteredAt: '2026-12-22T08:05:01.000Z',
+            stateTimeoutAt: null,
+            context: otherStored.context,
+            history: otherStored.history,
+            processedIdempotencyKeys: otherStored.processedIdempotencyKeys,
+            updatedAt: '2026-12-22T08:05:01.000Z',
+          },
+        },
+      });
+    }
+
+    // Advance 21 hours (> 20h default maxAutoResumeAgeHours) and restore payments to ok
+    t.advance(21 * 3600);
+    releaseBehavior = 'ok';
+    const callsBefore = releaseCalls;
+
+    const guardedReport = await t.server.sweep(TENANT);
+    // Neither session may be resumed by Phase 1 or Phase 2
+    expect(releaseCalls).toBe(callsBefore);
+    expect(guardedReport.summary.firedTimeoutCount).toBe(0);
+    expect(guardedReport.summary.skippedTimeoutCount).toBe(2);
+    expect(guardedReport.timeouts.every((item) => item.outcome === 'skipped_pending')).toBe(true);
+
+    const reconBySession = new Map(
+      (guardedReport.reconciliation?.pendingTransitions ?? []).map((item) => [
+        item.sessionId,
+        item.outcome,
+      ]),
+    );
+    expect(reconBySession.get(stuckPendingId)).toBe('requires_manual_reconciliation');
+    expect(reconBySession.get(otherSessionId)).toBe('skipped_definitive_failure');
+  });
+
+  it('isolates missing-workflow poison-pill sessions so remaining due timeouts and reconciliation still complete', async () => {
+    let failCaptureOnce = true;
+    const t = await setup({
+      effects: [{ type: 'CAPTURE_PAYMENT' }],
+      wrapPayments: (payments) => {
+        const origCapture = payments.capture.bind(payments);
+        payments.capture = async (input) => {
+          const rec = await origCapture(input);
+          if (failCaptureOnce) {
+            failCaptureOnce = false;
+            throw new KinetikError('PAYMENT_INDETERMINATE', 'transient');
+          }
+          return rec;
+        };
+        return payments;
+      },
+    });
+
+    await t.storage.saveWorkflow(TENANT, makeTimedDispatchWorkflow());
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'ride',
+        tenantId: TENANT,
+        slug: 'ride',
+        name: 'Ride',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'default',
+        defaultWorkflowId: 'wf_timed_ride',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+        },
+      }),
+    );
+
+    // Seed an earlier overdue poison-pill session whose workflow no longer exists
+    await t.storage.saveSession(TENANT, {
+      id: 'sess_poison_missing_wf',
+      tenantId: TENANT,
+      workflowId: 'wf_deleted_missing',
+      workflowVersion: 1,
+      productId: 'ride',
+      currentState: 'PreAuthHold',
+      status: 'active',
+      stateEnteredAt: '2026-12-22T07:50:00.000Z',
+      stateTimeoutAt: '2026-12-22T07:55:00.000Z',
+      context: {},
+      history: [],
+      processedIdempotencyKeys: [],
+      createdAt: '2026-12-22T07:50:00.000Z',
+      updatedAt: '2026-12-22T07:50:00.000Z',
+    });
+
+    // Healthy timed session
+    const qRide = await t.quote({ productId: 'ride' });
+    const sRide = (await t.create({ quoteId: qRide.body.data.quote.id })).body.data.session.id;
+    expect((await t.send(sRide, 'AUTHORIZE', { paymentMethodId: 'pm_ride' })).status).toBe(200);
+
+    // Interrupted payment session for Phase 2 reconciliation
+    const qShoe = await t.quote({ productId: 'default' });
+    const sShoe = (await t.create({ quoteId: qShoe.body.data.quote.id })).body.data.session.id;
+    expect((await t.send(sShoe, 'PAY', { paymentMethodId: 'pm_shoe' })).status).toBe(503);
+
+    t.advance(305);
+
+    const report = await t.server.sweep(TENANT);
+    expect(report.summary.scannedTimeoutCount).toBe(2);
+    expect(report.summary.failedTimeoutCount).toBe(1);
+    expect(report.summary.firedTimeoutCount).toBe(1);
+    expect(report.summary.reconciledResumedCount).toBe(1);
+
+    const poisonItem = report.timeouts.find((item) => item.sessionId === 'sess_poison_missing_wf');
+    expect(poisonItem?.outcome).toBe('failed');
+    expect(poisonItem?.reason).toContain('wf_deleted_missing');
+
+    expect((await t.get(sRide)).body.data.session.currentState).toBe('Cancelled');
+    expect((await t.get(sShoe)).body.data.session.currentState).toBe('Paid');
+  });
 });

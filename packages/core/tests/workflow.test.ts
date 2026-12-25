@@ -1185,4 +1185,180 @@ describe('checkout workflow state machine', () => {
     });
     expect(parsed.success).toBe(false);
   });
+
+  it('rejects state timeout whose payload contains reserved keys or fails payloadSchema', () => {
+    const reservedIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { capturedAmountMinor: 0 },
+          },
+          transitions: [{ event: 'EXPIRE', target: 'Done', allowedActors: ['system'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(reservedIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    const operatorWithoutAssignIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { operatorId: 'drv_fallback' },
+          },
+          transitions: [{ event: 'EXPIRE', target: 'Done', allowedActors: ['system'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(operatorWithoutAssignIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    const schemaMismatchIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { reason: 123 },
+          },
+          transitions: [
+            {
+              event: 'EXPIRE',
+              target: 'Done',
+              allowedActors: ['system'],
+              payloadSchema: {
+                type: 'object',
+                required: ['reason'],
+                properties: { reason: { type: 'string' } },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(schemaMismatchIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    expect(
+      safeValidateWorkflow({
+        id: 'wf_bad_timeout_payload',
+        tenantId: 'tnt',
+        name: 'Bad Timeout Payload',
+        version: 1,
+        initialState: 'Waiting',
+        states: {
+          Waiting: {
+            id: 'Waiting',
+            label: 'Waiting',
+            terminal: false,
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            timeout: {
+              afterSeconds: 60,
+              event: 'EXPIRE',
+              payload: { reason: 123 },
+            },
+            transitions: [
+              {
+                event: 'EXPIRE',
+                target: 'Done',
+                allowedActors: ['system'],
+                payloadSchema: {
+                  type: 'object',
+                  required: ['reason'],
+                  properties: { reason: { type: 'string' } },
+                },
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+            transitions: [],
+          },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Valid operatorId when transition emits ASSIGN_OPERATOR and payload matches payloadSchema
+    const validAssignTimeout = safeValidateWorkflow({
+      id: 'wf_valid_timeout_assign',
+      tenantId: 'tnt',
+      name: 'Valid Timeout Assign',
+      version: 1,
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'FALLBACK_ASSIGN',
+            payload: { operatorId: 'drv_fallback' },
+          },
+          transitions: [
+            {
+              event: 'FALLBACK_ASSIGN',
+              target: 'Done',
+              allowedActors: ['system'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+              payloadSchema: {
+                type: 'object',
+                required: ['operatorId'],
+                properties: { operatorId: { type: 'string' } },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    });
+    expect(validAssignTimeout.success).toBe(true);
+  });
 });

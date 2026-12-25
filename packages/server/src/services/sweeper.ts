@@ -2,6 +2,7 @@ import {
   type CheckoutSession,
   type CheckoutWorkflow,
   KinetikError,
+  type PendingTransition,
   type ReconciliationOptions,
   type ReconciliationReport,
   type StorageAdapter,
@@ -29,6 +30,7 @@ const RACE_ERROR_CODES: ReadonlySet<string> = new Set([
 export interface SweeperDependencies {
   storage: StorageAdapter;
   now: () => string;
+  isLeased?: (pending: PendingTransition) => boolean;
   loadSessionWorkflow: (session: CheckoutSession) => Promise<CheckoutWorkflow>;
   dispatchSystemEvent: (params: {
     tenantId: string;
@@ -124,7 +126,21 @@ export async function sweepTenant(
         continue;
       }
 
-      const workflow = await deps.loadSessionWorkflow(fresh);
+      let workflow: CheckoutWorkflow;
+      try {
+        workflow = await deps.loadSessionWorkflow(fresh);
+      } catch (error) {
+        failedTimeoutCount += 1;
+        timeouts.push({
+          sessionId: fresh.id,
+          fromState: fresh.currentState,
+          stateTimeoutAt: timeoutAt,
+          outcome: 'failed',
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+
       const node = workflow.states[fresh.currentState];
       if (!node?.timeout) {
         skippedTimeoutCount += 1;
@@ -138,6 +154,22 @@ export async function sweepTenant(
       }
 
       const timeoutSpec = node.timeout;
+      if (fresh.pendingTransition && !fresh.pendingTransition.awaitingPayment) {
+        const leased = deps.isLeased
+          ? deps.isLeased(fresh.pendingTransition)
+          : Date.parse(fresh.pendingTransition.leaseExpiresAt) > nowMs;
+        skippedTimeoutCount += 1;
+        timeouts.push({
+          sessionId: fresh.id,
+          fromState: fresh.currentState,
+          event: timeoutSpec.event,
+          stateTimeoutAt: timeoutAt,
+          outcome: leased ? 'skipped_raced' : 'skipped_pending',
+          reason: leased ? 'TRANSITION_IN_PROGRESS' : 'PENDING_TRANSITION_DEFERRED_TO_RECONCILER',
+        });
+        continue;
+      }
+
       if (dryRun) {
         timeouts.push({
           sessionId: fresh.id,

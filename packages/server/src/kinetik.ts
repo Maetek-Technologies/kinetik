@@ -265,6 +265,7 @@ export class Kinetik {
       {
         storage: this.config.storage,
         now: this.now,
+        isLeased: (pending) => this.runner.isLeased(pending),
         loadSessionWorkflow: (session) => this.loadSessionWorkflow(session),
         dispatchSystemEvent: async ({
           tenantId: targetTenantId,

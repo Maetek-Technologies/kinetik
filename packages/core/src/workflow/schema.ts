@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ConditionGroupSchema } from '../pricing/schema';
-import { JsonSchemaObjectSchema } from '../primitives/json-schema';
+import { JsonSchemaObjectSchema, validateAgainstJsonSchema } from '../primitives/json-schema';
 import { CurrencyCodeSchema } from '../primitives/money';
 
 export const WorkflowActorRoleSchema = z.enum(['customer', 'operator', 'system', 'admin']);
@@ -94,6 +94,17 @@ export interface WorkflowGraphIssue {
   code: string;
 }
 
+function transitionHasAssignOperator(
+  workflow: { states: Record<string, WorkflowStateNode> },
+  transition: WorkflowTransition,
+): boolean {
+  if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+    return true;
+  }
+  const targetNode = workflow.states[transition.target];
+  return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
+}
+
 /**
  * Validates structural invariants of a checkout workflow state graph:
  * 1. initialState exists in states
@@ -151,15 +162,61 @@ export function validateWorkflowGraph(workflow: {
     }
 
     if (node.timeout) {
-      const hasSystemTimeoutTransition = node.transitions.some(
+      const systemTimeoutTransitions = node.transitions.filter(
         (t) => t.event === node.timeout?.event && t.allowedActors.includes('system'),
       );
-      if (!hasSystemTimeoutTransition) {
+      if (systemTimeoutTransitions.length === 0) {
         issues.push({
           path: `states.${key}.timeout.event`,
           code: 'INVALID_TIMEOUT_EVENT',
           message: `State "${key}" timeout event "${node.timeout.event}" must match a transition on "${key}" whose allowedActors includes "system"`,
         });
+      } else {
+        const timeoutPayload = node.timeout.payload ?? {};
+        const reservedKeys = findReservedContextKeys(timeoutPayload);
+        const nonOperatorReservedKeys = reservedKeys.filter((k) => k !== 'operatorId');
+        const hasOperatorId = reservedKeys.includes('operatorId');
+
+        const eligibleTransitions = systemTimeoutTransitions.filter(
+          (candidate) =>
+            nonOperatorReservedKeys.length === 0 &&
+            (!hasOperatorId || transitionHasAssignOperator(workflow, candidate)),
+        );
+
+        if (eligibleTransitions.length === 0) {
+          issues.push({
+            path: `states.${key}.timeout.payload`,
+            code: 'INVALID_TIMEOUT_PAYLOAD',
+            message: `State "${key}" timeout payload contains server-managed fields: ${reservedKeys.join(', ')}`,
+          });
+        } else {
+          let firstSchemaSummary: string | null = null;
+          const acceptedByAny = eligibleTransitions.some((candidate) => {
+            if (!candidate.payloadSchema) {
+              return true;
+            }
+            const schema =
+              candidate.payloadSchema.properties &&
+              candidate.payloadSchema.additionalProperties === undefined
+                ? { ...candidate.payloadSchema, additionalProperties: false }
+                : candidate.payloadSchema;
+            const validation = validateAgainstJsonSchema(schema, timeoutPayload);
+            if (!validation.valid && firstSchemaSummary === null) {
+              firstSchemaSummary = validation.errors
+                .map((e) => `${e.path || 'payload'}: ${e.message}`)
+                .join('; ');
+            }
+            return validation.valid;
+          });
+
+          if (!acceptedByAny) {
+            issues.push({
+              path: `states.${key}.timeout.payload`,
+              code: 'INVALID_TIMEOUT_PAYLOAD',
+              message: `State "${key}" timeout payload does not satisfy payloadSchema for event "${node.timeout.event}": ${firstSchemaSummary ?? 'validation failed'}`,
+            });
+          }
+        }
       }
     }
 
