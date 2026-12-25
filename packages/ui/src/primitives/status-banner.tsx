@@ -7,6 +7,7 @@ export interface KinetikStatusBannerProps {
   status: KinetikBannerStatus;
   message: string;
   pendingQueueCount?: number;
+  queuedLabel?: string;
   actionLabel?: string;
   onAction?: () => void;
   target?: KinetikUiTarget;
@@ -37,6 +38,7 @@ export function KinetikStatusBanner({
   status,
   message,
   pendingQueueCount,
+  queuedLabel = 'queued',
   actionLabel,
   onAction,
   target,
@@ -89,9 +91,11 @@ export function KinetikStatusBanner({
               borderRadius: KINETIK_TOKENS.radius.full,
               backgroundColor: accentColor,
               color: KINETIK_TOKENS.color.text.inverse,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
             }}
           >
-            {pendingQueueCount} queued
+            {pendingQueueCount} {queuedLabel}
           </span>
         ) : null}
       </div>

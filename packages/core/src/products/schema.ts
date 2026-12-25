@@ -14,6 +14,8 @@ export type ProductArchetype = z.infer<typeof ProductArchetypeSchema>;
 export const CancellationPolicySchema = z.object({
   freeWindowSeconds: z.number().int().min(0),
   feeMinor: MinorUnitsSchema.min(0),
+  noShowFeeMinor: MinorUnitsSchema.min(0).optional(),
+  noShowWaitSeconds: z.number().int().min(0).optional(),
 });
 
 export type CancellationPolicy = z.infer<typeof CancellationPolicySchema>;
@@ -40,6 +42,8 @@ const ProductBaseSchema = z.object({
   defaultRuleSetId: z.string().min(1).optional(),
   active: z.boolean().default(true),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  updatedAt: z.string().min(1).optional(),
+  updatedBy: z.string().min(1).optional(),
 });
 
 export const PhysicalFulfillmentConfigSchema = z.object({
@@ -90,6 +94,42 @@ export const OnDemandServiceFulfillmentConfigSchema = z
 export const OnDemandServiceSchema = ProductBaseSchema.extend({
   archetype: z.literal('on_demand_service'),
   fulfillmentConfig: OnDemandServiceFulfillmentConfigSchema,
+}).superRefine((product, ctx) => {
+  const properties = product.inputSchema.properties;
+
+  if (product.fulfillmentConfig.requiresOriginDestination) {
+    if (!properties || !Object.hasOwn(properties, 'origin')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['inputSchema', 'properties', 'origin'],
+        message:
+          'On-demand service with requiresOriginDestination: true must declare "origin" in inputSchema.properties',
+      });
+    }
+    if (!properties || !Object.hasOwn(properties, 'destination')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['inputSchema', 'properties', 'destination'],
+        message:
+          'On-demand service with requiresOriginDestination: true must declare "destination" in inputSchema.properties',
+      });
+    }
+  }
+
+  const tiers = product.fulfillmentConfig.serviceTiers;
+  if (tiers && tiers.length > 0) {
+    const hasTierField =
+      properties !== undefined &&
+      (Object.hasOwn(properties, 'vehicleTier') || Object.hasOwn(properties, 'serviceTier'));
+    if (!hasTierField) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['inputSchema', 'properties'],
+        message:
+          'On-demand service with serviceTiers must declare "vehicleTier" or "serviceTier" in inputSchema.properties',
+      });
+    }
+  }
 });
 
 export type OnDemandService = z.infer<typeof OnDemandServiceSchema>;

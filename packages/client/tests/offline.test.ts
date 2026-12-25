@@ -10,12 +10,16 @@ import {
   type FetchLike,
   KinetikClientError,
   type OfflineQueueBridge,
+  type QueueStatus,
   type QueuedOperatorCommand,
+  type TauriInvokeFn,
   classifyOfflineSyncError,
   createKinetikClient,
   createOfflineCommandQueue,
+  createTauriOfflineQueueBridge,
   flushOfflineQueue,
   generateIdempotencyKey,
+  isTauriRuntime,
 } from '../src/index';
 
 const TENANT_ID = 'tnt_offline_test';
@@ -567,5 +571,472 @@ describe('offline command queue sync', () => {
     expect(bridge.ack).toHaveBeenCalledWith('idem_mem_1');
     expect(await bridgedQueue.clear()).toBe(1);
     expect(bridge.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats HTML 404/403 proxy responses (INVALID_RESPONSE) as transient without dropping queued commands', async () => {
+    expect(
+      classifyOfflineSyncError(
+        new KinetikClientError({
+          status: 404,
+          code: 'INVALID_RESPONSE',
+          message: 'Expected JSON response (status 404)',
+        }),
+      ),
+    ).toBe('transient');
+    expect(
+      classifyOfflineSyncError(
+        new KinetikClientError({
+          status: 403,
+          code: 'INVALID_RESPONSE',
+          message: 'Expected JSON response (status 403)',
+        }),
+      ),
+    ).toBe('transient');
+
+    const { makeClient, serverFetch, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const proxyResponses: Array<() => Promise<Response>> = [
+      async () =>
+        new Response('<html><body><h1>404 Not Found</h1></body></html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        }),
+      async () =>
+        new Response('<html><body><h1>403 Forbidden</h1></body></html>', {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+    ];
+
+    let callIndex = 0;
+    const proxiedOperator = makeClient('tok_op', async (input, init) => {
+      const handler = proxyResponses[callIndex];
+      callIndex += 1;
+      if (handler) {
+        return handler();
+      }
+      return serverFetch(input, init);
+    });
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_proxy_html_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:05:00Z',
+      attempts: 0,
+    });
+
+    const first = await flushOfflineQueue(queue, proxiedOperator);
+    expect(first.flushed).toBe(0);
+    expect(first.remaining).toBe(1);
+    expect(first.dropped).toEqual([]);
+    expect(first.error).toContain('404');
+
+    const second = await flushOfflineQueue(queue, proxiedOperator);
+    expect(second.flushed).toBe(0);
+    expect(second.remaining).toBe(1);
+    expect(second.dropped).toEqual([]);
+    expect(second.error).toContain('403');
+
+    const recovered = await flushOfflineQueue(queue, proxiedOperator);
+    expect(recovered).toEqual({
+      flushed: 1,
+      remaining: 0,
+      dropped: [],
+    });
+    const updated = await proxiedOperator.getSession(ride.id);
+    expect(updated.session.currentState).toBe('InProgress');
+  });
+
+  it('treats non-Kinetik JSON 404/403 bodies (REQUEST_FAILED) as transient without dropping queued commands', async () => {
+    expect(
+      classifyOfflineSyncError(
+        new KinetikClientError({
+          status: 404,
+          code: 'REQUEST_FAILED',
+          message: 'Request failed with status 404',
+        }),
+      ),
+    ).toBe('transient');
+    expect(
+      classifyOfflineSyncError(
+        new KinetikClientError({
+          status: 403,
+          code: 'REQUEST_FAILED',
+          message: 'Request failed with status 403',
+        }),
+      ),
+    ).toBe('transient');
+
+    const { makeClient, serverFetch, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const nonKinetikResponses: Array<() => Promise<Response>> = [
+      // Standard gateway 404 JSON without Kinetik envelope
+      async () => Response.json({ message: 'Not Found' }, { status: 404 }),
+      // Proxy JSON with non-Kinetik error string
+      async () => Response.json({ error: 'Forbidden by WAF' }, { status: 403 }),
+      // Malformed envelope where ok: false and error lacks string code/message
+      async () =>
+        Response.json({ ok: false, error: { code: 403, detail: 'proxy' } }, { status: 403 }),
+      // JSON null error body
+      async () => Response.json(null, { status: 404 }),
+    ];
+
+    let callIndex = 0;
+    const proxiedOperator = makeClient('tok_op', async (input, init) => {
+      const handler = nonKinetikResponses[callIndex];
+      callIndex += 1;
+      if (handler) {
+        return handler();
+      }
+      return serverFetch(input, init);
+    });
+
+    // Verify KinetikClient itself throws REQUEST_FAILED for malformed/non-Kinetik JSON
+    await expect(proxiedOperator.getSession(ride.id)).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 404,
+      code: 'REQUEST_FAILED',
+    });
+    await expect(proxiedOperator.getSession(ride.id)).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 403,
+      code: 'REQUEST_FAILED',
+    });
+    await expect(proxiedOperator.getSession(ride.id)).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 403,
+      code: 'REQUEST_FAILED',
+    });
+    await expect(proxiedOperator.getSession(ride.id)).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 404,
+      code: 'REQUEST_FAILED',
+    });
+
+    // Reset callIndex to run the same responses through flushOfflineQueue
+    callIndex = 0;
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_proxy_json_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:06:00Z',
+      attempts: 0,
+    });
+
+    for (let i = 0; i < nonKinetikResponses.length; i += 1) {
+      const res = await flushOfflineQueue(queue, proxiedOperator);
+      expect(res.flushed).toBe(0);
+      expect(res.remaining).toBe(1);
+      expect(res.dropped).toEqual([]);
+      expect(res.error).toContain('failed with status');
+    }
+
+    const recovered = await flushOfflineQueue(queue, proxiedOperator);
+    expect(recovered).toEqual({
+      flushed: 1,
+      remaining: 0,
+      dropped: [],
+    });
+    const updated = await proxiedOperator.getSession(ride.id);
+    expect(updated.session.currentState).toBe('InProgress');
+  });
+
+  it('still classifies genuine Kinetik 404/403/409 refusals as permanent (except transient conflict codes)', async () => {
+    const { makeClient, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const responses: Array<() => Promise<Response>> = [
+      async () =>
+        Response.json(
+          { ok: false, error: { code: 'SESSION_NOT_FOUND', message: 'No such session' } },
+          { status: 404 },
+        ),
+      async () =>
+        Response.json(
+          { ok: false, error: { code: 'FORBIDDEN', message: 'Actor not allowed' } },
+          { status: 403 },
+        ),
+      async () =>
+        Response.json(
+          { ok: false, error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Payload mismatch' } },
+          { status: 409 },
+        ),
+      async () =>
+        Response.json(
+          { ok: false, error: { code: 'TRANSITION_IN_PROGRESS', message: 'Busy' } },
+          { status: 409 },
+        ),
+    ];
+
+    let callIndex = 0;
+    const client = makeClient('tok_op', async () => {
+      const handler = responses[callIndex];
+      callIndex += 1;
+      if (!handler) {
+        throw new Error('Unexpected call');
+      }
+      return handler();
+    });
+
+    const caught: unknown[] = [];
+    for (let i = 0; i < responses.length; i += 1) {
+      try {
+        await client.dispatchEvent(ride.id, { event: 'TRIP_STARTED' });
+      } catch (err) {
+        caught.push(err);
+      }
+    }
+
+    expect(caught).toHaveLength(4);
+    expect(classifyOfflineSyncError(caught[0])).toBe('permanent');
+    expect(classifyOfflineSyncError(caught[1])).toBe('permanent');
+    expect(classifyOfflineSyncError(caught[2])).toBe('permanent');
+    expect(classifyOfflineSyncError(caught[3])).toBe('transient');
+  });
+
+  it('drops only a permanently refused telemetry command while a following transition for the same session still flushes', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    // Invalid coordinates trigger a genuine permanent 400 VALIDATION_ERROR on telemetry
+    await queue.enqueue({
+      idempotencyKey: 'idem_bad_telemetry',
+      sessionId: ride.id,
+      kind: 'telemetry',
+      payload: { coordinates: { lat: 999, lng: -122.4194 }, speedKmh: 25 },
+      createdAt: '2026-12-24T10:07:00Z',
+      attempts: 0,
+    });
+    // Subsequent valid transition for the same session must still flush and succeed
+    await queue.enqueue({
+      idempotencyKey: 'idem_follow_transition',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:07:05Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(result.dropped).toHaveLength(1);
+    expect(result.dropped[0]?.command.idempotencyKey).toBe('idem_bad_telemetry');
+    expect(result.dropped[0]?.command.kind).toBe('telemetry');
+    expect(result.dropped[0]?.code).toBe('VALIDATION_ERROR');
+    expect(await queue.list()).toEqual([]);
+
+    const updatedRide = await operator.getSession(ride.id);
+    expect(updatedRide.session.currentState).toBe('InProgress');
+  });
+
+  it('forwards distinct queued createdAt timestamps as clientTimestamp when flushed together while server receipt timestamp stays authoritative', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T09:50:00Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_2',
+      sessionId: ride.id,
+      kind: 'telemetry',
+      payload: { coordinates: DROPOFF, speedKmh: 42 },
+      createdAt: '2026-12-24T09:52:30Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_3',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: {},
+      createdAt: '2026-12-24T09:55:00Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result).toEqual({
+      flushed: 3,
+      remaining: 0,
+      dropped: [],
+    });
+
+    const { session } = await operator.getSession(ride.id);
+    expect(session.currentState).toBe('Completed');
+
+    const startedEntry = session.history.find((entry) => entry.event === 'TRIP_STARTED');
+    const completedEntry = session.history.find((entry) => entry.event === 'TRIP_COMPLETED');
+    expect(startedEntry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(startedEntry?.clientTimestamp).toBe('2026-12-24T09:50:00Z');
+    expect(completedEntry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(completedEntry?.clientTimestamp).toBe('2026-12-24T09:55:00Z');
+
+    expect(session.latestTelemetry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(session.latestTelemetry?.clientTimestamp).toBe('2026-12-24T09:52:30Z');
+  });
+
+  it('rejects malformed clientTimestamp with HTTP 400 VALIDATION_ERROR', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    await expect(
+      operator.dispatchEvent(ride.id, {
+        event: 'TRIP_STARTED',
+        clientTimestamp: 'not-an-iso-timestamp',
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+
+    await expect(
+      operator.publishTelemetry(ride.id, {
+        coordinates: PICKUP,
+        clientTimestamp: '2026-12-24T09:50:00',
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+  });
+
+  it('detects Tauri runtime via window.__TAURI_INTERNALS__ without throwing in Node', () => {
+    expect(isTauriRuntime()).toBe(false);
+
+    try {
+      vi.stubGlobal('window', {});
+      expect(isTauriRuntime()).toBe(false);
+
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      expect(isTauriRuntime()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('createTauriOfflineQueueBridge invokes all plugin commands with exact args and null mapping', async () => {
+    const cmd: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_tauri_1',
+      sessionId: 'sess_tauri_1',
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: { odometer: 120 },
+      createdAt: '2026-12-24T10:10:00Z',
+      attempts: 0,
+    };
+    const updatedCmd: QueuedOperatorCommand = {
+      ...cmd,
+      attempts: 1,
+      lastError: '503 Service Unavailable',
+    };
+    const recoveryStatus: QueueStatus = {
+      persistent: true,
+      recoveryNotice: {
+        recoveredAtMs: 1735050000000,
+        backupPath: '/app/data/kinetik_offline_queue.corrupt.1735050000000.json',
+        reason: 'corrupt json',
+      },
+    };
+    const cleanStatus: QueueStatus = {
+      persistent: false,
+      recoveryNotice: null,
+    };
+
+    const invokeMock = vi.fn(async (commandName: string, args?: Record<string, unknown>) => {
+      switch (commandName) {
+        case 'plugin:kinetik|enqueue_command':
+          return (args as { command: QueuedOperatorCommand }).command;
+        case 'plugin:kinetik|list_commands':
+          return [cmd];
+        case 'plugin:kinetik|ack_command':
+          return true;
+        case 'plugin:kinetik|record_command_attempt': {
+          const { lastError } = args as { idempotencyKey: string; lastError: string | null };
+          return lastError === null ? null : { ...cmd, attempts: 1, lastError };
+        }
+        case 'plugin:kinetik|clear_commands':
+          return 2;
+        case 'plugin:kinetik|get_queue_status':
+          return recoveryStatus;
+        default:
+          throw new Error(`Unexpected command: ${commandName}`);
+      }
+    });
+
+    const bridge = createTauriOfflineQueueBridge(invokeMock as unknown as TauriInvokeFn);
+
+    expect(await bridge.enqueue(cmd)).toEqual(cmd);
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'plugin:kinetik|enqueue_command', {
+      command: cmd,
+    });
+
+    expect(await bridge.list()).toEqual([cmd]);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'plugin:kinetik|list_commands');
+
+    expect(await bridge.ack('idem_tauri_1')).toBe(true);
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'plugin:kinetik|ack_command', {
+      idempotencyKey: 'idem_tauri_1',
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_1', '503 Service Unavailable')).toEqual(
+      updatedCmd,
+    );
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_1',
+      lastError: '503 Service Unavailable',
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_missing')).toBeNull();
+    expect(invokeMock).toHaveBeenNthCalledWith(5, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_missing',
+      lastError: null,
+    });
+
+    expect(await bridge.recordAttempt('idem_tauri_empty', '')).toEqual({
+      ...cmd,
+      attempts: 1,
+      lastError: '',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(6, 'plugin:kinetik|record_command_attempt', {
+      idempotencyKey: 'idem_tauri_empty',
+      lastError: '',
+    });
+
+    expect(await bridge.clear()).toBe(2);
+    expect(invokeMock).toHaveBeenNthCalledWith(7, 'plugin:kinetik|clear_commands');
+
+    expect(await bridge.getQueueStatus()).toEqual(recoveryStatus);
+    expect(invokeMock).toHaveBeenNthCalledWith(8, 'plugin:kinetik|get_queue_status');
+
+    invokeMock.mockResolvedValueOnce(cleanStatus);
+    expect(await bridge.getQueueStatus()).toEqual(cleanStatus);
+
+    // Passes into createOfflineCommandQueue cleanly
+    const queue = createOfflineCommandQueue(bridge);
+    expect(await queue.list()).toEqual([cmd]);
   });
 });

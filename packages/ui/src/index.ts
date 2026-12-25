@@ -19,6 +19,7 @@ export {
   CheckoutOrchestrator,
   type CheckoutOrchestratorLabels,
   type CheckoutOrchestratorProps,
+  type CheckoutPaymentMethodRenderProps,
   type CheckoutStepComponentProps,
   type CustomStepComponents,
   humanizeEvent,
@@ -52,6 +53,7 @@ export {
   type QuoteReceiptCardProps,
 } from './quote-receipt-card';
 export {
+  type KinetikBrandConfig,
   KinetikTargetProvider,
   type KinetikTargetContextValue,
   type KinetikTargetProviderProps,

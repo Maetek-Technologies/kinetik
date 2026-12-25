@@ -178,6 +178,8 @@ export const RuleSetSchema = z
     roundingMode: RoundingModeSchema.default('half_even'),
     rules: z.array(CommerceRuleSchema),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    createdAt: z.string().min(1).optional(),
+    createdBy: z.string().min(1).optional(),
   })
   .superRefine((ruleSet, ctx) => {
     const seenIds = new Set<string>();

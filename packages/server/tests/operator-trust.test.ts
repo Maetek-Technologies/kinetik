@@ -73,7 +73,7 @@ function makeSelfClaimWorkflow(id = 'wf_self_claim'): CheckoutWorkflow {
             event: 'REASSIGN',
             target: 'Assigned',
             allowedActors: ['operator', 'system', 'admin'],
-            effects: [{ type: 'ASSIGN_OPERATOR' }],
+            effects: [{ type: 'ASSIGN_OPERATOR', params: { allowReassign: false } }],
           },
           {
             event: 'COMPLETE',
@@ -427,7 +427,7 @@ describe('operator trust, ASSIGN_OPERATOR, and initialContext enforcement', () =
     expect(claim.body.data.session?.operatorId).toBe('drv_A');
     expect(claim.body.data.session?.context.operatorId).toBe('drv_A');
 
-    // Second/reassign attempt for a different operator fails with 409 OPERATOR_ALREADY_ASSIGNED
+    // Second/reassign attempt for a different operator fails with 409 OPERATOR_ALREADY_ASSIGNED when allowReassign is false
     const secondClaim = await h.req('system', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
       event: 'REASSIGN',
       payload: { operatorId: 'drv_B' },

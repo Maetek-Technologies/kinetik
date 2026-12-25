@@ -8,4 +8,5 @@ permissions = [
   "allow-ack-command",
   "allow-record-command-attempt",
   "allow-clear-commands",
+  "allow-get-queue-status",
 ]

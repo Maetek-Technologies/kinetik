@@ -2301,10 +2301,10 @@
           "markdownDescription": "Denies the unminimize command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Kinetik offline command queue plugin.\n#### This default permission set includes:\n\n- `allow-enqueue-command`\n- `allow-list-commands`\n- `allow-ack-command`\n- `allow-record-command-attempt`\n- `allow-clear-commands`",
+          "description": "Default permissions for the Kinetik offline command queue plugin.\n#### This default permission set includes:\n\n- `allow-enqueue-command`\n- `allow-list-commands`\n- `allow-ack-command`\n- `allow-record-command-attempt`\n- `allow-clear-commands`\n- `allow-get-queue-status`",
           "type": "string",
           "const": "kinetik:default",
-          "markdownDescription": "Default permissions for the Kinetik offline command queue plugin.\n#### This default permission set includes:\n\n- `allow-enqueue-command`\n- `allow-list-commands`\n- `allow-ack-command`\n- `allow-record-command-attempt`\n- `allow-clear-commands`"
+          "markdownDescription": "Default permissions for the Kinetik offline command queue plugin.\n#### This default permission set includes:\n\n- `allow-enqueue-command`\n- `allow-list-commands`\n- `allow-ack-command`\n- `allow-record-command-attempt`\n- `allow-clear-commands`\n- `allow-get-queue-status`"
         },
         {
           "description": "Enables the ack_command command without any pre-configured scope.",
@@ -2323,6 +2323,12 @@
           "type": "string",
           "const": "kinetik:allow-enqueue-command",
           "markdownDescription": "Enables the enqueue_command command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_queue_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "kinetik:allow-get-queue-status",
+          "markdownDescription": "Enables the get_queue_status command without any pre-configured scope."
         },
         {
           "description": "Enables the list_commands command without any pre-configured scope.",
@@ -2353,6 +2359,12 @@
           "type": "string",
           "const": "kinetik:deny-enqueue-command",
           "markdownDescription": "Denies the enqueue_command command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_queue_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "kinetik:deny-get-queue-status",
+          "markdownDescription": "Denies the get_queue_status command without any pre-configured scope."
         },
         {
           "description": "Denies the list_commands command without any pre-configured scope.",

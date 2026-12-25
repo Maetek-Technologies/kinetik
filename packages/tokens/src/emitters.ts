@@ -10,7 +10,7 @@ export interface EmitCssOptions {
   selector?: string;
   /** Include `[data-kinetik-theme="dark"]` semantic surface/text/border overrides. Default: `true`. */
   includeDarkTheme?: boolean;
-  /** Include `[data-kinetik-target="web|desktop|mobile"]` accent and density presets. Default: `true`. */
+  /** Include `[data-kinetik-target="web|desktop|mobile"]:not([data-kinetik-component])` accent and density presets. Default: `true`. */
   includeTargets?: boolean;
 }
 
@@ -64,7 +64,7 @@ export function emitCssVariables(options: EmitCssOptions = {}): string {
     for (const preset of Object.values(KINETIK_TARGET_PRESETS)) {
       blocks.push(
         [
-          `[data-kinetik-target="${preset.target}"] {`,
+          `[data-kinetik-target="${preset.target}"]:not([data-kinetik-component]) {`,
           `  --kinetik-color-brand-primary: ${preset.accentHex};`,
           `  --kinetik-color-brand-foreground: ${preset.brandForegroundHex};`,
           `  --kinetik-control-min-height: ${preset.controlMinHeight};`,

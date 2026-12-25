@@ -24,15 +24,23 @@ export interface ComponentTaxonomyEntry {
 }
 
 /**
- * Compile-time guard ensuring every listed prop exists on the real component's Props type.
+ * Compile-time exhaustiveness guard ensuring every prop on the real component's Props type
+ * is explicitly listed (and no stale or invented prop names remain).
  * Uses type-only imports so `@maetek/kinetik-cli` never loads React at runtime.
  */
 function defineTaxonomyEntry<Props>(
   entry: Omit<ComponentTaxonomyEntry, 'keyProps'> & {
-    keyProps: readonly (keyof Props & string)[];
+    props: Record<keyof Props & string, true>;
   },
 ): ComponentTaxonomyEntry {
-  return entry;
+  return {
+    name: entry.name,
+    importPath: entry.importPath,
+    category: entry.category,
+    description: entry.description,
+    keyProps: Object.freeze(Object.keys(entry.props)),
+    ...(entry.adaptations ? { adaptations: entry.adaptations } : {}),
+  };
 }
 
 /** Machine-readable component taxonomy for `@maetek/kinetik-ui` exposed via `kinetik mcp`. */
@@ -43,23 +51,34 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     category: 'provider',
     description:
       'Resolves active target (`web` | `desktop` | `mobile`) and theme (`light` | `dark`) and injects preset CSS custom properties.',
-    keyProps: ['target', 'theme', 'className', 'style', 'children'],
+    props: {
+      target: true,
+      theme: true,
+      brand: true,
+      className: true,
+      style: true,
+      children: true,
+    },
   }),
   defineTaxonomyEntry<KinetikPageProps>({
     name: 'Kinetik.Page',
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
     description: 'Target-adaptive page layout shell.',
-    keyProps: [
-      'title',
-      'subtitle',
-      'sidebar',
-      'defaultSidebarOpen',
-      'headerActions',
-      'footer',
-      'bottomSheet',
-      'target',
-    ],
+    props: {
+      title: true,
+      subtitle: true,
+      sidebar: true,
+      defaultSidebarOpen: true,
+      hideSidebarLabel: true,
+      showSidebarLabel: true,
+      headerActions: true,
+      footer: true,
+      bottomSheet: true,
+      target: true,
+      className: true,
+      children: true,
+    },
     adaptations: {
       web: 'Responsive container with semantic header, main, and footer landmarks.',
       desktop: 'Multi-pane split layout with collapsible sidebar toggle and toolbar header.',
@@ -72,16 +91,17 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
     description: 'Target-adaptive collection viewer and table/list component.',
-    keyProps: [
-      'data',
-      'columns',
-      'getRowKey',
-      'onRowSelect',
-      'onExport',
-      'swipeActions',
-      'emptyMessage',
-      'target',
-    ],
+    props: {
+      data: true,
+      columns: true,
+      getRowKey: true,
+      onRowSelect: true,
+      onExport: true,
+      swipeActions: true,
+      emptyMessage: true,
+      target: true,
+      className: true,
+    },
     adaptations: {
       web: 'Responsive HTML table with single-column sorting and row selection.',
       desktop:
@@ -94,7 +114,19 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
     description: 'Target-adaptive primary, secondary, or danger action control.',
-    keyProps: ['label', 'onClick', 'fab', 'shortcut', 'icon', 'variant', 'disabled', 'target'],
+    props: {
+      label: true,
+      onClick: true,
+      type: true,
+      fab: true,
+      shortcut: true,
+      icon: true,
+      variant: true,
+      disabled: true,
+      ariaLabel: true,
+      target: true,
+      className: true,
+    },
     adaptations: {
       web: 'Standard 40px button.',
       desktop: 'Compact 32px toolbar button with <kbd> shortcut hint.',
@@ -106,7 +138,15 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
     description: 'Target-adaptive overlay and inspector container across web, desktop, and mobile.',
-    keyProps: ['open', 'onClose', 'title', 'target', 'children'],
+    props: {
+      open: true,
+      onClose: true,
+      title: true,
+      closeLabel: true,
+      target: true,
+      className: true,
+      children: true,
+    },
     adaptations: {
       web: 'Centered modal `<dialog open aria-modal="true">` with backdrop.',
       desktop: 'Non-modal docked inspector panel (`<aside role="region">`).',
@@ -119,7 +159,16 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
     description: 'Target-adaptive status and offline queue notification bar.',
-    keyProps: ['status', 'message', 'pendingQueueCount', 'actionLabel', 'onAction', 'target'],
+    props: {
+      status: true,
+      message: true,
+      pendingQueueCount: true,
+      queuedLabel: true,
+      actionLabel: true,
+      onAction: true,
+      target: true,
+      className: true,
+    },
     adaptations: {
       web: 'Toast notification bar.',
       desktop: 'Compact footer status strip.',
@@ -131,15 +180,17 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     importPath: '@maetek/kinetik-ui',
     category: 'commerce_component',
     description: 'Renders interactive controls from `Product.inputSchema` with core validation.',
-    keyProps: [
-      'product',
-      'initialValues',
-      'onChange',
-      'onSubmit',
-      'submitLabel',
-      'disabled',
-      'className',
-    ],
+    props: {
+      product: true,
+      values: true,
+      initialValues: true,
+      customFieldComponents: true,
+      onChange: true,
+      onSubmit: true,
+      submitLabel: true,
+      disabled: true,
+      className: true,
+    },
   }),
   defineTaxonomyEntry<QuoteReceiptCardProps>({
     name: 'QuoteReceiptCard',
@@ -147,21 +198,37 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     category: 'commerce_component',
     description:
       'Displays itemized quote line items, modifiers, taxes, and eligibility rejections.',
-    keyProps: ['breakdown', 'rejections', 'isLoading', 'locale', 'title', 'className'],
+    props: {
+      breakdown: true,
+      rejections: true,
+      isLoading: true,
+      locale: true,
+      title: true,
+      showRejectionCodes: true,
+      emptyMessage: true,
+      loadingMessage: true,
+      labels: true,
+      className: true,
+    },
   }),
   defineTaxonomyEntry<CheckoutOrchestratorProps>({
     name: 'CheckoutOrchestrator',
     importPath: '@maetek/kinetik-ui',
     category: 'commerce_component',
     description: 'Drives multi-stage checkout workflows with SSE updates and step overrides.',
-    keyProps: [
-      'sessionId',
-      'customStepComponents',
-      'locale',
-      'stream',
-      'className',
-      'onEvent',
-      'onPaymentAction',
-    ],
+    props: {
+      sessionId: true,
+      customStepComponents: true,
+      labels: true,
+      locale: true,
+      stream: true,
+      defaultPaymentMethodId: true,
+      showPaymentMethodInput: true,
+      showRawTelemetry: true,
+      renderPaymentMethod: true,
+      className: true,
+      onEvent: true,
+      onPaymentAction: true,
+    },
   }),
 ];

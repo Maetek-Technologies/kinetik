@@ -2,6 +2,7 @@ export {
   RedisEventBusAdapter,
   formatRedisEventChannel,
   formatRedisTenantEventChannel,
+  formatRedisTenantStreamKey,
 } from './adapter';
 export { createNodeRedisSubscriberAdapter } from './node-redis';
 export type {
@@ -10,5 +11,6 @@ export type {
   RedisEventBusErrorContext,
   RedisMessageListener,
   RedisPublisherLike,
+  RedisStreamEntry,
   RedisSubscriberLike,
 } from './types';

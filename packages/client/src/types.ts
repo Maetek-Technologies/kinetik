@@ -1,7 +1,6 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
-  CurrencyCode,
   Customer,
   CustomerProfile,
   CustomerStatus,
@@ -17,7 +16,9 @@ import type {
   RuleSet,
   SaveDefinitionOptions,
   SavedAddress,
+  SessionQuoteSummary,
   SessionReplayResult,
+  SessionSummaryReport,
   StoredQuote,
   SweepReport,
   UiStep,
@@ -106,13 +107,10 @@ export interface GetQuoteResponse {
   quote: StoredQuote;
 }
 
-export interface SessionQuoteSummary {
-  id: string;
-  productSlug: string;
-  inputs: Record<string, unknown>;
-  subtotalMinor: number;
-  totalMinor: number;
-  currency: CurrencyCode;
+export type { SessionQuoteSummary };
+
+export interface SessionReportResponse {
+  report: SessionSummaryReport;
 }
 
 export interface EstimateQuoteRequest {
@@ -233,6 +231,7 @@ export interface PendingPayment {
 export interface DispatchEventRequest {
   event: string;
   payload?: Record<string, unknown>;
+  clientTimestamp?: string;
 }
 
 export interface DispatchEventResponse {
@@ -251,6 +250,7 @@ export interface PublishTelemetryRequest {
   heading?: number;
   speedKmh?: number;
   etaSeconds?: number;
+  clientTimestamp?: string;
 }
 
 export interface PublishTelemetryResponse {
@@ -280,6 +280,8 @@ export interface StreamTenantEventsOptions extends StreamSessionOptions {
   /** Optional subset of event types to stream (`?types=a,b`). */
   types?: readonly KinetikStreamEventType[];
 }
+
+export type StreamOperatorEventsOptions = StreamTenantEventsOptions;
 
 export interface SessionSubscription {
   close: () => void;

@@ -3,6 +3,8 @@ import {
   type EventSubscriber,
   KinetikError,
   type KinetikStreamEvent,
+  type ListTenantEventsAfterOptions,
+  type ListTenantEventsAfterResult,
 } from '@maetek/kinetik-core';
 import type {
   RedisEventBusAdapterConfig,
@@ -13,6 +15,7 @@ import type {
 } from './types';
 
 const DEFAULT_CHANNEL_PREFIX = 'kinetik:events';
+const DEFAULT_MAX_STREAM_LENGTH = 2000;
 
 function deepCloneEvent(event: KinetikStreamEvent): KinetikStreamEvent {
   return JSON.parse(JSON.stringify(event)) as KinetikStreamEvent;
@@ -59,6 +62,22 @@ export function formatRedisTenantEventChannel(prefix: string, tenantId: string):
   return `${prefix}:tenant:${encodeURIComponent(tenantId)}`;
 }
 
+/**
+ * Formats a collision-free Redis Stream key for bounded tenant-wide event replay.
+ */
+export function formatRedisTenantStreamKey(prefix: string, tenantId: string): string {
+  return `${prefix}:stream:tenant:${encodeURIComponent(tenantId)}`;
+}
+
+function readStreamField(fields: readonly string[], target: string): string | undefined {
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    if (fields[i] === target) {
+      return fields[i + 1];
+    }
+  }
+  return undefined;
+}
+
 interface ChannelSubscriberEntry {
   kind: 'session' | 'tenant';
   handler: EventSubscriber;
@@ -68,11 +87,14 @@ interface ChannelSubscriberEntry {
  * Distributed Redis Pub/Sub `EventBusAdapter` for multi-instance Kinetik deployments.
  * Accepts any minimal `ioredis`-compatible publisher/subscriber clients (or `node-redis`
  * via `createNodeRedisSubscriberAdapter`), with zero native dependencies and zero `process.env` reads.
+ * When the publisher provides `xadd` and `xrange`, tenant events are also persisted in a bounded
+ * Redis Stream to support gap-free `Last-Event-ID` replay across instances.
  */
 export class RedisEventBusAdapter implements EventBusAdapter {
   private readonly publisher: RedisPublisherLike;
   private readonly subscriber: RedisSubscriberLike;
   private readonly channelPrefix: string;
+  private readonly maxStreamLength: number;
   private readonly closeClientsOnClose: boolean;
   private readonly onError?: (context: RedisEventBusErrorContext) => void;
 
@@ -83,9 +105,14 @@ export class RedisEventBusAdapter implements EventBusAdapter {
   private closed = false;
 
   constructor(config: RedisEventBusAdapterConfig) {
+    const maxStreamLength = config.maxStreamLength ?? DEFAULT_MAX_STREAM_LENGTH;
+    if (!Number.isInteger(maxStreamLength) || maxStreamLength < 0) {
+      throw new RangeError('maxStreamLength must be a non-negative integer');
+    }
     this.publisher = config.publisher;
     this.subscriber = config.subscriber;
     this.channelPrefix = config.channelPrefix ?? DEFAULT_CHANNEL_PREFIX;
+    this.maxStreamLength = maxStreamLength;
     this.closeClientsOnClose = config.closeClientsOnClose ?? false;
     this.onError = config.onError;
 
@@ -100,6 +127,21 @@ export class RedisEventBusAdapter implements EventBusAdapter {
       throw new KinetikError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
     }
     const serialized = JSON.stringify(event);
+    if (typeof this.publisher.xadd === 'function' && this.maxStreamLength > 0) {
+      const streamKey = formatRedisTenantStreamKey(this.channelPrefix, event.tenantId);
+      // Persist before Pub/Sub fan-out so subscribers immediately see the event in replay storage.
+      await this.publisher.xadd(
+        streamKey,
+        'MAXLEN',
+        '~',
+        String(this.maxStreamLength),
+        '*',
+        'eventId',
+        event.id,
+        'event',
+        serialized,
+      );
+    }
     const sessionChannel = formatRedisEventChannel(
       this.channelPrefix,
       event.tenantId,
@@ -114,6 +156,108 @@ export class RedisEventBusAdapter implements EventBusAdapter {
       this.publisher.publish(sessionChannel, serialized),
       this.publisher.publish(tenantChannel, serialized),
     ]);
+  }
+
+  async listTenantEventsAfter(
+    tenantId: string,
+    lastEventId: string,
+    options?: ListTenantEventsAfterOptions,
+  ): Promise<ListTenantEventsAfterResult> {
+    if (this.closed) {
+      throw new KinetikError('EVENT_BUS_CLOSED', 'RedisEventBusAdapter is closed');
+    }
+    if (
+      this.maxStreamLength === 0 ||
+      typeof this.publisher.xadd !== 'function' ||
+      typeof this.publisher.xrange !== 'function'
+    ) {
+      return { events: [], truncated: true };
+    }
+
+    const streamKey = formatRedisTenantStreamKey(this.channelPrefix, tenantId);
+    const entries = await this.publisher.xrange(streamKey, '-', '+');
+    if (entries.length === 0) {
+      return { events: [], truncated: true };
+    }
+
+    let anchorIndex = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const fields = entries[i]?.[1];
+      if (!fields) {
+        continue;
+      }
+      const fieldEventId = readStreamField(fields, 'eventId');
+      if (fieldEventId !== undefined) {
+        if (fieldEventId === lastEventId) {
+          anchorIndex = i;
+          break;
+        }
+        continue;
+      }
+      const rawEvent = readStreamField(fields, 'event');
+      if (!rawEvent) {
+        continue;
+      }
+      try {
+        const parsed: unknown = JSON.parse(rawEvent);
+        if (
+          isValidStreamEvent(parsed) &&
+          parsed.tenantId === tenantId &&
+          parsed.id === lastEventId
+        ) {
+          anchorIndex = i;
+          break;
+        }
+      } catch {
+        // Ignore unparseable entries while searching for anchor; post-anchor parsing fails truncated.
+      }
+    }
+
+    if (anchorIndex === -1) {
+      return { events: [], truncated: true };
+    }
+
+    const afterEntries = entries.slice(anchorIndex + 1);
+    const limit = options?.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : undefined;
+    const truncatedByLimit = limit !== undefined && afterEntries.length > limit;
+    const selected = truncatedByLimit ? afterEntries.slice(0, limit) : afterEntries;
+
+    const events: KinetikStreamEvent[] = [];
+    for (const entry of selected) {
+      const rawEvent = readStreamField(entry[1], 'event');
+      if (!rawEvent) {
+        this.reportError({
+          phase: 'deserialize',
+          channel: streamKey,
+          error: new Error('Stream entry is missing event payload'),
+        });
+        return { events: [], truncated: true };
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawEvent);
+      } catch (error) {
+        this.reportError({ phase: 'deserialize', channel: streamKey, error });
+        return { events: [], truncated: true };
+      }
+
+      if (!isValidStreamEvent(parsed) || parsed.tenantId !== tenantId) {
+        this.reportError({
+          phase: 'deserialize',
+          channel: streamKey,
+          error: new Error('Stream entry failed KinetikStreamEvent or tenantId validation'),
+        });
+        return { events: [], truncated: true };
+      }
+
+      events.push(deepCloneEvent(parsed));
+    }
+
+    return {
+      events,
+      truncated: truncatedByLimit,
+    };
   }
 
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void {

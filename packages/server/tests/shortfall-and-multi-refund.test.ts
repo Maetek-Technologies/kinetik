@@ -1,6 +1,7 @@
 import { MemoryEventBusAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   KinetikError,
+  type KinetikStreamEvent,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   type WorkflowEffect,
@@ -9,6 +10,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
+import { executeEffects } from '../src/services/effect-executor';
 import { TENANT, setup } from './harness';
 
 const CARD = { paymentMethodId: 'pm_card_primary' };
@@ -19,6 +21,12 @@ interface RideHarnessOptions {
   completeEffects?: WorkflowEffect[];
   refundEffects?: WorkflowEffect[];
   partialRefundEffects?: WorkflowEffect[];
+  inProgressTimeout?: {
+    afterSeconds: number;
+    event: string;
+    target?: string;
+    payload?: Record<string, unknown>;
+  };
   requiresAction?: SetupOptions['requiresAction'];
   fail?: SetupOptions['fail'];
   wrapPayments?: SetupOptions['wrapPayments'];
@@ -128,6 +136,15 @@ async function setupRideFlow(options: RideHarnessOptions = {}) {
           id: 'InProgress',
           label: 'In Progress',
           uiStepSchema: { stepType: 'live_fulfillment' },
+          ...(options.inProgressTimeout
+            ? {
+                timeout: {
+                  afterSeconds: options.inProgressTimeout.afterSeconds,
+                  event: options.inProgressTimeout.event,
+                  payload: options.inProgressTimeout.payload ?? {},
+                },
+              }
+            : {}),
           transitions: [
             {
               event: 'COMPLETE',
@@ -141,6 +158,16 @@ async function setupRideFlow(options: RideHarnessOptions = {}) {
               allowedActors: ['customer', 'admin'],
               effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
             },
+            ...(options.inProgressTimeout
+              ? [
+                  {
+                    event: options.inProgressTimeout.event,
+                    target: options.inProgressTimeout.target ?? 'Cancelled',
+                    allowedActors: ['system'] as const,
+                    effects: [{ type: 'RELEASE_PAYMENT_HOLD' as const }],
+                  },
+                ]
+              : []),
           ],
         },
         Completed: {
@@ -329,6 +356,22 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
     const primaryIntent = intentsBeforeConfirm.find((i) => i.id !== shortfallIntentId);
     expect(primaryIntent?.status).toBe('captured');
     expect(primaryIntent?.capturedAmountMinor).toBe(1414);
+
+    // Primary hold ledger fields must be visible on GET /sessions/:id while shortfall awaits 3DS
+    const pausedCtx = inspected.body.data.session.context;
+    expect(pausedCtx.paymentIntentId).toBe(primaryIntent?.id);
+    expect(pausedCtx.paymentStatus).toBe('captured');
+    expect(pausedCtx.capturedAmountMinor).toBe(1414);
+    expect(pausedCtx.paymentShortfallMinor).toBe(2213);
+    expect(getLedger(pausedCtx)).toEqual([
+      expect.objectContaining({
+        paymentIntentId: primaryIntent?.id,
+        kind: 'hold',
+        status: 'captured',
+        capturedAmountMinor: 1414,
+      }),
+    ]);
+    expect(JSON.stringify(inspected.body.data.session)).not.toContain('_secret');
 
     // Customer passes 3-D Secure authentication and confirms
     t.payments.completeCustomerAction(TENANT, shortfallIntentId, 'succeeded');
@@ -844,5 +887,547 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
     expect(ledger).toHaveLength(2);
     expect(ledger[0]?.paymentMethodId).toBe(CARD.paymentMethodId);
     expect(ledger[1]?.paymentMethodId).toBe(CARD.paymentMethodId);
+  });
+
+  it('surfaces captured primary hold ledger on GET /sessions/:id and reconciler while shortfall awaits 3DS', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+
+    const paused = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(paused.status).toBe(402);
+    expect(paused.body.error.code).toBe('PAYMENT_ACTION_REQUIRED');
+
+    const inspected = await t.get(sessionId, 'alice');
+    expect(inspected.status).toBe(200);
+    const ctx = inspected.body.data.session.context;
+    const shortfallIntentId = inspected.body.data.pendingPayment?.paymentIntentId as string;
+    const primaryIntent = t.payments.listIntents(TENANT).find((i) => i.id !== shortfallIntentId);
+
+    expect(ctx.paymentIntentId).toBe(primaryIntent?.id);
+    expect(ctx.paymentStatus).toBe('captured');
+    expect(ctx.capturedAmountMinor).toBe(1414);
+    expect(ctx.paymentShortfallMinor).toBe(2213);
+    expect(getLedger(ctx)).toEqual([
+      expect.objectContaining({
+        paymentIntentId: primaryIntent?.id,
+        kind: 'hold',
+        status: 'captured',
+        capturedAmountMinor: 1414,
+      }),
+    ]);
+
+    const recon = await t.server.reconcile(TENANT, { dryRun: true });
+    expect(recon.summary.awaitingCustomerActionCount).toBe(1);
+    expect(recon.pendingTransitions[0]).toMatchObject({
+      sessionId,
+      outcome: 'awaiting_customer_action',
+    });
+    expect(recon.summary.shortfallCount).toBe(1);
+    expect(recon.shortfalls[0]).toMatchObject({
+      sessionId,
+      currentState: 'InProgress',
+      paymentIntentId: primaryIntent?.id,
+      capturedAmountMinor: 1414,
+      shortfallMinor: 2213,
+      currency: 'USD',
+    });
+  });
+
+  it('immediately cancels waiting shortfall PI on onRequiresAction: record_shortfall, or records capture if already captured', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onRequiresAction: 'record_shortfall' } },
+      ],
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+
+    const completed = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(completed.status).toBe(200);
+    expect(completed.body.data.session.currentState).toBe('Completed');
+
+    const ctx = completed.body.data.session.context;
+    expect(ctx.paymentStatus).toBe('captured');
+    expect(ctx.capturedAmountMinor).toBe(1414);
+    expect(ctx.paymentShortfallMinor).toBe(2213);
+    expect(getLedger(ctx)).toHaveLength(1);
+    expect(getLedger(ctx)[0]).toMatchObject({
+      kind: 'hold',
+      status: 'captured',
+      capturedAmountMinor: 1414,
+    });
+
+    const shortfallIntent = t.payments
+      .listIntents(TENANT)
+      .find((i) => i.sessionId === sessionId && i.authorizedAmountMinor === 2213);
+    expect(shortfallIntent?.status).toBe('released');
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter(
+          (op) => op.operation === 'releaseHold' && op.paymentIntentId === shortfallIntent?.id,
+        ),
+    ).toHaveLength(1);
+
+    // Late 3DS completion right before releaseHold returns 'captured' -> records capture instead
+    const { sessionId: sCaptured } = await t.createAuthorizedRide(1414);
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      t.payments.completeCustomerAction(TENANT, input.paymentIntentId, 'succeeded');
+      return origRelease(input);
+    };
+
+    const capturedRes = await t.send(
+      sCaptured,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(capturedRes.status).toBe(200);
+    expect(capturedRes.body.data.session.currentState).toBe('Completed');
+    expect(capturedRes.body.data.session.context.capturedAmountMinor).toBe(3627);
+    expect(capturedRes.body.data.session.context.paymentShortfallMinor).toBe(0);
+    expect(getLedger(capturedRes.body.data.session.context)).toHaveLength(2);
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'capture' && op.sessionId === sCaptured),
+    ).toHaveLength(2);
+
+    // Stripe-like releaseHold throwing PAYMENT_FAILED after capture -> getPaymentIntent confirms 'captured'
+    const { sessionId: sStripeRace } = await t.createAuthorizedRide(1414);
+    t.payments.releaseHold = async (input) => {
+      t.payments.completeCustomerAction(TENANT, input.paymentIntentId, 'succeeded');
+      throw new KinetikError('PAYMENT_FAILED', 'Cannot cancel a succeeded PaymentIntent');
+    };
+
+    const stripeRaceRes = await t.send(
+      sStripeRace,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(stripeRaceRes.status).toBe(200);
+    expect(stripeRaceRes.body.data.session.context.capturedAmountMinor).toBe(3627);
+    expect(stripeRaceRes.body.data.session.context.paymentShortfallMinor).toBe(0);
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'capture' && op.sessionId === sStripeRace),
+    ).toHaveLength(2);
+
+    // Invalid params rejected cleanly
+    const tBadAction = await setupRideFlow({
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        {
+          type: 'COLLECT_PAYMENT_SHORTFALL',
+          params: { onRequiresAction: 'ignore' },
+        },
+      ],
+    });
+    const { sessionId: sBadAction } = await tBadAction.createAuthorizedRide(1414);
+    const badActionRes = await tBadAction.send(
+      sBadAction,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(badActionRes.status).toBe(400);
+    expect(badActionRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+
+    const tBadTimeout = await setupRideFlow({
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        {
+          type: 'COLLECT_PAYMENT_SHORTFALL',
+          params: { onFailure: 'record_shortfall', requiresActionTimeoutSeconds: 0 },
+        },
+      ],
+    });
+    const { sessionId: sBadTimeout } = await tBadTimeout.createAuthorizedRide(1414);
+    const badTimeoutRes = await tBadTimeout.send(
+      sBadTimeout,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(badTimeoutRes.status).toBe(400);
+    expect(badTimeoutRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+  });
+
+  it('sets default 900s expiresAt and fallbackToShortfall with onFailure: record_shortfall and resolves after timeout via sweep/reconcile', async () => {
+    const eventBus = new MemoryEventBusAdapter();
+    const publishedEvents: KinetikStreamEvent[] = [];
+    const t = await setupRideFlow({
+      eventBus,
+      requiresAction: (input) => input.amountMinor === 2213,
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'record_shortfall' } },
+      ],
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    eventBus.subscribe(TENANT, sessionId, (event) => {
+      publishedEvents.push(event);
+    });
+
+    const paused = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(paused.status).toBe(402);
+
+    const storedPaused = await t.storage.getSessionById(TENANT, sessionId);
+    const awaiting = storedPaused?.pendingTransition?.awaitingPayment;
+    const expectedExpiresAt = new Date(
+      Date.parse(storedPaused?.pendingTransition?.startedAt ?? '') + 900_000,
+    ).toISOString();
+    expect(awaiting).toMatchObject({
+      fallbackToShortfall: true,
+      expiresAt: expectedExpiresAt,
+    });
+    const shortfallIntentId = awaiting?.paymentIntentId as string;
+
+    // Early confirm before 900s must NOT clear or extend expiresAt
+    t.advance(300);
+    const earlyConfirm = await t.confirm(sessionId, 'alice');
+    expect(earlyConfirm.status).toBe(402);
+    const afterEarlyConfirm = await t.storage.getSessionById(TENANT, sessionId);
+    expect(afterEarlyConfirm?.pendingTransition?.awaitingPayment).toMatchObject({
+      paymentIntentId: shortfallIntentId,
+      fallbackToShortfall: true,
+      expiresAt: expectedExpiresAt,
+    });
+
+    // At 899s: still awaiting customer action
+    t.advance(599);
+    const beforeExpiry = await t.server.reconcile(TENANT, { dryRun: false });
+    expect(beforeExpiry.summary.awaitingCustomerActionCount).toBe(1);
+    expect(beforeExpiry.summary.resumedCount).toBe(0);
+    expect((await t.payments.getPaymentIntent(TENANT, shortfallIntentId))?.status).toBe(
+      'requires_action',
+    );
+
+    // At 901s: dry-run reports would resume without canceling PI
+    t.advance(2);
+    const dryAfterExpiry = await t.server.reconcile(TENANT, { dryRun: true });
+    expect(dryAfterExpiry.pendingTransitions[0]?.outcome).toBe('dry_run_would_resume');
+    expect((await t.payments.getPaymentIntent(TENANT, shortfallIntentId))?.status).toBe(
+      'requires_action',
+    );
+
+    // Capture lease and idempotencyKey seen when releaseHold runs during sweep
+    let leaseAtRelease: string | undefined;
+    let idempotencyKeyAtRelease: string | undefined;
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      const current = await t.storage.getSessionById(TENANT, sessionId);
+      leaseAtRelease = current?.pendingTransition?.leaseExpiresAt;
+      idempotencyKeyAtRelease = input.idempotencyKey;
+      return origRelease(input);
+    };
+    const pendingBeforeSweep = (await t.storage.getSessionById(TENANT, sessionId))
+      ?.pendingTransition;
+    const expectedCancelKey = `${pendingBeforeSweep?.id}:a${pendingBeforeSweep?.attempt}:COLLECT_PAYMENT_SHORTFALL:2:cancel_requires_action`;
+
+    // Live sweep cancels waiting shortfall PI under CAS lease and completes transition with shortfall recorded
+    const swept = await t.server.sweep(TENANT);
+    expect(swept.summary.reconciledResumedCount).toBe(1);
+    expect(swept.reconciliation?.pendingTransitions[0]).toMatchObject({
+      sessionId,
+      outcome: 'resumed',
+      newState: 'Completed',
+      reason: 'Shortfall requires_action timed out and was recorded as shortfall',
+    });
+    expect(Date.parse(leaseAtRelease ?? '')).toBeGreaterThan(Date.parse(swept.sweptAt));
+    expect(idempotencyKeyAtRelease).toBe(expectedCancelKey);
+
+    const shortfallReleasedEvent = publishedEvents.find(
+      (event) =>
+        event.type === 'payment.updated' &&
+        event.data.paymentIntentId === shortfallIntentId &&
+        event.data.status === 'released',
+    );
+    expect(shortfallReleasedEvent?.data).toMatchObject({
+      paymentIntentId: shortfallIntentId,
+      kind: 'shortfall',
+      status: 'released',
+      currency: 'USD',
+      reason: 'requires_action_fallback',
+    });
+
+    const finished = await t.get(sessionId, 'alice');
+    expect(finished.status).toBe(200);
+    expect(finished.body.data.session.currentState).toBe('Completed');
+    expect(finished.body.data.pendingPayment).toBeNull();
+    expect(finished.body.data.session.context.capturedAmountMinor).toBe(1414);
+    expect(finished.body.data.session.context.paymentShortfallMinor).toBe(2213);
+    expect(finished.body.data.session.context.paymentStatus).toBe('captured');
+    expect((await t.payments.getPaymentIntent(TENANT, shortfallIntentId))?.status).toBe('released');
+    expect(swept.reconciliation?.summary.shortfallCount).toBe(1);
+    expect(swept.reconciliation?.shortfalls[0]).toMatchObject({
+      sessionId,
+      currentState: 'Completed',
+      capturedAmountMinor: 1414,
+      shortfallMinor: 2213,
+    });
+  });
+
+  it('commits late 3DS shortfall capture right before timeout with zero double-charge', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        {
+          type: 'COLLECT_PAYMENT_SHORTFALL',
+          params: { onFailure: 'record_shortfall', requiresActionTimeoutSeconds: 60 },
+        },
+      ],
+    });
+
+    // Case 1: releaseHold returns 'captured' after customer completes 3DS right before cancel
+    const { sessionId: s1 } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(s1, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver')).status,
+    ).toBe(402);
+    const pi1 = (await t.storage.getSessionById(TENANT, s1))?.pendingTransition?.awaitingPayment
+      ?.paymentIntentId as string;
+
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      if (input.paymentIntentId === pi1) {
+        t.payments.completeCustomerAction(TENANT, input.paymentIntentId, 'succeeded');
+      }
+      return origRelease(input);
+    };
+
+    t.advance(61);
+    const recon1 = await t.server.reconcile(TENANT, { dryRun: false });
+    expect(recon1.summary.resumedCount).toBe(1);
+    expect(recon1.summary.shortfallCount).toBe(0);
+
+    const done1 = await t.get(s1, 'alice');
+    expect(done1.body.data.session.currentState).toBe('Completed');
+    expect(done1.body.data.session.context.capturedAmountMinor).toBe(3627);
+    expect(done1.body.data.session.context.paymentShortfallMinor).toBe(0);
+    expect(getLedger(done1.body.data.session.context)).toHaveLength(2);
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'capture' && op.sessionId === s1),
+    ).toHaveLength(2);
+
+    // Case 2: getPaymentIntent already reports 'captured' at timeout -> commits without calling releaseHold
+    const { sessionId: s2 } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(s2, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver')).status,
+    ).toBe(402);
+    const pi2 = (await t.storage.getSessionById(TENANT, s2))?.pendingTransition?.awaitingPayment
+      ?.paymentIntentId as string;
+    t.payments.completeCustomerAction(TENANT, pi2, 'succeeded');
+    const releaseCallsBefore = t.payments
+      .getOperationLog()
+      .filter((op) => op.operation === 'releaseHold' && op.paymentIntentId === pi2).length;
+
+    t.advance(61);
+    const recon2 = await t.server.sweep(TENANT);
+    expect(recon2.summary.reconciledResumedCount).toBe(1);
+    expect(recon2.summary.shortfallCount).toBe(0);
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'releaseHold' && op.paymentIntentId === pi2).length,
+    ).toBe(releaseCallsBefore);
+    const done2 = await t.get(s2, 'alice');
+    expect(done2.body.data.session.currentState).toBe('Completed');
+    expect(done2.body.data.session.context.capturedAmountMinor).toBe(3627);
+    expect(done2.body.data.session.context.paymentShortfallMinor).toBe(0);
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'capture' && op.sessionId === s2),
+    ).toHaveLength(2);
+  });
+
+  it('does not mark lastFailure definitive when state timeout sweeps during awaitingPayment shortfall and reports paused shortfall in reconciler', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+      inProgressTimeout: {
+        afterSeconds: 300,
+        event: 'IN_PROGRESS_TIMEOUT',
+        target: 'Cancelled',
+      },
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'record_shortfall' } },
+      ],
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+
+    const paused = await t.send(
+      sessionId,
+      'COMPLETE',
+      { actualMetrics: { fareMinor: 3627 } },
+      'driver',
+    );
+    expect(paused.status).toBe(402);
+
+    const storedBefore = await t.storage.getSessionById(TENANT, sessionId);
+    const shortfallIntentId = storedBefore?.pendingTransition?.awaitingPayment
+      ?.paymentIntentId as string;
+    const primaryIntent = t.payments.listIntents(TENANT).find((i) => i.id !== shortfallIntentId);
+    expect(primaryIntent?.status).toBe('captured');
+
+    // Manual CANCEL while shortfall awaits 3DS must refuse without canceling or marking definitive
+    const cancelAttempt = await t.send(sessionId, 'CANCEL', {}, 'alice');
+    expect(cancelAttempt.status).toBe(409);
+    expect(cancelAttempt.body.error.code).toBe('TRANSITION_PENDING');
+    const afterCancel = await t.storage.getSessionById(TENANT, sessionId);
+    expect(afterCancel?.pendingTransition?.lastFailure).not.toBe('definitive');
+    expect(afterCancel?.pendingTransition?.awaitingPayment?.paymentIntentId).toBe(
+      shortfallIntentId,
+    );
+    expect((await t.payments.getPaymentIntent(TENANT, shortfallIntentId))?.status).toBe(
+      'requires_action',
+    );
+
+    // Advance past InProgress state timeout (300s) but before shortfall 900s fallback timeout
+    t.advance(301);
+    const swept = await t.server.sweep(TENANT);
+    expect(swept.summary.firedTimeoutCount).toBe(0);
+    expect(swept.timeouts[0]).toMatchObject({
+      sessionId,
+      fromState: 'InProgress',
+      event: 'IN_PROGRESS_TIMEOUT',
+      outcome: 'skipped_pending',
+    });
+
+    const afterSweep = await t.storage.getSessionById(TENANT, sessionId);
+    expect(afterSweep?.currentState).toBe('InProgress');
+    expect(afterSweep?.pendingTransition?.lastFailure).not.toBe('definitive');
+    expect(afterSweep?.pendingTransition?.awaitingPayment?.paymentIntentId).toBe(shortfallIntentId);
+    expect((await t.payments.getPaymentIntent(TENANT, shortfallIntentId))?.status).toBe(
+      'requires_action',
+    );
+
+    expect(swept.reconciliation?.summary.awaitingCustomerActionCount).toBe(1);
+    expect(swept.reconciliation?.summary.skippedDefinitiveCount).toBe(0);
+    expect(swept.reconciliation?.summary.shortfallCount).toBe(1);
+    expect(swept.reconciliation?.shortfalls[0]).toMatchObject({
+      sessionId,
+      currentState: 'InProgress',
+      paymentIntentId: primaryIntent?.id,
+      capturedAmountMinor: 1414,
+      shortfallMinor: 2213,
+      currency: 'USD',
+    });
+
+    // Legacy session check: reconciler also reports a pre-fix paused shortfall session whose
+    // top-level context was not yet mirrored
+    if (afterSweep) {
+      const { paymentShortfallMinor: _removedShortfall, ...restLegacyContext } = afterSweep.context;
+      const legacyContext = {
+        ...restLegacyContext,
+        paymentStatus: 'authorized',
+        capturedAmountMinor: 0,
+      };
+      await t.storage.compareAndSaveSession(
+        TENANT,
+        {
+          ...afterSweep,
+          revision: (afterSweep.revision ?? 0) + 1,
+          context: legacyContext,
+        },
+        afterSweep.revision ?? 0,
+      );
+    }
+    const legacyRecon = await t.server.reconcile(TENANT, { dryRun: true });
+    expect(legacyRecon.summary.shortfallCount).toBe(1);
+    expect(legacyRecon.shortfalls[0]).toMatchObject({
+      sessionId,
+      paymentIntentId: primaryIntent?.id,
+      capturedAmountMinor: 1414,
+      shortfallMinor: 2213,
+    });
+  });
+
+  it('omits cancel_requires_action idempotencyKey when executeEffects is called without idempotencyKey', async () => {
+    const t = await setupRideFlow({
+      requiresAction: (input) => input.amountMinor === 2213,
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    const releaseKeys: Array<string | undefined> = [];
+    const origRelease = t.payments.releaseHold.bind(t.payments);
+    t.payments.releaseHold = async (input) => {
+      releaseKeys.push(input.idempotencyKey);
+      return origRelease(input);
+    };
+
+    const result = await executeEffects({
+      tenantId: TENANT,
+      session: {
+        ...stored,
+        context: {
+          ...stored.context,
+          paymentShortfallMinor: 2213,
+        },
+      },
+      effects: [
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onRequiresAction: 'record_shortfall' } },
+      ],
+      payload: {},
+      actor: { id: 'admin', role: 'admin' },
+      timestamp: '2026-12-22T08:00:00.000Z',
+      now: () => '2026-12-22T08:00:00.000Z',
+      inventoryTtlSeconds: 900,
+      storage: t.storage,
+      payments: t.payments,
+      eventBus: new MemoryEventBusAdapter(),
+      generateId: (prefix) => `${prefix}_1`,
+    });
+
+    expect(releaseKeys).toEqual([undefined]);
+    expect(result.effectsExecuted[0]).toMatchObject({
+      type: 'COLLECT_PAYMENT_SHORTFALL',
+      status: 'skipped',
+      details: {
+        onRequiresAction: 'record_shortfall',
+        status: 'released',
+        shortfallMinor: 2213,
+      },
+    });
+    expect(result.pendingEvents[0]?.data).toMatchObject({
+      kind: 'shortfall',
+      status: 'released',
+      reason: 'requires_action_fallback',
+    });
   });
 });

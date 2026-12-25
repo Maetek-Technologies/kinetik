@@ -155,6 +155,51 @@ describe('MemoryPaymentAdapter', () => {
     ).rejects.toThrow('Card declined');
   });
 
+  it('releases requires_action intents and returns captured status if already captured', async () => {
+    const payments = new MemoryPaymentAdapter({
+      requiresAction: (input) => input.paymentMethodId === 'pm_3ds',
+    });
+
+    const waiting = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3ds_cancel',
+      paymentMethodId: 'pm_3ds',
+      amountMinor: 1200,
+      currency: 'USD',
+    });
+    expect(waiting.status).toBe('requires_action');
+
+    const canceled = await payments.releaseHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_3ds_cancel',
+      paymentIntentId: waiting.id,
+      reason: 'requires_action_timeout',
+    });
+    expect(canceled.status).toBe('released');
+    expect(canceled.clientSecret).toBeUndefined();
+    expect(() => payments.completeCustomerAction('tnt_a', waiting.id, 'succeeded')).toThrow(
+      KinetikError,
+    );
+
+    const captured = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_already_captured',
+      paymentMethodId: 'pm_ok',
+      amountMinor: 900,
+      currency: 'USD',
+    });
+    expect(captured.status).toBe('captured');
+
+    const releaseResult = await payments.releaseHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_already_captured',
+      paymentIntentId: captured.id,
+      reason: 'requires_action_timeout',
+    });
+    expect(releaseResult.status).toBe('captured');
+    expect((await payments.getPaymentIntent('tnt_a', captured.id))?.status).toBe('captured');
+  });
+
   it('caps capture at authorized hold and reports shortfallMinor by default', async () => {
     const payments = new MemoryPaymentAdapter({
       now: () => '2026-12-24T12:00:00Z',
@@ -333,5 +378,110 @@ describe('MemoryEventBusAdapter', () => {
     expect(tenantAReceived).toEqual(['sess_1:evt_a1', 'sess_2:evt_a2']);
     expect(tenantBReceived).toEqual(['sess_1:evt_b1']);
     expect(sess1Received).toEqual(['evt_a1', 'evt_a3']);
+  });
+
+  it('bounds retained events per tenant with maxRetainedEvents and replays via listTenantEventsAfter', async () => {
+    const bus = new MemoryEventBusAdapter({ maxRetainedEvents: 3 });
+
+    for (let i = 1; i <= 5; i += 1) {
+      await bus.publish({
+        id: `evt_a_${i}`,
+        type: 'session.telemetry',
+        tenantId: 'tnt_a',
+        sessionId: 'sess_1',
+        timestamp: `2026-12-25T12:00:0${i}Z`,
+        data: { seq: i },
+      });
+    }
+
+    // Events in another tenant must not evict tnt_a's retained history.
+    for (let i = 1; i <= 4; i += 1) {
+      await bus.publish({
+        id: `evt_b_${i}`,
+        type: 'session.telemetry',
+        tenantId: 'tnt_b',
+        sessionId: 'sess_2',
+        timestamp: `2026-12-25T12:01:0${i}Z`,
+        data: { seq: i },
+      });
+    }
+
+    expect(bus.getPublishedEvents('tnt_a').map((e) => e.id)).toEqual([
+      'evt_a_3',
+      'evt_a_4',
+      'evt_a_5',
+    ]);
+    expect(bus.getPublishedEvents('tnt_b').map((e) => e.id)).toEqual([
+      'evt_b_2',
+      'evt_b_3',
+      'evt_b_4',
+    ]);
+
+    // Evicted and unknown anchors report truncated: true
+    expect(await bus.listTenantEventsAfter('tnt_a', 'evt_a_2')).toEqual({
+      events: [],
+      truncated: true,
+    });
+    expect(await bus.listTenantEventsAfter('tnt_a', 'evt_missing')).toEqual({
+      events: [],
+      truncated: true,
+    });
+
+    // Retained anchor replays strictly subsequent events
+    const replay = await bus.listTenantEventsAfter('tnt_a', 'evt_a_3');
+    expect(replay.truncated).toBe(false);
+    expect(replay.events.map((e) => e.id)).toEqual(['evt_a_4', 'evt_a_5']);
+
+    // Caught-up anchor returns empty non-truncated result
+    expect(await bus.listTenantEventsAfter('tnt_a', 'evt_a_5')).toEqual({
+      events: [],
+      truncated: false,
+    });
+
+    // Limit marks truncated: true when more events follow
+    const limited = await bus.listTenantEventsAfter('tnt_a', 'evt_a_3', { limit: 1 });
+    expect(limited.truncated).toBe(true);
+    expect(limited.events.map((e) => e.id)).toEqual(['evt_a_4']);
+
+    // Zero retention disables history cleanly
+    const zeroBus = new MemoryEventBusAdapter({ maxRetainedEvents: 0 });
+    await zeroBus.publish({
+      id: 'evt_z_1',
+      type: 'session.created',
+      tenantId: 'tnt_z',
+      sessionId: 'sess_z',
+      timestamp: '2026-12-25T12:02:00Z',
+      data: {},
+    });
+    expect(zeroBus.getPublishedEvents('tnt_z')).toEqual([]);
+    expect(await zeroBus.listTenantEventsAfter('tnt_z', 'evt_z_1')).toEqual({
+      events: [],
+      truncated: true,
+    });
+  });
+
+  it('defaults maxRetainedEvents to 2000', async () => {
+    const bus = new MemoryEventBusAdapter();
+    for (let i = 1; i <= 2005; i += 1) {
+      await bus.publish({
+        id: `evt_${i}`,
+        type: 'session.telemetry',
+        tenantId: 'tnt_default',
+        sessionId: 'sess_1',
+        timestamp: '2026-12-25T12:00:00Z',
+        data: { seq: i },
+      });
+    }
+    const retained = bus.getPublishedEvents('tnt_default');
+    expect(retained).toHaveLength(2000);
+    expect(retained[0]?.id).toBe('evt_6');
+    expect(retained[1999]?.id).toBe('evt_2005');
+    expect(await bus.listTenantEventsAfter('tnt_default', 'evt_5')).toEqual({
+      events: [],
+      truncated: true,
+    });
+    const replay = await bus.listTenantEventsAfter('tnt_default', 'evt_2003');
+    expect(replay.truncated).toBe(false);
+    expect(replay.events.map((e) => e.id)).toEqual(['evt_2004', 'evt_2005']);
   });
 });

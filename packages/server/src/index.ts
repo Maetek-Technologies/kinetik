@@ -26,6 +26,7 @@ export {
   type SweeperDependencies,
 } from './services/sweeper';
 export {
+  isAuditReadRole,
   isBackOfficeRole,
   type ApiErrorEnvelope,
   type ApiErrorPayload,
@@ -37,6 +38,7 @@ export {
   type FinalMetricsResolver,
   type KinetikAuthConfig,
   type KinetikAuthContext,
+  type KinetikAuthRole,
   type KinetikCorsConfig,
   type KinetikPublicEstimatesConfig,
   type KinetikServerConfig,

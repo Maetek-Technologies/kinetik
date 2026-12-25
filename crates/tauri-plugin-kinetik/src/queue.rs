@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,10 +27,56 @@ pub struct QueuedCommand {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueRecoveryNotice {
+    pub recovered_at_ms: u64,
+    pub backup_path: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStatus {
+    pub persistent: bool,
+    pub recovery_notice: Option<QueueRecoveryNotice>,
+}
+
 #[derive(Debug, Default)]
 pub struct OfflineQueue {
     commands: Vec<QueuedCommand>,
     path: Option<PathBuf>,
+}
+
+fn corrupt_backup_path(path: &Path, recovered_at_ms: u64) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("offline_queue");
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    let primary_name = format!("{stem}.corrupt.{recovered_at_ms}.json");
+    let primary = match parent {
+        Some(dir) => dir.join(&primary_name),
+        None => PathBuf::from(&primary_name),
+    };
+    if !primary.exists() {
+        return primary;
+    }
+
+    let mut suffix = 1_u32;
+    loop {
+        let name = format!("{stem}.corrupt.{recovered_at_ms}.{suffix}.json");
+        let candidate = match parent {
+            Some(dir) => dir.join(&name),
+            None => PathBuf::from(&name),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 impl OfflineQueue {
@@ -38,6 +85,10 @@ impl OfflineQueue {
             commands: Vec::new(),
             path: None,
         }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
     }
 
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -58,6 +109,43 @@ impl OfflineQueue {
             commands,
             path: Some(path),
         })
+    }
+
+    pub fn open_or_recover(path: PathBuf) -> Result<(Self, Option<QueueRecoveryNotice>), String> {
+        match Self::open(path.clone()) {
+            Ok(queue) => Ok((queue, None)),
+            Err(reason) => {
+                let recovered_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+
+                let backup_path = if path.exists() {
+                    let backup_candidate = corrupt_backup_path(&path, recovered_at_ms);
+                    fs::rename(&path, &backup_candidate).map_err(|err| {
+                        format!("failed to back up corrupt offline queue file: {err}")
+                    })?;
+                    Some(backup_candidate.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+
+                let queue = Self {
+                    commands: Vec::new(),
+                    path: Some(path),
+                };
+                queue.persist()?;
+
+                Ok((
+                    queue,
+                    Some(QueueRecoveryNotice {
+                        recovered_at_ms,
+                        backup_path,
+                        reason,
+                    }),
+                ))
+            }
+        }
     }
 
     fn persist(&self) -> Result<(), String> {
@@ -161,7 +249,6 @@ impl OfflineQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn sample_command(key: &str, event: &str) -> QueuedCommand {
         QueuedCommand {
@@ -292,5 +379,140 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_corrupt_json_to_backup_and_remains_persistent() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock ok")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kinetik_queue_recover_test_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("queue.json");
+        let corrupt_payload = r#"[{"idempotencyKey":"k1","sessionId":"s1""#;
+        fs::write(&file, corrupt_payload).expect("write corrupt file");
+
+        let (mut queue, notice) =
+            OfflineQueue::open_or_recover(file.clone()).expect("recover corrupt queue");
+        let notice = notice.expect("expected recovery notice");
+
+        assert!(queue.is_persistent());
+        assert!(queue.list().is_empty());
+        assert!(notice.recovered_at_ms > 0);
+        assert!(!notice.reason.is_empty());
+
+        let backup_str = notice
+            .backup_path
+            .as_ref()
+            .expect("backup_path should be Some");
+        let backup_path = PathBuf::from(backup_str);
+        assert!(backup_path.exists());
+        let backup_name = backup_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("backup file name");
+        assert!(
+            backup_name.starts_with("queue.corrupt.") && backup_name.ends_with(".json"),
+            "unexpected backup name: {backup_name}"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("read backup"),
+            corrupt_payload
+        );
+        assert_eq!(
+            fs::read_to_string(&file).expect("read reset file").trim(),
+            "[]"
+        );
+
+        queue
+            .enqueue(sample_command("k_after", "TRIP_STARTED"))
+            .expect("enqueue after recovery");
+
+        let (reloaded, second_notice) =
+            OfflineQueue::open_or_recover(file).expect("reload recovered queue");
+        assert!(second_notice.is_none());
+        assert!(reloaded.is_persistent());
+        let list = reloaded.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].idempotency_key, "k_after");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_or_recover_handles_missing_valid_and_binary_corrupt_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock ok")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kinetik_queue_recover_variants_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let missing_file = dir.join("missing.json");
+        let (mut missing_queue, missing_notice) =
+            OfflineQueue::open_or_recover(missing_file.clone()).expect("open missing");
+        assert!(missing_notice.is_none());
+        assert!(missing_queue.is_persistent());
+        missing_queue
+            .enqueue(sample_command("k_valid", "TRIP_STARTED"))
+            .expect("enqueue valid");
+
+        let (valid_queue, valid_notice) =
+            OfflineQueue::open_or_recover(missing_file).expect("open valid");
+        assert!(valid_notice.is_none());
+        assert_eq!(valid_queue.list().len(), 1);
+
+        let wrong_shape_file = dir.join("wrong_shape.json");
+        fs::write(&wrong_shape_file, r#"{"not":"an array"}"#).expect("write wrong shape");
+        let (shape_queue, shape_notice) =
+            OfflineQueue::open_or_recover(wrong_shape_file).expect("recover wrong shape");
+        assert!(shape_queue.is_persistent());
+        assert!(shape_notice.is_some());
+
+        let binary_file = dir.join("binary.json");
+        let raw_bytes = [0xff_u8, 0xfe, 0xfd, 0x00];
+        fs::write(&binary_file, raw_bytes).expect("write binary bytes");
+        let (bin_queue, bin_notice) =
+            OfflineQueue::open_or_recover(binary_file).expect("recover binary bytes");
+        let bin_notice = bin_notice.expect("expected notice for binary file");
+        assert!(bin_queue.is_persistent());
+        let backup_path = PathBuf::from(bin_notice.backup_path.expect("backup path"));
+        assert_eq!(
+            fs::read(&backup_path).expect("read binary backup"),
+            raw_bytes
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serializes_recovery_notice_and_status_in_camel_case() {
+        let status = QueueStatus {
+            persistent: true,
+            recovery_notice: Some(QueueRecoveryNotice {
+                recovered_at_ms: 1_766_694_000_000,
+                backup_path: Some("/tmp/queue.corrupt.1766694000000.json".to_string()),
+                reason: "failed to parse offline queue file: EOF".to_string(),
+            }),
+        };
+
+        let json = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(json["persistent"], serde_json::json!(true));
+        assert_eq!(
+            json["recoveryNotice"]["recoveredAtMs"],
+            serde_json::json!(1_766_694_000_000_u64)
+        );
+        assert_eq!(
+            json["recoveryNotice"]["backupPath"],
+            serde_json::json!("/tmp/queue.corrupt.1766694000000.json")
+        );
+        assert_eq!(
+            json["recoveryNotice"]["reason"],
+            serde_json::json!("failed to parse offline queue file: EOF")
+        );
+
+        let roundtrip: QueueStatus = serde_json::from_value(json).expect("deserialize status");
+        assert_eq!(roundtrip, status);
     }
 }

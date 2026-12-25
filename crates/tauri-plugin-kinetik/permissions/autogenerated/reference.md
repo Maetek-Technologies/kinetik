@@ -9,6 +9,7 @@ Default permissions for the Kinetik offline command queue plugin.
 - `allow-ack-command`
 - `allow-record-command-attempt`
 - `allow-clear-commands`
+- `allow-get-queue-status`
 
 ## Permission Table
 
@@ -93,6 +94,32 @@ Enables the enqueue_command command without any pre-configured scope.
 <td>
 
 Denies the enqueue_command command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kinetik:allow-get-queue-status`
+
+</td>
+<td>
+
+Enables the get_queue_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kinetik:deny-get-queue-status`
+
+</td>
+<td>
+
+Denies the get_queue_status command without any pre-configured scope.
 
 </td>
 </tr>

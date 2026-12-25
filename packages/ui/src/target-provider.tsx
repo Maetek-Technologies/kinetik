@@ -4,6 +4,7 @@ import {
   KINETIK_W3C_TOKENS,
   type KinetikUiTarget,
   type TargetTokenPreset,
+  computeContrastRatio,
   flattenTokens,
 } from '@maetek/kinetik-tokens';
 import { type CSSProperties, type ReactNode, createContext, useContext, useMemo } from 'react';
@@ -17,12 +18,28 @@ export interface KinetikTargetContextValue {
   accentHex: string;
 }
 
+export interface KinetikBrandConfig {
+  primary?: string;
+  foreground?: string;
+}
+
 export interface KinetikTargetProviderProps {
   target?: KinetikUiTarget;
   theme?: KinetikTheme;
+  brand?: KinetikBrandConfig;
   className?: string;
   style?: CSSProperties;
   children: ReactNode;
+}
+
+function pickContrastingForeground(primary: string, fallback: string): string {
+  try {
+    const darkContrast = computeContrastRatio('#0F172A', primary);
+    const lightContrast = computeContrastRatio('#F8FAFC', primary);
+    return darkContrast >= lightContrast ? '#0F172A' : '#F8FAFC';
+  } catch {
+    return fallback;
+  }
 }
 
 const DEFAULT_CONTEXT: KinetikTargetContextValue = {
@@ -86,29 +103,36 @@ const DARK_COLOR_CSS_VARS: CssVarMap = {
 export function KinetikTargetProvider({
   target,
   theme = 'light',
+  brand,
   className,
   style,
   children,
 }: KinetikTargetProviderProps) {
   const resolvedTarget = target ?? detectKinetikTarget();
   const preset = KINETIK_TARGET_PRESETS[resolvedTarget];
+  const resolvedBrandPrimary = brand?.primary ?? preset.accentHex;
+  const resolvedBrandForeground =
+    brand?.foreground ??
+    (brand?.primary
+      ? pickContrastingForeground(brand.primary, preset.brandForegroundHex)
+      : preset.brandForegroundHex);
 
   const contextValue = useMemo<KinetikTargetContextValue>(
     () => ({
       target: resolvedTarget,
       theme,
       preset,
-      accentHex: preset.accentHex,
+      accentHex: resolvedBrandPrimary,
     }),
-    [preset, resolvedTarget, theme],
+    [preset, resolvedBrandPrimary, resolvedTarget, theme],
   );
 
   const themeColorVars = theme === 'dark' ? DARK_COLOR_CSS_VARS : LIGHT_COLOR_CSS_VARS;
 
   const mergedStyle: CssVarStyle = {
     ...themeColorVars,
-    '--kinetik-color-brand-primary': preset.accentHex,
-    '--kinetik-color-brand-foreground': preset.brandForegroundHex,
+    '--kinetik-color-brand-primary': resolvedBrandPrimary,
+    '--kinetik-color-brand-foreground': resolvedBrandForeground,
     '--kinetik-control-min-height': preset.controlMinHeight,
     '--kinetik-row-height': preset.rowHeight,
     '--kinetik-container-padding': preset.containerPadding,

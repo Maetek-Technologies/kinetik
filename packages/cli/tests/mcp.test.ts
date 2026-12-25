@@ -793,18 +793,14 @@ describe('kinetik mcp server', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (
-        (method === 'POST' && parsedUrl.pathname === '/v1/admin/reconciliation/run') ||
-        (method === 'GET' && parsedUrl.pathname === '/v1/admin/reconciliation')
-      ) {
-        const parsedBody = body ? (JSON.parse(body) as { dryRun?: boolean }) : { dryRun: true };
+      if (method === 'GET' && parsedUrl.pathname === '/v1/admin/reconciliation') {
         return new Response(
           JSON.stringify({
             ok: true,
             data: {
               report: {
                 tenantId: 't1',
-                dryRun: parsedBody.dryRun === true,
+                dryRun: true,
                 evaluatedAt: '2026-12-24T12:00:00.000Z',
                 summary: {
                   scannedPendingCount: 1,
@@ -888,7 +884,21 @@ describe('kinetik mcp server', () => {
       ).integrity.canonicalDigest,
     ).toBe('sha256_abc123');
 
-    // Explicitly attempt to pass dryRun: false — tool MUST force dryRun: true
+    // dryRun is no longer accepted on kinetik_live_reconcile_preview (read-only GET endpoint)
+    const rejectDryRunRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 729,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_reconcile_preview',
+          arguments: { dryRun: false, limit: 10, holdWarningHours: 12 },
+        },
+      },
+      runtimeConfig,
+    );
+    expect((rejectDryRunRes?.result as { isError?: boolean }).isError).toBe(true);
+
     const reconcileRes = await handleMcpRequestAsync(
       {
         jsonrpc: '2.0',
@@ -896,7 +906,7 @@ describe('kinetik mcp server', () => {
         method: 'tools/call',
         params: {
           name: 'kinetik_live_reconcile_preview',
-          arguments: { dryRun: false, limit: 10, holdWarningHours: 12 },
+          arguments: { limit: 10, holdWarningHours: 12 },
         },
       },
       runtimeConfig,
@@ -906,13 +916,13 @@ describe('kinetik mcp server', () => {
     expect((reconcilePayload.report as { dryRun: boolean }).dryRun).toBe(true);
 
     const reconcileCall = recordedCalls[3];
+    expect(reconcileCall?.method).toBe('GET');
+    const reconcileUrl = new URL(reconcileCall?.url ?? 'http://invalid');
+    expect(reconcileUrl.pathname).toBe('/v1/admin/reconciliation');
+    expect(reconcileUrl.searchParams.get('limit')).toBe('10');
+    expect(reconcileUrl.searchParams.get('holdWarningHours')).toBe('12');
     expect(reconcileCall?.headers.get('authorization')).toBe('Bearer tok_live_readonly');
-    expect(reconcileCall?.body).toBeDefined();
-    expect(JSON.parse(reconcileCall?.body ?? '{}')).toMatchObject({
-      dryRun: true,
-      limit: 10,
-      holdWarningHours: 12,
-    });
+    expect(reconcileCall?.body).toBeUndefined();
 
     // Security: live tool schemas must not accept per-call apiUrl overrides that could leak bearer tokens
     for (const tool of MCP_TOOLS.filter((t) => t.name.startsWith('kinetik_live_'))) {
@@ -996,5 +1006,209 @@ describe('kinetik mcp server', () => {
       apiUrl: 'https://env.kinetik.test',
       token: 'tok_env',
     });
+  });
+
+  it('returns compact session summaries by default on kinetik_live_list_sessions and full objects with includeFullDetails: true', async () => {
+    const requestedUrls: string[] = [];
+    const fullSession = {
+      id: 'sess_full_1',
+      tenantId: 't1',
+      workflowId: 'wf_1',
+      workflowVersion: 1,
+      productId: 'p1',
+      quoteId: 'qt_1',
+      customerId: 'cust_1',
+      operatorId: 'op_1',
+      currentState: 'InTransit',
+      status: 'active',
+      quoteSummary: {
+        id: 'qt_1',
+        productSlug: 'ride',
+        inputs: { pickup: 'A' },
+        subtotalMinor: 1500,
+        totalMinor: 1800,
+        currency: 'USD',
+      },
+      context: { hugePayload: 'x'.repeat(200) },
+      history: [
+        {
+          event: 'START',
+          fromState: 'Open',
+          toState: 'InTransit',
+          actor: { id: 'op_1', role: 'operator' },
+          timestamp: '2026-12-25T10:00:00.000Z',
+        },
+      ],
+      processedIdempotencyKeys: ['k1', 'k2'],
+      createdAt: '2026-12-25T09:50:00.000Z',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+    };
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { sessions: [fullSession], nextCursor: 'cur_next' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const runtimeConfig: McpRuntimeConfig = {
+      apiUrl: 'https://api.kinetik.test',
+      token: 'tok_ro',
+      fetchImpl: mockFetch,
+    };
+
+    const compactRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 80,
+        method: 'tools/call',
+        params: { name: 'kinetik_live_list_sessions', arguments: {} },
+      },
+      runtimeConfig,
+    );
+    expect((compactRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(new URL(requestedUrls[0] ?? 'http://invalid').searchParams.get('limit')).toBe('20');
+    const compactPayload = parseToolText(compactRes);
+    expect(compactPayload.includeFullDetails).toBe(false);
+    expect(String(compactPayload.hint)).toContain('kinetik_live_get_session');
+    const compactSession = (compactPayload.sessions as Array<Record<string, unknown>>)[0];
+    expect(compactSession).toMatchObject({
+      id: 'sess_full_1',
+      status: 'active',
+      currentState: 'InTransit',
+      historyCount: 1,
+    });
+    expect(compactSession).not.toHaveProperty('history');
+    expect(compactSession).not.toHaveProperty('context');
+    expect(compactSession).not.toHaveProperty('processedIdempotencyKeys');
+
+    const fullRes = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 81,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_list_sessions',
+          arguments: { includeFullDetails: true, limit: 5 },
+        },
+      },
+      runtimeConfig,
+    );
+    expect(new URL(requestedUrls[1] ?? 'http://invalid').searchParams.get('limit')).toBe('5');
+    const fullPayload = parseToolText(fullRes);
+    expect(fullPayload.includeFullDetails).toBe(true);
+    const returnedFull = (fullPayload.sessions as Array<Record<string, unknown>>)[0];
+    expect(returnedFull).toHaveProperty('history');
+    expect(returnedFull).toHaveProperty('context');
+    expect(returnedFull).toHaveProperty('processedIdempotencyKeys');
+  });
+
+  it('emits structured MCP_LIVE_API_UNREACHABLE with sanitized baseUrl and without leaking secrets', async () => {
+    const failingFetch: typeof globalThis.fetch = async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(
+          new Error(
+            'connect ECONNREFUSED 127.0.0.1:9999 https://alice:s3cr3t@api.kinetik.test Authorization: Bearer tok_super_secret',
+          ),
+          { code: 'ECONNREFUSED' },
+        ),
+      });
+    };
+
+    const res = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 85,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      {
+        apiUrl: 'https://alice:s3cr3t@api.kinetik.test:8443/?token=qsecret',
+        token: 'tok_super_secret',
+        fetchImpl: failingFetch,
+      },
+    );
+
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res);
+    expect(payload.ok).toBe(false);
+    expect(payload.code).toBe('MCP_LIVE_API_UNREACHABLE');
+    expect(payload.baseUrl).toBe('https://api.kinetik.test:8443');
+    expect(String(payload.hint)).toContain('https://api.kinetik.test:8443');
+    expect(String(payload.hint)).toContain('--api-url');
+    expect(String(payload.hint)).toContain('KINETIK_API_URL');
+
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain('alice');
+    expect(serialized).not.toContain('s3cr3t');
+    expect(serialized).not.toContain('qsecret');
+    expect(serialized).not.toContain('tok_super_secret');
+  });
+
+  it('redacts percent-encoded query and hash secrets without mangling short diagnostic values', async () => {
+    const failingFetch: typeof globalThis.fetch = async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(
+          new Error(
+            'connect ECONNREFUSED 127.0.0.1:9999 https://api.kinetik.test:8443/?token=abc%2Fdef&v=1#secret=xyz leaked=abc%2Fdef decoded=abc/def',
+          ),
+          { code: 'ECONNREFUSED' },
+        ),
+      });
+    };
+
+    const res = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 86,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      {
+        apiUrl: 'https://api.kinetik.test:8443/?token=abc%2Fdef&v=1#secret=xyz',
+        token: 'tok_encoded_test',
+        fetchImpl: failingFetch,
+      },
+    );
+
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res);
+    expect(payload.code).toBe('MCP_LIVE_API_UNREACHABLE');
+    expect(payload.baseUrl).toBe('https://api.kinetik.test:8443');
+    expect(String(payload.cause)).toContain('127.0.0.1:9999');
+
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain('abc%2Fdef');
+    expect(serialized).not.toContain('abc/def');
+    expect(serialized).not.toContain('secret=xyz');
+    expect(serialized).not.toContain('xyz');
+  });
+
+  it('includes all 0.5.0 props across KINETIK_UI_TAXONOMY entries', () => {
+    const byName = new Map(KINETIK_UI_TAXONOMY.map((entry) => [entry.name, entry.keyProps]));
+    expect(byName.get('Kinetik.Page')).toEqual(expect.arrayContaining(['className', 'children']));
+    expect(byName.get('Kinetik.DataGrid')).toContain('className');
+    expect(byName.get('Kinetik.Action')).toEqual(
+      expect.arrayContaining(['type', 'ariaLabel', 'className']),
+    );
+    expect(byName.get('Kinetik.Sheet')).toContain('className');
+    expect(byName.get('Kinetik.StatusBanner')).toContain('className');
+    expect(byName.get('DynamicProductConfigurator')).toContain('customFieldComponents');
+    expect(byName.get('QuoteReceiptCard')).toEqual(
+      expect.arrayContaining(['showRejectionCodes', 'emptyMessage', 'loadingMessage', 'labels']),
+    );
+    expect(byName.get('CheckoutOrchestrator')).toContain('labels');
   });
 });

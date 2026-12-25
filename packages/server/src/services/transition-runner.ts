@@ -1,5 +1,6 @@
 import {
   type CheckoutSession,
+  type CompareAndSaveSessionOptions,
   KinetikError,
   type KinetikStreamEvent,
   type PaymentIntentStatus,
@@ -7,7 +8,7 @@ import {
   type WorkflowEffect,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
-import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
+import { type ExecutedEffectRecord, type KinetikServerConfig, isBackOfficeRole } from '../types';
 import {
   CustomerActionRequiredError,
   PaymentFailedError,
@@ -27,6 +28,7 @@ const EXTERNAL_EFFECTS: ReadonlySet<WorkflowEffect['type']> = new Set([
   'CAPTURE_PAYMENT',
   'COLLECT_PAYMENT_SHORTFALL',
   'RELEASE_PAYMENT_HOLD',
+  'APPLY_CANCELLATION_POLICY',
   'REFUND_PAYMENT',
   'COMMIT_INVENTORY',
   'RELEASE_INVENTORY',
@@ -52,7 +54,12 @@ export type NewPendingTransition = Pick<
 export interface TransitionRunnerConfig
   extends Pick<
     KinetikServerConfig,
-    'storage' | 'payments' | 'eventBus' | 'customEffectHandlers' | 'resolveFinalMetrics'
+    | 'storage'
+    | 'payments'
+    | 'eventBus'
+    | 'customEffectHandlers'
+    | 'resolveFinalMetrics'
+    | 'maxActiveSessionsPerOperator'
   > {
   now: () => string;
   generateId: (prefix: string) => string;
@@ -83,7 +90,60 @@ export function withoutPending(session: CheckoutSession): CheckoutSession {
   return rest;
 }
 
-function hasExternalProgress(pending: PendingTransition): boolean {
+/** Merges a pending transition's outcome onto a session, treating `operatorId: null` as deletion. */
+function applyOutcome(
+  base: CheckoutSession,
+  outcome: PendingTransition['outcome'],
+): CheckoutSession {
+  const { operatorId: outcomeOperatorId, ...restOutcome } = outcome;
+  const merged: CheckoutSession = {
+    ...withoutPending(base),
+    ...restOutcome,
+  };
+  if (outcomeOperatorId === null) {
+    const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = merged;
+    const { operatorId: _ignoredContextOperatorId, ...contextWithoutOperator } = merged.context;
+    return {
+      ...sessionWithoutOperator,
+      context: contextWithoutOperator,
+    };
+  }
+  if (outcomeOperatorId !== undefined) {
+    merged.operatorId = outcomeOperatorId;
+  }
+  return merged;
+}
+
+const PAYMENT_LEDGER_CONTEXT_KEYS = [
+  'paymentIntentId',
+  'paymentStatus',
+  'authorizedAmountMinor',
+  'capturedAmountMinor',
+  'refundedAmountMinor',
+  'cancellationFeeMinor',
+  'paymentShortfallMinor',
+  'currency',
+  'paymentIntents',
+] as const;
+
+function mirrorPaymentLedger(
+  baseContext: Record<string, unknown>,
+  outcomeContext: Record<string, unknown>,
+): Record<string, unknown> {
+  const next = { ...baseContext };
+  for (const key of PAYMENT_LEDGER_CONTEXT_KEYS) {
+    if (Object.hasOwn(outcomeContext, key)) {
+      if (outcomeContext[key] === undefined) {
+        delete next[key];
+      } else {
+        next[key] = outcomeContext[key];
+      }
+    }
+  }
+  return next;
+}
+
+export function hasExternalProgress(pending: PendingTransition): boolean {
   return (
     pending.effectsExecuted.some(
       (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
@@ -144,16 +204,31 @@ export class TransitionRunner {
     };
 
     if (transition.effects.length === 0) {
-      const session = { ...withoutPending(base), ...sanitizedOutcome, revision };
+      const session = { ...applyOutcome(base, sanitizedOutcome), revision };
       await this.write(tenantId, session, expectedRevision);
       return { session, effectsExecuted: [] };
     }
+
+    const hasAssignOperator = transition.effects.some(
+      (effect) => effect.type === 'ASSIGN_OPERATOR',
+    );
+    const intendedAssignee = hasAssignOperator
+      ? resolveAssignOperatorTarget(transition)
+      : undefined;
+    const operatorClaim =
+      intendedAssignee !== undefined && this.config.maxActiveSessionsPerOperator !== undefined
+        ? {
+            operatorId: intendedAssignee,
+            maxActiveSessions: this.config.maxActiveSessionsPerOperator,
+          }
+        : undefined;
 
     const claimed: CheckoutSession = {
       ...base,
       revision,
       pendingTransition: {
         ...transition,
+        ...(intendedAssignee !== undefined ? { claimingOperatorId: intendedAssignee } : {}),
         outcome: sanitizedOutcome,
         // The revision never repeats, so a later attempt can never reuse this attempt's keys.
         id: `${base.id}:${revision}`,
@@ -164,14 +239,15 @@ export class TransitionRunner {
       },
     };
     try {
-      await this.write(tenantId, claimed, expectedRevision);
+      await this.write(tenantId, claimed, expectedRevision, operatorClaim);
     } catch (error) {
-      if (
-        error instanceof SessionConflictError &&
-        transition.effects.some((effect) => effect.type === 'ASSIGN_OPERATOR')
-      ) {
+      const blocksReassignConflict = transition.effects.some(
+        (effect) =>
+          effect.type === 'ASSIGN_OPERATOR' &&
+          !(isBackOfficeRole(transition.actor.role) && effect.params?.allowReassign !== false),
+      );
+      if (error instanceof SessionConflictError && blocksReassignConflict) {
         const latest = await this.config.storage.getSessionById(tenantId, base.id);
-        const intendedAssignee = resolveAssignOperatorTarget(transition);
         const latestOperatorId =
           latest?.operatorId ??
           (typeof latest?.context.operatorId === 'string' && latest.context.operatorId.length > 0
@@ -230,6 +306,14 @@ export class TransitionRunner {
     options: { requireRollback?: boolean } = {},
   ): Promise<CheckoutSession> {
     const requireRollback = options.requireRollback ?? true;
+    if (hasExternalProgress(pending)) {
+      throw new HttpError(
+        409,
+        'TRANSITION_PENDING',
+        `The unfinished "${pending.event ?? 'create'}" transition cannot be replaced; earlier external effects have already run`,
+        { details: { event: pending.event, paymentIntentId } },
+      );
+    }
     const { payments } = this.config;
     const claimed = await this.claim(tenantId, session, pending);
     let status: PaymentIntentStatus | undefined;
@@ -292,10 +376,11 @@ export class TransitionRunner {
         const execute = () =>
           executeEffects({
             tenantId,
-            session: { ...withoutPending(current), ...pending.outcome },
+            session: applyOutcome(current, pending.outcome),
             effects: [effect],
             firstEffectIndex: index,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
+            awaitedPayment: pending.awaitingPayment,
             payload: pending.payload,
             actor: pending.actor,
             transitionId: pending.id,
@@ -311,6 +396,7 @@ export class TransitionRunner {
               };
               const next: CheckoutSession = {
                 ...current,
+                context: mirrorPaymentLedger(current.context, progressContext),
                 revision: (current.revision ?? 0) + 1,
                 pendingTransition: pending,
               };
@@ -348,15 +434,15 @@ export class TransitionRunner {
         }
 
         const { awaitingPayment: _awaitingPayment, ...rest } = pending;
+        const nextOperatorId =
+          result.operatorId !== undefined ? result.operatorId : result.session.operatorId;
         pending = {
           ...rest,
           nextEffectIndex: index + 1,
           leaseExpiresAt: this.leaseExpiry(),
           outcome: {
             ...pending.outcome,
-            ...(result.session.operatorId !== undefined
-              ? { operatorId: result.session.operatorId }
-              : {}),
+            ...(nextOperatorId !== undefined ? { operatorId: nextOperatorId } : {}),
             context: result.session.context,
           },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
@@ -367,6 +453,7 @@ export class TransitionRunner {
         if (EXTERNAL_EFFECTS.has(effect.type) && index + 1 < pending.effects.length) {
           const next = {
             ...current,
+            context: mirrorPaymentLedger(current.context, pending.outcome.context),
             revision: (current.revision ?? 0) + 1,
             pendingTransition: pending,
           };
@@ -376,14 +463,24 @@ export class TransitionRunner {
       }
 
       committed = {
-        ...withoutPending(current),
-        ...pending.outcome,
+        ...applyOutcome(current, pending.outcome),
         revision: (current.revision ?? 0) + 1,
       };
       await this.write(tenantId, committed, current.revision ?? 0);
     } catch (error) {
       if (error instanceof CustomerActionRequiredError) {
-        const awaitingPayment = { paymentIntentId: error.paymentIntentId };
+        const existingAwaiting =
+          pending.awaitingPayment?.paymentIntentId === error.paymentIntentId
+            ? pending.awaitingPayment
+            : undefined;
+        const expiresAt = error.awaitingOptions?.expiresAt ?? existingAwaiting?.expiresAt;
+        const fallbackToShortfall =
+          error.awaitingOptions?.fallbackToShortfall ?? existingAwaiting?.fallbackToShortfall;
+        const awaitingPayment = {
+          paymentIntentId: error.paymentIntentId,
+          ...(expiresAt ? { expiresAt } : {}),
+          ...(fallbackToShortfall !== undefined ? { fallbackToShortfall } : {}),
+        };
         const persisted = await this.recordFailure(
           tenantId,
           current,
@@ -525,12 +622,13 @@ export class TransitionRunner {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    operatorClaim?: CompareAndSaveSessionOptions['operatorClaim'],
   ): Promise<void> {
-    const saved = await this.config.storage.compareAndSaveSession(
-      tenantId,
-      session,
-      expectedRevision,
-    );
+    const saved = operatorClaim
+      ? await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision, {
+          operatorClaim,
+        })
+      : await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision);
     if (!saved) {
       throw new SessionConflictError(session.id);
     }

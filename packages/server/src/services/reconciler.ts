@@ -96,6 +96,7 @@ export async function reconcileTenantSessions(
   });
 
   const pendingTransitions: ReconciledTransitionItem[] = [];
+  const resumedSessionIds = new Set<string>();
   let resumedCount = 0;
   let awaitingCustomerActionCount = 0;
   let skippedLeasedCount = 0;
@@ -147,9 +148,60 @@ export async function reconcileTenantSessions(
         .getPaymentIntent(tenantId, pending.awaitingPayment.paymentIntentId)
         .catch(() => null);
 
-      if (!intent || intent.status === 'requires_action') {
+      const isFallbackExpired =
+        pending.awaitingPayment.fallbackToShortfall === true &&
+        pending.awaitingPayment.expiresAt !== undefined &&
+        Date.parse(pending.awaitingPayment.expiresAt) <= nowMs;
+
+      if (!intent) {
         awaitingCustomerActionCount += 1;
         pendingTransitions.push({ ...baseItem, outcome: 'awaiting_customer_action' });
+        continue;
+      }
+
+      if (intent.status === 'requires_action') {
+        if (!isFallbackExpired) {
+          awaitingCustomerActionCount += 1;
+          pendingTransitions.push({ ...baseItem, outcome: 'awaiting_customer_action' });
+          continue;
+        }
+
+        if (dryRun) {
+          pendingTransitions.push({
+            ...baseItem,
+            outcome: 'dry_run_would_resume',
+            reason: 'Shortfall requires_action timeout elapsed',
+          });
+          continue;
+        }
+
+        try {
+          const finished = await deps.finishPending(session, pending);
+          resumedSessionIds.add(session.id);
+          resumedCount += 1;
+          const remainingShortfall = asNumber(finished.context.paymentShortfallMinor) ?? 0;
+          pendingTransitions.push({
+            ...baseItem,
+            outcome: 'resumed',
+            newState: finished.currentState,
+            reason:
+              remainingShortfall > 0
+                ? 'Shortfall requires_action timed out and was recorded as shortfall'
+                : 'Late customer authentication captured before timeout',
+          });
+        } catch (error) {
+          if (error instanceof CustomerActionRequiredError) {
+            awaitingCustomerActionCount += 1;
+            pendingTransitions.push({ ...baseItem, outcome: 'awaiting_customer_action' });
+          } else {
+            resumeFailedCount += 1;
+            pendingTransitions.push({
+              ...baseItem,
+              outcome: 'resume_failed',
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         continue;
       }
 
@@ -182,6 +234,7 @@ export async function reconcileTenantSessions(
 
       try {
         const finished = await deps.finishPending(session, pending);
+        resumedSessionIds.add(session.id);
         resumedCount += 1;
         pendingTransitions.push({
           ...baseItem,
@@ -214,6 +267,7 @@ export async function reconcileTenantSessions(
 
     try {
       const finished = await deps.finishPending(session, pending);
+      resumedSessionIds.add(session.id);
       resumedCount += 1;
       pendingTransitions.push({
         ...baseItem,
@@ -267,12 +321,39 @@ export async function reconcileTenantSessions(
   });
 
   const shortfalls: ShortfallItem[] = [];
+  const seenShortfallIds = new Set<string>();
   for (const session of capturedSessions) {
     const shortfallMinor = asNumber(session.context.paymentShortfallMinor);
     if (shortfallMinor !== undefined && shortfallMinor > 0) {
       const paymentIntentId = asString(session.context.paymentIntentId);
       const capturedAmountMinor = asNumber(session.context.capturedAmountMinor);
       const currency = asString(session.context.currency);
+      seenShortfallIds.add(session.id);
+      shortfalls.push({
+        sessionId: session.id,
+        currentState: session.currentState,
+        ...(paymentIntentId ? { paymentIntentId } : {}),
+        ...(capturedAmountMinor !== undefined ? { capturedAmountMinor } : {}),
+        shortfallMinor,
+        ...(currency ? { currency } : {}),
+        updatedAt: session.updatedAt,
+      });
+    }
+  }
+  for (const session of pendingSessions) {
+    if (seenShortfallIds.has(session.id) || resumedSessionIds.has(session.id)) {
+      continue;
+    }
+    const pendingContext = session.pendingTransition?.outcome.context;
+    if (!pendingContext || pendingContext.paymentStatus !== 'captured') {
+      continue;
+    }
+    const shortfallMinor = asNumber(pendingContext.paymentShortfallMinor);
+    if (shortfallMinor !== undefined && shortfallMinor > 0) {
+      const paymentIntentId = asString(pendingContext.paymentIntentId);
+      const capturedAmountMinor = asNumber(pendingContext.capturedAmountMinor);
+      const currency = asString(pendingContext.currency);
+      seenShortfallIds.add(session.id);
       shortfalls.push({
         sessionId: session.id,
         currentState: session.currentState,

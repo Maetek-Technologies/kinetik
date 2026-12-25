@@ -288,11 +288,13 @@ describe('GET /v1/admin/events/stream', () => {
     });
     expect(tel1.status).toBe(202);
 
-    const allFrames = await readFrames(allStreamRes, 8, allController);
-    expect(allFrames).toHaveLength(8);
-    expect(allFrames.every((f) => f.data.tenantId === 'tnt_ops')).toBe(true);
-    expect(new Set(allFrames.map((f) => f.data.sessionId))).toEqual(new Set([sess1, sess2]));
-    expect(allFrames.map((f) => `${f.data.sessionId}:${f.event}`)).toEqual([
+    const allFrames = await readFrames(allStreamRes, 9, allController);
+    expect(allFrames).toHaveLength(9);
+    expect(allFrames[0]?.event).toBe('tenant.snapshot');
+    const allLiveFrames = allFrames.slice(1);
+    expect(allLiveFrames.every((f) => f.data.tenantId === 'tnt_ops')).toBe(true);
+    expect(new Set(allLiveFrames.map((f) => f.data.sessionId))).toEqual(new Set([sess1, sess2]));
+    expect(allLiveFrames.map((f) => `${f.data.sessionId}:${f.event}`)).toEqual([
       `${sess1}:payment.updated`,
       `${sess1}:dispatch.requested`,
       `${sess1}:session.transitioned`,
@@ -303,8 +305,9 @@ describe('GET /v1/admin/events/stream', () => {
       `${sess1}:session.telemetry`,
     ]);
 
-    const filteredFrames = await readFrames(filteredStreamRes, 3, filteredController);
-    expect(filteredFrames.map((f) => `${f.data.sessionId}:${f.event}`)).toEqual([
+    const filteredFrames = await readFrames(filteredStreamRes, 4, filteredController);
+    expect(filteredFrames[0]?.event).toBe('tenant.snapshot');
+    expect(filteredFrames.slice(1).map((f) => `${f.data.sessionId}:${f.event}`)).toEqual([
       `${sess1}:dispatch.requested`,
       `${sess2}:dispatch.requested`,
       `${sess1}:session.telemetry`,
@@ -423,7 +426,9 @@ describe('GET /v1/admin/events/stream', () => {
       await new Promise((resolve) => setTimeout(resolve, 55));
       disabledController.abort();
       const disabledRaw = await disabledReadPromise;
-      expect(disabledRaw).toBe(': connected\n\n');
+      expect(disabledRaw).toContain(': connected\n\n');
+      expect(disabledRaw).toContain('event: tenant.snapshot\n');
+      expect(disabledRaw).not.toContain(': keep-alive\n\n');
     } finally {
       clearIntervalSpy.mockRestore();
     }

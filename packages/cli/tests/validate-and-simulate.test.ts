@@ -3,7 +3,17 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DOWNTOWN_DROPOFF,
+  DOWNTOWN_PICKUP,
+  METRORIDE_GEOFENCE,
+  metrorideRuleSet,
+  metrorideStandardProduct,
+  metrorideWorkflow,
+} from '../../../examples/rideshare-reference/src/metroride-config';
+import {
   runCli,
+  runInvariantsInProcess,
+  runRegressionInProcess,
   runSimulateCommand,
   runSimulateInProcess,
   runValidateCommand,
@@ -455,5 +465,362 @@ describe('validate & simulate commands', () => {
       'UNKNOWN_CUSTOM_EFFECT',
       'UNKNOWN_CUSTOM_EFFECT',
     ]);
+  });
+
+  it('simulates the reference metrorideWorkflow happy path end-to-end with ASSIGN_OPERATOR', () => {
+    const sim = runSimulateInProcess({
+      product: metrorideStandardProduct,
+      ruleSet: metrorideRuleSet,
+      cart: {
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+          passengerCount: 2,
+        },
+        metrics: { distanceMiles: 4.2, durationMinutes: 14 },
+        customer: { loyaltyTier: 'gold' },
+      },
+      environment: {
+        timestamp: '2026-12-23T15:00:00.000Z',
+        hourOfDay: 15,
+        geofences: { downtown: METRORIDE_GEOFENCE },
+      },
+      workflow: metrorideWorkflow,
+      registeredCustomEffects: ['metroride_cancel_with_policy'],
+      events: [
+        {
+          event: 'AUTHORIZE_PAYMENT',
+          actor: { id: 'usr_rider_1', role: 'customer' },
+          payload: { paymentMethodId: 'pm_card_visa' },
+          idempotencyKey: 'sim_mr_1',
+        },
+        {
+          event: 'OPERATOR_ASSIGNED',
+          actor: { id: 'drv_42', role: 'operator' },
+          idempotencyKey: 'sim_mr_2',
+        },
+        {
+          event: 'TRIP_STARTED',
+          actor: { id: 'drv_42', role: 'operator' },
+          idempotencyKey: 'sim_mr_3',
+        },
+        {
+          event: 'TRIP_COMPLETED',
+          actor: { id: 'drv_42', role: 'operator' },
+          payload: { actualDistanceMiles: 4.5, actualDurationMinutes: 15, tipMinor: 300 },
+          idempotencyKey: 'sim_mr_4',
+        },
+      ],
+    });
+
+    expect(sim.ok).toBe(true);
+    expect(sim.quote?.eligible).toBe(true);
+    expect(sim.workflowRun?.initialState).toBe('Quote');
+    expect(sim.workflowRun?.finalState).toBe('FinalCaptureAndTip');
+    expect(sim.workflowRun?.operatorId).toBe('drv_42');
+    expect(sim.workflowRun?.requiredCustomEffects).toEqual(['metroride_cancel_with_policy']);
+    expect(sim.workflowRun?.steps.map((s) => s.event)).toEqual([
+      'AUTHORIZE_PAYMENT',
+      'OPERATOR_ASSIGNED',
+      'TRIP_STARTED',
+      'TRIP_COMPLETED',
+    ]);
+  });
+
+  it('handles ASSIGN_OPERATOR conflicts, back-office reassignment, UNASSIGN_OPERATOR, and idempotent replay in simulator', () => {
+    const dispatchWorkflow = {
+      id: 'wf_dispatch_ops',
+      tenantId: 'tnt_demo',
+      name: 'Dispatch Ops',
+      version: 1,
+      initialState: 'Pending',
+      states: {
+        Pending: {
+          id: 'Pending',
+          label: 'Pending',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment', title: 'Pending' },
+          transitions: [
+            {
+              event: 'ASSIGN',
+              target: 'Matched',
+              allowedActors: ['operator', 'admin', 'system'],
+              payloadSchema: {
+                type: 'object',
+                properties: { operatorId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+            {
+              event: 'START_WITH_SESSION_GUARD',
+              target: 'Done',
+              allowedActors: ['operator', 'system'],
+              guard: { all: [{ fact: 'session.operatorId', operator: 'exists', value: true }] },
+            },
+            {
+              event: 'START_WITH_CONTEXT_GUARD',
+              target: 'Done',
+              allowedActors: ['operator', 'system'],
+              guard: { all: [{ fact: 'context.operatorId', operator: 'exists', value: true }] },
+            },
+          ],
+        },
+        Matched: {
+          id: 'Matched',
+          label: 'Matched',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment', title: 'Matched' },
+          transitions: [
+            {
+              event: 'REASSIGN',
+              target: 'Matched',
+              allowedActors: ['operator', 'admin', 'system'],
+              payloadSchema: {
+                type: 'object',
+                properties: { operatorId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+            {
+              event: 'REASSIGN_LOCKED',
+              target: 'Matched',
+              allowedActors: ['admin', 'system'],
+              payloadSchema: {
+                type: 'object',
+                properties: { operatorId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'ASSIGN_OPERATOR', params: { allowReassign: false } }],
+            },
+            {
+              event: 'UNASSIGN',
+              target: 'Pending',
+              allowedActors: ['operator', 'admin', 'system'],
+              effects: [{ type: 'UNASSIGN_OPERATOR' }],
+            },
+            {
+              event: 'START_WITH_SESSION_GUARD',
+              target: 'Done',
+              allowedActors: ['operator', 'system'],
+              guard: { all: [{ fact: 'session.operatorId', operator: 'exists', value: true }] },
+            },
+            {
+              event: 'START_WITH_CONTEXT_GUARD',
+              target: 'Done',
+              allowedActors: ['operator', 'system'],
+              guard: { all: [{ fact: 'context.operatorId', operator: 'exists', value: true }] },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt', title: 'Done' },
+          transitions: [],
+        },
+      },
+    };
+
+    const baseSim = {
+      product: SAMPLE_PRODUCT,
+      ruleSet: SAMPLE_RULESET,
+      cart: { inputs: { quantity: 1 } },
+      workflow: dispatchWorkflow,
+    };
+
+    // ASSIGN sets both session.operatorId and context.operatorId (and uses actor.id for operator role)
+    const assigned = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        {
+          event: 'ASSIGN',
+          actor: { id: 'drv_42', role: 'operator' },
+          payload: { operatorId: 'drv_spoofed' },
+        },
+        {
+          event: 'START_WITH_CONTEXT_GUARD',
+          actor: { id: 'drv_42', role: 'operator' },
+        },
+      ],
+    });
+    expect(assigned.ok).toBe(true);
+    expect(assigned.workflowRun?.operatorId).toBe('drv_42');
+    expect(assigned.workflowRun?.finalState).toBe('Done');
+
+    // Missing operatorId on system ASSIGN fails with INVALID_TRANSITION_PAYLOAD
+    const missingAssignee = runSimulateInProcess({
+      ...baseSim,
+      events: [{ event: 'ASSIGN', actor: { id: 'sys_1', role: 'system' } }],
+    });
+    expect(missingAssignee.ok).toBe(false);
+    expect(missingAssignee.workflowRun?.error?.message).toContain('operatorId');
+
+    // Second operator cannot overwrite existing assignment
+    const operatorConflict = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        { event: 'REASSIGN', actor: { id: 'drv_99', role: 'operator' } },
+      ],
+    });
+    expect(operatorConflict.ok).toBe(false);
+    expect(operatorConflict.workflowRun?.error?.message).toContain('already assigned');
+
+    // Admin can reassign when allowReassign !== false
+    const adminReassign = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        {
+          event: 'REASSIGN',
+          actor: { id: 'adm_1', role: 'admin' },
+          payload: { operatorId: 'drv_99' },
+        },
+      ],
+    });
+    expect(adminReassign.ok).toBe(true);
+    expect(adminReassign.workflowRun?.operatorId).toBe('drv_99');
+
+    // Admin reassignment fails when allowReassign === false
+    const adminLocked = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        {
+          event: 'REASSIGN_LOCKED',
+          actor: { id: 'adm_1', role: 'admin' },
+          payload: { operatorId: 'drv_99' },
+        },
+      ],
+    });
+    expect(adminLocked.ok).toBe(false);
+    expect(adminLocked.workflowRun?.error?.message).toContain('already assigned');
+
+    // UNASSIGN_OPERATOR clears session.operatorId and context.operatorId
+    const unassignedSessionGuard = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        { event: 'UNASSIGN', actor: { id: 'adm_1', role: 'admin' } },
+        { event: 'START_WITH_SESSION_GUARD', actor: { id: 'sys_1', role: 'system' } },
+      ],
+    });
+    expect(unassignedSessionGuard.ok).toBe(false);
+    expect(unassignedSessionGuard.workflowRun?.error?.event).toBe('START_WITH_SESSION_GUARD');
+    expect(unassignedSessionGuard.workflowRun?.error?.message).toContain('Guard condition failed');
+
+    const unassignedContextGuard = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        { event: 'UNASSIGN', actor: { id: 'adm_1', role: 'admin' } },
+        { event: 'START_WITH_CONTEXT_GUARD', actor: { id: 'sys_1', role: 'system' } },
+      ],
+    });
+    expect(unassignedContextGuard.ok).toBe(false);
+    expect(unassignedContextGuard.workflowRun?.error?.event).toBe('START_WITH_CONTEXT_GUARD');
+    expect(unassignedContextGuard.workflowRun?.error?.message).toContain('Guard condition failed');
+
+    // Replaying UNASSIGN idempotencyKey after re-assignment skips effect execution
+    const replayedUnassign = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' }, idempotencyKey: 'k_a1' },
+        { event: 'UNASSIGN', actor: { id: 'adm_1', role: 'admin' }, idempotencyKey: 'k_u1' },
+        { event: 'ASSIGN', actor: { id: 'drv_99', role: 'operator' }, idempotencyKey: 'k_a2' },
+        { event: 'UNASSIGN', actor: { id: 'adm_1', role: 'admin' }, idempotencyKey: 'k_u1' },
+      ],
+    });
+    expect(replayedUnassign.ok).toBe(true);
+    expect(replayedUnassign.workflowRun?.operatorId).toBe('drv_99');
+
+    // Re-assignment succeeds after unassign
+    const clearedSummary = runSimulateInProcess({
+      ...baseSim,
+      events: [
+        { event: 'ASSIGN', actor: { id: 'drv_42', role: 'operator' } },
+        { event: 'UNASSIGN', actor: { id: 'adm_1', role: 'admin' } },
+      ],
+    });
+    expect(clearedSummary.ok).toBe(true);
+    expect(clearedSummary.workflowRun?.operatorId).toBeUndefined();
+    expect(clearedSummary.workflowRun?.finalState).toBe('Pending');
+  });
+
+  it('rejects on_demand_service products missing tier or origin/destination schema properties during validation', () => {
+    const missingTier = validateDomainDocument('product', {
+      ...metrorideStandardProduct,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          origin: metrorideStandardProduct.inputSchema.properties?.origin,
+          destination: metrorideStandardProduct.inputSchema.properties?.destination,
+        },
+      },
+    });
+    expect(missingTier.valid).toBe(false);
+    expect(missingTier.issues.some((i) => i.path === 'inputSchema.properties')).toBe(true);
+
+    const missingCoords = validateDomainDocument('product', {
+      ...metrorideStandardProduct,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          vehicleTier: { type: 'string', enum: ['standard', 'xl'] },
+        },
+      },
+    });
+    expect(missingCoords.valid).toBe(false);
+    expect(missingCoords.issues.map((i) => i.path)).toContain('inputSchema.properties.origin');
+    expect(missingCoords.issues.map((i) => i.path)).toContain('inputSchema.properties.destination');
+  });
+
+  it('validates cart inputs with validateProductInputs across simulate, invariants, and regression', () => {
+    const badCart = {
+      inputs: {
+        origin: DOWNTOWN_PICKUP,
+        destination: DOWNTOWN_DROPOFF,
+        vehicleTier: 'helicopter',
+        passengerCount: 2,
+      },
+      metrics: { distanceMiles: 3, durationMinutes: 10 },
+    };
+    const env = {
+      timestamp: '2026-12-23T15:00:00.000Z',
+      hourOfDay: 15,
+      geofences: { downtown: METRORIDE_GEOFENCE },
+    };
+
+    const simRes = runSimulateInProcess({
+      product: metrorideStandardProduct,
+      ruleSet: metrorideRuleSet,
+      cart: badCart,
+      environment: env,
+    });
+    expect(simRes.ok).toBe(false);
+    expect(simRes.error?.message).toContain('INVALID_SERVICE_TIER');
+    expect(simRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
+
+    const invRes = runInvariantsInProcess({
+      product: metrorideStandardProduct,
+      ruleSet: metrorideRuleSet,
+      scenarios: [{ id: 'bad-tier', cart: badCart, environment: env }],
+    });
+    expect(invRes.ok).toBe(false);
+    expect(invRes.error?.message).toContain('INVALID_SERVICE_TIER');
+    expect(invRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
+
+    const regRes = runRegressionInProcess(
+      {
+        product: metrorideStandardProduct,
+        ruleSet: metrorideRuleSet,
+        scenarios: [{ id: 'bad-tier', cart: badCart, environment: env }],
+      },
+      metrorideRuleSet,
+    );
+    expect(regRes.ok).toBe(false);
+    expect(regRes.error?.message).toContain('INVALID_SERVICE_TIER');
+    expect(regRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
   });
 });

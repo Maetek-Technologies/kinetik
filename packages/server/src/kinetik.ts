@@ -3,6 +3,7 @@ import {
   CartContextSchema,
   type CheckoutSession,
   type CheckoutWorkflow,
+  ClientTimestampSchema,
   type Customer,
   CustomerIdentitySchema,
   CustomerProfileSchema,
@@ -11,19 +12,27 @@ import {
   EnvironmentContextSchema,
   GeoPointSchema,
   KinetikError,
+  type KinetikStreamEvent,
   KinetikValidationError,
   KinetikWorkflowError,
+  type ListSessionsOptions,
+  type PaymentIntentStatus,
   type PendingTransition,
   RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
   type SaveDefinitionOptions,
   SavedAddressSchema,
+  SessionPaymentStatusSchema,
+  type SessionQuoteSummary,
+  type SessionSortBy,
+  type SessionSummaryGroupBy,
   type StockLevel,
   type StoredQuote,
   type SweepOptions,
   type SweepReport,
   type WorkflowActor,
+  type WorkflowActorRole,
   buildPricingAuditRecord,
   canTransition,
   createCheckoutSession,
@@ -62,7 +71,7 @@ import {
   type KinetikSweeperConfig,
   type PendingPayment,
   type SessionAction,
-  type SessionQuoteSummary,
+  isAuditReadRole,
   isBackOfficeRole,
 } from './types';
 
@@ -84,6 +93,134 @@ function defaultGenerateId(prefix: string): string {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseOptionalClientTimestamp(raw: unknown): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = ClientTimestampSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'clientTimestamp must be a valid ISO-8601 date-time string with timezone offset',
+      {
+        issues: parsed.error.issues.map((issue) => ({
+          path: 'clientTimestamp',
+          message: issue.message,
+          code: issue.code,
+        })),
+      },
+    );
+  }
+  return parsed.data;
+}
+
+function parseOptionalIsoQueryBound(name: string, raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const parsed = ClientTimestampSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Query parameter "${name}" must be a valid ISO-8601 date-time string with timezone offset`,
+      {
+        issues: parsed.error.issues.map((issue) => ({
+          path: name,
+          message: issue.message,
+          code: issue.code,
+        })),
+      },
+    );
+  }
+  return parsed.data;
+}
+
+function parseSessionFilterQuery(
+  c: AppContext,
+): Omit<ListSessionsOptions, 'limit' | 'cursor' | 'dueTimeoutBefore'> {
+  const state = c.req.query('state')?.trim() || undefined;
+  const rawStates = (c.req.queries('states') ?? [])
+    .flatMap((entry) => entry.split(','))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const states = rawStates.length > 0 ? Array.from(new Set(rawStates)) : undefined;
+
+  const statusRaw = c.req.query('status')?.trim() || undefined;
+  if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "status" must be "active" or "completed"',
+    );
+  }
+
+  const paymentStatusRaw = c.req.query('paymentStatus')?.trim() || undefined;
+  let paymentStatus: PaymentIntentStatus | undefined;
+  if (paymentStatusRaw !== undefined) {
+    const parsedPayment = SessionPaymentStatusSchema.safeParse(paymentStatusRaw);
+    if (!parsedPayment.success) {
+      throw new HttpError(
+        400,
+        'INVALID_QUERY',
+        `Query parameter "paymentStatus" is invalid: "${paymentStatusRaw}"`,
+      );
+    }
+    paymentStatus = parsedPayment.data;
+  }
+
+  const hasPendingRaw = c.req.query('hasPendingTransition')?.trim() || undefined;
+  let hasPendingTransition: boolean | undefined;
+  if (hasPendingRaw === 'true') {
+    hasPendingTransition = true;
+  } else if (hasPendingRaw === 'false') {
+    hasPendingTransition = false;
+  } else if (hasPendingRaw !== undefined) {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "hasPendingTransition" must be "true" or "false"',
+    );
+  }
+
+  const sortByRaw = c.req.query('sortBy')?.trim() || undefined;
+  if (sortByRaw !== undefined && sortByRaw !== 'updatedAt' && sortByRaw !== 'createdAt') {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "sortBy" must be "updatedAt" or "createdAt"',
+    );
+  }
+  const sortBy: SessionSortBy | undefined = sortByRaw;
+
+  const createdAfter = parseOptionalIsoQueryBound('createdAfter', c.req.query('createdAfter'));
+  const createdBefore = parseOptionalIsoQueryBound('createdBefore', c.req.query('createdBefore'));
+  const updatedAfter = parseOptionalIsoQueryBound('updatedAfter', c.req.query('updatedAfter'));
+  const updatedBefore = parseOptionalIsoQueryBound('updatedBefore', c.req.query('updatedBefore'));
+
+  const customerId = c.req.query('customerId')?.trim() || undefined;
+  const operatorId = c.req.query('operatorId')?.trim() || undefined;
+  const productId = c.req.query('productId')?.trim() || undefined;
+
+  return {
+    ...(state !== undefined ? { state } : {}),
+    ...(states !== undefined ? { states } : {}),
+    ...(statusRaw !== undefined ? { status: statusRaw } : {}),
+    ...(customerId !== undefined ? { customerId } : {}),
+    ...(operatorId !== undefined ? { operatorId } : {}),
+    ...(productId !== undefined ? { productId } : {}),
+    ...(hasPendingTransition !== undefined ? { hasPendingTransition } : {}),
+    ...(paymentStatus !== undefined ? { paymentStatus } : {}),
+    ...(createdAfter !== undefined ? { createdAfter } : {}),
+    ...(createdBefore !== undefined ? { createdBefore } : {}),
+    ...(updatedAfter !== undefined ? { updatedAfter } : {}),
+    ...(updatedBefore !== undefined ? { updatedBefore } : {}),
+    ...(sortBy !== undefined ? { sortBy } : {}),
+  };
 }
 
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
@@ -170,6 +307,10 @@ function parseSaveDefinitionRequest(
   const {
     expectedVersion: rawExpectedVersion,
     allowAutoIncrement: rawAllowAutoIncrement,
+    createdAt: _clientCreatedAt,
+    createdBy: _clientCreatedBy,
+    updatedAt: _clientUpdatedAt,
+    updatedBy: _clientUpdatedBy,
     ...rest
   } = body;
 
@@ -228,6 +369,24 @@ function parseSaveDefinitionRequest(
 function requireAdmin(auth: KinetikAuthContext): void {
   if (auth.role !== 'admin') {
     throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
+  }
+}
+
+function requireAdminRead(auth: KinetikAuthContext): void {
+  if (auth.role !== 'admin' && auth.role !== 'auditor') {
+    throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin or auditor role');
+  }
+}
+
+function requireNotAuditor(
+  auth: KinetikAuthContext,
+): asserts auth is KinetikAuthContext & { role: WorkflowActorRole } {
+  if (auth.role === 'auditor') {
+    throw new HttpError(
+      403,
+      'READ_ONLY_ROLE',
+      'The auditor role is read-only and cannot perform mutations',
+    );
   }
 }
 
@@ -325,6 +484,107 @@ function formatSseFrame(event: SseFramePayload): string {
 }
 
 const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
+const SNAPSHOT_SESSION_LIMIT = 200;
+const SNAPSHOT_MAX_PAGE_SCANS = 10;
+
+function parseEventTypesQuery(raw: string | undefined): Set<string> | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const values = trimmed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return values.length > 0 ? new Set(values) : null;
+}
+
+function getAssignedOperatorId(session: CheckoutSession): string | undefined {
+  if (session.operatorId) {
+    return session.operatorId;
+  }
+  return typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+    ? session.context.operatorId
+    : undefined;
+}
+
+function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
+  if (!workflow) {
+    return false;
+  }
+  const node = workflow.states[stateId];
+  if (!node || node.terminal) {
+    return false;
+  }
+  return node.transitions.some((transition) => {
+    if (!transition.allowedActors.includes('operator')) {
+      return false;
+    }
+    if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+      return true;
+    }
+    const targetNode = workflow.states[transition.target];
+    return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
+  });
+}
+
+function hasExecutedAssignOperator(data: Record<string, unknown>): boolean {
+  if (!Array.isArray(data.effectsExecuted)) {
+    return false;
+  }
+  return data.effectsExecuted.some(
+    (entry) =>
+      isPlainRecord(entry) && entry.type === 'ASSIGN_OPERATOR' && entry.status === 'executed',
+  );
+}
+
+function stripClientSecret(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripClientSecret(item));
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'clientSecret') {
+      continue;
+    }
+    sanitized[key] = stripClientSecret(entry);
+  }
+  return sanitized;
+}
+
+function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, unknown> {
+  const session = withoutPending(rawSession);
+  const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
+  if (isPlainRecord(compactContext.finalQuote)) {
+    const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
+    compactContext.finalQuote = compactFinalQuote;
+  }
+  return {
+    id: session.id,
+    tenantId: session.tenantId,
+    workflowId: session.workflowId,
+    workflowVersion: session.workflowVersion,
+    productId: session.productId,
+    ...(session.quoteId !== undefined ? { quoteId: session.quoteId } : {}),
+    ...(session.customerId !== undefined ? { customerId: session.customerId } : {}),
+    ...(session.operatorId !== undefined ? { operatorId: session.operatorId } : {}),
+    ...(session.revision !== undefined ? { revision: session.revision } : {}),
+    currentState: session.currentState,
+    status: session.status,
+    ...(session.stateEnteredAt !== undefined ? { stateEnteredAt: session.stateEnteredAt } : {}),
+    ...(session.stateTimeoutAt !== undefined ? { stateTimeoutAt: session.stateTimeoutAt } : {}),
+    ...(session.latestTelemetry !== undefined
+      ? { latestTelemetry: stripClientSecret(session.latestTelemetry) }
+      : {}),
+    context: compactContext,
+    historyCount: session.history.length,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
+}
 
 function createSseResponse(
   reqSignal: AbortSignal,
@@ -444,6 +704,7 @@ export class Kinetik {
       eventBus: config.eventBus,
       customEffectHandlers: config.customEffectHandlers,
       resolveFinalMetrics: config.resolveFinalMetrics,
+      maxActiveSessionsPerOperator: config.maxActiveSessionsPerOperator,
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,
@@ -498,7 +759,7 @@ export class Kinetik {
           actor,
           idempotencyKey,
         }) => {
-          const auth: KinetikAuthContext = {
+          const auth: KinetikAuthContext & { role: WorkflowActorRole } = {
             userId: actor.id,
             role: actor.role,
             tenantId: targetTenantId,
@@ -602,35 +863,315 @@ export class Kinetik {
     if (this.config.operatorSessionAccess === 'tenant_wide') {
       return true;
     }
-    const assignedOperatorId =
-      session.operatorId ??
-      (typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
-        ? session.context.operatorId
-        : undefined);
+    const assignedOperatorId = getAssignedOperatorId(session);
     if (action === 'telemetry') {
       return assignedOperatorId !== undefined && assignedOperatorId === auth.userId;
     }
     if (assignedOperatorId !== undefined) {
       return assignedOperatorId === auth.userId;
     }
-    if (!workflow) {
+    if (session.status === 'completed') {
       return false;
     }
-    const currentNode = workflow.states[session.currentState];
-    if (!currentNode || currentNode.terminal || session.status === 'completed') {
-      return false;
+    return isStateClaimableByOperator(workflow, session.currentState);
+  }
+
+  private async resolveWorkflowCached(
+    session: CheckoutSession,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+  ): Promise<CheckoutWorkflow | null> {
+    const cacheKey = `${session.workflowId}:${session.workflowVersion}`;
+    if (workflowCache.has(cacheKey)) {
+      return workflowCache.get(cacheKey) ?? null;
     }
-    return currentNode.transitions.some((transition) => {
-      if (!transition.allowedActors.includes('operator')) {
-        return false;
+    const workflow = await this.findSessionWorkflow(session);
+    workflowCache.set(cacheKey, workflow);
+    return workflow;
+  }
+
+  private async buildCompactTenantSnapshot(
+    auth: KinetikAuthContext,
+    reason: 'initial' | 'truncated',
+    mode: 'admin' | 'operator',
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+    isClosed: () => boolean,
+  ): Promise<KinetikStreamEvent | null> {
+    const compactSessions: Array<Record<string, unknown>> = [];
+    let hasMore = false;
+
+    if (mode === 'admin') {
+      const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+        limit: SNAPSHOT_SESSION_LIMIT,
+      });
+      if (isClosed()) {
+        return null;
       }
-      if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
-        return true;
+      for (const session of page.sessions) {
+        compactSessions.push(toCompactSessionSummary(session));
       }
-      const targetNode = workflow.states[transition.target];
-      return Boolean(
-        targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'),
-      );
+      hasMore = page.nextCursor !== null;
+    } else {
+      let pageCursor: string | undefined;
+      for (let scan = 0; scan < SNAPSHOT_MAX_PAGE_SCANS; scan += 1) {
+        if (isClosed()) {
+          return null;
+        }
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          limit: SNAPSHOT_SESSION_LIMIT,
+          cursor: pageCursor,
+        });
+        for (const session of page.sessions) {
+          if (isClosed()) {
+            return null;
+          }
+          if (await this.canAccessSession(auth, session, 'stream', workflowCache)) {
+            if (compactSessions.length < SNAPSHOT_SESSION_LIMIT) {
+              compactSessions.push(toCompactSessionSummary(session));
+            } else {
+              hasMore = true;
+              break;
+            }
+          }
+        }
+        if (hasMore || page.nextCursor === null) {
+          break;
+        }
+        if (scan === SNAPSHOT_MAX_PAGE_SCANS - 1) {
+          hasMore = true;
+        }
+        pageCursor = page.nextCursor;
+      }
+    }
+
+    if (isClosed()) {
+      return null;
+    }
+    return {
+      id: this.generateId('evt'),
+      type: 'tenant.snapshot',
+      tenantId: auth.tenantId,
+      sessionId: '*',
+      timestamp: this.now(),
+      data: {
+        reason,
+        truncated: reason === 'truncated',
+        sessions: compactSessions,
+        hasMore,
+      },
+    };
+  }
+
+  private async filterOperatorStreamEvent(
+    auth: KinetikAuthContext,
+    event: KinetikStreamEvent,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+  ): Promise<KinetikStreamEvent | null> {
+    if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
+      return null;
+    }
+    const session = await this.config.storage.getSessionById(auth.tenantId, event.sessionId);
+    if (!session) {
+      return null;
+    }
+    const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
+    if (allowed) {
+      return {
+        ...event,
+        data: stripClientSecret(event.data) as Record<string, unknown>,
+      };
+    }
+
+    if (
+      event.type === 'session.transitioned' &&
+      this.config.operatorSessionAccess !== 'tenant_wide' &&
+      !this.config.authorizeSession &&
+      typeof event.data.fromState === 'string' &&
+      typeof event.data.toState === 'string'
+    ) {
+      const workflow = await this.resolveWorkflowCached(session, workflowCache);
+      const fromClaimable = isStateClaimableByOperator(workflow, event.data.fromState);
+      const toClaimable = isStateClaimableByOperator(workflow, event.data.toState);
+      if (fromClaimable && (!toClaimable || hasExecutedAssignOperator(event.data))) {
+        return {
+          id: event.id,
+          type: 'session.unavailable',
+          tenantId: event.tenantId,
+          sessionId: event.sessionId,
+          timestamp: event.timestamp,
+          data: {
+            sessionId: event.sessionId,
+            fromState: event.data.fromState,
+            toState: event.data.toState,
+          },
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private createTenantSseStream(
+    c: AppContext,
+    auth: KinetikAuthContext,
+    mode: 'admin' | 'operator',
+  ): Response {
+    const allowedTypes = parseEventTypesQuery(c.req.query('types'));
+    const lastEventId = c.req.header('Last-Event-ID')?.trim() || undefined;
+    const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+
+    return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+      let closed = false;
+      let phase: 'buffering' | 'live' = 'buffering';
+      const bufferedLive: KinetikStreamEvent[] = [];
+      const seenIds = new Set<string>();
+      const workflowCache = new Map<string, CheckoutWorkflow | null>();
+      const operatorQueue: KinetikStreamEvent[] = [];
+      let operatorDraining = false;
+
+      const matchesFilter = (event: KinetikStreamEvent): boolean =>
+        !allowedTypes || allowedTypes.has(event.type);
+
+      const processOperatorQueue = async () => {
+        if (operatorDraining || closed) {
+          return;
+        }
+        operatorDraining = true;
+        try {
+          while (!closed && operatorQueue.length > 0) {
+            const next = operatorQueue.shift();
+            if (!next) {
+              continue;
+            }
+            let outgoing: KinetikStreamEvent | null = null;
+            try {
+              outgoing = await this.filterOperatorStreamEvent(auth, next, workflowCache);
+            } catch {
+              // Fail closed on lookup failures so unauthorized data is never emitted.
+              outgoing = null;
+            }
+            if (closed || !outgoing || !matchesFilter(outgoing)) {
+              continue;
+            }
+            writer.sendEvent(outgoing);
+          }
+        } finally {
+          operatorDraining = false;
+          if (!closed && operatorQueue.length > 0) {
+            void processOperatorQueue();
+          }
+        }
+      };
+
+      const dispatchEvent = (event: KinetikStreamEvent) => {
+        if (closed) {
+          return;
+        }
+        if (mode === 'admin') {
+          if (matchesFilter(event)) {
+            writer.sendEvent(event);
+          }
+          return;
+        }
+        operatorQueue.push(event);
+        void processOperatorQueue();
+      };
+
+      // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
+      const unsubBus = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+        if (closed) {
+          return;
+        }
+        if (phase === 'buffering') {
+          bufferedLive.push(event);
+          return;
+        }
+        dispatchEvent(event);
+      });
+
+      writer.sendComment('connected');
+
+      void (async () => {
+        try {
+          if (lastEventId) {
+            let replay: { events: KinetikStreamEvent[]; truncated: boolean } = {
+              events: [],
+              truncated: true,
+            };
+            if (typeof this.config.eventBus.listTenantEventsAfter === 'function') {
+              try {
+                replay = await this.config.eventBus.listTenantEventsAfter(
+                  auth.tenantId,
+                  lastEventId,
+                );
+              } catch {
+                replay = { events: [], truncated: true };
+              }
+            }
+            if (closed) {
+              return;
+            }
+            if (replay.truncated) {
+              const snapshot = await this.buildCompactTenantSnapshot(
+                auth,
+                'truncated',
+                mode,
+                workflowCache,
+                () => closed,
+              );
+              if (closed || !snapshot) {
+                return;
+              }
+              writer.sendEvent(snapshot);
+            } else {
+              for (const event of replay.events) {
+                if (closed) {
+                  return;
+                }
+                if (seenIds.has(event.id)) {
+                  continue;
+                }
+                seenIds.add(event.id);
+                dispatchEvent(event);
+              }
+            }
+          } else {
+            const snapshot = await this.buildCompactTenantSnapshot(
+              auth,
+              'initial',
+              mode,
+              workflowCache,
+              () => closed,
+            );
+            if (closed || !snapshot) {
+              return;
+            }
+            writer.sendEvent(snapshot);
+          }
+
+          while (!closed && bufferedLive.length > 0) {
+            const batch = bufferedLive.splice(0, bufferedLive.length);
+            for (const event of batch) {
+              if (seenIds.has(event.id)) {
+                continue;
+              }
+              seenIds.add(event.id);
+              dispatchEvent(event);
+            }
+          }
+          phase = 'live';
+          seenIds.clear();
+        } catch {
+          // Swallow stream initialization failures after disconnect/errors without unhandled rejections.
+        }
+      })();
+
+      return () => {
+        closed = true;
+        bufferedLive.length = 0;
+        operatorQueue.length = 0;
+        seenIds.clear();
+        unsubBus();
+      };
     });
   }
 
@@ -650,7 +1191,9 @@ export class Kinetik {
   ): Promise<boolean> {
     const clean = withoutPending(rawSession);
     let allowed = true;
-    if (auth.role === 'customer') {
+    if (auth.role === 'auditor') {
+      allowed = action === 'read' || action === 'stream';
+    } else if (auth.role === 'customer') {
       allowed = clean.customerId === auth.userId;
     } else if (auth.role === 'operator') {
       const assignedOperatorId =
@@ -908,6 +1451,9 @@ export class Kinetik {
     session: CheckoutSession,
     preloadedQuote?: StoredQuote | null,
   ): Promise<SessionQuoteSummary | null> {
+    if (session.quoteSummary) {
+      return session.quoteSummary;
+    }
     if (!session.quoteId) {
       return null;
     }
@@ -918,8 +1464,53 @@ export class Kinetik {
     return quote ? toQuoteSummary(quote) : null;
   }
 
+  private async hydrateSessionQuoteSummaries(
+    tenantId: string,
+    sessions: CheckoutSession[],
+  ): Promise<CheckoutSession[]> {
+    const missingQuoteIds = Array.from(
+      new Set(
+        sessions
+          .filter(
+            (session): session is CheckoutSession & { quoteId: string } =>
+              session.quoteSummary === undefined && typeof session.quoteId === 'string',
+          )
+          .map((session) => session.quoteId),
+      ),
+    );
+    if (missingQuoteIds.length === 0) {
+      return sessions;
+    }
+
+    const fetchedQuotes =
+      typeof this.config.storage.getQuotesByIds === 'function'
+        ? await this.config.storage.getQuotesByIds(tenantId, missingQuoteIds)
+        : (
+            await Promise.all(
+              missingQuoteIds.map((quoteId) => this.config.storage.getQuoteById(tenantId, quoteId)),
+            )
+          ).filter((quote): quote is StoredQuote => quote !== null);
+
+    if (fetchedQuotes.length === 0) {
+      return sessions;
+    }
+
+    const summaryByQuoteId = new Map<string, SessionQuoteSummary>();
+    for (const quote of fetchedQuotes) {
+      summaryByQuoteId.set(quote.id, toQuoteSummary(quote));
+    }
+
+    return sessions.map((session) => {
+      if (session.quoteSummary !== undefined || !session.quoteId) {
+        return session;
+      }
+      const summary = summaryByQuoteId.get(session.quoteId);
+      return summary ? { ...session, quoteSummary: summary } : session;
+    });
+  }
+
   private async completeSessionCreation(
-    auth: KinetikAuthContext,
+    auth: KinetikAuthContext & { role: WorkflowActorRole },
     session: CheckoutSession,
     workflow: CheckoutWorkflow,
     effectsExecuted: ExecutedEffectRecord[],
@@ -1027,10 +1618,13 @@ export class Kinetik {
     return {
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-      availableTransitions: getAvailableTransitions(workflow, session, {
-        id: auth.userId,
-        role: auth.role,
-      }),
+      availableTransitions:
+        auth.role === 'auditor'
+          ? []
+          : getAvailableTransitions(workflow, session, {
+              id: auth.userId,
+              role: auth.role,
+            }),
       pendingPayment,
       quoteSummary,
     };
@@ -1104,7 +1698,7 @@ export class Kinetik {
 
   /** Continues an interrupted event transition when the caller retries the same event. */
   private async resumeEvent(
-    auth: KinetikAuthContext,
+    auth: KinetikAuthContext & { role: WorkflowActorRole },
     workflow: CheckoutWorkflow,
     session: CheckoutSession,
     pending: PendingTransition,
@@ -1186,11 +1780,12 @@ export class Kinetik {
 
   /** Shared CAS-safe event transition pipeline used by HTTP event dispatch and system timeouts. */
   private async dispatchEventInternal(params: {
-    auth: KinetikAuthContext;
+    auth: KinetikAuthContext & { role: WorkflowActorRole };
     session: CheckoutSession;
     workflow: CheckoutWorkflow;
     eventName: string;
     payload: Record<string, unknown>;
+    clientTimestamp?: string;
     scopedEventKey?: string;
     requestHash: string;
   }): Promise<{
@@ -1200,7 +1795,8 @@ export class Kinetik {
     replayed: boolean;
     timestamp: string;
   }> {
-    const { auth, workflow, eventName, payload, scopedEventKey, requestHash } = params;
+    const { auth, workflow, eventName, payload, clientTimestamp, scopedEventKey, requestHash } =
+      params;
     let session = params.session;
     const nowIso = this.now();
     const actor: WorkflowActor = { id: auth.userId, role: auth.role };
@@ -1224,6 +1820,7 @@ export class Kinetik {
           event: eventName,
           actor,
           payload,
+          ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
           timestamp: nowIso,
         });
         session = await this.runner.abandon(
@@ -1249,6 +1846,7 @@ export class Kinetik {
         event: eventName,
         actor,
         payload,
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
         idempotencyKey: scopedEventKey,
         timestamp: nowIso,
       });
@@ -1292,10 +1890,25 @@ export class Kinetik {
     };
   }
 
+  private shouldReportError(err: unknown, status: number): boolean {
+    if (status >= 500) {
+      return true;
+    }
+    if (err instanceof KinetikError) {
+      if (err.code === 'PAYMENT_CONFIGURATION_ERROR' || err.code === 'PAYMENT_INDETERMINATE') {
+        return true;
+      }
+      if (err.code.startsWith('PAYMENT_') && err.cause !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private registerErrorHandling(): void {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
-      if (mapped.status === 500) {
+      if (this.shouldReportError(err, mapped.status)) {
         this.notifyOnError(err, {
           method: c.req.method,
           path: c.req.path,
@@ -1486,7 +2099,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const product = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const product = { ...validated, updatedAt: this.now(), updatedBy: auth.userId };
       const saved = await this.config.storage.saveProduct(auth.tenantId, product, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ product: saved }), 201);
@@ -1494,7 +2108,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/products', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const activeOnly = c.req.query('activeOnly') === 'true';
       const products = await this.config.storage.listProducts(auth.tenantId, { activeOnly });
       return c.json(success({ products }));
@@ -1508,7 +2122,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const ruleSet = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const ruleSet = { ...validated, createdAt: this.now(), createdBy: auth.userId };
       const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ ruleSet: saved }), 201);
@@ -1516,14 +2131,14 @@ export class Kinetik {
 
     this.app.get('/v1/admin/rulesets', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSets = await this.config.storage.listRuleSets(auth.tenantId);
       return c.json(success({ ruleSets }));
     });
 
     this.app.get('/v1/admin/rulesets/:ruleSetId/versions', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSetId = c.req.param('ruleSetId');
       const versions = await this.config.storage.listRuleSetVersions(auth.tenantId, ruleSetId);
       if (versions.length === 0) {
@@ -1534,7 +2149,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/rulesets/:ruleSetId/versions/:version', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSetId = c.req.param('ruleSetId');
       const version = parsePositiveVersionParam(c.req.param('version'));
       const ruleSet = await this.config.storage.getRuleSetVersion(
@@ -1561,7 +2176,8 @@ export class Kinetik {
         c.req.header('If-Match'),
         body,
       );
-      const workflow = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const validated = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const workflow = { ...validated, createdAt: this.now(), createdBy: auth.userId };
       const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow, options);
       c.header('ETag', `"${saved.version}"`);
       return c.json(success({ workflow: saved }), 201);
@@ -1569,14 +2185,14 @@ export class Kinetik {
 
     this.app.get('/v1/admin/workflows', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflows = await this.config.storage.listWorkflows(auth.tenantId);
       return c.json(success({ workflows }));
     });
 
     this.app.get('/v1/admin/workflows/:workflowId/versions', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflowId = c.req.param('workflowId');
       const versions = await this.config.storage.listWorkflowVersions(auth.tenantId, workflowId);
       if (versions.length === 0) {
@@ -1587,7 +2203,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/workflows/:workflowId/versions/:version', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflowId = c.req.param('workflowId');
       const version = parsePositiveVersionParam(c.req.param('version'));
       const workflow = await this.config.storage.getWorkflowVersion(
@@ -1609,14 +2225,14 @@ export class Kinetik {
     // Inventory
     this.app.get('/v1/admin/inventory', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const stock = await this.config.storage.listStockLevels(auth.tenantId, this.now());
       return c.json(success({ stock }));
     });
 
     this.app.get('/v1/admin/inventory/:sku', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       return c.json(success({ stock: await this.loadStock(auth.tenantId, c.req.param('sku')) }));
     });
 
@@ -1647,7 +2263,7 @@ export class Kinetik {
     // Reconciliation
     this.app.get('/v1/admin/reconciliation', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const parseOptionalNum = (name: string): number | undefined => {
         const raw = c.req.query(name);
         if (raw === undefined || raw === '') {
@@ -1728,6 +2344,27 @@ export class Kinetik {
           ? { holdWarningHours: body.holdWarningHours as number }
           : {}),
         ...(body.limit !== undefined ? { limit: body.limit as number } : {}),
+      });
+      return c.json(success({ report }));
+    });
+
+    // Reporting: server-side per-currency session totals & breakdowns
+    this.app.get('/v1/admin/reports/sessions', async (c) => {
+      const auth = c.get('auth');
+      requireAdminRead(auth);
+      const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
+      const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
+      if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
+        throw new HttpError(
+          400,
+          'INVALID_QUERY',
+          'Query parameter "groupBy" must be "operatorId" or "productId"',
+        );
+      }
+      const groupBy: SessionSummaryGroupBy | undefined = groupByRaw;
+      const report = await this.config.storage.summarizeSessions(auth.tenantId, {
+        ...filters,
+        ...(groupBy !== undefined ? { groupBy } : {}),
       });
       return c.json(success({ report }));
     });
@@ -1822,6 +2459,7 @@ export class Kinetik {
     // Pricing quote evaluation
     this.app.post('/v1/quotes', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const body = await readJsonBody(c);
 
       const { product, ruleSet, cartContext, environmentContext, result, timestamp } =
@@ -1866,7 +2504,7 @@ export class Kinetik {
       }
 
       let allowed = false;
-      if (isBackOfficeRole(auth.role)) {
+      if (isAuditReadRole(auth.role)) {
         allowed = true;
       } else if (auth.role === 'customer') {
         allowed = quote.cartContext.customer?.id === auth.userId;
@@ -1913,6 +2551,7 @@ export class Kinetik {
     // Checkout session creation
     this.app.post('/v1/checkout/sessions', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const { tenantId } = auth;
       const body = await readJsonBody(c);
 
@@ -2114,6 +2753,7 @@ export class Kinetik {
         id: sessionId ?? this.generateId('sess'),
         productId: product.id,
         quoteId,
+        ...(quote ? { quoteSummary: toQuoteSummary(quote) } : {}),
         customerId,
         initialContext,
         timestamp: nowIso,
@@ -2151,15 +2791,8 @@ export class Kinetik {
     // Session listing (tenant- and actor-scoped; customers can only list their own sessions)
     this.app.get('/v1/checkout/sessions', async (c) => {
       const auth = c.get('auth');
-      const state = c.req.query('state')?.trim() || undefined;
-      const statusRaw = c.req.query('status')?.trim() || undefined;
-      if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
-        throw new HttpError(
-          400,
-          'INVALID_QUERY',
-          'Query parameter "status" must be "active" or "completed"',
-        );
-      }
+      const filters = parseSessionFilterQuery(c);
+      const sortBy: SessionSortBy = filters.sortBy ?? 'updatedAt';
 
       const limitRaw = c.req.query('limit')?.trim() || undefined;
       let limit = 50;
@@ -2181,9 +2814,14 @@ export class Kinetik {
         decodeKeysetCursor(cursor);
       }
 
-      const requestedCustomerId = c.req.query('customerId')?.trim() || undefined;
-      const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
-      const operatorId = c.req.query('operatorId')?.trim() || undefined;
+      const customerId = auth.role === 'customer' ? auth.userId : filters.customerId;
+      const operatorId = filters.operatorId;
+      const queryOptions: Omit<ListSessionsOptions, 'limit' | 'cursor'> = {
+        ...filters,
+        customerId,
+        operatorId,
+        sortBy,
+      };
 
       if (
         auth.role === 'operator' &&
@@ -2200,16 +2838,17 @@ export class Kinetik {
 
       if (!mayFilter) {
         const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-          state,
-          status: statusRaw,
-          customerId,
-          operatorId,
+          ...queryOptions,
           limit,
           cursor,
         });
+        const sessions = await this.hydrateSessionQuoteSummaries(
+          auth.tenantId,
+          page.sessions.map((session) => withoutPending(session)),
+        );
         return c.json(
           success({
-            sessions: page.sessions.map((session) => withoutPending(session)),
+            sessions,
             nextCursor: page.nextCursor,
           }),
         );
@@ -2225,10 +2864,7 @@ export class Kinetik {
 
       for (let scan = 0; scan < maxPageScans; scan += 1) {
         const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-          state,
-          status: statusRaw,
-          customerId,
-          operatorId,
+          ...queryOptions,
           limit: batchLimit,
           cursor: pageCursor,
         });
@@ -2254,15 +2890,14 @@ export class Kinetik {
       const lastVisible = visible[visible.length - 1];
       let nextCursor: string | null = null;
       if (foundExtraVisible && lastVisible) {
-        nextCursor = encodeKeysetCursor(
-          new Date(lastVisible.updatedAt).toISOString(),
-          lastVisible.id,
-        );
+        const sortTime = sortBy === 'createdAt' ? lastVisible.createdAt : lastVisible.updatedAt;
+        nextCursor = encodeKeysetCursor(new Date(sortTime).toISOString(), lastVisible.id);
       } else if (!foundExtraVisible && lastStorageNextCursor !== null) {
         nextCursor = lastStorageNextCursor;
       }
 
-      return c.json(success({ sessions: visible, nextCursor }));
+      const sessions = await this.hydrateSessionQuoteSummaries(auth.tenantId, visible);
+      return c.json(success({ sessions, nextCursor }));
     });
 
     // Customer self-service routes
@@ -2301,6 +2936,7 @@ export class Kinetik {
 
     this.app.patch('/v1/customers/me', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const body = await readJsonBody(c);
       const forbiddenFields = [
         'attributes',
@@ -2383,6 +3019,7 @@ export class Kinetik {
 
     this.app.post('/v1/customers/me/payment-customer', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       await readOptionalJsonBody(c);
       const customerId = auth.customerId ?? auth.userId;
       const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
@@ -2411,7 +3048,7 @@ export class Kinetik {
     // Admin customer & multi-IdP identity linking routes
     this.app.get('/v1/admin/customers', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
 
       const statusRaw = c.req.query('status')?.trim() || undefined;
       if (statusRaw !== undefined) {
@@ -2480,7 +3117,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/customers/:customerId', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const customerId = c.req.param('customerId');
       const customer = await this.config.storage.getCustomerById(auth.tenantId, customerId);
       if (!customer) {
@@ -2707,6 +3344,7 @@ export class Kinetik {
     // Finishes a transition after the customer has authenticated its payment
     this.app.post('/v1/checkout/sessions/:sessionId/payment/confirm', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const session = await this.loadSession(auth, c.req.param('sessionId'), 'event');
       const pending = session.pendingTransition;
       if (!pending) {
@@ -2728,6 +3366,7 @@ export class Kinetik {
     // Session transition event dispatch
     this.app.post('/v1/checkout/sessions/:sessionId/events', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const sessionId = c.req.param('sessionId');
       const idempotencyKey = c.req.header('Idempotency-Key');
       const scope = `session_event:${sessionId}:${auth.userId}`;
@@ -2735,6 +3374,7 @@ export class Kinetik {
 
       const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
+      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
       const requestHash = await hashRequest(auth.userId, body);
 
       if (idempotencyKey) {
@@ -2782,6 +3422,7 @@ export class Kinetik {
         workflow,
         eventName,
         payload,
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
         scopedEventKey,
         requestHash,
       });
@@ -2831,6 +3472,7 @@ export class Kinetik {
       const session = await this.loadSession(auth, sessionId, 'telemetry');
 
       const body = await readJsonBody(c);
+      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
       const coordinatesParsed = GeoPointSchema.safeParse(body.coordinates);
       if (!coordinatesParsed.success) {
         throw new KinetikValidationError(
@@ -2869,6 +3511,7 @@ export class Kinetik {
               revision: expectedRevision + 1,
               latestTelemetry: {
                 timestamp,
+                ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
                 data: telemetryData,
               },
             },
@@ -2916,39 +3559,32 @@ export class Kinetik {
       });
     });
 
-    // Real-time tenant-wide Server-Sent Events stream for admin/system operators
+    // Real-time tenant-wide Server-Sent Events stream for admin/system/auditor callers
     this.app.get('/v1/admin/events/stream', async (c) => {
       const auth = c.get('auth');
-      if (!isBackOfficeRole(auth.role)) {
+      if (!isAuditReadRole(auth.role)) {
         throw new HttpError(
           403,
           'ADMIN_REQUIRED',
-          'This endpoint requires the admin or system role',
+          'This endpoint requires the admin, system, or auditor role',
         );
       }
 
-      const typesRaw = c.req.query('types')?.trim();
-      const allowedTypes = typesRaw
-        ? new Set(
-            typesRaw
-              .split(',')
-              .map((entry) => entry.trim())
-              .filter((entry) => entry.length > 0),
-          )
-        : null;
-      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+      return this.createTenantSseStream(c, auth, 'admin');
+    });
 
-      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
-        const unsub = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
-          if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
-            return;
-          }
-          writer.sendEvent(event);
-        });
+    // Real-time isolated Server-Sent Events stream for operators (and back-office roles)
+    this.app.get('/v1/operator/events/stream', async (c) => {
+      const auth = c.get('auth');
+      if (auth.role !== 'operator' && !isBackOfficeRole(auth.role)) {
+        throw new HttpError(
+          403,
+          'OPERATOR_REQUIRED',
+          'This endpoint requires the operator, admin, or system role',
+        );
+      }
 
-        writer.sendComment('connected');
-        return unsub;
-      });
+      return this.createTenantSseStream(c, auth, 'operator');
     });
   }
 }

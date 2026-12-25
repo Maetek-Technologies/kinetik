@@ -12,9 +12,11 @@ export const WorkflowEffectTypeSchema = z.enum([
   'CAPTURE_PAYMENT',
   'COLLECT_PAYMENT_SHORTFALL',
   'RELEASE_PAYMENT_HOLD',
+  'APPLY_CANCELLATION_POLICY',
   'REFUND_PAYMENT',
   'EMIT_DISPATCH_EVENT',
   'ASSIGN_OPERATOR',
+  'UNASSIGN_OPERATOR',
   'RECALCULATE_FINAL_QUOTE',
   'RESERVE_INVENTORY',
   'RELEASE_INVENTORY',
@@ -334,6 +336,8 @@ export const CheckoutWorkflowSchema = z
     initialContextSchema: JsonSchemaObjectSchema.optional(),
     states: z.record(z.string(), WorkflowStateNodeSchema),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    createdAt: z.string().min(1).optional(),
+    createdBy: z.string().min(1).optional(),
   })
   .superRefine((workflow, ctx) => {
     const issues = validateWorkflowGraph(workflow);
@@ -356,12 +360,15 @@ export const WorkflowActorSchema = z.object({
 
 export type WorkflowActor = z.infer<typeof WorkflowActorSchema>;
 
+export const ClientTimestampSchema = z.string().datetime({ offset: true });
+
 export const TransitionHistoryEntrySchema = z.object({
   event: z.string().min(1),
   fromState: z.string().min(1),
   toState: z.string().min(1),
   actor: WorkflowActorSchema,
   timestamp: z.string().min(1),
+  clientTimestamp: ClientTimestampSchema.optional(),
   idempotencyKey: z.string().min(1).optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
   effectsEmitted: z.array(WorkflowEffectSchema),
@@ -379,6 +386,7 @@ export const RESERVED_CONTEXT_KEYS = [
   'authorizedAmountMinor',
   'capturedAmountMinor',
   'refundedAmountMinor',
+  'cancellationFeeMinor',
   'paymentShortfallMinor',
   'currency',
   'quotedSubtotalMinor',
@@ -431,6 +439,7 @@ export type SessionPaymentEntry = z.infer<typeof SessionPaymentEntrySchema>;
 
 export const SessionTelemetrySnapshotSchema = z.object({
   timestamp: z.string().min(1),
+  clientTimestamp: ClientTimestampSchema.optional(),
   data: z.record(z.string(), z.unknown()),
 });
 
@@ -447,6 +456,8 @@ export const PendingTransitionSchema = z.object({
   event: z.string().optional(),
   payload: z.record(z.string(), z.unknown()),
   actor: WorkflowActorSchema,
+  /** Operator being claimed by an in-flight transition containing `ASSIGN_OPERATOR`. */
+  claimingOperatorId: z.string().min(1).optional(),
   idempotencyKey: z.string().optional(),
   requestHash: z.string().optional(),
   startedAt: z.string().min(1),
@@ -457,7 +468,13 @@ export const PendingTransitionSchema = z.object({
   /** Whether the last attempt certainly failed, or may have taken effect at the provider. */
   lastFailure: z.enum(['definitive', 'indeterminate']).optional(),
   /** Set while the payment of the next effect waits for the customer to authenticate. */
-  awaitingPayment: z.object({ paymentIntentId: z.string().min(1) }).optional(),
+  awaitingPayment: z
+    .object({
+      paymentIntentId: z.string().min(1),
+      expiresAt: z.string().min(1).optional(),
+      fallbackToShortfall: z.boolean().optional(),
+    })
+    .optional(),
   effectsExecuted: z.array(
     z.object({
       type: WorkflowEffectTypeSchema,
@@ -469,7 +486,7 @@ export const PendingTransitionSchema = z.object({
   outcome: z.object({
     currentState: z.string().min(1),
     status: z.enum(['active', 'completed']),
-    operatorId: z.string().min(1).optional(),
+    operatorId: z.string().min(1).nullable().optional(),
     stateEnteredAt: z.string().min(1).optional(),
     stateTimeoutAt: z.string().min(1).nullable().optional(),
     latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
@@ -482,6 +499,17 @@ export const PendingTransitionSchema = z.object({
 
 export type PendingTransition = z.infer<typeof PendingTransitionSchema>;
 
+export const SessionQuoteSummarySchema = z.object({
+  id: z.string().min(1),
+  productSlug: z.string().min(1),
+  inputs: z.record(z.string(), z.unknown()),
+  subtotalMinor: z.number().int(),
+  totalMinor: z.number().int(),
+  currency: CurrencyCodeSchema,
+});
+
+export type SessionQuoteSummary = z.infer<typeof SessionQuoteSummarySchema>;
+
 export const CheckoutSessionSchema = z.object({
   id: z.string().min(1),
   tenantId: z.string().min(1),
@@ -489,6 +517,8 @@ export const CheckoutSessionSchema = z.object({
   workflowVersion: z.number().int().positive(),
   productId: z.string().min(1),
   quoteId: z.string().min(1).optional(),
+  /** Compact quote summary persisted at session creation for list/detail rendering without joins. */
+  quoteSummary: SessionQuoteSummarySchema.optional(),
   /** User who owns this session. Customers can only access sessions they own. */
   customerId: z.string().min(1).optional(),
   /** Assigned operator (e.g. driver or courier) fulfilling this session. */

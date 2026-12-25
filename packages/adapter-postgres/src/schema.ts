@@ -112,6 +112,7 @@ export const kinetikSessions = pgTable(
     status: text('status').notNull(),
     stateTimeoutAt: timestamp('state_timeout_at', { withTimezone: true }),
     payload: jsonb('payload').$type<CheckoutSession>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -124,6 +125,24 @@ export const kinetikSessions = pgTable(
       table.updatedAt.desc(),
       table.id.desc(),
     ),
+    index('kinetik_sessions_tenant_created_id_idx').on(
+      table.tenantId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index('kinetik_sessions_active_operator_idx')
+      .on(
+        table.tenantId,
+        sql`coalesce(${table.payload}->>'operatorId', ${table.payload}->'context'->>'operatorId')`,
+      )
+      .where(
+        sql`${table.status} = 'active' AND coalesce(${table.payload}->>'operatorId', ${table.payload}->'context'->>'operatorId') IS NOT NULL`,
+      ),
+    index('kinetik_sessions_active_claiming_operator_idx')
+      .on(table.tenantId, sql`(${table.payload}->'pendingTransition'->>'claimingOperatorId')`)
+      .where(
+        sql`${table.status} = 'active' AND ${table.payload}->'pendingTransition'->>'claimingOperatorId' IS NOT NULL`,
+      ),
   ],
 );
 

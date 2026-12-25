@@ -33,13 +33,40 @@ export interface MobileSimulatorProps {
   workflow: CheckoutWorkflow;
 }
 
-type SimulatorActorRole = Extract<WorkflowActorRole, 'customer' | 'operator' | 'system'>;
+type SimulatorActorRole = WorkflowActorRole;
 
 const ACTOR_OPTIONS: readonly { role: SimulatorActorRole; label: string; userId: string }[] = [
   { role: 'customer', label: 'Customer', userId: 'sim_user' },
   { role: 'operator', label: 'Driver', userId: 'drv_42' },
   { role: 'system', label: 'System', userId: 'sys_sim' },
+  { role: 'admin', label: 'Admin', userId: 'adm_sim' },
 ];
+
+const INITIAL_SIM_CLOCK_MS = Date.parse('2026-12-22T18:00:00Z');
+
+function collectCustomEffectNames(workflow: CheckoutWorkflow): string[] {
+  const names = new Set<string>();
+  const visit = (effects: CheckoutWorkflow['states'][string]['onEnterEffects']) => {
+    if (!effects) return;
+    for (const effect of effects) {
+      if (
+        effect.type === 'CUSTOM' &&
+        typeof effect.params?.name === 'string' &&
+        effect.params.name.length > 0
+      ) {
+        names.add(effect.params.name);
+      }
+    }
+  };
+  for (const node of Object.values(workflow.states)) {
+    visit(node.onEnterEffects);
+    visit(node.onExitEffects);
+    for (const transition of node.transitions) {
+      visit(transition.effects);
+    }
+  }
+  return [...names];
+}
 
 function buildDefaultInputsForProduct(product: Product): Record<string, unknown> {
   const defaults: Record<string, unknown> = {};
@@ -144,6 +171,11 @@ function SimulatorStepView({
         State: <strong data-testid="sim-current-state">{session.currentState}</strong>
       </p>
       <p className="muted">Acting as: {actorRole}</p>
+      {session.stateTimeoutAt ? (
+        <p className="muted" data-testid="sim-state-timeout">
+          Timeout at: <code>{session.stateTimeoutAt}</code>
+        </p>
+      ) : null}
 
       {finalCharge !== null ? (
         <p data-kinetik-final-charge="true">
@@ -210,7 +242,8 @@ function SimulatorStepView({
           {availableTransitions.length === 0
             ? `No actions available for ${actorRole} in this state`
             : `Only CANCEL is available for ${actorRole} here`}{' '}
-          — switch <strong>Act as</strong> above to Driver or System to advance the workflow.
+          — switch <strong>Act as</strong> above to Driver, System, or Admin to advance the
+          workflow.
         </p>
       ) : null}
     </div>
@@ -226,11 +259,40 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
   );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [stubbedEffectWarnings, setStubbedEffectWarnings] = useState<
+    Array<{ id: number; message: string }>
+  >([]);
+  const [sweepResult, setSweepResult] = useState<string | null>(null);
 
   const actorRoleRef = useRef<SimulatorActorRole>(actorRole);
   actorRoleRef.current = actorRole;
+  const serverRef = useRef<ReturnType<typeof createKinetikServer> | null>(null);
+  const storageRef = useRef<MemoryStorageAdapter | null>(null);
+  const simClockMsRef = useRef<number>(INITIAL_SIM_CLOCK_MS);
+  const warningSeqRef = useRef<number>(0);
 
   const schemaKey = useMemo(() => JSON.stringify(product.inputSchema), [product.inputSchema]);
+  const workflowCustomEffects = useMemo(() => collectCustomEffectNames(workflow), [workflow]);
+  const unregisteredCustomEffects = useMemo(
+    () => workflowCustomEffects.filter((name) => name !== 'metroride_cancel_with_policy'),
+    [workflowCustomEffects],
+  );
+  const prevProductIdentityRef = useRef(`${product.tenantId}:${product.id}`);
+
+  useEffect(() => {
+    const nextIdentity = `${product.tenantId}:${product.id}`;
+    if (prevProductIdentityRef.current !== nextIdentity) {
+      prevProductIdentityRef.current = nextIdentity;
+      serverRef.current = null;
+      storageRef.current = null;
+      setClient(null);
+      setSessionId(null);
+      setStubbedEffectWarnings([]);
+      setSweepResult(null);
+      setError(null);
+    }
+  }, [product.id, product.tenantId]);
 
   useEffect(() => {
     const defaults = buildDefaultInputsForProduct(product);
@@ -246,6 +308,8 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
   const handleLaunch = async () => {
     setBusy(true);
     setError(null);
+    setStubbedEffectWarnings([]);
+    setSweepResult(null);
     try {
       const inputCheck = validateProductInputs(product, simInputs);
       if (!inputCheck.success) {
@@ -256,8 +320,11 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         return;
       }
 
+      simClockMsRef.current = INITIAL_SIM_CLOCK_MS;
+      const nowIso = () => new Date(simClockMsRef.current).toISOString();
+
       const storage = new MemoryStorageAdapter();
-      const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T18:00:00Z' });
+      const payments = new MemoryPaymentAdapter({ now: nowIso });
       const eventBus = new MemoryEventBusAdapter();
 
       await storage.saveProduct(product.tenantId, product);
@@ -271,39 +338,58 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         await storage.setStockOnHand(product.tenantId, product.fulfillmentConfig.sku, 12);
       }
 
+      const customEffectHandlers: NonNullable<
+        Parameters<typeof createKinetikServer>[0]['customEffectHandlers']
+      > = {
+        metroride_cancel_with_policy: async ({
+          tenantId,
+          session: activeSession,
+          payments: activePayments,
+          idempotencyKey,
+        }) => {
+          const paymentIntentId =
+            typeof activeSession.context.paymentIntentId === 'string' &&
+            activeSession.context.paymentIntentId.length > 0
+              ? activeSession.context.paymentIntentId
+              : undefined;
+          if (!paymentIntentId) {
+            return { feeApplied: false, feeMinor: 0 };
+          }
+          const released = await activePayments.releaseHold({
+            tenantId,
+            sessionId: activeSession.id,
+            paymentIntentId,
+            idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_release` : undefined,
+          });
+          activeSession.context.cancellationFeeMinor = 0;
+          activeSession.context.paymentStatus = released.status;
+          return { feeApplied: false, feeMinor: 0 };
+        },
+      };
+
+      for (const handlerName of unregisteredCustomEffects) {
+        customEffectHandlers[handlerName] = async ({ session: activeSession }) => {
+          warningSeqRef.current += 1;
+          const id = warningSeqRef.current;
+          setStubbedEffectWarnings((prev) => [
+            ...prev,
+            {
+              id,
+              message: `Stubbed custom effect: ${handlerName} (state: ${activeSession.currentState})`,
+            },
+          ]);
+          return { stubbed: true, handlerName };
+        };
+      }
+
       const server = createKinetikServer({
         storage,
         payments,
         eventBus,
-        now: () => '2026-12-22T18:00:00Z',
+        now: nowIso,
         // In-browser sandbox: the author switches actors and sets trip facts.
         allowClientPricingContext: true,
-        customEffectHandlers: {
-          metroride_cancel_with_policy: async ({
-            tenantId,
-            session: activeSession,
-            payments: activePayments,
-            idempotencyKey,
-          }) => {
-            const paymentIntentId =
-              typeof activeSession.context.paymentIntentId === 'string' &&
-              activeSession.context.paymentIntentId.length > 0
-                ? activeSession.context.paymentIntentId
-                : undefined;
-            if (!paymentIntentId) {
-              return { feeApplied: false, feeMinor: 0 };
-            }
-            const released = await activePayments.releaseHold({
-              tenantId,
-              sessionId: activeSession.id,
-              paymentIntentId,
-              idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_release` : undefined,
-            });
-            activeSession.context.cancellationFeeMinor = 0;
-            activeSession.context.paymentStatus = released.status;
-            return { feeApplied: false, feeMinor: 0 };
-          },
-        },
+        customEffectHandlers,
         auth: {
           verifyRequest: () => {
             const currentRole = actorRoleRef.current;
@@ -316,6 +402,9 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
           },
         },
       });
+      serverRef.current = server;
+      storageRef.current = storage;
+
       const inProcessFetch: FetchLike = async (input, init) => {
         const { signal: _signal, ...rest } = init ?? {};
         return server.fetch(new Request(input, rest));
@@ -341,6 +430,35 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
       actorRoleRef.current = 'customer';
       setClient(simClient);
       setSessionId(session.id);
+      setRefreshNonce(0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTriggerSweep = async () => {
+    const server = serverRef.current;
+    const storage = storageRef.current;
+    if (!server || !storage || !sessionId) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const currentSession = await storage.getSessionById(product.tenantId, sessionId);
+      if (currentSession?.stateTimeoutAt) {
+        const timeoutMs = Date.parse(currentSession.stateTimeoutAt);
+        if (Number.isFinite(timeoutMs) && timeoutMs >= simClockMsRef.current) {
+          simClockMsRef.current = timeoutMs + 1000;
+        }
+      }
+      const report = await server.sweep(product.tenantId);
+      setSweepResult(
+        `Sweep at ${report.sweptAt}: fired ${report.summary.firedTimeoutCount}, skipped ${report.summary.skippedTimeoutCount}, failed ${report.summary.failedTimeoutCount}`,
+      );
+      setRefreshNonce((prev) => prev + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -384,14 +502,23 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
               Learn more ↗
             </a>
           </div>
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => void handleLaunch()}
-          >
-            {sessionId ? 'Restart Simulation' : 'Launch Simulated Session'}
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={!sessionId || busy}
+              onClick={() => void handleTriggerSweep()}
+            >
+              Trigger Timeout / Sweep
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => void handleLaunch()}
+            >
+              {sessionId ? 'Restart Simulation' : 'Launch Simulated Session'}
+            </button>
+          </div>
         </div>
 
         <fieldset className="actor-switch" aria-label="Simulated Actor Role">
@@ -412,11 +539,40 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         </fieldset>
 
         {error ? <p role="alert">{error}</p> : null}
+        {sweepResult ? (
+          <p
+            className="badge ok"
+            data-testid="sim-sweep-result"
+            style={{ marginBottom: '0.75rem' }}
+          >
+            {sweepResult}
+          </p>
+        ) : null}
+        {unregisteredCustomEffects.length > 0 && stubbedEffectWarnings.length === 0 ? (
+          <p className="muted" style={{ marginTop: 0 }}>
+            Unregistered custom effects will be stubbed in simulator:{' '}
+            <code>{unregisteredCustomEffects.join(', ')}</code>
+          </p>
+        ) : null}
+        {stubbedEffectWarnings.length > 0 ? (
+          <output
+            className="warning-banner"
+            data-testid="sim-custom-effect-warnings"
+            style={{ marginBottom: '0.75rem' }}
+          >
+            <strong>Warning — simulated stub handlers executed:</strong>
+            <ul>
+              {stubbedEffectWarnings.map((warning) => (
+                <li key={warning.id}>{warning.message}</li>
+              ))}
+            </ul>
+          </output>
+        ) : null}
         <div className="phone-frame">
           {client && sessionId ? (
             <KinetikProvider client={client} tenantId={product.tenantId}>
               <CheckoutOrchestrator
-                key={`${sessionId}-${actorRole}`}
+                key={`${sessionId}-${actorRole}-${refreshNonce}`}
                 sessionId={sessionId}
                 customStepComponents={{
                   collect_inputs: renderStep,

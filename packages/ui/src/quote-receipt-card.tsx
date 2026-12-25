@@ -85,6 +85,26 @@ export function QuoteReceiptCard({
     );
   }
 
+  const preFeeItems = breakdown.lineItems.filter((item) => item.phase !== 'fees_and_taxes');
+  const feeAndTaxItems = breakdown.lineItems.filter((item) => item.phase === 'fees_and_taxes');
+
+  const renderLineItem = (item: QuoteResult['lineItems'][number], idx: number) => {
+    const isSurge = item.phase === 'modifiers' && item.code.toUpperCase().includes('SURGE');
+    return (
+      <li
+        key={`${item.ruleId}-${item.code}-${idx}`}
+        data-kinetik-phase={item.phase}
+        data-kinetik-line-code={item.code}
+      >
+        <span>
+          {item.label}{' '}
+          {isSurge ? <span data-kinetik-badge="surge">{labels?.surgeBadge ?? 'Surge'}</span> : null}
+        </span>
+        <span>{formatMinorUnits(item.amountMinor, breakdown.currency, locale)}</span>
+      </li>
+    );
+  };
+
   return (
     <section
       className={className}
@@ -92,31 +112,19 @@ export function QuoteReceiptCard({
       data-kinetik-eligible="true"
     >
       <h3>{title}</h3>
-      <ul data-kinetik-line-items="true">
-        {breakdown.lineItems.map((item, idx) => {
-          const isSurge = item.phase === 'modifiers' && item.code.toUpperCase().includes('SURGE');
-          return (
-            <li
-              key={`${item.ruleId}-${item.code}-${idx}`}
-              data-kinetik-phase={item.phase}
-              data-kinetik-line-code={item.code}
-            >
-              <span>
-                {item.label}{' '}
-                {isSurge ? (
-                  <span data-kinetik-badge="surge">{labels?.surgeBadge ?? 'Surge'}</span>
-                ) : null}
-              </span>
-              <span>{formatMinorUnits(item.amountMinor, breakdown.currency, locale)}</span>
-            </li>
-          );
-        })}
-      </ul>
-      <dl>
+      {preFeeItems.length > 0 ? (
+        <ul data-kinetik-line-items="true">{preFeeItems.map(renderLineItem)}</ul>
+      ) : null}
+      <dl data-kinetik-summary="subtotal">
         <div>
           <dt>{labels?.subtotal ?? 'Subtotal'}</dt>
           <dd>{formatMinorUnits(breakdown.subtotalMinor, breakdown.currency, locale)}</dd>
         </div>
+      </dl>
+      {feeAndTaxItems.length > 0 ? (
+        <ul data-kinetik-line-items="fees_and_taxes">{feeAndTaxItems.map(renderLineItem)}</ul>
+      ) : null}
+      <dl data-kinetik-summary="total">
         <div>
           <dt>{labels?.total ?? 'Total'}</dt>
           <dd data-kinetik-total="true">

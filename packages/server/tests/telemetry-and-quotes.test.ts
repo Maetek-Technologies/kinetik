@@ -670,4 +670,115 @@ describe('Telemetry snapshots & quote retrieval', () => {
       'QUOTE_NOT_FOUND',
     );
   });
+
+  it('preserves valid clientTimestamp on events and telemetry while keeping server receipt time authoritative, and rejects malformed clientTimestamp with 400 VALIDATION_ERROR', async () => {
+    const { server, advanceSeconds } = await createFixture();
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+    });
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+
+    // Malformed clientTimestamp on /events returns 400 VALIDATION_ERROR
+    for (const invalidTs of ['not-a-date', '2026-12-24', '2026-12-24T10:00:00', '', 123, null]) {
+      const badEventRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'COMPLETE_RIDE',
+          payload: {},
+          clientTimestamp: invalidTs,
+        }),
+      });
+      expect(badEventRes.status).toBe(400);
+      const badBody = (await badEventRes.json()) as { error: { code: string } };
+      expect(badBody.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    // Malformed clientTimestamp on /telemetry returns 400 VALIDATION_ERROR
+    for (const invalidTs of ['bad', '2026-02-30T10:00:00Z', '2026-12-24T10:00:00', null]) {
+      const badTelRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          coordinates: { lat: 37.78, lng: -122.41 },
+          clientTimestamp: invalidTs,
+        }),
+      });
+      expect(badTelRes.status).toBe(400);
+      const badBody = (await badTelRes.json()) as { error: { code: string } };
+      expect(badBody.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    // Valid clientTimestamp on telemetry & event is stored alongside server receipt timestamp
+    advanceSeconds(120);
+    const telRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.781, lng: -122.412 },
+        speedKmh: 35,
+        clientTimestamp: '2026-12-24T15:00:45+00:00',
+      }),
+    });
+    expect(telRes.status).toBe(202);
+
+    const completeRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE_RIDE',
+        payload: {},
+        clientTimestamp: '2026-12-24T15:01:10.000Z',
+      }),
+    });
+    expect(completeRes.status).toBe(200);
+    const completeBody = (await completeRes.json()) as {
+      data: {
+        session: {
+          updatedAt: string;
+          stateEnteredAt?: string;
+          latestTelemetry?: { timestamp: string; clientTimestamp?: string };
+          history: Array<{ event: string; timestamp: string; clientTimestamp?: string }>;
+        };
+      };
+    };
+
+    const serverReceiptTime = '2026-12-24T15:02:00.000Z';
+    expect(completeBody.data.session.updatedAt).toBe(serverReceiptTime);
+    expect(completeBody.data.session.stateEnteredAt).toBe(serverReceiptTime);
+    expect(completeBody.data.session.latestTelemetry?.timestamp).toBe(serverReceiptTime);
+    expect(completeBody.data.session.latestTelemetry?.clientTimestamp).toBe(
+      '2026-12-24T15:00:45+00:00',
+    );
+    const lastHistory =
+      completeBody.data.session.history[completeBody.data.session.history.length - 1];
+    expect(lastHistory?.event).toBe('COMPLETE_RIDE');
+    expect(lastHistory?.timestamp).toBe(serverReceiptTime);
+    expect(lastHistory?.clientTimestamp).toBe('2026-12-24T15:01:10.000Z');
+  });
 });

@@ -1,10 +1,10 @@
-import type { WorkflowActorRole } from '@maetek/kinetik-core';
+import type { KinetikAuthRole } from '../types';
 
 export interface VerifiedIdentity {
   provider: string;
   subject: string;
   tenantId: string;
-  role: WorkflowActorRole;
+  role: KinetikAuthRole;
   /** Optional explicit canonical customer ID (e.g. for static demo/service tokens). */
   customerId?: string;
   email?: string;

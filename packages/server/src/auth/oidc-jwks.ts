@@ -1,4 +1,4 @@
-import type { WorkflowActorRole } from '@maetek/kinetik-core';
+import type { KinetikAuthRole } from '../types';
 import type { IdentityProviderVerifier, VerifiedIdentity } from './types';
 
 export interface OidcJwksKey extends JsonWebKey {
@@ -13,7 +13,7 @@ export interface OidcJwksDocument {
 
 export interface OidcClaimsMapping {
   tenantId: string;
-  role?: WorkflowActorRole;
+  role?: KinetikAuthRole;
   customerId?: string;
   metadata?: Record<string, unknown>;
 }
@@ -32,7 +32,7 @@ export interface OidcJwksVerifierConfig {
   /** Default tenant ID when `mapClaims` is not supplied. */
   defaultTenantId?: string;
   /** Default role when `mapClaims` is not supplied. Default: "customer". */
-  defaultRole?: WorkflowActorRole;
+  defaultRole?: KinetikAuthRole;
   /** Cache TTL for fetched JWKS documents in milliseconds. Default: 300_000 (5 min). */
   jwksCacheTtlMs?: number;
   /** Allowed clock skew in seconds for `exp` / `nbf`. Default: 60. */

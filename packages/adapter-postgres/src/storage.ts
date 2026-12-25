@@ -1,6 +1,7 @@
 import {
   type CheckoutSession,
   type CheckoutWorkflow,
+  type CompareAndSaveSessionOptions,
   type Customer,
   type CustomerIdentity,
   type CustomerPage,
@@ -13,10 +14,14 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SessionCurrencyTotals,
   type SessionPage,
+  type SessionSummaryBucket,
+  type SessionSummaryReport,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  type SummarizeSessionsOptions,
   decodeKeysetCursor,
   encodeKeysetCursor,
   planProductVersion,
@@ -24,7 +29,7 @@ import {
   planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, desc, eq, isNotNull, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNotNull, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
@@ -89,6 +94,71 @@ const reservedUnitsSql = sql<number>`coalesce(sum(${kinetikReservations.quantity
 
 function escapeLikePattern(query: string): string {
   return `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+}
+
+function withBackfilledCreatedAt<T extends { createdAt?: string }>(
+  definition: T,
+  createdAt: Date,
+): T {
+  if (definition.createdAt !== undefined && definition.createdAt !== '') {
+    return definition;
+  }
+  return { ...definition, createdAt: createdAt.toISOString() };
+}
+
+function createEmptySummaryBucket(): SessionSummaryBucket {
+  return {
+    count: 0,
+    byStatus: {},
+    byState: {},
+    byPaymentStatus: {},
+    byCurrency: {},
+  };
+}
+
+function addAggRowToBucket(
+  bucket: SessionSummaryBucket,
+  row: {
+    status: string;
+    currentState: string;
+    paymentStatus: string;
+    currency: string | null;
+    sessionCount: string;
+    quotedTotalMinor: string;
+    finalTotalMinor: string;
+    capturedMinor: string;
+    refundedMinor: string;
+    shortfallMinor: string;
+  },
+): void {
+  const count = Number(row.sessionCount);
+  bucket.count += count;
+  bucket.byStatus[row.status] = (bucket.byStatus[row.status] ?? 0) + count;
+  bucket.byState[row.currentState] = (bucket.byState[row.currentState] ?? 0) + count;
+  bucket.byPaymentStatus[row.paymentStatus] =
+    (bucket.byPaymentStatus[row.paymentStatus] ?? 0) + count;
+  if (row.currency !== null && row.currency.length > 0) {
+    let totals: SessionCurrencyTotals | undefined = bucket.byCurrency[row.currency];
+    if (!totals) {
+      totals = {
+        sessionCount: 0,
+        quotedTotalMinor: 0,
+        finalTotalMinor: 0,
+        capturedMinor: 0,
+        refundedMinor: 0,
+        shortfallMinor: 0,
+        netCapturedMinor: 0,
+      };
+      bucket.byCurrency[row.currency] = totals;
+    }
+    totals.sessionCount += count;
+    totals.quotedTotalMinor += Number(row.quotedTotalMinor);
+    totals.finalTotalMinor += Number(row.finalTotalMinor);
+    totals.capturedMinor += Number(row.capturedMinor);
+    totals.refundedMinor += Number(row.refundedMinor);
+    totals.shortfallMinor += Number(row.shortfallMinor);
+    totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
+  }
 }
 
 export class PostgresStorageAdapter implements StorageAdapter {
@@ -319,7 +389,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
     version: number,
   ): Promise<RuleSet | null> {
     const rows = await this.db
-      .select({ definition: kinetikRuleSetVersions.definition })
+      .select({
+        definition: kinetikRuleSetVersions.definition,
+        createdAt: kinetikRuleSetVersions.createdAt,
+      })
       .from(kinetikRuleSetVersions)
       .where(
         and(
@@ -329,12 +402,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .limit(1);
-    return rows[0]?.definition ?? null;
+    return rows[0] ? withBackfilledCreatedAt(rows[0].definition, rows[0].createdAt) : null;
   }
 
   async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
     const rows = await this.db
-      .select({ definition: kinetikRuleSetVersions.definition })
+      .select({
+        definition: kinetikRuleSetVersions.definition,
+        createdAt: kinetikRuleSetVersions.createdAt,
+      })
       .from(kinetikRuleSetVersions)
       .where(
         and(
@@ -343,7 +419,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .orderBy(desc(kinetikRuleSetVersions.version));
-    return rows.map((row) => row.definition);
+    return rows.map((row) => withBackfilledCreatedAt(row.definition, row.createdAt));
   }
 
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
@@ -455,7 +531,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
     version: number,
   ): Promise<CheckoutWorkflow | null> {
     const rows = await this.db
-      .select({ definition: kinetikWorkflowVersions.definition })
+      .select({
+        definition: kinetikWorkflowVersions.definition,
+        createdAt: kinetikWorkflowVersions.createdAt,
+      })
       .from(kinetikWorkflowVersions)
       .where(
         and(
@@ -465,12 +544,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .limit(1);
-    return rows[0]?.definition ?? null;
+    return rows[0] ? withBackfilledCreatedAt(rows[0].definition, rows[0].createdAt) : null;
   }
 
   async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
     const rows = await this.db
-      .select({ definition: kinetikWorkflowVersions.definition })
+      .select({
+        definition: kinetikWorkflowVersions.definition,
+        createdAt: kinetikWorkflowVersions.createdAt,
+      })
       .from(kinetikWorkflowVersions)
       .where(
         and(
@@ -479,7 +561,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ),
       )
       .orderBy(desc(kinetikWorkflowVersions.version));
-    return rows.map((row) => row.definition);
+    return rows.map((row) => withBackfilledCreatedAt(row.definition, row.createdAt));
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
@@ -521,8 +603,22 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.payload ?? null;
   }
 
+  async getQuotesByIds(tenantId: string, quoteIds: string[]): Promise<StoredQuote[]> {
+    const uniqueIds = Array.from(new Set(quoteIds));
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+    const rows = await this.db
+      .select({ payload: kinetikQuotes.payload })
+      .from(kinetikQuotes)
+      .where(and(eq(kinetikQuotes.tenantId, tenantId), inArray(kinetikQuotes.id, uniqueIds)));
+    return rows.map((row) => row.payload);
+  }
+
   async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
     const stateTimeoutAt = session.stateTimeoutAt ? new Date(session.stateTimeoutAt) : null;
+    const createdAt = new Date(session.createdAt);
+    const updatedAt = new Date(session.updatedAt);
     await this.db
       .insert(kinetikSessions)
       .values({
@@ -534,7 +630,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
         status: session.status,
         stateTimeoutAt,
         payload: session,
-        updatedAt: new Date(session.updatedAt),
+        createdAt,
+        updatedAt,
       })
       .onConflictDoUpdate({
         target: [kinetikSessions.tenantId, kinetikSessions.id],
@@ -545,7 +642,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
           status: session.status,
           stateTimeoutAt,
           payload: session,
-          updatedAt: new Date(session.updatedAt),
+          createdAt,
+          updatedAt,
         },
       });
     return session;
@@ -555,6 +653,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     tenantId: string,
     session: CheckoutSession,
     expectedRevision: number | null,
+    options?: CompareAndSaveSessionOptions,
   ): Promise<boolean> {
     const values = {
       workflowId: session.workflowId,
@@ -566,27 +665,111 @@ export class PostgresStorageAdapter implements StorageAdapter {
       updatedAt: new Date(session.updatedAt),
     };
 
-    if (expectedRevision === null) {
-      const inserted = await this.db
-        .insert(kinetikSessions)
-        .values({ tenantId, id: session.id, ...values })
-        .onConflictDoNothing()
+    const operatorClaim = options?.operatorClaim;
+    if (operatorClaim === undefined) {
+      if (expectedRevision === null) {
+        const inserted = await this.db
+          .insert(kinetikSessions)
+          .values({ tenantId, id: session.id, ...values, createdAt: new Date(session.createdAt) })
+          .onConflictDoNothing()
+          .returning({ id: kinetikSessions.id });
+        return inserted.length > 0;
+      }
+
+      const updated = await this.db
+        .update(kinetikSessions)
+        .set(values)
+        .where(
+          and(
+            eq(kinetikSessions.tenantId, tenantId),
+            eq(kinetikSessions.id, session.id),
+            sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+          ),
+        )
         .returning({ id: kinetikSessions.id });
-      return inserted.length > 0;
+      return updated.length > 0;
     }
 
-    const updated = await this.db
-      .update(kinetikSessions)
-      .set(values)
-      .where(
-        and(
-          eq(kinetikSessions.tenantId, tenantId),
-          eq(kinetikSessions.id, session.id),
-          sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
-        ),
-      )
-      .returning({ id: kinetikSessions.id });
-    return updated.length > 0;
+    const lockKey = `${tenantId}:${operatorClaim.operatorId}`;
+    return this.db.transaction(
+      async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}::text))`);
+
+        if (expectedRevision === null) {
+          const existing = await tx
+            .select({ id: kinetikSessions.id })
+            .from(kinetikSessions)
+            .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, session.id)))
+            .limit(1);
+          if (existing.length > 0) {
+            return false;
+          }
+        } else {
+          const existing = await tx
+            .select({
+              revision: sql<number>`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0)`,
+            })
+            .from(kinetikSessions)
+            .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, session.id)))
+            .for('update');
+          if (existing.length === 0 || existing[0]?.revision !== expectedRevision) {
+            return false;
+          }
+        }
+
+        const countRows = await tx
+          .select({
+            count: sql<number>`count(*)::integer`,
+          })
+          .from(kinetikSessions)
+          .where(
+            and(
+              eq(kinetikSessions.tenantId, tenantId),
+              eq(kinetikSessions.status, 'active'),
+              ne(kinetikSessions.id, session.id),
+              sql`(
+                coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}
+                OR ${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}
+              )`,
+            ),
+          );
+        const activeCount = countRows[0]?.count ?? 0;
+        if (activeCount >= operatorClaim.maxActiveSessions) {
+          throw new KinetikError(
+            'OPERATOR_AT_CAPACITY',
+            `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
+            {
+              operatorId: operatorClaim.operatorId,
+              maxActiveSessions: operatorClaim.maxActiveSessions,
+              activeSessionCount: activeCount,
+            },
+          );
+        }
+
+        if (expectedRevision === null) {
+          const inserted = await tx
+            .insert(kinetikSessions)
+            .values({ tenantId, id: session.id, ...values, createdAt: new Date(session.createdAt) })
+            .onConflictDoNothing()
+            .returning({ id: kinetikSessions.id });
+          return inserted.length > 0;
+        }
+
+        const updated = await tx
+          .update(kinetikSessions)
+          .set(values)
+          .where(
+            and(
+              eq(kinetikSessions.tenantId, tenantId),
+              eq(kinetikSessions.id, session.id),
+              sql`coalesce((${kinetikSessions.payload}->>'revision')::integer, 0) = ${expectedRevision}`,
+            ),
+          )
+          .returning({ id: kinetikSessions.id });
+        return updated.length > 0;
+      },
+      { isolationLevel: 'read committed' },
+    );
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
@@ -604,6 +787,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
     if (options.state !== undefined) {
       conditions.push(eq(kinetikSessions.currentState, options.state));
     }
+    if (options.states !== undefined) {
+      if (options.states.length === 0) {
+        conditions.push(sql`FALSE`);
+      } else {
+        conditions.push(inArray(kinetikSessions.currentState, options.states));
+      }
+    }
     if (options.status !== undefined) {
       conditions.push(eq(kinetikSessions.status, options.status));
     }
@@ -615,6 +805,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
         sql`coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${options.operatorId}`,
       );
     }
+    if (options.productId !== undefined) {
+      conditions.push(eq(kinetikSessions.productId, options.productId));
+    }
     if (options.hasPendingTransition === true) {
       conditions.push(sql`${kinetikSessions.payload}->'pendingTransition' IS NOT NULL`);
     }
@@ -625,6 +818,18 @@ export class PostgresStorageAdapter implements StorageAdapter {
       conditions.push(
         sql`${kinetikSessions.payload}->'context'->>'paymentStatus' = ${options.paymentStatus}`,
       );
+    }
+    if (options.createdAfter !== undefined) {
+      conditions.push(gte(kinetikSessions.createdAt, new Date(options.createdAfter)));
+    }
+    if (options.createdBefore !== undefined) {
+      conditions.push(lte(kinetikSessions.createdAt, new Date(options.createdBefore)));
+    }
+    if (options.updatedAfter !== undefined) {
+      conditions.push(gte(kinetikSessions.updatedAt, new Date(options.updatedAfter)));
+    }
+    if (options.updatedBefore !== undefined) {
+      conditions.push(lte(kinetikSessions.updatedAt, new Date(options.updatedBefore)));
     }
     if (options.dueTimeoutBefore !== undefined) {
       conditions.push(isNotNull(kinetikSessions.stateTimeoutAt));
@@ -653,33 +858,98 @@ export class PostgresStorageAdapter implements StorageAdapter {
     }
 
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const sortBy = options.sortBy ?? 'updatedAt';
+    const sortColumn =
+      sortBy === 'createdAt' ? kinetikSessions.createdAt : kinetikSessions.updatedAt;
     const conditions = this.buildSessionFilterConditions(tenantId, options);
     if (cursor !== undefined) {
       conditions.push(
-        sql`(${kinetikSessions.updatedAt}, ${kinetikSessions.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
+        sql`(${sortColumn}, ${kinetikSessions.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
       );
     }
 
     const rows = await this.db
       .select({
         id: kinetikSessions.id,
-        updatedAt: kinetikSessions.updatedAt,
+        sortAt: sortColumn,
         payload: kinetikSessions.payload,
       })
       .from(kinetikSessions)
       .where(and(...conditions))
-      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .orderBy(desc(sortColumn), desc(kinetikSessions.id))
       .limit(limit + 1);
 
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const lastRow = pageRows[pageRows.length - 1];
     const nextCursor =
-      hasMore && lastRow ? encodeKeysetCursor(lastRow.updatedAt.toISOString(), lastRow.id) : null;
+      hasMore && lastRow ? encodeKeysetCursor(lastRow.sortAt.toISOString(), lastRow.id) : null;
 
     return {
       sessions: pageRows.map((row) => row.payload),
       nextCursor,
+    };
+  }
+
+  async summarizeSessions(
+    tenantId: string,
+    options: SummarizeSessionsOptions = {},
+  ): Promise<SessionSummaryReport> {
+    const conditions = this.buildSessionFilterConditions(tenantId, options);
+    const paymentStatusSql = sql<string>`coalesce(nullif(${kinetikSessions.payload}->'context'->>'paymentStatus', ''), 'none')`;
+    const currencySql = sql<
+      string | null
+    >`coalesce(nullif(${kinetikSessions.payload}->'context'->>'currency', ''), nullif(${kinetikSessions.payload}->'quoteSummary'->>'currency', ''))`;
+    const groupKeySql =
+      options.groupBy === 'productId'
+        ? sql<string>`${kinetikSessions.productId}`
+        : options.groupBy === 'operatorId'
+          ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
+          : sql<string>`''`;
+
+    const rows = await this.db
+      .select({
+        groupKey: groupKeySql,
+        status: kinetikSessions.status,
+        currentState: kinetikSessions.currentState,
+        paymentStatus: paymentStatusSql,
+        currency: currencySql,
+        sessionCount: sql<string>`count(*)::text`,
+        quotedTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'quotedTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'quotedTotalMinor')::numeric WHEN jsonb_typeof(${kinetikSessions.payload}->'quoteSummary'->'totalMinor') = 'number' THEN (${kinetikSessions.payload}->'quoteSummary'->>'totalMinor')::numeric ELSE 0 END), 0)::text`,
+        finalTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'finalTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'finalTotalMinor')::numeric ELSE 0 END), 0)::text`,
+        capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+        refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+        shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
+      })
+      .from(kinetikSessions)
+      .where(and(...conditions))
+      .groupBy(
+        groupKeySql,
+        kinetikSessions.status,
+        kinetikSessions.currentState,
+        paymentStatusSql,
+        currencySql,
+      );
+
+    const overall = createEmptySummaryBucket();
+    const groups: Record<string, SessionSummaryBucket> | undefined =
+      options.groupBy !== undefined ? {} : undefined;
+
+    for (const row of rows) {
+      addAggRowToBucket(overall, row);
+      if (groups !== undefined) {
+        let groupBucket = groups[row.groupKey];
+        if (!groupBucket) {
+          groupBucket = createEmptySummaryBucket();
+          groups[row.groupKey] = groupBucket;
+        }
+        addAggRowToBucket(groupBucket, row);
+      }
+    }
+
+    return {
+      ...overall,
+      ...(options.groupBy !== undefined ? { groupBy: options.groupBy, groups } : {}),
     };
   }
 

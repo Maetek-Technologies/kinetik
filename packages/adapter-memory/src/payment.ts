@@ -568,6 +568,20 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
         `Payment intent "${input.paymentIntentId}" not found for tenant "${input.tenantId}"`,
       );
     }
+    if (existing.status === 'captured') {
+      if (cacheKey) {
+        this.idempotencyCache.set(cacheKey, deepClone(existing));
+      }
+      this.logOperation({
+        operation: 'releaseHold',
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        idempotencyKey: input.idempotencyKey,
+        paymentIntentId: existing.id,
+        replayedFromCache: false,
+      });
+      return deepClone(existing);
+    }
     if (!['authorized', 'requires_action', 'failed'].includes(existing.status)) {
       throw new KinetikError(
         'PAYMENT_FAILED',
@@ -586,6 +600,7 @@ export class MemoryPaymentAdapter implements PaymentAdapter {
       updatedAt: this.now(),
     };
     bucket.set(updated.id, updated);
+    this.awaitingAction.delete(updated.id);
     if (cacheKey) {
       this.idempotencyCache.set(cacheKey, deepClone(updated));
     }
