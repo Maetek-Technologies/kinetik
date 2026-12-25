@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-tokens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Kinetik design tokens in W3C format, with output for CSS, SwiftUI, Jetpack Compose and terminals.",
   "type": "module",
   "license": "MIT",
@@ -34,7 +34,11 @@
     "./tokens.css": "./dist/tokens.css",
     "./tokens.json": "./dist/tokens.json"
   },
-  "files": ["dist", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",

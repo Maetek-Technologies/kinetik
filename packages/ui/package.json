@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-ui",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "React components for Kinetik product forms, quotes and checkout, with layouts for web, desktop and mobile.",
   "type": "module",
   "license": "MIT",
@@ -13,7 +13,9 @@
   "bugs": {
     "url": "https://github.com/Maetek-Technologies/kinetik/issues"
   },
-  "sideEffects": ["*.css"],
+  "sideEffects": [
+    "*.css"
+  ],
   "publishConfig": {
     "access": "public"
   },
@@ -43,7 +45,11 @@
     },
     "./styles.css": "./dist/styles.css"
   },
-  "files": ["dist", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
