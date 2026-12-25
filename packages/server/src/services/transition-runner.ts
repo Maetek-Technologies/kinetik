@@ -1,6 +1,7 @@
 import {
   type CheckoutSession,
   KinetikError,
+  type KinetikStreamEvent,
   type PaymentIntentStatus,
   type PendingTransition,
   type WorkflowEffect,
@@ -280,6 +281,8 @@ export class TransitionRunner {
   private async run(tenantId: string, claimed: CheckoutSession): Promise<TransitionRunResult> {
     let current = claimed;
     let pending = claimed.pendingTransition as PendingTransition;
+    const pendingEvents: KinetikStreamEvent[] = [];
+    let committed: CheckoutSession;
 
     try {
       while (pending.nextEffectIndex < pending.effects.length) {
@@ -296,7 +299,7 @@ export class TransitionRunner {
             actor: pending.actor,
             transitionId: pending.id,
             idempotencyKey: `${pending.id}:a${pending.attempt}`,
-            onContextProgress: async (progressContext) => {
+            onContextProgress: async (progressContext, progressEvents) => {
               pending = {
                 ...pending,
                 leaseExpiresAt: this.leaseExpiry(),
@@ -312,6 +315,11 @@ export class TransitionRunner {
               };
               await this.write(tenantId, next, current.revision ?? 0);
               current = next;
+              if (progressEvents && progressEvents.length > 0) {
+                for (const event of progressEvents) {
+                  await this.config.eventBus.publish(event);
+                }
+              }
             },
             timestamp: pending.startedAt,
             now: this.config.now,
@@ -352,6 +360,7 @@ export class TransitionRunner {
           },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
         };
+        pendingEvents.push(...result.pendingEvents);
 
         // The commit below records the last effect.
         if (EXTERNAL_EFFECTS.has(effect.type) && index + 1 < pending.effects.length) {
@@ -365,22 +374,34 @@ export class TransitionRunner {
         }
       }
 
-      const committed: CheckoutSession = {
+      committed = {
         ...withoutPending(current),
         ...pending.outcome,
         revision: (current.revision ?? 0) + 1,
       };
       await this.write(tenantId, committed, current.revision ?? 0);
-      return { session: committed, effectsExecuted: pending.effectsExecuted };
     } catch (error) {
       if (error instanceof CustomerActionRequiredError) {
         const awaitingPayment = { paymentIntentId: error.paymentIntentId };
-        await this.recordFailure(tenantId, current, { ...pending, awaitingPayment }, false);
+        const persisted = await this.recordFailure(
+          tenantId,
+          current,
+          { ...pending, awaitingPayment },
+          false,
+        );
+        if (persisted && error.pendingEvent) {
+          await this.config.eventBus.publish(error.pendingEvent);
+        }
       } else if (!(error instanceof SessionConflictError)) {
         await this.recordFailure(tenantId, current, pending, isDefinitiveFailure(error));
       }
       throw error;
     }
+
+    for (const event of pendingEvents) {
+      await this.config.eventBus.publish(event);
+    }
+    return { session: committed, effectsExecuted: pending.effectsExecuted };
   }
 
   private inventoryOf(tenantId: string, sessionId: string): SessionInventory {
@@ -478,15 +499,16 @@ export class TransitionRunner {
     current: CheckoutSession,
     pending: PendingTransition,
     definitive: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const next = this.afterFailure(current, pending, definitive);
     try {
       if (definitive) {
         await this.giveBackInventory(tenantId, current.id, pending);
       }
-      await this.config.storage.compareAndSaveSession(tenantId, next, current.revision ?? 0);
+      return await this.config.storage.compareAndSaveSession(tenantId, next, current.revision ?? 0);
     } catch {
       // The journal is still stored. It becomes resumable when the lease expires.
+      return false;
     }
   }
 

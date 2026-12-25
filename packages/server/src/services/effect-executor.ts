@@ -4,6 +4,7 @@ import {
   type Customer,
   type EventBusAdapter,
   KinetikError,
+  type KinetikStreamEvent,
   KinetikWorkflowError,
   type PaymentAdapter,
   type PaymentCustomerRecord,
@@ -40,8 +41,15 @@ export interface ExecuteEffectsInput {
   /** Stable identifier of the pending transition (independent of retry attempt) for mid-effect progress tracking. */
   transitionId?: string;
   idempotencyKey?: string;
-  /** Invoked after irreversible sub-operations (e.g. per-intent refunds) so partial context can be persisted before continuing. */
-  onContextProgress?: (context: Record<string, unknown>) => Promise<void> | void;
+  /**
+   * Invoked after irreversible sub-operations (e.g. per-intent refunds) so partial context can be
+   * persisted before continuing. Receives any events buffered up to that checkpoint so the caller
+   * can publish them strictly after the checkpoint write succeeds.
+   */
+  onContextProgress?: (
+    context: Record<string, unknown>,
+    pendingEvents?: KinetikStreamEvent[],
+  ) => Promise<void> | void;
   timestamp: string;
   /** The current time, for expiries. `timestamp` stays the same when a transition is resumed. */
   now: () => string;
@@ -57,6 +65,7 @@ export interface ExecuteEffectsInput {
 export interface ExecuteEffectsResult {
   session: CheckoutSession;
   effectsExecuted: ExecutedEffectRecord[];
+  pendingEvents: KinetikStreamEvent[];
 }
 
 function asNonNegativeInt(value: unknown): number | undefined {
@@ -436,6 +445,7 @@ export class CustomerActionRequiredError extends KinetikError {
   constructor(
     sessionId: string,
     public readonly paymentIntentId: string,
+    public readonly pendingEvent?: KinetikStreamEvent,
   ) {
     super(
       'PAYMENT_ACTION_REQUIRED',
@@ -462,27 +472,33 @@ function requireStatus(
 /** Creates a payment, or reads back the one the customer was asked to authenticate. */
 async function obtainPayment(
   input: ExecuteEffectsInput,
+  eventBus: EventBusAdapter,
   operation: 'hold' | 'capture',
   required: 'authorized' | 'captured',
   awaitedPaymentIntentId: string | undefined,
   create: () => Promise<PaymentIntentRecord>,
 ): Promise<PaymentIntentRecord> {
-  const { tenantId, session, payments, eventBus, timestamp } = input;
-  const publishStatus = (intent: PaymentIntentRecord, status: PaymentIntentStatus) =>
-    eventBus.publish({
-      id: input.generateId('evt'),
-      type: 'payment.updated',
-      tenantId,
-      sessionId: session.id,
-      timestamp,
-      data: { paymentIntentId: intent.id, status, currency: intent.currency },
-    });
+  const { tenantId, session, payments, timestamp } = input;
+  const buildStatusEvent = (
+    intent: PaymentIntentRecord,
+    status: PaymentIntentStatus,
+  ): KinetikStreamEvent => ({
+    id: input.generateId('evt'),
+    type: 'payment.updated',
+    tenantId,
+    sessionId: session.id,
+    timestamp,
+    data: { paymentIntentId: intent.id, status, currency: intent.currency },
+  });
 
   if (!awaitedPaymentIntentId) {
     const intent = await create();
     if (intent.status === 'requires_action') {
-      await publishStatus(intent, intent.status);
-      throw new CustomerActionRequiredError(session.id, intent.id);
+      throw new CustomerActionRequiredError(
+        session.id,
+        intent.id,
+        buildStatusEvent(intent, intent.status),
+      );
     }
     requireStatus(operation, intent, [required]);
     return intent;
@@ -520,7 +536,7 @@ async function obtainPayment(
       );
     }
   }
-  await publishStatus(intent, 'failed');
+  await eventBus.publish(buildStatusEvent(intent, 'failed'));
   throw new KinetikError('PAYMENT_FAILED', 'The customer did not complete the payment', {
     operation,
     paymentIntentId: intent.id,
@@ -536,10 +552,17 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     timestamp,
     storage,
     payments,
-    eventBus,
     generateId,
     customEffectHandlers,
   } = input;
+
+  const pendingEvents: KinetikStreamEvent[] = [];
+  const eventBus: EventBusAdapter = {
+    publish: async (event) => {
+      pendingEvents.push(event);
+    },
+    subscribe: input.eventBus.subscribe.bind(input.eventBus),
+  };
 
   const firstEffectIndex = input.firstEffectIndex ?? 0;
   const trustedBackOffice = input.actor !== undefined && isBackOfficeRole(input.actor.role);
@@ -663,6 +686,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
         const intent = await obtainPayment(
           input,
+          eventBus,
           'hold',
           'authorized',
           awaitedPaymentIntentId,
@@ -881,6 +905,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
         const intent = await obtainPayment(
           input,
+          eventBus,
           'capture',
           'captured',
           awaitedPaymentIntentId,
@@ -996,6 +1021,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         try {
           intent = await obtainPayment(
             input,
+            eventBus,
             'capture',
             'captured',
             awaitedPaymentIntentId,
@@ -1360,12 +1386,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             status: intent.status,
           });
 
-          const hasMoreIntentsToRefund =
-            (remaining === undefined || remaining > 0) && idx + 1 < refundableEntries.length;
-          if (hasMoreIntentsToRefund && input.onContextProgress) {
-            await input.onContextProgress({ ...context });
-          }
-
           await eventBus.publish({
             id: generateId('evt'),
             type: 'payment.updated',
@@ -1379,6 +1399,13 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               currency: intent.currency,
             },
           });
+
+          const hasMoreIntentsToRefund =
+            (remaining === undefined || remaining > 0) && idx + 1 < refundableEntries.length;
+          if (hasMoreIntentsToRefund && input.onContextProgress) {
+            const checkpointEvents = pendingEvents.splice(0);
+            await input.onContextProgress({ ...context }, checkpointEvents);
+          }
         }
 
         delete context[REFUND_PROGRESS_KEY];
@@ -1591,5 +1618,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       updatedAt: timestamp,
     },
     effectsExecuted,
+    pendingEvents,
   };
 }
