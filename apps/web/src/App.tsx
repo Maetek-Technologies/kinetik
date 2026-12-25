@@ -63,7 +63,10 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
         name: '@maetek/kinetik-adapter-memory',
         desc: 'In-memory storage, payment & event bus adapters.',
       },
-      { name: '@maetek/kinetik-client', desc: 'Isomorphic fetch + auto-reconnecting SSE SDK.' },
+      {
+        name: '@maetek/kinetik-client',
+        desc: 'Isomorphic fetch + SSE SDK with idle watchdog, estimates, cursor pagination & offline queue sync.',
+      },
     ],
   },
   {
@@ -76,7 +79,7 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
       },
       {
         name: '@maetek/kinetik-payment-stripe',
-        desc: 'Stripe PaymentIntents holds, eligibility-checked increments, overcapture & refunds.',
+        desc: 'Stripe PaymentIntents holds, opt-in incremental auth & overcapture, shortfall capture, refunds & webhooks.',
       },
       {
         name: '@maetek/kinetik-eventbus-redis',
@@ -94,7 +97,7 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
       },
       {
         name: '@maetek/kinetik-ui',
-        desc: 'Adaptive Kinetik.* primitives, commerce components & layout archetypes.',
+        desc: 'Adaptive Kinetik.* primitives, commerce components, optional styles.css & layout archetypes.',
       },
       {
         name: '@maetek/kinetik-tokens',
@@ -102,7 +105,7 @@ const PACKAGE_GROUPS: Array<{ label: string; subtitle: string; items: PackageIte
       },
       {
         name: '@maetek/kinetik-cli',
-        desc: 'Scaffolding CLI, --json validator/simulator & built-in kinetik mcp server.',
+        desc: 'Scaffolding CLI, --json validator/simulator & 13-tool kinetik mcp server.',
       },
     ],
   },
@@ -408,8 +411,9 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
                     </tbody>
                   </table>
                   <p className="muted comparison-footnote">
-                    Note: Kinetik is pre-1.0, does not enforce bookable slot availability yet, and
-                    does not ship an automatic background sweeper or full operations console.
+                    Note: Kinetik is pre-1.0. Time-slot reservations, declarative state timeouts,
+                    and an opt-in <code>startSweeper()</code> recovery loop are built in; a hosted
+                    operations console is outside the core library.
                   </p>
                 </div>
               </section>

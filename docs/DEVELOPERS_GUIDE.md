@@ -303,7 +303,7 @@ const inputCheck = validateProductInputs(product, {
 4. **`fees_and_taxes`** — Applies booking fees and percentage taxes. `add_percentage` with `basis: 'subtotal'` (default) always computes against the pre-fee subtotal (`base_rate + modifiers`), preventing fees from accidentally compounding into taxes.
 
 #### Supported Condition Operators
-`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
+`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. Use `valueFromFact` to compare one fact against another at runtime (for example, `{ fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' }`). Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
 
 #### Supported Actions
 - `reject`: `{ type: 'reject', code, message }` (eligibility phase only)
@@ -329,15 +329,18 @@ const inputCheck = validateProductInputs(product, {
 2. Every key in `states` matches its node `id`.
 3. Every transition `target` exists in `states`.
 4. At least one `terminal: true` state exists.
-5. Terminal states have zero outgoing transitions.
+5. Terminal states may only declare transitions to other `terminal: true` states (e.g. `FinalCaptureAndTip → REFUND → Refunded`); targeting a non-terminal state fails with `TERMINAL_TO_NON_TERMINAL`.
 6. Non-terminal states have at least one outgoing transition.
 7. Every state is reachable from `initialState` (forward BFS).
 8. Every non-terminal state can reach at least one terminal state (reverse BFS — prevents inescapable loops).
 
+States can declare declarative timeouts via `timeout: { afterSeconds, event, payload? }` (validated against the graph and dispatched as `system:timeout` by `kinetik.sweep()` / `POST /v1/admin/sweep`). Workflows can also declare `initialContextSchema` to validate caller-supplied `initialContext`, and transitions support optional human-readable `label` values.
+
 When transitioning via `transitionSession(workflow, session, request)`:
 - Replayed `idempotencyKey`s return immediately with `replayed: true` and `effectsToExecute: []`.
-- Enforces non-terminal state, legal event name, actor role (`customer` | `operator` | `system` | `admin`), JSON Schema `payloadSchema`, and `ConditionGroup` `guard`.
+- Enforces non-terminal state (except terminal-to-terminal transitions), legal event name, actor role (`customer` | `operator` | `system` | `admin`), strict JSON Schema `payloadSchema` (`additionalProperties: false` by default), and `ConditionGroup` `guard`.
 - Emits ordered side effects: `fromNode.onExitEffects`, then `transition.effects`, then `targetNode.onEnterEffects`.
+- Tracks `session.operatorId` (mutated solely by `ASSIGN_OPERATOR`, never copied from event payloads) and best-effort `session.latestTelemetry`.
 
 ### D. Geospatial & Money Helpers
 
@@ -364,13 +367,24 @@ export interface KinetikServerConfig {
       request: Request,
     ) => Promise<KinetikAuthContext | null> | KinetikAuthContext | null;
   };
-  cors?: boolean | { origins?: '*' | readonly string[] };
+  cors?:
+    | boolean
+    | {
+        origins?: '*' | readonly string[];
+        exposeHeaders?: readonly string[]; // Default exposes ETag, X-Idempotency-Replayed
+      };
   publicEstimates?: boolean | { defaultTenantId?: string }; // Default: true (POST /v1/quotes/estimate)
   now?: () => string;                     // Injectable ISO clock for tests
   generateId?: (prefix: string) => string; // Injectable ID generator
   defaultQuoteTtlSeconds?: number;        // Default: 900 (15 minutes)
   customEffectHandlers?: Record<string, CustomEffectHandler>;
   resolvePricingContext?: PricingContextResolver; // Computes metrics, environment & customer facts
+  resolveFinalMetrics?: (request: {
+    tenantId: string;
+    session: unknown;
+    currentMetrics: Record<string, unknown>;
+    timestamp: string;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
   allowClientPricingContext?: boolean;    // Simulators and tests only. Default: false
   operatorSessionAccess?: 'assigned_only' | 'tenant_wide'; // Default: 'assigned_only'
   authorizeSession?: (
@@ -379,6 +393,15 @@ export interface KinetikServerConfig {
   transitionLeaseSeconds?: number;        // Default: 120
   inventoryReservationTtlSeconds?: number; // Default: 900
   sseKeepAliveMs?: number;                // Default: 15_000 (0 disables)
+  sweeper?: {
+    intervalMs: number;
+    tenantIds: readonly string[];
+    onSweepError?: (error: unknown, tenantId: string) => void;
+  };
+  onError?: (
+    error: unknown,
+    context: { method: string; path: string; tenantId?: string },
+  ) => void | Promise<void>;              // Invoked before sending sanitized 500 JSON
 }
 ```
 
@@ -468,14 +491,14 @@ Set these up in production. Without them, a customer who authenticates and then 
 1. In Stripe, add the endpoint `https://<your-server>/v1/webhooks/payments` with the events `payment_intent.amount_capturable_updated`, `payment_intent.succeeded`, `payment_intent.payment_failed` and `payment_intent.canceled`.
 2. Pass its signing secret to the adapter: `new StripePaymentAdapter({ apiKey, webhookSecret })`.
 
-The route is authenticated by its signature, not by `auth.verifyRequest`, and needs the unmodified request body. The server uses a webhook only as a prompt to read the payment back from the provider. Refund and dispute events are ignored. The signature check needs Node.js crypto.
+The route is authenticated by its signature, not by `auth.verifyRequest`, and needs the unmodified request body. The server uses a webhook only as a prompt to read the payment back from the provider. When a transition is already leased or in flight, the route responds `200 { received: true, status: 'already_in_progress' }`. Refund and dispute events are ignored. The signature check needs Node.js crypto.
 
 ### Customer Profiles & Multi-IdP Identity Linking
 
 Kinetik models customers independently from any single Identity Provider so accounts, order history, loyalty attributes, saved addresses, and PSP customer IDs (`cus_...`) stay intact when users link or migrate providers (Clerk, Auth0, Entra ID, Cognito, Supabase, Okta, or static tokens):
 
 - **Canonical records (`@maetek/kinetik-core`):** `CustomerSchema` (`profile`, `status`, `attributes`, `paymentCustomers`, `savedAddresses`, `identities`) backed by `kinetik_customers` and `kinetik_customer_identities` (`PRIMARY KEY (tenant_id, provider, subject)`).
-- **Web Crypto OIDC/JWKS (`@maetek/kinetik-server`):** `createOidcJwksVerifier()` verifies `RS256`/`ES256` JWTs via `globalThis.crypto.subtle` with zero external dependencies and JWKS caching + key-rotation refresh. Compose multiple providers with `createMultiIdpAuth({ storage, providers })` to JIT-provision and resolve `(provider, subject) → customerId`.
+- **Web Crypto OIDC/JWKS (`@maetek/kinetik-server`):** `createOidcJwksVerifier()` verifies `RS256`/`ES256` JWTs via `globalThis.crypto.subtle` with zero external dependencies, `requireExpiration: true` by default (rejecting missing/non-finite `exp`), and JWKS caching + key-rotation refresh. Compose multiple providers with `createMultiIdpAuth({ storage, providers })` to JIT-provision and resolve `(provider, subject) → customerId`.
 - **Automatic hydration & PSP forwarding:** Stored `customer.attributes` hydrate `customer.*` facts inside `POST /v1/quotes` without trusting client inputs, and `paymentCustomers.stripe` is forwarded as `paymentCustomerId` to `PaymentAdapter.createHold()` / `capture()`.
 - **HTTP & SDK APIs:** Self-service `GET/PATCH /v1/customers/me` (`profile` & `savedAddresses` only; blocks `attributes`, `status`, `paymentCustomers`, `identities` with `403 FORBIDDEN_FIELD`) and `POST /v1/customers/me/payment-customer` (`client.ensurePaymentCustomer()`), admin `GET/POST/PATCH /v1/admin/customers` (`?status=&email=&provider=&query=&limit=&cursor=`), `POST/DELETE /v1/admin/customers/:id/identities`, and `POST /v1/admin/customers/:customerId/payment-customer` (`client.admin.ensurePaymentCustomer(customerId)`), `client.getMe()` / `client.updateMe()`, and React `useCustomer()`.
 
@@ -603,17 +626,22 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
   - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED` / `CUSTOMER_SUSPENDED` / `FORBIDDEN_FIELD`
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
   - `409` `DUPLICATE_SLUG` / `VERSION_CONFLICT` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT` / `OPERATOR_ALREADY_ASSIGNED`
-  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING`
+  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `INVALID_INITIAL_CONTEXT` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING`
+  - `500` `INTERNAL_ERROR` (sanitized message; raw error forwarded to `onError`) / `MISSING_CUSTOM_EFFECT_HANDLER`
+  - `502` `PAYMENT_CONFIGURATION_ERROR`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
 ### Built-in & Custom Effect Execution
 
-The server automatically runs emitted workflow effects sequentially:
-- `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`, `REFUND_PAYMENT`
-- `RECALCULATE_FINAL_QUOTE` (merges `actualDistanceMiles`, `actualDurationMinutes`, or `actualMetrics`, re-evaluates pricing with the quoted ruleset version, adds `tipMinor`)
+The server automatically runs emitted workflow effects sequentially and buffers emitted SSE events until the session state commit (or `onContextProgress` checkpoint) succeeds:
+- `ASSIGN_OPERATOR` — sets `session.operatorId` atomically via CAS. Supports both self-claim (`allowedActors` including `'operator'`) and central dispatch (`['system', 'admin']`).
+- `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`
+- `COLLECT_PAYMENT_SHORTFALL` — charges any positive `paymentShortfallMinor` using a second `PaymentIntent` recorded in the multi-intent `context.paymentIntents` ledger. Supports 3-D Secure resumption and `params.onFailure?: 'fail' | 'record_shortfall'` (default `'fail'`).
+- `REFUND_PAYMENT` — refunds across the `context.paymentIntents` ledger in LIFO order with per-intent CAS progress checkpoints (`__kinetikRefundProgress`).
+- `RECALCULATE_FINAL_QUOTE` — preserves `context.finalMetrics`, optionally merges operator metrics (`allowOperatorMetrics`) and server-computed `resolveFinalMetrics`, re-evaluates pricing with the quoted ruleset version (skipping eligibility by default; pass `params: { enforceEligibility: true }` to enforce), and adds `tipMinor`.
 - `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
 - `RESERVE_INVENTORY`, `COMMIT_INVENTORY`, `RELEASE_INVENTORY` (see [Inventory](#inventory))
-- `CUSTOM`: invokes `customEffectHandlers[effect.params.name]`:
+- `CUSTOM`: invokes `customEffectHandlers[effect.params.name]` (missing handlers fail with HTTP `500 MISSING_CUSTOM_EFFECT_HANDLER` and roll back non-committed state):
 
 ```ts
 const kinetik = createKinetikServer({
@@ -658,7 +686,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_ruleset_versions`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`.
+All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_ruleset_versions`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_customers`, `kinetik_customer_identities`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`. `bootstrapKinetikSchema` also maintains `kinetik_sessions.state_timeout_at` plus composite indexes `kinetik_sessions_timeout_idx`, `kinetik_sessions_tenant_updated_id_idx`, and `kinetik_customers_tenant_updated_id_idx` (`version` and `operatorId` live inside `definition` / `payload` JSONB).
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -667,8 +695,10 @@ import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 
 const payments = new StripePaymentAdapter({
   apiKey: process.env.STRIPE_SECRET_KEY!,
-  autoIncrementAuthorization: true, // Requests request_incremental_authorization: 'if_available'
-  allowOvercapture: true, // Defaults to autoIncrementAuthorization; requests request_overcapture: 'if_available'
+  // Both default to false so ordinary Stripe accounts never fail hold creation.
+  // Enable only on IC+ accounts eligible for incremental auth / overcapture.
+  autoIncrementAuthorization: false,
+  allowOvercapture: false,
   onExceededHold: 'capture_authorized', // Default: capture hold & record paymentShortfallMinor; or 'fail' (HTTP 402)
 });
 
@@ -680,14 +710,14 @@ const stripeEvent = payments.verifyWebhookEvent(
 );
 ```
 
-> **Stripe limits:** Incremental authorization and overcapture depend on your Stripe pricing plan (typically IC+) and card-network/MCC eligibility. Increases do **not** extend the standard hold window (~7 days for online cards), and some cards decline increases outright. For metered workflows, pair `StripePaymentAdapter` with a hold buffer on `CREATE_PAYMENT_HOLD` (e.g., `params: { holdBufferPercent: 20 }`) and disclose the temporary buffer to customers. When `onExceededHold: 'capture_authorized'` caps a capture at the authorized amount, Kinetik persists `session.context.paymentShortfallMinor` and emits `shortfallMinor` on `payment.updated` SSE events so shortfalls are never silent. When `onExceededHold: 'fail'`, the server returns HTTP `402` with `PAYMENT_INCREMENT_UNAVAILABLE` or `PAYMENT_INCREMENT_DECLINED` and leaves the original hold intact. An indeterminate error (`PAYMENT_INDETERMINATE`) never triggers a lower-amount fallback.
+> **Stripe limits:** Incremental authorization and overcapture are **opt-in (`false` by default)** because ordinary Stripe accounts reject `request_incremental_authorization` / `request_overcapture` with HTTP 400 (`"not eligible for the requested card features"`), which Kinetik surfaces as HTTP `502 PAYMENT_CONFIGURATION_ERROR`. For standard accounts, leave both `false`, add a hold buffer on `CREATE_PAYMENT_HOLD` (e.g., `params: { holdBufferPercent: 20 }`), and chain `COLLECT_PAYMENT_SHORTFALL` after `CAPTURE_PAYMENT` (with `ensureCustomer` auto-provisioning `paymentCustomers.stripe`). Increases on IC+ accounts do **not** extend the standard hold window (~7 days for online cards). When `onExceededHold: 'capture_authorized'` caps a capture at the authorized amount, Kinetik persists `session.context.paymentShortfallMinor` and emits `shortfallMinor` on `payment.updated` SSE events so shortfalls are never silent. An indeterminate error (`PAYMENT_INDETERMINATE`) never triggers a lower-amount fallback.
 
 ### Implementing Custom Adapters
 
 All three adapter contracts are exported as pure TypeScript interfaces from `@maetek/kinetik-core`:
-- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions (including `listSessions` with `state`, `status`, `customerId`, `operatorId`, `limit`), and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveWorkflow` and `saveRuleSet` should use `planWorkflowVersion()` and `planRuleSetVersion()`, and keep every earlier version for `getWorkflowVersion` and `getRuleSetVersion`.
-- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optionally `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetikError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
-- `EventBusAdapter`: `publish(event)` and `subscribe(tenantId, sessionId, handler): () => void` (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
+- `StorageAdapter`: tenant-scoped CRUD for products, rulesets, workflows, quotes, sessions (including `listSessions`, `listSessionsPage` with cursor pagination, and `dueTimeoutBefore`), customers (`listCustomersPage` with substring search & cursor pagination), and idempotency records. `compareAndSaveSession` and `claimIdempotencyRecord` must be atomic across processes; payment safety depends on them. So must `applyReservation`, which should use `planReservation()` from `@maetek/kinetik-core`. `saveProduct`, `saveWorkflow`, and `saveRuleSet` should accept `SaveDefinitionOptions` (`planProductVersion`, `planWorkflowVersion`, `planRuleSetVersion`), and keep every earlier version for `listWorkflowVersions`/`getWorkflowVersion` and `listRuleSetVersions`/`getRuleSetVersion`.
+- `PaymentAdapter`: `createHold`, `capture`, `releaseHold`, `refund`, `getPaymentIntent`, and optional `ensureCustomer` and `parseWebhook`. Return status `requires_action` when the customer must authenticate; see the interface comments for what that requires. Throw `KinetikError('PAYMENT_INDETERMINATE')` when the outcome is unknown.
+- `EventBusAdapter`: `publish(event)`, `subscribe(tenantId, sessionId, handler): () => void`, and optional `subscribeTenant(tenantId, handler): () => void` for admin-wide SSE streams (swap `MemoryEventBusAdapter` for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 
 ### D. `@maetek/kinetik-eventbus-redis` (Horizontal SSE Scaling)
 
@@ -711,7 +741,7 @@ const eventBus = new RedisEventBusAdapter({ publisher, subscriber });
 // });
 ```
 
-Channels are URI-encoded (`{prefix}:{tenantId}:{sessionId}`), verified against incoming payloads to prevent cross-tenant spoofing, and reference-counted with serialized async subscribe/unsubscribe reconciliation.
+Channels are URI-encoded (`{prefix}:{tenantId}:{sessionId}` plus tenant channels via `subscribeTenant` for `GET /v1/admin/events/stream`, with dual-publish and collision protection), verified against incoming payloads to prevent cross-tenant spoofing, and reference-counted with serialized async subscribe/unsubscribe reconciliation.
 
 ---
 
@@ -744,7 +774,7 @@ await subscription.done;
 
 `createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
 
-Use `client.listSessions({ state: 'PreAuthHold', status: 'active', cursor })` for operator dispatch queues or `client.listSessions()` for customer trip history, `client.estimateQuote(...)` (or `useQuote(..., { estimateOnly: true })`) for anonymous price previews, `client.subscribeTenantEvents({ onEvent, types })` for admin live monitoring, and `useCheckoutSessions({ state, status, pollIntervalMs })` from `@maetek/kinetik-react` inside React apps.
+Use `client.listSessions({ state: 'PreAuthHold', status: 'active', cursor })` for operator dispatch queues or `client.listSessions()` for customer trip history, `client.getQuote(quoteId)` to hydrate quotes, `client.estimateQuote(...)` (or `useQuote(..., { estimateOnly: true })`) for anonymous price previews, `client.admin.sweep()` to run tenant sweeps, `client.subscribeTenantEvents({ onEvent, types })` for admin live monitoring (with `idleTimeoutMs`, default `45_000`ms, resetting on `: keep-alive` comments), and `createOfflineCommandQueue` / `flushOfflineQueue` / `classifyOfflineSyncError` for offline-resilient operator sync. In React apps, use `useCheckoutSessions({ state, status, pollIntervalMs })` and `useCheckoutSession` (which reloads on reconnect snapshot drift and clears stream errors without wiping action errors).
 
 For customer profiles, PSP customer provisioning, and saved addresses, use `client.getMe()` / `client.updateMe({ profile, savedAddresses })` / `client.ensurePaymentCustomer()`, admin search & identity linking via `client.admin.listCustomers({ query, cursor })` and `client.admin.linkCustomerIdentity(customerId, { provider, subject })`, and `useCustomer()` from `@maetek/kinetik-react`.
 
@@ -793,6 +823,16 @@ export function BookingFlow({ sessionId }: { sessionId?: string }) {
   );
 }
 ```
+
+#### Base Stylesheet & Commerce Component Features (`@maetek/kinetik-ui`)
+
+- Import the optional base stylesheet (`import '@maetek/kinetik-ui/styles.css'`) alongside `@maetek/kinetik-tokens/tokens.css` for ready-made `--kinetik-*` styling (`"sideEffects": ["*.css"]` preserves CSS imports during tree-shaking).
+- `<DynamicProductConfigurator />` supports `customFieldComponents` (matched by field key, `x-kinetik-widget`, or `format`) and leaves unpicked `coordinates`/`map_pin` fields `undefined` so required validation works accurately.
+- `<CheckoutOrchestrator />` passes `pendingPayment` to custom step components, disables payment submission while verification is pending, and humanizes screaming-snake event names (`transition.label ?? labels.transitions[event] ?? humanizeEvent(event)`).
+- `<QuoteReceiptCard />` hides internal rejection codes by default (`showRejectionCodes = false`, preserving `data-kinetik-rejection`) and accepts `emptyMessage` / `loadingMessage`.
+- `<Kinetik.Action />` uses `--kinetik-color-brand-foreground` (WCAG AA `>= 4.5:1` across all targets and themes, with a `:root` default), accepts `type="submit"`, and supports optional `onClick`.
+- `<Kinetik.Sheet />` renders a fixed safe-area bottom drawer on `mobile`, a centered modal (`aria-modal="true"`) on `web`, and a non-modal `<aside role="region">` on `desktop`.
+- `<Kinetik.DataGrid />` moves real DOM focus with `ArrowDown`/`ArrowUp` and ignores `Enter`/`Space`/clicks originating inside inner interactive controls (`button`, `a`, `input`, `select`, `textarea`).
 
 #### Target-Adaptive Primitives & Layout Archetypes (`@maetek/kinetik-ui`)
 
@@ -843,13 +883,14 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
 - **Reverse-domain bundle IDs:** `build.kinetik.customer`, `build.kinetik.operator`, `build.kinetik.studio`.
 - **Platform-scoped capabilities (`src-tauri/capabilities/`):** `default.json` (base IPC), `mobile.json` (`iOS`/`android`), `desktop.json` (`macOS`/`windows`/`linux`).
 - **`PlatformBridge` (`apps/customer-app/src/platform/bridge.ts`):** Wraps location, secure vault IPC commands, and payment sheet callbacks so the React UI runs seamlessly in both Tauri WebViews and standard browsers (`vite dev`).
-- **Offline Command Queue (`crates/tauri-plugin-kinetik`):** Atomic JSON-persisted FIFO queue registered via `.plugin(tauri_plugin_kinetik::init())` exposing:
+- **Offline Command Queue (`crates/tauri-plugin-kinetik`):** Atomic JSON-persisted FIFO queue with `build.rs` and `permissions/default.toml` (`"kinetik:default"` capability in `src-tauri/capabilities/default.json`), registered via `.plugin(tauri_plugin_kinetik::init())` and exposing:
   - `plugin:kinetik|enqueue_command` (deduplicated by `idempotencyKey`)
   - `plugin:kinetik|list_commands`
   - `plugin:kinetik|ack_command`
+  - `plugin:kinetik|record_command_attempt` (increments `attempts` and persists `lastError`)
   - `plugin:kinetik|clear_commands`
 
-  Use `flushOfflineQueue(queue, client)` from `apps/operator-app/src/offline/queue.ts` to replay queued transitions and telemetry strictly in FIFO order when connectivity returns.
+  Use `createOfflineCommandQueue` and `flushOfflineQueue(queue, client)` from `@maetek/kinetik-client` (delegated by `apps/operator-app/src/offline/queue.ts`) to replay queued transitions and telemetry strictly in FIFO order when connectivity returns — permanent rejections drop the offending session's remaining commands without blocking other sessions, while transient errors record attempts and retry later.
 
 ---
 
@@ -939,17 +980,17 @@ import { StripePaymentAdapter } from '@maetek/kinetik-payment-stripe';
 
 const payments = new StripePaymentAdapter({
   apiKey: process.env.STRIPE_SECRET_KEY!,
-  // Requests request_incremental_authorization: 'if_available' on holds
-  autoIncrementAuthorization: true,
-  // Defaults to autoIncrementAuthorization; requests request_overcapture: 'if_available'
-  allowOvercapture: true,
+  // Defaults to false so ordinary Stripe accounts never fail hold creation.
+  // Set true only on IC+ accounts eligible for incremental auth / overcapture.
+  autoIncrementAuthorization: false,
+  allowOvercapture: false,
   // 'capture_authorized' captures the hold & records paymentShortfallMinor;
   // 'fail' returns HTTP 402 (PAYMENT_INCREMENT_UNAVAILABLE / PAYMENT_INCREMENT_DECLINED)
   onExceededHold: 'capture_authorized',
 });
 ```
 
-On your workflow's authorization transition, configure `holdBufferPercent` on `CREATE_PAYMENT_HOLD` so small overruns capture without requiring an authorization increase:
+On your workflow's authorization transition, configure `holdBufferPercent` on `CREATE_PAYMENT_HOLD` so small overruns capture without requiring an authorization increase, and chain `COLLECT_PAYMENT_SHORTFALL` after `CAPTURE_PAYMENT` to collect any remaining `paymentShortfallMinor` via a second `PaymentIntent` on standard Stripe accounts:
 
 ```ts
 const authorizeTransition = {
@@ -965,7 +1006,7 @@ const authorizeTransition = {
 };
 ```
 
-> **Stripe limits:** Incremental authorization and overcapture depend on your Stripe pricing plan (typically IC+), card network, and MCC. Increases do not extend the standard ~7-day card hold window. Disclose temporary hold buffers to customers, and monitor `session.context.paymentShortfallMinor` (also emitted as `shortfallMinor` on `payment.updated` SSE events) whenever `onExceededHold: 'capture_authorized'` caps a capture. An indeterminate error (`PAYMENT_INDETERMINATE`) never falls back to a lower capture amount.
+> **Stripe limits:** Incremental authorization and overcapture are opt-in (`false` by default) because ordinary Stripe accounts reject them with HTTP 400 (`502 PAYMENT_CONFIGURATION_ERROR`). Increases on IC+ accounts do not extend the standard ~7-day card hold window. Disclose temporary hold buffers to customers, and monitor `session.context.paymentShortfallMinor` (also emitted as `shortfallMinor` on `payment.updated` SSE events) whenever `onExceededHold: 'capture_authorized'` caps a capture. An indeterminate error (`PAYMENT_INDETERMINATE`) never falls back to a lower capture amount.
 
 ### Recipe: Cancellation Fees
 
@@ -1199,7 +1240,7 @@ pnpm install      # Install and link all workspace packages
 pnpm build        # Build all 16 JS/TS projects via Turborepo
 pnpm typecheck    # Strict TypeScript checks across source and test configs
 pnpm lint         # Biome formatting & lint checks
-pnpm test         # Vitest unit, contract, E2E & RTL suites (220+ tests)
+pnpm test         # Vitest unit, contract, E2E, doc-snippet & RTL suites (395+ tests)
 
 # Rust checks
 cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml

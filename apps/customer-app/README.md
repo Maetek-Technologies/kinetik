@@ -10,7 +10,7 @@ Responsive desktop & mobile Tauri v2 client built with React 19, Vite 6, `@maete
 - **Live Server Mode:** Connects to an external `@maetek/kinetik-server` instance (default `https://api.kinetik.build`, quick preset for `http://localhost:4000`) with auth tokens persisted via `PlatformBridge.vault`.
 - **Interactive Route Map & Presets:** Click-to-place pickup/dropoff pins on `RouteCanvas`, `Set Pickup Pin` / `Set Dropoff Pin` toggles, and SF route presets (*Downtown → Financial District*, *Mission → Ferry Building*, *SFO Airport (Outside Geofence)*).
 - **Customer Profile & Saved Places:** Powered by `useCustomer()`, displaying profile info, loyalty tier, linked IdP badges, one-click saved address pins, and `Save Current Pickup` persistence via `PATCH /v1/customers/me`.
-- **Trip History & Receipt Deltas:** Powered by `useCheckoutSessions()`, letting riders reopen active or completed trips with **Initial Quote vs. Final Captured** deltas and cancellation fee summaries.
+- **Trip History & Receipt Deltas:** Powered by `useCheckoutSessions()` (with cursor pagination), letting riders reopen active, completed, or `Refunded` trips with **Initial Quote vs. Final Captured** deltas, multi-intent shortfall captures, refund totals, and cancellation fee summaries.
 
 ## Commands
 

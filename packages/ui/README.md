@@ -4,18 +4,19 @@ Schema-driven and target-adaptive React UI primitives, commerce components, and 
 
 ## Commerce Components
 
-- `<DynamicProductConfigurator />` — renders interactive controls directly from `Product.inputSchema` (`coordinates`, `tier_select`, `stepper`, `boolean`, `date-time`, `string`, `number`) with `@maetek/kinetik-core` validation.
-- `<QuoteReceiptCard />` — displays auditable itemized `QuoteResult` line items, surge badges, eligibility rejections, and minor-unit formatted currency totals.
-- `<CheckoutOrchestrator />` — renders checkout state machine steps dynamically from `UiStepType` with `customStepComponents` overrides and optimistic transition locking.
+- `<DynamicProductConfigurator />` — renders interactive controls directly from `Product.inputSchema` (`coordinates`, `tier_select`, `stepper`, `boolean`, `date-time`, `string`, `number`) with `customFieldComponents` overrides, unpicked coordinates left `undefined`, and `@maetek/kinetik-core` validation.
+- `<QuoteReceiptCard />` — displays auditable itemized `QuoteResult` line items, surge badges, eligibility rejections (`showRejectionCodes` default `false`, preserving `data-kinetik-rejection`), `emptyMessage`/`loadingMessage`, and minor-unit formatted currency totals.
+- `<CheckoutOrchestrator />` — renders checkout state machine steps dynamically from `UiStepType` with `customStepComponents` overrides (receiving `pendingPayment`), disabled submit during pending verification, humanized/overridable labels, and optimistic transition locking.
+- Optional base stylesheet: `import '@maetek/kinetik-ui/styles.css'` (`"sideEffects": ["*.css"]`) styled purely via `--kinetik-*` CSS custom properties.
 
 ## Adaptive Target Primitives (`Kinetik.*`)
 
 Wrap your app in `<KinetikTargetProvider target="web" | "desktop" | "mobile" theme="light" | "dark">` (or omit `target` for runtime auto-detection via `detectKinetikTarget()`) so `@maetek/kinetik-tokens` CSS variables cascade automatically:
 
-- `<Kinetik.Page />` — desktop split pane with collapsible sidebar, mobile touch stack with safe-area padding and `bottomSheet` slot, or web responsive container.
-- `<Kinetik.DataGrid />` — desktop high-density multi-sort keyboard-navigable table with export button, mobile `>= 48px` touch list with swipe actions, or web responsive table.
-- `<Kinetik.Action />` — desktop compact toolbar button with `<kbd>` shortcut hint, mobile `>= 48px` CTA / FAB pill, or web standard button.
-- `<Kinetik.Sheet />` — desktop docked inspector, mobile bottom sheet, or web modal dialog with `Escape` close support.
+- `<Kinetik.Page />` — desktop split pane with collapsible sidebar, mobile touch stack with `max(16px, env(safe-area-inset-bottom, 0px))` safe-area padding and `bottomSheet` slot, or web responsive container.
+- `<Kinetik.DataGrid />` — desktop high-density multi-sort keyboard-navigable table (`ArrowDown`/`ArrowUp` real DOM focus; inner interactive control guard) with export button, mobile `>= 48px` touch list with swipe actions, or web responsive table.
+- `<Kinetik.Action />` — uses CSS custom properties (`--kinetik-color-brand-foreground`, WCAG AA `>= 4.5:1`), supports `type="submit"` and optional `onClick`, adapting across desktop (`<kbd>` shortcut hint), mobile (`>= 48px` CTA / FAB pill), and web.
+- `<Kinetik.Sheet />` — desktop non-modal docked inspector (`<aside role="region">`), mobile fixed bottom drawer with safe-area padding, or web centered modal dialog (`aria-modal="true"`) with `Escape` close support.
 - `<Kinetik.StatusBanner />` — desktop footer strip, mobile offline banner with queued command count, or web toast notification.
 
 ## Zero-React Layout Archetype Contracts (`@maetek/kinetik-ui/archetypes`)
