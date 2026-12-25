@@ -1,4 +1,7 @@
-export { MemoryEventBusAdapter } from './event-bus';
+export {
+  MemoryEventBusAdapter,
+  type MemoryEventBusAdapterOptions,
+} from './event-bus';
 export {
   type MemoryExceededHoldPolicy,
   MemoryPaymentAdapter,

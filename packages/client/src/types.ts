@@ -281,6 +281,8 @@ export interface StreamTenantEventsOptions extends StreamSessionOptions {
   types?: readonly KinetikStreamEventType[];
 }
 
+export type StreamOperatorEventsOptions = StreamTenantEventsOptions;
+
 export interface SessionSubscription {
   close: () => void;
   done: Promise<void>;

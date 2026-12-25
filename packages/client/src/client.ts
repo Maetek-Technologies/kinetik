@@ -722,6 +722,21 @@ export class KinetikClient {
       options,
     });
   }
+
+  subscribeOperatorEvents(options: StreamTenantEventsOptions): SessionSubscription {
+    const query = new URLSearchParams();
+    if (options.types && options.types.length > 0) {
+      query.set('types', options.types.join(','));
+    }
+    const qs = query.toString();
+    const url = `${this.baseUrl}/v1/operator/events/stream${qs ? `?${qs}` : ''}`;
+    return subscribeToSessionStream({
+      url,
+      fetchImpl: this.fetchImpl,
+      buildHeaders: () => this.buildHeaders(),
+      options,
+    });
+  }
 }
 
 export function createKinetikClient(config: KinetikClientConfig): KinetikClient {

@@ -11,6 +11,7 @@ import {
   EnvironmentContextSchema,
   GeoPointSchema,
   KinetikError,
+  type KinetikStreamEvent,
   KinetikValidationError,
   KinetikWorkflowError,
   type PendingTransition,
@@ -325,6 +326,107 @@ function formatSseFrame(event: SseFramePayload): string {
 }
 
 const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
+const SNAPSHOT_SESSION_LIMIT = 200;
+const SNAPSHOT_MAX_PAGE_SCANS = 10;
+
+function parseEventTypesQuery(raw: string | undefined): Set<string> | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const values = trimmed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return values.length > 0 ? new Set(values) : null;
+}
+
+function getAssignedOperatorId(session: CheckoutSession): string | undefined {
+  if (session.operatorId) {
+    return session.operatorId;
+  }
+  return typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+    ? session.context.operatorId
+    : undefined;
+}
+
+function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
+  if (!workflow) {
+    return false;
+  }
+  const node = workflow.states[stateId];
+  if (!node || node.terminal) {
+    return false;
+  }
+  return node.transitions.some((transition) => {
+    if (!transition.allowedActors.includes('operator')) {
+      return false;
+    }
+    if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+      return true;
+    }
+    const targetNode = workflow.states[transition.target];
+    return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
+  });
+}
+
+function hasExecutedAssignOperator(data: Record<string, unknown>): boolean {
+  if (!Array.isArray(data.effectsExecuted)) {
+    return false;
+  }
+  return data.effectsExecuted.some(
+    (entry) =>
+      isPlainRecord(entry) && entry.type === 'ASSIGN_OPERATOR' && entry.status === 'executed',
+  );
+}
+
+function stripClientSecret(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripClientSecret(item));
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'clientSecret') {
+      continue;
+    }
+    sanitized[key] = stripClientSecret(entry);
+  }
+  return sanitized;
+}
+
+function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, unknown> {
+  const session = withoutPending(rawSession);
+  const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
+  if (isPlainRecord(compactContext.finalQuote)) {
+    const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
+    compactContext.finalQuote = compactFinalQuote;
+  }
+  return {
+    id: session.id,
+    tenantId: session.tenantId,
+    workflowId: session.workflowId,
+    workflowVersion: session.workflowVersion,
+    productId: session.productId,
+    ...(session.quoteId !== undefined ? { quoteId: session.quoteId } : {}),
+    ...(session.customerId !== undefined ? { customerId: session.customerId } : {}),
+    ...(session.operatorId !== undefined ? { operatorId: session.operatorId } : {}),
+    ...(session.revision !== undefined ? { revision: session.revision } : {}),
+    currentState: session.currentState,
+    status: session.status,
+    ...(session.stateEnteredAt !== undefined ? { stateEnteredAt: session.stateEnteredAt } : {}),
+    ...(session.stateTimeoutAt !== undefined ? { stateTimeoutAt: session.stateTimeoutAt } : {}),
+    ...(session.latestTelemetry !== undefined
+      ? { latestTelemetry: stripClientSecret(session.latestTelemetry) }
+      : {}),
+    context: compactContext,
+    historyCount: session.history.length,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
+}
 
 function createSseResponse(
   reqSignal: AbortSignal,
@@ -603,35 +705,315 @@ export class Kinetik {
     if (this.config.operatorSessionAccess === 'tenant_wide') {
       return true;
     }
-    const assignedOperatorId =
-      session.operatorId ??
-      (typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
-        ? session.context.operatorId
-        : undefined);
+    const assignedOperatorId = getAssignedOperatorId(session);
     if (action === 'telemetry') {
       return assignedOperatorId !== undefined && assignedOperatorId === auth.userId;
     }
     if (assignedOperatorId !== undefined) {
       return assignedOperatorId === auth.userId;
     }
-    if (!workflow) {
+    if (session.status === 'completed') {
       return false;
     }
-    const currentNode = workflow.states[session.currentState];
-    if (!currentNode || currentNode.terminal || session.status === 'completed') {
-      return false;
+    return isStateClaimableByOperator(workflow, session.currentState);
+  }
+
+  private async resolveWorkflowCached(
+    session: CheckoutSession,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+  ): Promise<CheckoutWorkflow | null> {
+    const cacheKey = `${session.workflowId}:${session.workflowVersion}`;
+    if (workflowCache.has(cacheKey)) {
+      return workflowCache.get(cacheKey) ?? null;
     }
-    return currentNode.transitions.some((transition) => {
-      if (!transition.allowedActors.includes('operator')) {
-        return false;
+    const workflow = await this.findSessionWorkflow(session);
+    workflowCache.set(cacheKey, workflow);
+    return workflow;
+  }
+
+  private async buildCompactTenantSnapshot(
+    auth: KinetikAuthContext,
+    reason: 'initial' | 'truncated',
+    mode: 'admin' | 'operator',
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+    isClosed: () => boolean,
+  ): Promise<KinetikStreamEvent | null> {
+    const compactSessions: Array<Record<string, unknown>> = [];
+    let hasMore = false;
+
+    if (mode === 'admin') {
+      const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+        limit: SNAPSHOT_SESSION_LIMIT,
+      });
+      if (isClosed()) {
+        return null;
       }
-      if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
-        return true;
+      for (const session of page.sessions) {
+        compactSessions.push(toCompactSessionSummary(session));
       }
-      const targetNode = workflow.states[transition.target];
-      return Boolean(
-        targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'),
-      );
+      hasMore = page.nextCursor !== null;
+    } else {
+      let pageCursor: string | undefined;
+      for (let scan = 0; scan < SNAPSHOT_MAX_PAGE_SCANS; scan += 1) {
+        if (isClosed()) {
+          return null;
+        }
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          limit: SNAPSHOT_SESSION_LIMIT,
+          cursor: pageCursor,
+        });
+        for (const session of page.sessions) {
+          if (isClosed()) {
+            return null;
+          }
+          if (await this.canAccessSession(auth, session, 'stream', workflowCache)) {
+            if (compactSessions.length < SNAPSHOT_SESSION_LIMIT) {
+              compactSessions.push(toCompactSessionSummary(session));
+            } else {
+              hasMore = true;
+              break;
+            }
+          }
+        }
+        if (hasMore || page.nextCursor === null) {
+          break;
+        }
+        if (scan === SNAPSHOT_MAX_PAGE_SCANS - 1) {
+          hasMore = true;
+        }
+        pageCursor = page.nextCursor;
+      }
+    }
+
+    if (isClosed()) {
+      return null;
+    }
+    return {
+      id: this.generateId('evt'),
+      type: 'tenant.snapshot',
+      tenantId: auth.tenantId,
+      sessionId: '*',
+      timestamp: this.now(),
+      data: {
+        reason,
+        truncated: reason === 'truncated',
+        sessions: compactSessions,
+        hasMore,
+      },
+    };
+  }
+
+  private async filterOperatorStreamEvent(
+    auth: KinetikAuthContext,
+    event: KinetikStreamEvent,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+  ): Promise<KinetikStreamEvent | null> {
+    if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
+      return null;
+    }
+    const session = await this.config.storage.getSessionById(auth.tenantId, event.sessionId);
+    if (!session) {
+      return null;
+    }
+    const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
+    if (allowed) {
+      return {
+        ...event,
+        data: stripClientSecret(event.data) as Record<string, unknown>,
+      };
+    }
+
+    if (
+      event.type === 'session.transitioned' &&
+      this.config.operatorSessionAccess !== 'tenant_wide' &&
+      !this.config.authorizeSession &&
+      typeof event.data.fromState === 'string' &&
+      typeof event.data.toState === 'string'
+    ) {
+      const workflow = await this.resolveWorkflowCached(session, workflowCache);
+      const fromClaimable = isStateClaimableByOperator(workflow, event.data.fromState);
+      const toClaimable = isStateClaimableByOperator(workflow, event.data.toState);
+      if (fromClaimable && (!toClaimable || hasExecutedAssignOperator(event.data))) {
+        return {
+          id: event.id,
+          type: 'session.unavailable',
+          tenantId: event.tenantId,
+          sessionId: event.sessionId,
+          timestamp: event.timestamp,
+          data: {
+            sessionId: event.sessionId,
+            fromState: event.data.fromState,
+            toState: event.data.toState,
+          },
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private createTenantSseStream(
+    c: AppContext,
+    auth: KinetikAuthContext,
+    mode: 'admin' | 'operator',
+  ): Response {
+    const allowedTypes = parseEventTypesQuery(c.req.query('types'));
+    const lastEventId = c.req.header('Last-Event-ID')?.trim() || undefined;
+    const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+
+    return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+      let closed = false;
+      let phase: 'buffering' | 'live' = 'buffering';
+      const bufferedLive: KinetikStreamEvent[] = [];
+      const seenIds = new Set<string>();
+      const workflowCache = new Map<string, CheckoutWorkflow | null>();
+      const operatorQueue: KinetikStreamEvent[] = [];
+      let operatorDraining = false;
+
+      const matchesFilter = (event: KinetikStreamEvent): boolean =>
+        !allowedTypes || allowedTypes.has(event.type);
+
+      const processOperatorQueue = async () => {
+        if (operatorDraining || closed) {
+          return;
+        }
+        operatorDraining = true;
+        try {
+          while (!closed && operatorQueue.length > 0) {
+            const next = operatorQueue.shift();
+            if (!next) {
+              continue;
+            }
+            let outgoing: KinetikStreamEvent | null = null;
+            try {
+              outgoing = await this.filterOperatorStreamEvent(auth, next, workflowCache);
+            } catch {
+              // Fail closed on lookup failures so unauthorized data is never emitted.
+              outgoing = null;
+            }
+            if (closed || !outgoing || !matchesFilter(outgoing)) {
+              continue;
+            }
+            writer.sendEvent(outgoing);
+          }
+        } finally {
+          operatorDraining = false;
+          if (!closed && operatorQueue.length > 0) {
+            void processOperatorQueue();
+          }
+        }
+      };
+
+      const dispatchEvent = (event: KinetikStreamEvent) => {
+        if (closed) {
+          return;
+        }
+        if (mode === 'admin') {
+          if (matchesFilter(event)) {
+            writer.sendEvent(event);
+          }
+          return;
+        }
+        operatorQueue.push(event);
+        void processOperatorQueue();
+      };
+
+      // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
+      const unsubBus = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+        if (closed) {
+          return;
+        }
+        if (phase === 'buffering') {
+          bufferedLive.push(event);
+          return;
+        }
+        dispatchEvent(event);
+      });
+
+      writer.sendComment('connected');
+
+      void (async () => {
+        try {
+          if (lastEventId) {
+            let replay: { events: KinetikStreamEvent[]; truncated: boolean } = {
+              events: [],
+              truncated: true,
+            };
+            if (typeof this.config.eventBus.listTenantEventsAfter === 'function') {
+              try {
+                replay = await this.config.eventBus.listTenantEventsAfter(
+                  auth.tenantId,
+                  lastEventId,
+                );
+              } catch {
+                replay = { events: [], truncated: true };
+              }
+            }
+            if (closed) {
+              return;
+            }
+            if (replay.truncated) {
+              const snapshot = await this.buildCompactTenantSnapshot(
+                auth,
+                'truncated',
+                mode,
+                workflowCache,
+                () => closed,
+              );
+              if (closed || !snapshot) {
+                return;
+              }
+              writer.sendEvent(snapshot);
+            } else {
+              for (const event of replay.events) {
+                if (closed) {
+                  return;
+                }
+                if (seenIds.has(event.id)) {
+                  continue;
+                }
+                seenIds.add(event.id);
+                dispatchEvent(event);
+              }
+            }
+          } else {
+            const snapshot = await this.buildCompactTenantSnapshot(
+              auth,
+              'initial',
+              mode,
+              workflowCache,
+              () => closed,
+            );
+            if (closed || !snapshot) {
+              return;
+            }
+            writer.sendEvent(snapshot);
+          }
+
+          while (!closed && bufferedLive.length > 0) {
+            const batch = bufferedLive.splice(0, bufferedLive.length);
+            for (const event of batch) {
+              if (seenIds.has(event.id)) {
+                continue;
+              }
+              seenIds.add(event.id);
+              dispatchEvent(event);
+            }
+          }
+          phase = 'live';
+          seenIds.clear();
+        } catch {
+          // Swallow stream initialization failures after disconnect/errors without unhandled rejections.
+        }
+      })();
+
+      return () => {
+        closed = true;
+        bufferedLive.length = 0;
+        operatorQueue.length = 0;
+        seenIds.clear();
+        unsubBus();
+      };
     });
   }
 
@@ -2943,28 +3325,21 @@ export class Kinetik {
         );
       }
 
-      const typesRaw = c.req.query('types')?.trim();
-      const allowedTypes = typesRaw
-        ? new Set(
-            typesRaw
-              .split(',')
-              .map((entry) => entry.trim())
-              .filter((entry) => entry.length > 0),
-          )
-        : null;
-      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+      return this.createTenantSseStream(c, auth, 'admin');
+    });
 
-      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
-        const unsub = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
-          if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
-            return;
-          }
-          writer.sendEvent(event);
-        });
+    // Real-time isolated Server-Sent Events stream for operators (and back-office roles)
+    this.app.get('/v1/operator/events/stream', async (c) => {
+      const auth = c.get('auth');
+      if (auth.role !== 'operator' && !isBackOfficeRole(auth.role)) {
+        throw new HttpError(
+          403,
+          'OPERATOR_REQUIRED',
+          'This endpoint requires the operator, admin, or system role',
+        );
+      }
 
-        writer.sendComment('connected');
-        return unsub;
-      });
+      return this.createTenantSseStream(c, auth, 'operator');
     });
   }
 }

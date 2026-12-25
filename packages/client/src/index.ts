@@ -75,6 +75,7 @@ export type {
   SessionQuoteSummary,
   SessionSubscription,
   StreamConnectionState,
+  StreamOperatorEventsOptions,
   StreamSessionOptions,
   StreamTenantEventsOptions,
   SweepResponse,

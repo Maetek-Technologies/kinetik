@@ -1,18 +1,50 @@
-import type { EventBusAdapter, EventSubscriber, KinetikStreamEvent } from '@maetek/kinetik-core';
+import type {
+  EventBusAdapter,
+  EventSubscriber,
+  KinetikStreamEvent,
+  ListTenantEventsAfterOptions,
+  ListTenantEventsAfterResult,
+} from '@maetek/kinetik-core';
 import { deepClone } from './clone';
+
+const DEFAULT_MAX_RETAINED_EVENTS = 2000;
+
+export interface MemoryEventBusAdapterOptions {
+  /** Maximum number of events retained per tenant for replay. Default: `2000`. */
+  maxRetainedEvents?: number;
+}
 
 function channelKey(tenantId: string, sessionId: string): string {
   return `${encodeURIComponent(tenantId)}:${encodeURIComponent(sessionId)}`;
 }
 
 export class MemoryEventBusAdapter implements EventBusAdapter {
+  private readonly maxRetainedEvents: number;
   private readonly subscribers = new Map<string, Set<EventSubscriber>>();
   private readonly tenantSubscribers = new Map<string, Set<EventSubscriber>>();
-  private readonly events: KinetikStreamEvent[] = [];
+  private readonly tenantEvents = new Map<string, KinetikStreamEvent[]>();
+
+  constructor(options: MemoryEventBusAdapterOptions = {}) {
+    const maxRetainedEvents = options.maxRetainedEvents ?? DEFAULT_MAX_RETAINED_EVENTS;
+    if (!Number.isInteger(maxRetainedEvents) || maxRetainedEvents < 0) {
+      throw new RangeError('maxRetainedEvents must be a non-negative integer');
+    }
+    this.maxRetainedEvents = maxRetainedEvents;
+  }
 
   async publish(event: KinetikStreamEvent): Promise<void> {
     const cloned = deepClone(event);
-    this.events.push(cloned);
+    if (this.maxRetainedEvents > 0) {
+      let bucket = this.tenantEvents.get(cloned.tenantId);
+      if (!bucket) {
+        bucket = [];
+        this.tenantEvents.set(cloned.tenantId, bucket);
+      }
+      bucket.push(cloned);
+      if (bucket.length > this.maxRetainedEvents) {
+        bucket.splice(0, bucket.length - this.maxRetainedEvents);
+      }
+    }
 
     const listeners = this.subscribers.get(channelKey(cloned.tenantId, cloned.sessionId));
     if (listeners && listeners.size > 0) {
@@ -88,23 +120,59 @@ export class MemoryEventBusAdapter implements EventBusAdapter {
     };
   }
 
+  async listTenantEventsAfter(
+    tenantId: string,
+    lastEventId: string,
+    options?: ListTenantEventsAfterOptions,
+  ): Promise<ListTenantEventsAfterResult> {
+    if (this.maxRetainedEvents === 0) {
+      return { events: [], truncated: true };
+    }
+    const bucket = this.tenantEvents.get(tenantId);
+    if (!bucket || bucket.length === 0) {
+      return { events: [], truncated: true };
+    }
+
+    let anchorIndex = -1;
+    for (let i = bucket.length - 1; i >= 0; i -= 1) {
+      if (bucket[i]?.id === lastEventId) {
+        anchorIndex = i;
+        break;
+      }
+    }
+    if (anchorIndex === -1) {
+      return { events: [], truncated: true };
+    }
+
+    const after = bucket.slice(anchorIndex + 1);
+    if (options?.limit !== undefined) {
+      const limit = Math.max(0, Math.floor(options.limit));
+      if (after.length > limit) {
+        return {
+          events: after.slice(0, limit).map((event) => deepClone(event)),
+          truncated: true,
+        };
+      }
+    }
+    return {
+      events: after.map((event) => deepClone(event)),
+      truncated: false,
+    };
+  }
+
   getPublishedEvents(tenantId?: string, sessionId?: string): KinetikStreamEvent[] {
-    return this.events
-      .filter((event) => {
-        if (tenantId !== undefined && event.tenantId !== tenantId) {
-          return false;
-        }
-        if (sessionId !== undefined && event.sessionId !== sessionId) {
-          return false;
-        }
-        return true;
-      })
+    const source =
+      tenantId !== undefined
+        ? (this.tenantEvents.get(tenantId) ?? [])
+        : Array.from(this.tenantEvents.values()).flat();
+    return source
+      .filter((event) => sessionId === undefined || event.sessionId === sessionId)
       .map((event) => deepClone(event));
   }
 
   clear(): void {
     this.subscribers.clear();
     this.tenantSubscribers.clear();
-    this.events.length = 0;
+    this.tenantEvents.clear();
   }
 }

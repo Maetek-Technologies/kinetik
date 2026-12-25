@@ -348,8 +348,10 @@ export interface PaymentAdapter {
 
 export type KinetikStreamEventType =
   | 'session.snapshot'
+  | 'tenant.snapshot'
   | 'session.created'
   | 'session.transitioned'
+  | 'session.unavailable'
   | 'session.telemetry'
   | 'dispatch.requested'
   | 'payment.updated'
@@ -366,8 +368,28 @@ export interface KinetikStreamEvent {
 
 export type EventSubscriber = (event: KinetikStreamEvent) => void;
 
+export interface ListTenantEventsAfterOptions {
+  /** Maximum number of subsequent events to return before marking `truncated: true`. */
+  limit?: number;
+}
+
+export interface ListTenantEventsAfterResult {
+  events: KinetikStreamEvent[];
+  /** `true` when `lastEventId` is unknown/evicted, replay is unsupported, or `limit` cut off later events. */
+  truncated: boolean;
+}
+
 export interface EventBusAdapter {
   publish(event: KinetikStreamEvent): Promise<void>;
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void;
   subscribeTenant(tenantId: string, handler: EventSubscriber): () => void;
+  /**
+   * Optional replay hook returning all tenant events strictly after `lastEventId` in publish order.
+   * Adapters that cannot guarantee gap-free replay must return `{ events: [], truncated: true }`.
+   */
+  listTenantEventsAfter?(
+    tenantId: string,
+    lastEventId: string,
+    options?: ListTenantEventsAfterOptions,
+  ): Promise<ListTenantEventsAfterResult>;
 }

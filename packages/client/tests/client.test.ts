@@ -605,21 +605,86 @@ describe('@maetek/kinetik-client', () => {
     dispatchSub.close();
     await Promise.all([allSub.done, dispatchSub.done]);
 
-    expect(new Set(allTenantEvents.map((e) => e.sessionId))).toEqual(
+    expect(allTenantEvents[0]?.type).toBe('tenant.snapshot');
+    const liveTenantEvents = allTenantEvents.filter((e) => e.type !== 'tenant.snapshot');
+    expect(new Set(liveTenantEvents.map((e) => e.sessionId))).toEqual(
       new Set([s1.session.id, s2.session.id]),
     );
-    expect(allTenantEvents.map((e) => e.type)).toContain('payment.updated');
-    expect(allTenantEvents.map((e) => e.type)).toContain('dispatch.requested');
-    expect(allTenantEvents.map((e) => e.type)).toContain('session.transitioned');
-    expect(allTenantEvents.map((e) => e.type)).toContain('session.telemetry');
+    expect(liveTenantEvents.map((e) => e.type)).toContain('payment.updated');
+    expect(liveTenantEvents.map((e) => e.type)).toContain('dispatch.requested');
+    expect(liveTenantEvents.map((e) => e.type)).toContain('session.transitioned');
+    expect(liveTenantEvents.map((e) => e.type)).toContain('session.telemetry');
 
-    expect(dispatchOnlyEvents).toHaveLength(2);
-    expect(dispatchOnlyEvents.map((e) => e.sessionId)).toEqual([s1.session.id, s2.session.id]);
-    expect(dispatchOnlyEvents.every((e) => e.type === 'dispatch.requested')).toBe(true);
+    expect(dispatchOnlyEvents[0]?.type).toBe('tenant.snapshot');
+    const liveDispatchEvents = dispatchOnlyEvents.filter((e) => e.type !== 'tenant.snapshot');
+    expect(liveDispatchEvents).toHaveLength(2);
+    expect(liveDispatchEvents.map((e) => e.sessionId)).toEqual([s1.session.id, s2.session.id]);
+    expect(liveDispatchEvents.every((e) => e.type === 'dispatch.requested')).toBe(true);
 
     // Non-admin callers receive 403 error callback on subscribeTenantEvents
     const customerErrors: unknown[] = [];
     const forbiddenSub = customer.subscribeTenantEvents({
+      maxRetries: 0,
+      onEvent: () => {},
+      onError: (err) => customerErrors.push(err),
+    });
+    await forbiddenSub.done;
+    expect(customerErrors).toHaveLength(1);
+    expect(customerErrors[0]).toBeInstanceOf(KinetikClientError);
+    expect((customerErrors[0] as KinetikClientError).status).toBe(403);
+  });
+
+  it('streams isolated operator events and redacted session.unavailable via subscribeOperatorEvents', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const operatorEvents: KinetikStreamEvent[] = [];
+    const opSub = operator.subscribeOperatorEvents({
+      onEvent: (event) => operatorEvents.push(event),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    const q1 = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 2 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const s1 = await customer.createSession({ quoteId: q1.quote.id });
+    await customer.dispatchEvent(s1.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card_1' },
+    });
+
+    // Another operator (admin simulating rival assignment via workflow) or claim by operator
+    await operator.dispatchEvent(s1.session.id, { event: 'CLAIM' });
+    await operator.publishTelemetry(s1.session.id, {
+      coordinates: PICKUP,
+      speedKmh: 30,
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    opSub.close();
+    await opSub.done;
+
+    expect(operatorEvents[0]?.type).toBe('tenant.snapshot');
+    expect(
+      operatorEvents.some((e) => e.type === 'dispatch.requested' && e.sessionId === s1.session.id),
+    ).toBe(true);
+    expect(
+      operatorEvents.some((e) => e.type === 'session.telemetry' && e.sessionId === s1.session.id),
+    ).toBe(true);
+
+    // Customers receive 403 on subscribeOperatorEvents
+    const customerErrors: unknown[] = [];
+    const forbiddenSub = customer.subscribeOperatorEvents({
       maxRetries: 0,
       onEvent: () => {},
       onError: (err) => customerErrors.push(err),

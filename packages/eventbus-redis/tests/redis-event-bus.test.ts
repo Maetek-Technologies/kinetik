@@ -13,10 +13,12 @@ import {
   type RedisEventBusErrorContext,
   type RedisMessageListener,
   type RedisPublisherLike,
+  type RedisStreamEntry,
   type RedisSubscriberLike,
   createNodeRedisSubscriberAdapter,
   formatRedisEventChannel,
   formatRedisTenantEventChannel,
+  formatRedisTenantStreamKey,
 } from '../src';
 
 interface MockSubscriberEntry {
@@ -652,5 +654,136 @@ describe('@maetek/kinetik-eventbus-redis', () => {
 
     await busA.close();
     await busB.close();
+  });
+
+  it('replays events via Redis Streams when xadd/xrange are supported and respects maxStreamLength', async () => {
+    const broker = new MockRedisBroker();
+    const streams = new Map<string, RedisStreamEntry[]>();
+    const callOrder: string[] = [];
+    let seq = 0;
+
+    const createStreamPublisher = () => {
+      const base = broker.createPublisher();
+      const publish = vi.fn(async (channel: string, message: string) => {
+        callOrder.push(`publish:${channel}`);
+        return base.publish(channel, message);
+      });
+      const xadd = vi.fn(async (key: string, ...args: Array<string | number>) => {
+        callOrder.push(`xadd:${key}`);
+        let cursor = 0;
+        let maxLen: number | undefined;
+        if (args[cursor] === 'MAXLEN') {
+          cursor += 1;
+          if (args[cursor] === '~' || args[cursor] === '=') {
+            cursor += 1;
+          }
+          maxLen = Number(args[cursor]);
+          cursor += 1;
+        }
+        if (args[cursor] === '*') {
+          cursor += 1;
+        }
+        const fields = args.slice(cursor).map(String);
+        const id = `1735000000000-${++seq}`;
+        const list = streams.get(key) ?? [];
+        list.push([id, fields]);
+        if (maxLen !== undefined && maxLen >= 0 && list.length > maxLen) {
+          list.splice(0, list.length - maxLen);
+        }
+        streams.set(key, list);
+        return id;
+      });
+      const xrange = vi.fn(async (key: string, _start: string, _end: string) => {
+        return [...(streams.get(key) ?? [])];
+      });
+      return { ...base, publish, xadd, xrange };
+    };
+
+    const pubA = createStreamPublisher();
+    const busA = new RedisEventBusAdapter({
+      publisher: pubA,
+      subscriber: broker.createIoRedisSubscriber().client,
+      channelPrefix: 'kinetik:events',
+      maxStreamLength: 3,
+    });
+    const busB = new RedisEventBusAdapter({
+      publisher: createStreamPublisher(),
+      subscriber: broker.createIoRedisSubscriber().client,
+      channelPrefix: 'kinetik:events',
+      maxStreamLength: 3,
+    });
+
+    const streamKey = formatRedisTenantStreamKey('kinetik:events', 'tnt:stream');
+    expect(streamKey).toBe('kinetik:events:stream:tenant:tnt%3Astream');
+
+    for (let i = 1; i <= 4; i += 1) {
+      await busA.publish(
+        makeEvent({
+          id: `evt_s_${i}`,
+          tenantId: 'tnt:stream',
+          sessionId: 'sess_1',
+          type: 'session.telemetry',
+          data: { seq: i },
+        }),
+      );
+    }
+
+    // xadd runs before publish for the first event so Pub/Sub consumers never race stream persistence
+    expect(callOrder[0]).toBe(`xadd:${streamKey}`);
+    expect(callOrder[1]?.startsWith('publish:')).toBe(true);
+
+    // Instance B can replay across instances from the shared Redis stream
+    expect(await busB.listTenantEventsAfter('tnt:stream', 'evt_s_1')).toEqual({
+      events: [],
+      truncated: true,
+    });
+    const replay = await busB.listTenantEventsAfter('tnt:stream', 'evt_s_2');
+    expect(replay.truncated).toBe(false);
+    expect(replay.events.map((e) => e.id)).toEqual(['evt_s_3', 'evt_s_4']);
+
+    const limited = await busB.listTenantEventsAfter('tnt:stream', 'evt_s_2', { limit: 1 });
+    expect(limited.truncated).toBe(true);
+    expect(limited.events.map((e) => e.id)).toEqual(['evt_s_3']);
+
+    expect(await busB.listTenantEventsAfter('tnt:stream', 'evt_s_4')).toEqual({
+      events: [],
+      truncated: false,
+    });
+
+    // Reject spoofed cross-tenant entry injected into stream
+    const list = streams.get(streamKey) ?? [];
+    list.push([
+      `1735000000000-${++seq}`,
+      [
+        'eventId',
+        'evt_spoof',
+        'event',
+        JSON.stringify(makeEvent({ id: 'evt_spoof', tenantId: 'tnt:other' })),
+      ],
+    ]);
+    streams.set(streamKey, list);
+    expect(await busB.listTenantEventsAfter('tnt:stream', 'evt_s_3')).toEqual({
+      events: [],
+      truncated: true,
+    });
+
+    await busA.close();
+    await busB.close();
+  });
+
+  it('returns truncated: true from listTenantEventsAfter when publisher is Pub/Sub-only', async () => {
+    const broker = new MockRedisBroker();
+    const bus = new RedisEventBusAdapter({
+      publisher: broker.createPublisher(),
+      subscriber: broker.createIoRedisSubscriber().client,
+    });
+
+    await bus.publish(makeEvent({ id: 'evt_ps_1', tenantId: 'tnt_ps' }));
+    expect(await bus.listTenantEventsAfter('tnt_ps', 'evt_ps_1')).toEqual({
+      events: [],
+      truncated: true,
+    });
+
+    await bus.close();
   });
 });

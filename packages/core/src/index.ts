@@ -232,6 +232,8 @@ export type {
   ListCustomersOptions,
   ListProductsOptions,
   ListSessionsOptions,
+  ListTenantEventsAfterOptions,
+  ListTenantEventsAfterResult,
   PaymentAdapter,
   PaymentCustomerRecord,
   PaymentIntentRecord,
