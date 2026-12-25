@@ -159,7 +159,10 @@ const workflow: CheckoutWorkflow = {
 
 function createHarness() {
   const storage = new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+  const payments = new MemoryPaymentAdapter({
+    now: () => '2026-12-22T08:00:00Z',
+    autoIncrementAuthorization: true,
+  });
   const eventBus = new MemoryEventBusAdapter();
   const users: Record<string, KinetikAuthContext> = {
     tok_admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
@@ -473,6 +476,16 @@ describe('@maetek/kinetik-client', () => {
 
     const unlinked = await adminClient.admin.unlinkCustomerIdentity('u_cust', 'clerk', 'clerk_123');
     expect(unlinked.identities.some((id) => id.provider === 'clerk')).toBe(false);
+
+    const ensuredSelf = await customerClient.ensurePaymentCustomer();
+    expect(ensuredSelf.provider).toBe('memory');
+    expect(ensuredSelf.paymentCustomerId).toBe(`cus_mem_${TENANT_ID}_u_cust`);
+    expect(ensuredSelf.customer.paymentCustomers).toEqual({
+      memory: `cus_mem_${TENANT_ID}_u_cust`,
+    });
+
+    const ensuredAdmin = await adminClient.admin.ensurePaymentCustomer('u_cust');
+    expect(ensuredAdmin.paymentCustomerId).toBe(ensuredSelf.paymentCustomerId);
   });
 
   it('estimates quotes without auth token or when getAuthToken returns null', async () => {

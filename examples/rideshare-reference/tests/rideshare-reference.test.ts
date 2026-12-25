@@ -6,10 +6,12 @@ import {
   DOWNTOWN_PICKUP,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
+  metrorideDemoCustomer,
 } from '../src/index';
 
 describe('MetroRide reference app', () => {
   it('completes both Standard off-peak and XL peak-hour two-sided flows via @maetek/kinetik-client', async () => {
+    expect(metrorideDemoCustomer.paymentCustomers).toEqual({});
     let now = '2026-12-22T18:00:00Z';
     const { kinetik, payments } = await createMetroRideApp({
       now: () => now,

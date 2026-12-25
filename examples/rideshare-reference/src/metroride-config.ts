@@ -47,9 +47,7 @@ export const metrorideDemoCustomer: Customer = {
   attributes: {
     loyaltyTier: 'gold',
   },
-  paymentCustomers: {
-    stripe: 'cus_metroride_demo_rider',
-  },
+  paymentCustomers: {},
   savedAddresses: [
     {
       id: 'addr_home',

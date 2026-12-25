@@ -39,6 +39,10 @@ import {
 } from '@maetek/kinetik-core';
 import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
+import {
+  ensureStoredPaymentCustomer,
+  findExistingPaymentCustomer,
+} from './services/effect-executor';
 import { trackedSku } from './services/inventory';
 import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
@@ -85,6 +89,23 @@ async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
     throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
   }
   return body;
+}
+
+async function readOptionalJsonBody(c: AppContext): Promise<Record<string, unknown>> {
+  const rawText = await c.req.text();
+  if (rawText.trim().length === 0) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
+  }
+  return parsed;
 }
 
 function success<T>(data: T): ApiSuccessEnvelope<T> {
@@ -462,6 +483,46 @@ export class Kinetik {
       throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
     }
     return stock;
+  }
+
+  private async ensureCustomerPaymentProfile(
+    tenantId: string,
+    customerId: string,
+    existing: Customer | null,
+    options: {
+      createIfMissing: boolean;
+      defaultIdentities?: Customer['identities'];
+      idempotencyKey?: string;
+    },
+  ): Promise<{ customer: Customer; provider: string; paymentCustomerId: string }> {
+    if (existing) {
+      const found = findExistingPaymentCustomer(existing.paymentCustomers);
+      if (found) {
+        return {
+          customer: existing,
+          provider: found.provider,
+          paymentCustomerId: found.paymentCustomerId,
+        };
+      }
+    }
+    if (!this.config.payments.ensureCustomer) {
+      throw new HttpError(
+        501,
+        'PAYMENT_CUSTOMER_UNSUPPORTED',
+        'The payment adapter does not support customer provisioning',
+      );
+    }
+    return ensureStoredPaymentCustomer({
+      tenantId,
+      customerId,
+      existingCustomer: existing,
+      createCustomerIfMissing: options.createIfMissing,
+      defaultIdentities: options.defaultIdentities,
+      idempotencyKey: options.idempotencyKey,
+      nowIso: this.now(),
+      storage: this.config.storage,
+      payments: this.config.payments,
+    });
   }
 
   private requireUnlocked(session: CheckoutSession): void {
@@ -871,9 +932,18 @@ export class Kinetik {
         pending.lastFailure !== 'definitive' &&
         (awaitedId === undefined || awaitedId === event?.paymentIntentId)
       ) {
+        if (this.runner.isLeased(pending)) {
+          return c.json(success({ received: true, status: 'already_in_progress' }));
+        }
         try {
           await this.finishPending(session, pending);
         } catch (error) {
+          if (
+            error instanceof HttpError &&
+            (error.code === 'TRANSITION_IN_PROGRESS' || error.code === 'SESSION_CONFLICT')
+          ) {
+            return c.json(success({ received: true, status: 'already_in_progress' }));
+          }
           // A certain outcome, such as a failed payment, is recorded. The provider retries the rest.
           if (!(error instanceof KinetikError) || error.code === 'PAYMENT_INDETERMINATE') {
             throw error;
@@ -1593,6 +1663,33 @@ export class Kinetik {
       return c.json(success({ customer: saved }));
     });
 
+    this.app.post('/v1/customers/me/payment-customer', async (c) => {
+      const auth = c.get('auth');
+      await readOptionalJsonBody(c);
+      const customerId = auth.customerId ?? auth.userId;
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!existing && auth.role !== 'customer') {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      if (existing?.status === 'suspended') {
+        throw new HttpError(403, 'CUSTOMER_SUSPENDED', `Customer "${customerId}" is suspended`);
+      }
+      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
+        createIfMissing: auth.role === 'customer',
+        defaultIdentities: auth.identity
+          ? [
+              {
+                provider: auth.identity.provider,
+                subject: auth.identity.subject,
+                linkedAt: this.now(),
+              },
+            ]
+          : [],
+        idempotencyKey: c.req.header('Idempotency-Key'),
+      });
+      return c.json(success(ensured));
+    });
+
     // Admin customer & multi-IdP identity linking routes
     this.app.get('/v1/admin/customers', async (c) => {
       const auth = c.get('auth');
@@ -1733,6 +1830,22 @@ export class Kinetik {
         subject,
       );
       return c.json(success({ customer }));
+    });
+
+    this.app.post('/v1/admin/customers/:customerId/payment-customer', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      await readOptionalJsonBody(c);
+      const customerId = c.req.param('customerId');
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!existing) {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
+        createIfMissing: false,
+        idempotencyKey: c.req.header('Idempotency-Key'),
+      });
+      return c.json(success(ensured));
     });
 
     // Session retrieval

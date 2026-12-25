@@ -1,10 +1,12 @@
 import {
   type CheckoutSession,
   type CurrencyCode,
+  type Customer,
   type EventBusAdapter,
   KinetikError,
   KinetikWorkflowError,
   type PaymentAdapter,
+  type PaymentCustomerRecord,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
   type SessionPaymentEntry,
@@ -77,6 +79,147 @@ function asString(value: unknown): string | undefined {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Resolves an already-stored PSP customer reference from `Customer.paymentCustomers`. */
+export function findExistingPaymentCustomer(
+  paymentCustomers: Record<string, string> | undefined,
+): PaymentCustomerRecord | null {
+  if (!paymentCustomers) {
+    return null;
+  }
+  if (typeof paymentCustomers.stripe === 'string' && paymentCustomers.stripe.length > 0) {
+    return { provider: 'stripe', paymentCustomerId: paymentCustomers.stripe };
+  }
+  if (typeof paymentCustomers.default === 'string' && paymentCustomers.default.length > 0) {
+    return { provider: 'default', paymentCustomerId: paymentCustomers.default };
+  }
+  for (const [provider, id] of Object.entries(paymentCustomers)) {
+    if (typeof id === 'string' && id.length > 0) {
+      return { provider, paymentCustomerId: id };
+    }
+  }
+  return null;
+}
+
+export interface EnsureStoredPaymentCustomerInput {
+  tenantId: string;
+  customerId: string;
+  existingCustomer: Customer | null;
+  createCustomerIfMissing: boolean;
+  defaultIdentities?: Customer['identities'];
+  idempotencyKey?: string;
+  nowIso: string;
+  storage: StorageAdapter;
+  payments: PaymentAdapter;
+}
+
+export interface EnsureStoredPaymentCustomerResult {
+  customer: Customer;
+  provider: string;
+  paymentCustomerId: string;
+}
+
+/**
+ * Returns an existing entry from `Customer.paymentCustomers` or provisions one via
+ * `payments.ensureCustomer` and persists it on the stored `Customer`.
+ */
+export async function ensureStoredPaymentCustomer(
+  input: EnsureStoredPaymentCustomerInput,
+): Promise<EnsureStoredPaymentCustomerResult> {
+  const {
+    tenantId,
+    customerId,
+    existingCustomer,
+    createCustomerIfMissing,
+    defaultIdentities,
+    idempotencyKey,
+    nowIso,
+    storage,
+    payments,
+  } = input;
+
+  if (existingCustomer) {
+    const existingMatch = findExistingPaymentCustomer(existingCustomer.paymentCustomers);
+    if (existingMatch) {
+      return {
+        customer: existingCustomer,
+        provider: existingMatch.provider,
+        paymentCustomerId: existingMatch.paymentCustomerId,
+      };
+    }
+  }
+
+  if (!existingCustomer && !createCustomerIfMissing) {
+    throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`, {
+      customerId,
+    });
+  }
+
+  if (!payments.ensureCustomer) {
+    throw new KinetikError(
+      'PAYMENT_CONFIGURATION_ERROR',
+      'The payment adapter does not implement ensureCustomer',
+    );
+  }
+
+  const baseCustomer: Customer = existingCustomer ?? {
+    id: customerId,
+    tenantId,
+    status: 'active',
+    profile: {},
+    identities: defaultIdentities ?? [],
+    attributes: {},
+    paymentCustomers: {},
+    savedAddresses: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const email =
+    baseCustomer.profile.email ??
+    baseCustomer.identities.find(
+      (identity) => typeof identity.email === 'string' && identity.email.length > 0,
+    )?.email;
+  const name = baseCustomer.profile.displayName;
+  const phone = baseCustomer.profile.phone;
+  const effectiveIdempotencyKey = idempotencyKey
+    ? `ensure_customer:${tenantId}:${customerId}:${idempotencyKey}`
+    : `ensure_customer:${tenantId}:${customerId}`;
+
+  const ensured = await payments.ensureCustomer({
+    tenantId,
+    customerId,
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+    ...(phone ? { phone } : {}),
+    idempotencyKey: effectiveIdempotencyKey,
+  });
+
+  const latest = (await storage.getCustomerById(tenantId, customerId)) ?? baseCustomer;
+  const existingForProvider = latest.paymentCustomers[ensured.provider];
+  if (typeof existingForProvider === 'string' && existingForProvider.length > 0) {
+    return {
+      customer: latest,
+      provider: ensured.provider,
+      paymentCustomerId: existingForProvider,
+    };
+  }
+
+  const updated: Customer = {
+    ...latest,
+    paymentCustomers: {
+      ...latest.paymentCustomers,
+      [ensured.provider]: ensured.paymentCustomerId,
+    },
+    updatedAt: nowIso,
+  };
+  const saved = await storage.saveCustomer(tenantId, updated);
+  return {
+    customer: saved,
+    provider: ensured.provider,
+    paymentCustomerId: ensured.paymentCustomerId,
+  };
 }
 
 const REFUND_PROGRESS_KEY = '__kinetikRefundProgress';
@@ -415,6 +558,40 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   );
   const hasReservation = () => context.inventoryReserved === true;
 
+  const resolvePaymentCustomerId = async (
+    effectParams: Record<string, unknown> | undefined,
+    skipAutoProvision: boolean,
+  ): Promise<string | undefined> => {
+    let paymentCustomerId = asString(context.paymentCustomerId);
+    let storedCustomer: Customer | null = null;
+    if (!paymentCustomerId && input.session.customerId) {
+      storedCustomer = await storage.getCustomerById(tenantId, input.session.customerId);
+      paymentCustomerId = findExistingPaymentCustomer(
+        storedCustomer?.paymentCustomers,
+      )?.paymentCustomerId;
+    }
+    if (
+      !paymentCustomerId &&
+      !skipAutoProvision &&
+      payments.ensureCustomer &&
+      input.session.customerId &&
+      effectParams?.autoProvisionCustomer !== false &&
+      storedCustomer?.status !== 'suspended'
+    ) {
+      const ensured = await ensureStoredPaymentCustomer({
+        tenantId,
+        customerId: input.session.customerId,
+        existingCustomer: storedCustomer,
+        createCustomerIfMissing: true,
+        nowIso: input.now(),
+        storage,
+        payments,
+      });
+      paymentCustomerId = ensured.paymentCustomerId;
+    }
+    return paymentCustomerId;
+  };
+
   for (let offset = 0; offset < effects.length; offset += 1) {
     const effect = effects[offset];
     const i = firstEffectIndex + offset;
@@ -441,14 +618,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        let paymentCustomerId = asString(context.paymentCustomerId);
-        if (!paymentCustomerId && input.session.customerId) {
-          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
-          paymentCustomerId =
-            customer?.paymentCustomers.stripe ??
-            customer?.paymentCustomers.default ??
-            Object.values(customer?.paymentCustomers ?? {})[0];
-        }
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
 
         let holdBufferPercent = 0;
         if (effect.params?.holdBufferPercent !== undefined) {
@@ -682,14 +855,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
-        let paymentCustomerId = asString(context.paymentCustomerId);
-        if (!paymentCustomerId && input.session.customerId) {
-          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
-          paymentCustomerId =
-            customer?.paymentCustomers.stripe ??
-            customer?.paymentCustomers.default ??
-            Object.values(customer?.paymentCustomers ?? {})[0];
-        }
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
 
         const capture = () =>
           payments.capture({
@@ -800,14 +969,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
 
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
-        let paymentCustomerId = asString(context.paymentCustomerId);
-        if (!paymentCustomerId && input.session.customerId) {
-          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
-          paymentCustomerId =
-            customer?.paymentCustomers.stripe ??
-            customer?.paymentCustomers.default ??
-            Object.values(customer?.paymentCustomers ?? {})[0];
-        }
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
 
         const primaryPaymentIntentId = asString(context.paymentIntentId);
         const collectShortfall = () =>

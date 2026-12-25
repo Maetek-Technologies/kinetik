@@ -23,6 +23,7 @@ import type {
   CreateSessionResponse,
   DispatchEventRequest,
   DispatchEventResponse,
+  EnsurePaymentCustomerResponse,
   EstimateQuoteRequest,
   EstimateQuoteResponse,
   FetchLike,
@@ -112,6 +113,10 @@ export interface KinetikAdminClient {
     subject: string,
     options?: RequestOptions,
   ): Promise<Customer>;
+  ensurePaymentCustomer(
+    customerId: string,
+    options?: RequestOptions,
+  ): Promise<EnsurePaymentCustomerResponse>;
   getReconciliationReport(
     options?: Omit<ReconciliationOptions, 'dryRun'> & RequestOptions,
   ): Promise<ReconciliationReport>;
@@ -251,6 +256,13 @@ export class KinetikClient {
           { options },
         );
         return res.customer;
+      },
+      ensurePaymentCustomer: async (customerId, options) => {
+        return this.request<EnsurePaymentCustomerResponse>(
+          'POST',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}/payment-customer`,
+          { options },
+        );
       },
       getReconciliationReport: async (options) => {
         const query = new URLSearchParams();
@@ -552,6 +564,16 @@ export class KinetikClient {
       body: input,
       options,
     });
+  }
+
+  async ensurePaymentCustomer(options?: RequestOptions): Promise<EnsurePaymentCustomerResponse> {
+    return this.request<EnsurePaymentCustomerResponse>(
+      'POST',
+      '/v1/customers/me/payment-customer',
+      {
+        options,
+      },
+    );
   }
 
   subscribeSession(sessionId: string, options: StreamSessionOptions): SessionSubscription {

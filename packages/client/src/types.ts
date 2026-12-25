@@ -145,6 +145,12 @@ export interface GetCustomerResponse {
   customer: Customer;
 }
 
+export interface EnsurePaymentCustomerResponse {
+  customer: Customer;
+  provider: string;
+  paymentCustomerId: string;
+}
+
 export interface ListCustomersResponse {
   customers: Customer[];
 }

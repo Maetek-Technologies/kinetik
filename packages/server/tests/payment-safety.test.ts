@@ -692,4 +692,309 @@ describe('customer authentication (3-D Secure)', () => {
     expect(replayed.replayed).toBe(true);
     expect(t.captured()).toBe(1);
   });
+
+  it('returns 200 already_in_progress when payment webhook arrives during an active leased transition', async () => {
+    let markCaptureStarted!: () => void;
+    let releaseCapture!: () => void;
+    const startedGate = new Promise<void>((resolve) => {
+      markCaptureStarted = resolve;
+    });
+    const finishGate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+
+    const t = await setup3ds({
+      effects: HOLD_AND_CAPTURE,
+      wrapPayments: (payments) => ({
+        createHold: payments.createHold.bind(payments),
+        releaseHold: payments.releaseHold.bind(payments),
+        refund: payments.refund.bind(payments),
+        getPaymentIntent: payments.getPaymentIntent.bind(payments),
+        ensureCustomer: payments.ensureCustomer.bind(payments),
+        parseWebhook: (request: { body: string }) => JSON.parse(request.body),
+        capture: async (input) => {
+          markCaptureStarted();
+          await finishGate;
+          return payments.capture(input);
+        },
+      }),
+    });
+
+    const { id, intentId } = await t.start();
+    t.payments.completeCustomerAction(TENANT, intentId);
+
+    const confirmPromise = t.confirm(id);
+    await startedGate;
+
+    const event = { tenantId: TENANT, sessionId: id, paymentIntentId: intentId };
+    const duringLease = await t.webhook(event);
+    expect(duringLease.status).toBe(200);
+    expect(duringLease.body.data).toEqual({
+      received: true,
+      status: 'already_in_progress',
+    });
+
+    releaseCapture();
+    const confirmed = await confirmPromise;
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.data.session.currentState).toBe('Paid');
+    expect(t.captured()).toBe(1);
+
+    // Also verify CAS race (SESSION_CONFLICT) when webhook reads an unleased pendingTransition
+    // right before confirm claims it.
+    const second = await t.start();
+    t.payments.completeCustomerAction(TENANT, second.intentId);
+    const realGetSession = t.storage.getSessionById.bind(t.storage);
+    let injectedConflict = false;
+    let racingConfirm: Promise<unknown> | null = null;
+    t.storage.getSessionById = async (tenant, sessionId) => {
+      const loaded = await realGetSession(tenant, sessionId);
+      if (!injectedConflict && sessionId === second.id && loaded?.pendingTransition) {
+        injectedConflict = true;
+        t.storage.getSessionById = realGetSession;
+        racingConfirm = t.confirm(second.id);
+        await racingConfirm;
+      }
+      return loaded;
+    };
+
+    const conflictWebhook = await t.webhook({
+      tenantId: TENANT,
+      sessionId: second.id,
+      paymentIntentId: second.intentId,
+    });
+    if (racingConfirm) {
+      await racingConfirm;
+    }
+    expect(conflictWebhook.status).toBe(200);
+    expect(conflictWebhook.body.data).toEqual({
+      received: true,
+      status: 'already_in_progress',
+    });
+    expect(t.captured()).toBe(2);
+  });
+});
+
+describe('payment customer provisioning', () => {
+  it('auto-provisions payment customer on first hold and persists it on Customer.paymentCustomers', async () => {
+    const ensureCalls: Array<Record<string, unknown>> = [];
+    const holdCustomerIds: Array<string | undefined> = [];
+    const captureCustomerIds: Array<string | undefined> = [];
+
+    const t = await setup({
+      effects: [{ type: 'CREATE_PAYMENT_HOLD' }, { type: 'CAPTURE_PAYMENT' }],
+      wrapPayments: (payments) => ({
+        createHold: async (input) => {
+          holdCustomerIds.push(input.paymentCustomerId);
+          return payments.createHold(input);
+        },
+        capture: async (input) => {
+          captureCustomerIds.push(input.paymentCustomerId);
+          return payments.capture(input);
+        },
+        releaseHold: payments.releaseHold.bind(payments),
+        refund: payments.refund.bind(payments),
+        getPaymentIntent: payments.getPaymentIntent.bind(payments),
+        ensureCustomer: async (input) => {
+          ensureCalls.push({ ...input });
+          return payments.ensureCustomer(input);
+        },
+      }),
+    });
+
+    await t.storage.saveCustomer(TENANT, {
+      id: 'alice',
+      tenantId: TENANT,
+      status: 'active',
+      profile: {
+        displayName: 'Alice Rider',
+        email: 'alice@example.com',
+        phone: '+14155550100',
+      },
+      identities: [],
+      attributes: { loyaltyTier: 'gold' },
+      paymentCustomers: {},
+      savedAddresses: [],
+      createdAt: '2026-12-22T08:00:00Z',
+      updatedAt: '2026-12-22T08:00:00Z',
+    });
+
+    const firstSession = await t.session();
+    const firstPay = await t.send(firstSession.id, 'PAY', CARD);
+    expect(firstPay.status).toBe(200);
+
+    expect(ensureCalls).toHaveLength(1);
+    expect(ensureCalls[0]).toMatchObject({
+      tenantId: TENANT,
+      customerId: 'alice',
+      email: 'alice@example.com',
+      name: 'Alice Rider',
+      phone: '+14155550100',
+    });
+    expect(holdCustomerIds).toEqual(['cus_mem_tnt_1_alice']);
+    expect(captureCustomerIds).toEqual(['cus_mem_tnt_1_alice']);
+
+    const storedAlice = await t.storage.getCustomerById(TENANT, 'alice');
+    expect(storedAlice?.paymentCustomers).toEqual({ memory: 'cus_mem_tnt_1_alice' });
+    expect(storedAlice?.attributes).toEqual({ loyaltyTier: 'gold' });
+
+    // Second checkout session reuses persisted Customer.paymentCustomers without re-provisioning
+    const secondSession = await t.session();
+    const secondPay = await t.send(secondSession.id, 'PAY', CARD);
+    expect(secondPay.status).toBe(200);
+    expect(ensureCalls).toHaveLength(1);
+    expect(holdCustomerIds).toEqual(['cus_mem_tnt_1_alice', 'cus_mem_tnt_1_alice']);
+
+    // Opting out via params.autoProvisionCustomer === false skips provisioning
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'no_autoprov',
+        tenantId: TENANT,
+        name: 'no_autoprov',
+        version: 1,
+        initialState: 'Cart',
+        states: {
+          Cart: {
+            id: 'Cart',
+            label: 'Cart',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'PAY',
+                target: 'Paid',
+                allowedActors: ['customer'],
+                effects: [
+                  { type: 'CREATE_PAYMENT_HOLD', params: { autoProvisionCustomer: false } },
+                ],
+              },
+            ],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+    const bobQuote = (await t.quote({}, 'bob')).body.data.quote.id;
+    const bobSession = (
+      await t.create({ quoteId: bobQuote, workflowId: 'no_autoprov', customerId: 'bob' }, 'admin')
+    ).body.data.session;
+    const bobPay = await t.send(bobSession.id, 'PAY', CARD, 'bob');
+    expect(bobPay.status).toBe(200);
+    expect(ensureCalls).toHaveLength(1);
+    expect(holdCustomerIds[2]).toBeUndefined();
+
+    // Direct CAPTURE_PAYMENT (with no prior hold or pre-seeded Customer record) also auto-provisions
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'direct_capture',
+        tenantId: TENANT,
+        name: 'direct_capture',
+        version: 1,
+        initialState: 'Cart',
+        states: {
+          Cart: {
+            id: 'Cart',
+            label: 'Cart',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'PAY',
+                target: 'Paid',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+    const bobDirectQuote = (await t.quote({}, 'bob')).body.data.quote.id;
+    const bobDirectSession = (
+      await t.create(
+        { quoteId: bobDirectQuote, workflowId: 'direct_capture', customerId: 'bob' },
+        'admin',
+      )
+    ).body.data.session;
+    const bobDirectPay = await t.send(bobDirectSession.id, 'PAY', CARD, 'bob');
+    expect(bobDirectPay.status).toBe(200);
+    expect(ensureCalls).toHaveLength(2);
+    expect(captureCustomerIds[2]).toBe('cus_mem_tnt_1_bob');
+    expect((await t.storage.getCustomerById(TENANT, 'bob'))?.paymentCustomers).toEqual({
+      memory: 'cus_mem_tnt_1_bob',
+    });
+  });
+
+  it('POST /v1/customers/me/payment-customer provisions and returns paymentCustomerId idempotently', async () => {
+    let ensureCount = 0;
+    const t = await setup({
+      wrapPayments: (payments) => ({
+        createHold: payments.createHold.bind(payments),
+        capture: payments.capture.bind(payments),
+        releaseHold: payments.releaseHold.bind(payments),
+        refund: payments.refund.bind(payments),
+        getPaymentIntent: payments.getPaymentIntent.bind(payments),
+        ensureCustomer: async (input) => {
+          ensureCount += 1;
+          return payments.ensureCustomer(input);
+        },
+      }),
+    });
+
+    const first = await t.call('alice', 'POST', '/v1/customers/me/payment-customer');
+    expect(first.status).toBe(200);
+    const firstData = first.body.data as unknown as {
+      customer: { id: string; paymentCustomers: Record<string, string> };
+      provider: string;
+      paymentCustomerId: string;
+    };
+    expect(firstData.provider).toBe('memory');
+    expect(firstData.paymentCustomerId).toBe('cus_mem_tnt_1_alice');
+    expect(firstData.customer.id).toBe('alice');
+    expect(firstData.customer.paymentCustomers).toEqual({ memory: 'cus_mem_tnt_1_alice' });
+    expect(ensureCount).toBe(1);
+
+    const second = await t.call('alice', 'POST', '/v1/customers/me/payment-customer');
+    expect(second.status).toBe(200);
+    const secondData = second.body.data as unknown as typeof firstData;
+    expect(secondData.provider).toBe('memory');
+    expect(secondData.paymentCustomerId).toBe('cus_mem_tnt_1_alice');
+    expect(secondData.customer.paymentCustomers).toEqual({ memory: 'cus_mem_tnt_1_alice' });
+    expect(ensureCount).toBe(1);
+
+    // Admin endpoint enforces admin role, 404s on missing customer, and provisions idempotently
+    expect((await t.call('alice', 'POST', '/v1/admin/customers/bob/payment-customer')).status).toBe(
+      403,
+    );
+    expect(
+      (await t.call('admin', 'POST', '/v1/admin/customers/missing/payment-customer')).status,
+    ).toBe(404);
+
+    await t.call('admin', 'POST', '/v1/admin/customers', {
+      id: 'bob',
+      profile: { displayName: 'Bob Rider', email: 'bob@example.com' },
+    });
+    const adminFirst = await t.call('admin', 'POST', '/v1/admin/customers/bob/payment-customer');
+    expect(adminFirst.status).toBe(200);
+    const adminData = adminFirst.body.data as unknown as typeof firstData;
+    expect(adminData.provider).toBe('memory');
+    expect(adminData.paymentCustomerId).toBe('cus_mem_tnt_1_bob');
+    expect(adminData.customer.paymentCustomers).toEqual({ memory: 'cus_mem_tnt_1_bob' });
+    expect(ensureCount).toBe(2);
+
+    const adminSecond = await t.call('admin', 'POST', '/v1/admin/customers/bob/payment-customer');
+    expect(adminSecond.status).toBe(200);
+    expect(ensureCount).toBe(2);
+  });
 });
