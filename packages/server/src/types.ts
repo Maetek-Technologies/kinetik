@@ -16,9 +16,12 @@ import type {
   WorkflowEffectType,
 } from '@maetek/kinetik-core';
 
+/** Valid authentication roles, extending workflow actor roles with read-only `auditor`. */
+export type KinetikAuthRole = WorkflowActorRole | 'auditor';
+
 export interface KinetikAuthContext {
   userId: string;
-  role: WorkflowActorRole;
+  role: KinetikAuthRole;
   tenantId: string;
   /** Canonical Kinetik customer ID when resolved against storage. */
   customerId?: string;
@@ -249,7 +252,12 @@ export interface ApiErrorEnvelope {
   error: ApiErrorPayload;
 }
 
-/** Returns true for trusted back-office roles (`admin` and `system`). */
-export function isBackOfficeRole(role: WorkflowActorRole): boolean {
+/** Returns true for trusted back-office roles (`admin` and `system`). Never includes `auditor`. */
+export function isBackOfficeRole(role: KinetikAuthRole): role is 'admin' | 'system' {
   return role === 'admin' || role === 'system';
+}
+
+/** Returns true for roles permitted to read tenant-wide audit and admin data (`admin`, `system`, `auditor`). */
+export function isAuditReadRole(role: KinetikAuthRole): role is 'admin' | 'system' | 'auditor' {
+  return role === 'admin' || role === 'system' || role === 'auditor';
 }

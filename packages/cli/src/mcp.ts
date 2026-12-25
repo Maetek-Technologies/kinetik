@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { type FetchLike, KinetikClientError, createKinetikClient } from '@maetek/kinetik-client';
-import type { QuoteResult } from '@maetek/kinetik-core';
+import type { CheckoutSession, QuoteResult } from '@maetek/kinetik-core';
 import {
   BRAND_PALETTE,
   KINETIK_TARGET_PRESETS,
@@ -335,7 +335,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_live_list_sessions',
     description:
-      'Lists live checkout sessions from a running Kinetik API server (strictly read-only).',
+      'Lists live checkout sessions from a running Kinetik API server (strictly read-only). Returns compact summaries by default (default limit 20); pass `includeFullDetails: true` or call `kinetik_live_get_session` for full session payloads.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -351,11 +351,18 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         limit: {
           type: 'integer',
           minimum: 1,
-          description: 'Maximum number of sessions to return.',
+          default: 20,
+          description: 'Maximum number of sessions to return (default: 20).',
         },
         cursor: {
           type: 'string',
           description: 'Pagination cursor returned by a previous list call.',
+        },
+        includeFullDetails: {
+          type: 'boolean',
+          default: false,
+          description:
+            'When true, returns full session objects including history, context, and idempotency keys (default: false).',
         },
         tenantId: {
           type: 'string',
@@ -398,7 +405,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_live_reconcile_preview',
     description:
-      'Previews stuck transitions, expiring holds, and payment shortfalls on a live Kinetik server with `dryRun: true` enforced (strictly read-only; never mutates live state).',
+      'Previews stuck transitions, expiring holds, and payment shortfalls on a live Kinetik server via GET /v1/admin/reconciliation (strictly read-only; never mutates live state).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -526,6 +533,7 @@ const LiveListSessionsArgsSchema = z
     operatorId: z.string().min(1).optional(),
     limit: z.number().int().positive().optional(),
     cursor: z.string().min(1).optional(),
+    includeFullDetails: z.boolean().optional(),
     tenantId: z.string().min(1).optional(),
   })
   .strict();
@@ -542,7 +550,6 @@ const LiveReconcilePreviewArgsSchema = z
     maxAutoResumeAgeHours: z.number().positive().optional(),
     holdWarningHours: z.number().positive().optional(),
     limit: z.number().int().positive().optional(),
-    dryRun: z.boolean().optional(),
     tenantId: z.string().min(1).optional(),
   })
   .strict();
@@ -914,6 +921,87 @@ function callDesignTimeTool(
   }
 }
 
+const DEFAULT_LIVE_LIST_LIMIT = 20;
+
+function summarizeLiveSession(session: CheckoutSession): Record<string, unknown> {
+  return {
+    id: session.id,
+    status: session.status,
+    currentState: session.currentState,
+    productId: session.productId,
+    workflowId: session.workflowId,
+    workflowVersion: session.workflowVersion,
+    ...(session.quoteId !== undefined ? { quoteId: session.quoteId } : {}),
+    ...(session.customerId !== undefined ? { customerId: session.customerId } : {}),
+    ...(session.operatorId !== undefined ? { operatorId: session.operatorId } : {}),
+    ...(session.quoteSummary !== undefined ? { quoteSummary: session.quoteSummary } : {}),
+    ...(session.stateEnteredAt !== undefined ? { stateEnteredAt: session.stateEnteredAt } : {}),
+    ...(session.stateTimeoutAt !== undefined ? { stateTimeoutAt: session.stateTimeoutAt } : {}),
+    historyCount: Array.isArray(session.history) ? session.history.length : 0,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
+}
+
+function sanitizeBaseUrl(rawUrl: string): { sanitized: string; secrets: string[] } {
+  try {
+    const parsed = new URL(rawUrl);
+    const secrets: string[] = [];
+    if (parsed.username) {
+      secrets.push(decodeURIComponent(parsed.username), parsed.username);
+      parsed.username = '';
+    }
+    if (parsed.password) {
+      secrets.push(decodeURIComponent(parsed.password), parsed.password);
+      parsed.password = '';
+    }
+    if (parsed.search) {
+      for (const [, value] of parsed.searchParams) {
+        if (value.length > 0) {
+          secrets.push(value);
+        }
+      }
+      parsed.search = '';
+    }
+    parsed.hash = '';
+    return {
+      sanitized: parsed.toString().replace(/\/+$/, ''),
+      secrets,
+    };
+  } catch {
+    return {
+      sanitized: rawUrl.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1').replace(/[?#].*$/, ''),
+      secrets: [],
+    };
+  }
+}
+
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  let result = text;
+  for (const secret of secrets) {
+    if (secret.length > 0) {
+      result = result.split(secret).join('[REDACTED]');
+    }
+  }
+  result = result.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  result = result.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1');
+  return result;
+}
+
+function extractNetworkCause(error: unknown): string {
+  if (error instanceof Error) {
+    const nested = (error as Error & { cause?: unknown }).cause;
+    if (nested instanceof Error) {
+      const code = (nested as Error & { code?: unknown }).code;
+      const detail = nested.message || error.message;
+      return typeof code === 'string' ? `${code}: ${detail}` : detail;
+    }
+    const code = (error as Error & { code?: unknown }).code;
+    return typeof code === 'string' ? `${code}: ${error.message}` : error.message;
+  }
+  return String(error);
+}
+
 async function callLiveTool(
   name: string,
   args: Record<string, unknown>,
@@ -948,15 +1036,25 @@ async function callLiveTool(
         if (!parsed.success) {
           return invalidArgsResult(name, parsed.error);
         }
+        const includeFullDetails = parsed.data.includeFullDetails === true;
         const response = await client.listSessions({
           status: parsed.data.status,
           state: parsed.data.state,
           customerId: parsed.data.customerId,
           operatorId: parsed.data.operatorId,
-          limit: parsed.data.limit,
+          limit: parsed.data.limit ?? DEFAULT_LIVE_LIST_LIMIT,
           cursor: parsed.data.cursor,
         });
-        return toolTextResult({ ok: true, ...response });
+        if (includeFullDetails) {
+          return toolTextResult({ ok: true, ...response, includeFullDetails: true });
+        }
+        return toolTextResult({
+          ok: true,
+          sessions: response.sessions.map((session) => summarizeLiveSession(session)),
+          nextCursor: response.nextCursor,
+          includeFullDetails: false,
+          hint: 'Showing compact session summaries (default limit 20). Call kinetik_live_get_session with a sessionId or pass includeFullDetails: true for full session payloads.',
+        });
       }
       case 'kinetik_live_get_session': {
         const parsed = LiveSessionIdArgsSchema.safeParse(args);
@@ -979,12 +1077,11 @@ async function callLiveTool(
         if (!parsed.success) {
           return invalidArgsResult(name, parsed.error);
         }
-        // Strictly read-only: always force dryRun: true regardless of caller arguments.
-        const report = await client.admin.runReconciliation({
+        // Strictly read-only: query GET /v1/admin/reconciliation (never POST /run).
+        const report = await client.admin.getReconciliationReport({
           maxAutoResumeAgeHours: parsed.data.maxAutoResumeAgeHours,
           holdWarningHours: parsed.data.holdWarningHours,
           limit: parsed.data.limit,
-          dryRun: true,
         });
         return toolTextResult({ ok: true, dryRun: true, report });
       }
@@ -1005,8 +1102,22 @@ async function callLiveTool(
         true,
       );
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return toolTextResult({ ok: false, error: message }, true);
+    const { sanitized: sanitizedBaseUrl, secrets } = sanitizeBaseUrl(baseUrl);
+    if (token) {
+      secrets.push(token);
+    }
+    const cause = redactSecrets(extractNetworkCause(error), secrets);
+    return toolTextResult(
+      {
+        ok: false,
+        code: 'MCP_LIVE_API_UNREACHABLE',
+        baseUrl: sanitizedBaseUrl,
+        cause,
+        error: `Could not reach Kinetik API at ${sanitizedBaseUrl}: ${cause}`,
+        hint: `Could not reach Kinetik API at ${sanitizedBaseUrl}. Verify the server is running and check --api-url / KINETIK_API_URL.`,
+      },
+      true,
+    );
   }
 }
 

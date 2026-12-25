@@ -32,6 +32,7 @@ import {
   type SweepOptions,
   type SweepReport,
   type WorkflowActor,
+  type WorkflowActorRole,
   buildPricingAuditRecord,
   canTransition,
   createCheckoutSession,
@@ -70,6 +71,7 @@ import {
   type KinetikSweeperConfig,
   type PendingPayment,
   type SessionAction,
+  isAuditReadRole,
   isBackOfficeRole,
 } from './types';
 
@@ -367,6 +369,24 @@ function parseSaveDefinitionRequest(
 function requireAdmin(auth: KinetikAuthContext): void {
   if (auth.role !== 'admin') {
     throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
+  }
+}
+
+function requireAdminRead(auth: KinetikAuthContext): void {
+  if (auth.role !== 'admin' && auth.role !== 'auditor') {
+    throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin or auditor role');
+  }
+}
+
+function requireNotAuditor(
+  auth: KinetikAuthContext,
+): asserts auth is KinetikAuthContext & { role: WorkflowActorRole } {
+  if (auth.role === 'auditor') {
+    throw new HttpError(
+      403,
+      'READ_ONLY_ROLE',
+      'The auditor role is read-only and cannot perform mutations',
+    );
   }
 }
 
@@ -739,7 +759,7 @@ export class Kinetik {
           actor,
           idempotencyKey,
         }) => {
-          const auth: KinetikAuthContext = {
+          const auth: KinetikAuthContext & { role: WorkflowActorRole } = {
             userId: actor.id,
             role: actor.role,
             tenantId: targetTenantId,
@@ -1171,7 +1191,9 @@ export class Kinetik {
   ): Promise<boolean> {
     const clean = withoutPending(rawSession);
     let allowed = true;
-    if (auth.role === 'customer') {
+    if (auth.role === 'auditor') {
+      allowed = action === 'read' || action === 'stream';
+    } else if (auth.role === 'customer') {
       allowed = clean.customerId === auth.userId;
     } else if (auth.role === 'operator') {
       const assignedOperatorId =
@@ -1488,7 +1510,7 @@ export class Kinetik {
   }
 
   private async completeSessionCreation(
-    auth: KinetikAuthContext,
+    auth: KinetikAuthContext & { role: WorkflowActorRole },
     session: CheckoutSession,
     workflow: CheckoutWorkflow,
     effectsExecuted: ExecutedEffectRecord[],
@@ -1596,10 +1618,13 @@ export class Kinetik {
     return {
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-      availableTransitions: getAvailableTransitions(workflow, session, {
-        id: auth.userId,
-        role: auth.role,
-      }),
+      availableTransitions:
+        auth.role === 'auditor'
+          ? []
+          : getAvailableTransitions(workflow, session, {
+              id: auth.userId,
+              role: auth.role,
+            }),
       pendingPayment,
       quoteSummary,
     };
@@ -1673,7 +1698,7 @@ export class Kinetik {
 
   /** Continues an interrupted event transition when the caller retries the same event. */
   private async resumeEvent(
-    auth: KinetikAuthContext,
+    auth: KinetikAuthContext & { role: WorkflowActorRole },
     workflow: CheckoutWorkflow,
     session: CheckoutSession,
     pending: PendingTransition,
@@ -1755,7 +1780,7 @@ export class Kinetik {
 
   /** Shared CAS-safe event transition pipeline used by HTTP event dispatch and system timeouts. */
   private async dispatchEventInternal(params: {
-    auth: KinetikAuthContext;
+    auth: KinetikAuthContext & { role: WorkflowActorRole };
     session: CheckoutSession;
     workflow: CheckoutWorkflow;
     eventName: string;
@@ -2083,7 +2108,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/products', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const activeOnly = c.req.query('activeOnly') === 'true';
       const products = await this.config.storage.listProducts(auth.tenantId, { activeOnly });
       return c.json(success({ products }));
@@ -2106,14 +2131,14 @@ export class Kinetik {
 
     this.app.get('/v1/admin/rulesets', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSets = await this.config.storage.listRuleSets(auth.tenantId);
       return c.json(success({ ruleSets }));
     });
 
     this.app.get('/v1/admin/rulesets/:ruleSetId/versions', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSetId = c.req.param('ruleSetId');
       const versions = await this.config.storage.listRuleSetVersions(auth.tenantId, ruleSetId);
       if (versions.length === 0) {
@@ -2124,7 +2149,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/rulesets/:ruleSetId/versions/:version', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const ruleSetId = c.req.param('ruleSetId');
       const version = parsePositiveVersionParam(c.req.param('version'));
       const ruleSet = await this.config.storage.getRuleSetVersion(
@@ -2160,14 +2185,14 @@ export class Kinetik {
 
     this.app.get('/v1/admin/workflows', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflows = await this.config.storage.listWorkflows(auth.tenantId);
       return c.json(success({ workflows }));
     });
 
     this.app.get('/v1/admin/workflows/:workflowId/versions', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflowId = c.req.param('workflowId');
       const versions = await this.config.storage.listWorkflowVersions(auth.tenantId, workflowId);
       if (versions.length === 0) {
@@ -2178,7 +2203,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/workflows/:workflowId/versions/:version', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const workflowId = c.req.param('workflowId');
       const version = parsePositiveVersionParam(c.req.param('version'));
       const workflow = await this.config.storage.getWorkflowVersion(
@@ -2200,14 +2225,14 @@ export class Kinetik {
     // Inventory
     this.app.get('/v1/admin/inventory', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const stock = await this.config.storage.listStockLevels(auth.tenantId, this.now());
       return c.json(success({ stock }));
     });
 
     this.app.get('/v1/admin/inventory/:sku', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       return c.json(success({ stock: await this.loadStock(auth.tenantId, c.req.param('sku')) }));
     });
 
@@ -2238,7 +2263,7 @@ export class Kinetik {
     // Reconciliation
     this.app.get('/v1/admin/reconciliation', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const parseOptionalNum = (name: string): number | undefined => {
         const raw = c.req.query(name);
         if (raw === undefined || raw === '') {
@@ -2326,7 +2351,7 @@ export class Kinetik {
     // Reporting: server-side per-currency session totals & breakdowns
     this.app.get('/v1/admin/reports/sessions', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
       const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
       if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
@@ -2434,6 +2459,7 @@ export class Kinetik {
     // Pricing quote evaluation
     this.app.post('/v1/quotes', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const body = await readJsonBody(c);
 
       const { product, ruleSet, cartContext, environmentContext, result, timestamp } =
@@ -2478,7 +2504,7 @@ export class Kinetik {
       }
 
       let allowed = false;
-      if (isBackOfficeRole(auth.role)) {
+      if (isAuditReadRole(auth.role)) {
         allowed = true;
       } else if (auth.role === 'customer') {
         allowed = quote.cartContext.customer?.id === auth.userId;
@@ -2525,6 +2551,7 @@ export class Kinetik {
     // Checkout session creation
     this.app.post('/v1/checkout/sessions', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const { tenantId } = auth;
       const body = await readJsonBody(c);
 
@@ -2909,6 +2936,7 @@ export class Kinetik {
 
     this.app.patch('/v1/customers/me', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const body = await readJsonBody(c);
       const forbiddenFields = [
         'attributes',
@@ -2991,6 +3019,7 @@ export class Kinetik {
 
     this.app.post('/v1/customers/me/payment-customer', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       await readOptionalJsonBody(c);
       const customerId = auth.customerId ?? auth.userId;
       const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
@@ -3019,7 +3048,7 @@ export class Kinetik {
     // Admin customer & multi-IdP identity linking routes
     this.app.get('/v1/admin/customers', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
 
       const statusRaw = c.req.query('status')?.trim() || undefined;
       if (statusRaw !== undefined) {
@@ -3088,7 +3117,7 @@ export class Kinetik {
 
     this.app.get('/v1/admin/customers/:customerId', async (c) => {
       const auth = c.get('auth');
-      requireAdmin(auth);
+      requireAdminRead(auth);
       const customerId = c.req.param('customerId');
       const customer = await this.config.storage.getCustomerById(auth.tenantId, customerId);
       if (!customer) {
@@ -3315,6 +3344,7 @@ export class Kinetik {
     // Finishes a transition after the customer has authenticated its payment
     this.app.post('/v1/checkout/sessions/:sessionId/payment/confirm', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const session = await this.loadSession(auth, c.req.param('sessionId'), 'event');
       const pending = session.pendingTransition;
       if (!pending) {
@@ -3336,6 +3366,7 @@ export class Kinetik {
     // Session transition event dispatch
     this.app.post('/v1/checkout/sessions/:sessionId/events', async (c) => {
       const auth = c.get('auth');
+      requireNotAuditor(auth);
       const sessionId = c.req.param('sessionId');
       const idempotencyKey = c.req.header('Idempotency-Key');
       const scope = `session_event:${sessionId}:${auth.userId}`;
@@ -3528,14 +3559,14 @@ export class Kinetik {
       });
     });
 
-    // Real-time tenant-wide Server-Sent Events stream for admin/system operators
+    // Real-time tenant-wide Server-Sent Events stream for admin/system/auditor callers
     this.app.get('/v1/admin/events/stream', async (c) => {
       const auth = c.get('auth');
-      if (!isBackOfficeRole(auth.role)) {
+      if (!isAuditReadRole(auth.role)) {
         throw new HttpError(
           403,
           'ADMIN_REQUIRED',
-          'This endpoint requires the admin or system role',
+          'This endpoint requires the admin, system, or auditor role',
         );
       }
 
