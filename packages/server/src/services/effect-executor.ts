@@ -455,6 +455,17 @@ export class CustomerActionRequiredError extends KinetikError {
   }
 }
 
+/** An awaited payment failed or was abandoned after customer authentication. */
+export class PaymentFailedError extends KinetikError {
+  constructor(
+    message: string,
+    details: Record<string, unknown>,
+    public readonly pendingEvent?: KinetikStreamEvent,
+  ) {
+    super('PAYMENT_FAILED', message, details);
+  }
+}
+
 function requireStatus(
   operation: string,
   intent: PaymentIntentRecord,
@@ -472,7 +483,6 @@ function requireStatus(
 /** Creates a payment, or reads back the one the customer was asked to authenticate. */
 async function obtainPayment(
   input: ExecuteEffectsInput,
-  eventBus: EventBusAdapter,
   operation: 'hold' | 'capture',
   required: 'authorized' | 'captured',
   awaitedPaymentIntentId: string | undefined,
@@ -536,11 +546,14 @@ async function obtainPayment(
       );
     }
   }
-  await eventBus.publish(buildStatusEvent(intent, 'failed'));
-  throw new KinetikError('PAYMENT_FAILED', 'The customer did not complete the payment', {
-    operation,
-    paymentIntentId: intent.id,
-  });
+  throw new PaymentFailedError(
+    'The customer did not complete the payment',
+    {
+      operation,
+      paymentIntentId: intent.id,
+    },
+    buildStatusEvent(intent, 'failed'),
+  );
 }
 
 export async function executeEffects(input: ExecuteEffectsInput): Promise<ExecuteEffectsResult> {
@@ -686,7 +699,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
         const intent = await obtainPayment(
           input,
-          eventBus,
           'hold',
           'authorized',
           awaitedPaymentIntentId,
@@ -905,7 +917,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
         const intent = await obtainPayment(
           input,
-          eventBus,
           'capture',
           'captured',
           awaitedPaymentIntentId,
@@ -1021,7 +1032,6 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         try {
           intent = await obtainPayment(
             input,
-            eventBus,
             'capture',
             'captured',
             awaitedPaymentIntentId,
@@ -1034,6 +1044,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             error instanceof KinetikError &&
             error.code === 'PAYMENT_FAILED'
           ) {
+            if (error instanceof PaymentFailedError && error.pendingEvent) {
+              pendingEvents.push(error.pendingEvent);
+            }
             effectsExecuted.push({
               type: effect.type,
               status: 'skipped',

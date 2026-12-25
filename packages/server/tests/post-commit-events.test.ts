@@ -30,6 +30,7 @@ const USERS: Record<string, KinetikAuthContext> = {
 async function createRideEnv(
   options: {
     confirmEffects?: WorkflowEffect[];
+    completeEffects?: WorkflowEffect[];
     onPublish?: (event: KinetikStreamEvent, storage: MemoryStorageAdapter) => Promise<void> | void;
     wrapStorage?: (storage: MemoryStorageAdapter) => StorageAdapter;
     requiresAction?: MemoryPaymentAdapterOptions['requiresAction'];
@@ -132,7 +133,7 @@ async function createRideEnv(
               event: 'COMPLETE_RIDE',
               target: 'Completed',
               allowedActors: ['operator', 'admin'],
-              effects: [
+              effects: options.completeEffects ?? [
                 { type: 'RECALCULATE_FINAL_QUOTE' },
                 { type: 'CAPTURE_PAYMENT' },
                 { type: 'COLLECT_PAYMENT_SHORTFALL' },
@@ -532,5 +533,184 @@ describe('post-commit event buffering in TransitionRunner', () => {
     expect(refundPublishObservations[1]?.storedState).toBe('Refunded');
     expect(refundPublishObservations[1]?.persistedRefundedStatus).toBe('refunded');
     expect(refundPublishObservations[1]?.hasPending).toBe(false);
+  });
+
+  it('publishes payment.updated(failed) strictly after recordFailure persists on failed 3-D Secure confirmation, and suppresses it if recordFailure fails CAS', async () => {
+    // Case 1: recordFailure succeeds -> payment.updated(failed) published after rollback is persisted
+    const observedFailed: Array<{
+      paymentIntentId: unknown;
+      status: unknown;
+      storedState: string | undefined;
+      hasPending: boolean;
+    }> = [];
+
+    const env = await createRideEnv({
+      requiresAction: () => true,
+      onPublish: async (event, storage) => {
+        if (event.type === 'payment.updated' && event.data.status === 'failed') {
+          const persisted = await storage.getSessionById(event.tenantId, event.sessionId);
+          observedFailed.push({
+            paymentIntentId: event.data.paymentIntentId,
+            status: event.data.status,
+            storedState: persisted?.currentState,
+            hasPending: persisted?.pendingTransition !== undefined,
+          });
+        }
+      },
+    });
+
+    const session = await env.createQuotedSession();
+    const paused = await env.req('rider', 'POST', `/v1/checkout/sessions/${session.id}/events`, {
+      event: 'CONFIRM_RIDE',
+      payload: { paymentMethodId: 'pm_card_3ds' },
+    });
+    expect(paused.status).toBe(402);
+    expect(paused.body.error?.code).toBe('PAYMENT_ACTION_REQUIRED');
+
+    const storedPaused = await env.storage.getSessionById(TENANT, session.id);
+    const intentId = storedPaused?.pendingTransition?.awaitingPayment?.paymentIntentId as string;
+    expect(intentId).toBeTruthy();
+
+    env.payments.completeCustomerAction(TENANT, intentId, 'failed');
+    const confirmed = await env.req(
+      'rider',
+      'POST',
+      `/v1/checkout/sessions/${session.id}/payment/confirm`,
+    );
+    expect(confirmed.status).toBe(402);
+    expect(confirmed.body.error?.code).toBe('PAYMENT_FAILED');
+    expect(observedFailed).toEqual([
+      {
+        paymentIntentId: intentId,
+        status: 'failed',
+        storedState: 'Quote',
+        hasPending: false,
+      },
+    ]);
+    expect(
+      env.baseBus
+        .getPublishedEvents(TENANT, session.id)
+        .filter((e) => e.type === 'dispatch.requested'),
+    ).toHaveLength(0);
+
+    // Case 2: recordFailure fails CAS -> payment.updated(failed) is suppressed
+    let failRollbackCas = false;
+    const envCasFail = await createRideEnv({
+      requiresAction: () => true,
+      wrapStorage: (inner) =>
+        new Proxy(inner, {
+          get(target, prop, receiver) {
+            if (prop === 'compareAndSaveSession') {
+              return async (
+                tenantId: string,
+                s: CheckoutSession,
+                expectedRevision: number | null,
+              ) => {
+                if (
+                  failRollbackCas &&
+                  s.currentState === 'Quote' &&
+                  s.pendingTransition === undefined
+                ) {
+                  return false;
+                }
+                return target.compareAndSaveSession(tenantId, s, expectedRevision);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        }),
+    });
+
+    const session2 = await envCasFail.createQuotedSession();
+    const paused2 = await envCasFail.req(
+      'rider',
+      'POST',
+      `/v1/checkout/sessions/${session2.id}/events`,
+      { event: 'CONFIRM_RIDE', payload: { paymentMethodId: 'pm_card_3ds' } },
+    );
+    expect(paused2.status).toBe(402);
+    const storedPaused2 = await envCasFail.storage.getSessionById(TENANT, session2.id);
+    const intentId2 = storedPaused2?.pendingTransition?.awaitingPayment?.paymentIntentId as string;
+    expect(intentId2).toBeTruthy();
+
+    envCasFail.payments.completeCustomerAction(TENANT, intentId2, 'failed');
+    failRollbackCas = true;
+    const confirmed2 = await envCasFail.req(
+      'rider',
+      'POST',
+      `/v1/checkout/sessions/${session2.id}/payment/confirm`,
+    );
+    expect(confirmed2.status).toBe(402);
+    expect(confirmed2.body.error?.code).toBe('PAYMENT_FAILED');
+    expect(
+      envCasFail.baseBus
+        .getPublishedEvents(TENANT, session2.id)
+        .filter((e) => e.type === 'payment.updated' && e.data.status === 'failed'),
+    ).toHaveLength(0);
+
+    // Case 3: COLLECT_PAYMENT_SHORTFALL with onFailure: 'record_shortfall' swallows failed 3DS and emits payment.updated(failed) exactly once post-commit
+    const observedShortfallFailed: Array<{
+      paymentIntentId: unknown;
+      storedState: string | undefined;
+      hasPending: boolean;
+    }> = [];
+
+    const envShortfall = await createRideEnv({
+      requiresAction: (input) => input.amountMinor === 1500,
+      completeEffects: [
+        { type: 'RECALCULATE_FINAL_QUOTE' },
+        { type: 'CAPTURE_PAYMENT' },
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'record_shortfall' } },
+      ],
+      onPublish: async (event, storage) => {
+        if (event.type === 'payment.updated' && event.data.status === 'failed') {
+          const persisted = await storage.getSessionById(event.tenantId, event.sessionId);
+          observedShortfallFailed.push({
+            paymentIntentId: event.data.paymentIntentId,
+            storedState: persisted?.currentState,
+            hasPending: persisted?.pendingTransition !== undefined,
+          });
+        }
+      },
+    });
+
+    const session3 = await envShortfall.createQuotedSession();
+    expect(
+      (
+        await envShortfall.req('rider', 'POST', `/v1/checkout/sessions/${session3.id}/events`, {
+          event: 'CONFIRM_RIDE',
+          payload: { paymentMethodId: 'pm_card_ok' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const shortfallPaused = await envShortfall.req(
+      'admin',
+      'POST',
+      `/v1/checkout/sessions/${session3.id}/events`,
+      { event: 'COMPLETE_RIDE', payload: { actualMetrics: { fareMinor: 3500 } } },
+    );
+    expect(shortfallPaused.status).toBe(402);
+    const storedShortfall = await envShortfall.storage.getSessionById(TENANT, session3.id);
+    const shortfallIntentId = storedShortfall?.pendingTransition?.awaitingPayment
+      ?.paymentIntentId as string;
+    expect(shortfallIntentId).toBeTruthy();
+
+    envShortfall.payments.completeCustomerAction(TENANT, shortfallIntentId, 'failed');
+    const shortfallDone = await envShortfall.req(
+      'rider',
+      'POST',
+      `/v1/checkout/sessions/${session3.id}/payment/confirm`,
+    );
+    expect(shortfallDone.status).toBe(200);
+    expect(shortfallDone.body.data?.session?.currentState).toBe('Completed');
+    expect(observedShortfallFailed).toEqual([
+      {
+        paymentIntentId: shortfallIntentId,
+        storedState: 'Completed',
+        hasPending: false,
+      },
+    ]);
   });
 });

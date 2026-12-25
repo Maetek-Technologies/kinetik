@@ -10,6 +10,7 @@ import { HttpError } from '../errors';
 import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
 import {
   CustomerActionRequiredError,
+  PaymentFailedError,
   executeEffects,
   hasInFlightExternalProgress,
   preserveInFlightExternalProgress,
@@ -393,7 +394,15 @@ export class TransitionRunner {
           await this.config.eventBus.publish(error.pendingEvent);
         }
       } else if (!(error instanceof SessionConflictError)) {
-        await this.recordFailure(tenantId, current, pending, isDefinitiveFailure(error));
+        const persisted = await this.recordFailure(
+          tenantId,
+          current,
+          pending,
+          isDefinitiveFailure(error),
+        );
+        if (persisted && error instanceof PaymentFailedError && error.pendingEvent) {
+          await this.config.eventBus.publish(error.pendingEvent);
+        }
       }
       throw error;
     }
