@@ -40,7 +40,7 @@ Dependencies flow in one direction:
 - `core`: zero-IO domain engine (Zod schemas, pricing, workflow state machine) and the `StorageAdapter`, `PaymentAdapter` and `EventBusAdapter` contracts in `src/adapters/contracts.ts`.
 - `adapter-memory`, `adapter-postgres`, `payment-stripe`, `eventbus-redis`: implementations of those contracts.
 - `server`: Hono app over Web-standard Request/Response. All routes are in `src/kinetik.ts`; adapters and auth are injected through `createKinetikServer(config)`.
-- `client` (fetch + SSE) → `react` (headless hooks) → `ui` (commerce components and `Kinetik.*` primitives that adapt to web, desktop or mobile, styled by `tokens`).
+- `client` (fetch + SSE, plus `createTauriOfflineQueueBridge` and `isTauriRuntime` for `tauri-plugin-kinetik` with corrupt-file recovery and `get_queue_status`) → `react` (headless hooks) → `ui` (commerce components and `Kinetik.*` primitives that adapt to web, desktop or mobile, styled by `tokens`).
 - `cli`: validation, simulation, scaffolding and the `kinetik mcp` server. It imports `@maetek/kinetik-ui/archetypes`, which must stay free of React.
 - `examples/rideshare-reference` (MetroRide): both the production API deployed at `api.kinetik.build` and the in-process backend for the apps' Demo Mode. Changing it affects both.
 
@@ -64,30 +64,33 @@ Consequences:
 
 - Error types carry meaning. A `KinetikError` means the effect definitely did not happen. `PAYMENT_INDETERMINATE`, or any error that is not a `KinetikError`, means the outcome is unknown, and the transition stays pending until the same event is retried.
 - Interrupted transitions resume via a client retry, a payment webhook, `kinetik.sweep()` / `POST /v1/admin/sweep`, or the opt-in `startSweeper()` timer (no background timer runs unless explicitly configured and started).
-- An effect type that cannot be undone must be listed in `EXTERNAL_EFFECTS`.
-- `compareAndSaveSession`, `claimIdempotencyRecord` and `applyReservation` must be atomic across processes in every storage adapter.
+- An effect type that cannot be undone must be listed in `EXTERNAL_EFFECTS`. `APPLY_CANCELLATION_POLICY` is in `EXTERNAL_EFFECTS` (writes `cancellationFeeMinor`); `UNASSIGN_OPERATOR` is not (it clears `session.operatorId` and `session.context.operatorId` via nullable `pendingTransition.outcome.operatorId`).
+- During `EXTERNAL_EFFECTS`, payment ledger checkpoints are mirrored onto `session.context` before each subsequent step. `COLLECT_PAYMENT_SHORTFALL` supports `onRequiresAction: 'wait' | 'record_shortfall'` and `requiresActionTimeoutSeconds` (default `900` s when `onFailure: 'record_shortfall'`), cancelling timed-out actions under a CAS lease before verifying provider status.
+- `compareAndSaveSession`, `claimIdempotencyRecord` and `applyReservation` must be atomic across processes in every storage adapter. When `maxActiveSessionsPerOperator` is configured, `ASSIGN_OPERATOR` transitions journal `claimingOperatorId` and enforce the cap atomically via `operatorClaim` (Postgres uses `pg_advisory_xact_lock` + partial indexes), rejecting overflow with `409 OPERATOR_AT_CAPACITY`.
+- Offline commands preserve optional `clientTimestamp` alongside the authoritative server receipt `timestamp` on transition history and telemetry entries.
 
 ### Versioned definitions
 
-Stored workflow and ruleset versions are immutable. Sessions finish on the workflow version they started with, and final quotes use the ruleset version the customer was quoted under. Adapters decide what to store with `planWorkflowVersion` and `planRuleSetVersion`. Products carry a `version` integer for optimistic concurrency (`planProductVersion`, `If-Match`/`ETag`, `VERSION_CONFLICT`) without session pinning.
+Stored workflow and ruleset versions are immutable. Sessions finish on the workflow version they started with, and final quotes use the ruleset version the customer was quoted under. Adapters decide what to store with `planWorkflowVersion` and `planRuleSetVersion`. Products carry a `version` integer for optimistic concurrency (`planProductVersion`, `If-Match`/`ETag`, `VERSION_CONFLICT`) without session pinning. Server-authored audit metadata (`createdAt`/`createdBy` on workflows and rulesets, `updatedAt`/`updatedBy` on products) is stripped during `planVersion()` equality checks.
 
 ### Trust model
 
-- Everything is tenant-scoped. Customers get a `404` for other customers' sessions and quotes. By default (`operatorSessionAccess: 'assigned_only'`), operators only access sessions assigned to their `userId` (`session.operatorId`) or unassigned claimable sessions offering an `operator`-permitted `ASSIGN_OPERATOR` transition (live telemetry requires assignment).
+- Everything is tenant-scoped. Customers get a `404` for other customers' sessions and quotes. By default (`operatorSessionAccess: 'assigned_only'`), operators only access sessions assigned to their `userId` (`session.operatorId`) or unassigned claimable sessions offering an `operator`-permitted `ASSIGN_OPERATOR` transition (live telemetry requires assignment; back-office `ASSIGN_OPERATOR` reassigns when `allowReassign !== false`). `GET /v1/operator/events/stream` emits redacted `session.unavailable` frames when a rival claims or cancels a session.
+- `KinetikAuthRole = WorkflowActorRole | 'auditor'` in `@maetek/kinetik-server` adds a read-only `'auditor'` role (`WorkflowActorRoleSchema` in `core` stays `customer | operator | system | admin`). `requireAdminRead` grants `admin` and `auditor` access to admin GET routes (including `GET /v1/admin/reports/sessions` and `GET /v1/admin/reconciliation`); `isAuditReadRole` also includes `system` for `GET /v1/admin/events/stream` and session/quote reads. `requireNotAuditor` blocks mutations and `availableTransitions` returns `[]` for auditors.
 - Customers cannot supply pricing facts (`metrics`, `environment`, `customer`); those come from `resolvePricingContext` and stored customer attributes. `allowClientPricingContext` is for simulators and tests only.
-- `RESERVED_CONTEXT_KEYS` in `core/src/workflow/schema.ts` lists context fields only the server may write. Add any new server-managed payment or inventory field there.
-- A payment `clientSecret` goes only to the customer who owns the session, and is never stored or logged.
+- `RESERVED_CONTEXT_KEYS` in `core/src/workflow/schema.ts` lists context fields only the server may write (including `cancellationFeeMinor` and `operatorId`). Add any new server-managed payment or inventory field there.
+- A payment `clientSecret` goes only to the customer who owns the session, and is never stored or logged. Non-card Stripe errors are sanitized with raw provider errors attached on a non-enumerable `cause` forwarded to `onError`.
 
 ## Changes that span files
 
-- **Storage contract:** update `core/src/adapters/contracts.ts` and both the memory and Postgres adapters. Postgres tables are defined in both `schema.ts` (Drizzle) and `migrations.ts` (idempotent bootstrap SQL, with no separate migration tool); exact 1:1 parity (tables, columns, nullability, primary keys, and indexes) is enforced by `packages/adapter-postgres/tests/postgres-adapter.test.ts`.
+- **Storage & event-bus contracts:** update `core/src/adapters/contracts.ts` and both the memory and Postgres adapters (plus `eventbus-redis` for `EventBusAdapter` changes such as `listTenantEventsAfter?` `Last-Event-ID` replay with bounded memory retention and optional Redis Streams `xadd`/`xrange`). Postgres tables are defined in both `schema.ts` (Drizzle) and `migrations.ts` (idempotent bootstrap SQL, with no separate migration tool, including `kinetik_sessions.created_at` and its `(tenant_id, created_at DESC, id DESC)` index); exact 1:1 parity (tables, columns, nullability, primary keys, and indexes) is enforced by `packages/adapter-postgres/tests/postgres-adapter.test.ts`.
 - **API endpoint:** usually touches `server/src/kinetik.ts`, `client`, a `react` hook, and the endpoint table in `docs/DEVELOPERS_GUIDE.md`.
 - **Docs:** `docs/DEVELOPERS_GUIDE.md` is the source of truth for the web docs portal; run `pnpm --filter @maetek/kinetik-web generate:docs` (`node apps/web/scripts/generate-docs.mjs`) to regenerate `apps/web/src/data/generated-docs.ts` and `apps/web/public/llms.txt`. `packages/cli/tests/docs-snippets.test.ts` typechecks all fenced `ts`/`tsx` guide blocks against live workspace `src/` entrypoints. `docs/PROJECT_PLAN.md` tracks phase status.
 - **Published packages:** add a changeset with `pnpm changeset`.
 
 ## Deployment
 
-Pushing to `main` triggers `.github/workflows/deploy.yml` only **after `CI` passes** (`workflow_run`), and only deploys when it touches `packages/**`, `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `deploy/**`, `.github/workflows/deploy.yml`, or `pnpm-lock.yaml`. Manual runs via `workflow_dispatch` bypass the path filter. npm releases are triggered manually; `desktop-v*` tags build the Tauri installers. Rollback steps are in `deploy/README.md`.
+Pushing to `main` triggers `.github/workflows/deploy.yml` only **after `CI` passes** (`workflow_run`), and only deploys when it touches `packages/**`, `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `deploy/**`, `.github/workflows/deploy.yml`, or `pnpm-lock.yaml`. Manual runs via `workflow_dispatch` bypass the path filter. npm releases are triggered manually via `.github/workflows/release.yml`, which runs `build`, `typecheck`, `lint`, `test`, and `tauri-plugin-kinetik` `cargo test` before publishing; `desktop-v*` tags build the Tauri installers. Rollback steps are in `deploy/README.md`.
 
 ## Further reading
 

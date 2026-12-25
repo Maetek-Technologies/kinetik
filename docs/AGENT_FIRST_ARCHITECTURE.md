@@ -49,7 +49,7 @@ Agents produce inconsistent UI when styling rules differ across Web CSS, Desktop
 
 | Emitter Target | Output | Consumers |
 | --- | --- | --- |
-| **CSS Custom Properties** | `tokens.css` (`:root` + `[data-kinetik-target="web\|desktop\|mobile"]`) | `apps/web`, all Tauri v2 Desktop & Mobile WebViews |
+| **CSS Custom Properties** | `tokens.css` (`:root`, `[data-kinetik-theme="dark"]`, and `[data-kinetik-target="web\|desktop\|mobile"]:not([data-kinetik-component])`) | `apps/web`, all Tauri v2 Desktop & Mobile WebViews |
 | **TypeScript Constants** | Typed `tokens` object + semantic token path union | `@maetek/kinetik-ui`, Studio previews, agent validation |
 | **Terminal / ANSI Helpers** | Compact branded badges & status colors | `@maetek/kinetik-cli` |
 | **Icon / Favicon Pipeline** | `16×16` → `1024×1024` raster & SVG sets | `apps/*/src-tauri/icons/`, `apps/web/public/` |
@@ -63,7 +63,7 @@ Because Tauri v2 shares one React runtime across Desktop and Mobile alongside We
 
 ### Target Provider
 
-`<KinetikTargetProvider target="web" | "desktop" | "mobile">` resolves the active target (auto-detected from Tauri runtime, pointer coarseness, and viewport width, or explicitly pinned for tests and simulators) and sets `data-kinetik-target` so `@maetek/kinetik-tokens` density and accent variables cascade automatically.
+`<KinetikTargetProvider target="web" | "desktop" | "mobile" theme="light" | "dark" brand={{ primary, foreground }}>` resolves the active target (auto-detected from Tauri runtime, pointer coarseness, and viewport width, or explicitly pinned for tests and simulators) and sets `data-kinetik-target` so `@maetek/kinetik-tokens` density and accent variables cascade automatically without overriding explicit `brand` presets on nested components.
 
 ### Adaptive Primitives
 
@@ -77,11 +77,11 @@ Because Tauri v2 shares one React runtime across Desktop and Mobile alongside We
 
 | Primitive | Web (`#00C6FF`) | Desktop (`#0052FF`) | Mobile (`#FF5500`) |
 | --- | --- | --- | --- |
-| `Kinetik.Page` | Responsive container, progressive disclosure, SEO landmark semantics | Multi-pane split layout, collapsible sidebar, window titlebar actions | Single-column header, safe-area padding, bottom-sheet slot |
+| `Kinetik.Page` | Responsive container, progressive disclosure, SEO landmark semantics | Multi-pane split layout, collapsible sidebar (customizable labels), window titlebar actions | Single-column header, safe-area padding, bottom-sheet slot |
 | `Kinetik.DataGrid` | Responsive HTML grid with pagination / infinite scroll | High-density multi-sort table with keyboard navigation & export hooks | Thumb-friendly stacked list with swipe actions & tap detail |
 | `Kinetik.Action` | Standard button / toolbar action | Compact toolbar action with keyboard shortcut tooltip | Floating Action Button (FAB) / sticky bottom CTA (`>= 48px` target) |
-| `Kinetik.Sheet` | Accessible centered modal dialog | Docked inspector pane / resizable drawer | Gesture-friendly bottom-sheet drawer |
-| `Kinetik.StatusBanner` | Non-blocking toast / inline alert | Persistent footer status strip | Offline-first banner bound to `tauri-plugin-kinetik` queue state |
+| `Kinetik.Sheet` | Accessible native `<dialog>` modal (`showModal()`, customizable `closeLabel`) | Docked inspector pane / resizable drawer | Gesture-friendly bottom-sheet drawer |
+| `Kinetik.StatusBanner` | Non-blocking toast / inline alert | Persistent footer status strip | Offline-first banner (`queuedLabel`) bound to `tauri-plugin-kinetik` queue state |
 
 These primitives complement the existing commerce-domain components: `<DynamicProductConfigurator />`, `<QuoteReceiptCard />`, and `<CheckoutOrchestrator />`.
 
@@ -133,13 +133,14 @@ Validating screen definitions against these Zod contracts lets both humans and C
 - `kinetik init` — Generates `kinetik.config.json` and connects tokens/targets.
 - `kinetik generate screen <name> --targets web,desktop,mobile` — Scaffolds shared domain logic once alongside target-appropriate UI templates validated against each layout archetype.
 - `kinetik validate --json` — Validates products, rulesets, workflows, tokens, and screen archetypes with structured machine-readable error paths for autonomous self-repair.
-- `kinetik simulate --json` — Runs `@maetek/kinetik-core` pricing and state-machine transitions in-process (zero server startup) so agents can verify business rules in milliseconds during code generation.
+- `kinetik simulate --json` — Runs `@maetek/kinetik-core` pricing (including `serviceTiers` input validation) and state-machine transitions (including `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR`) in-process (zero server startup) so agents can verify business rules in milliseconds during code generation.
+- `kinetik replay` / `kinetik reconcile` — Deterministically replays pinned rulesets and previews reconciliation reports from the terminal.
 - `kinetik tokens build` — Compiles W3C token definitions into CSS, TS, ANSI terminal helpers, icons, and optional SwiftUI/Compose outputs.
 
 ### Agent Tooling (`kinetik mcp` & Bundled Skill)
 
 - Every CLI command supports `--json` output so coding agents never need to scrape ANSI terminal formatting.
-- A built-in `kinetik mcp` server (and optional companion Agent Skill) exposes the live `@maetek/kinetik-tokens` catalog, `@maetek/kinetik-ui` component taxonomy, layout archetype rules, and `@maetek/kinetik-core` validators directly to AI developer agents—eliminating prop, token, and workflow hallucinations.
+- A built-in `kinetik mcp` server (and optional companion Agent Skill) exposes 13 tools (9 design-time: `@maetek/kinetik-tokens` catalog, compile-time exhaustive `@maetek/kinetik-ui` component taxonomy, layout archetype rules, domain validators, pricing/workflow simulation, replay, and invariants; plus 4 read-only `kinetik_live_*` tools including compact session listing, `GET /v1/admin/reconciliation` preview, and `MCP_LIVE_API_UNREACHABLE` redacted URL diagnostics) directly to AI developer agents—eliminating prop, token, and workflow hallucinations.
 
 ---
 

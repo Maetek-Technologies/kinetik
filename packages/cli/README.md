@@ -31,7 +31,7 @@ kinetik mcp --api-url https://api.example.com --token "$KINETIK_API_TOKEN" --ten
 # KINETIK_API_URL=https://api.example.com KINETIK_API_TOKEN=... KINETIK_TENANT_ID=tnt_demo kinetik mcp
 ```
 
-> **Security note:** `apiUrl` is never accepted as a per-call tool argument so untrusted prompts cannot redirect bearer tokens to arbitrary hosts.
+> **Security & Least-Privilege Note:** `apiUrl` is never accepted as a per-call tool argument so untrusted prompts cannot redirect bearer tokens to arbitrary hosts. For live read-only inspection, prefer a bearer token with the `'auditor'` role (read-only across `/v1/admin/*` reads, sessions, quotes, and admin SSE; mutations return `403`, `availableTransitions` is `[]`, and payment `clientSecret` values are withheld) instead of an `'admin'` token. Network failures return `MCP_LIVE_API_UNREACHABLE` with URL userinfo, query strings, hash fragments, Bearer headers, and configured token/secret values redacted.
 
 ### Design-Time Tools (9)
 
@@ -41,22 +41,22 @@ kinetik mcp --api-url https://api.example.com --token "$KINETIK_API_TOKEN" --ten
 - `kinetik_validate_screen` (`screen` | `screenPath`) — Validates a screen archetype definition inline or from disk.
 - `kinetik_validate_domain` (`kind`, `document` | `documentPath`, `registeredCustomEffects?`) — Validates `config`, `product`, `ruleset`, `workflow`, or `screen` JSON with structured issue paths.
 - `kinetik_simulate_pricing` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `cart`, `environment?`) — Runs deterministic in-process `evaluatePricing()`.
-- `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`) — Runs pricing + checkout workflow transitions (`includeTraces` defaults to `false` on passing runs).
+- `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`) — Runs pricing + checkout workflow transitions (`validateProductInputs` cross-validation including `serviceTiers`, `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` effect execution mirroring server behavior, and `includeTraces` defaulting to `false` on passing runs).
 - `kinetik_replay_pricing` (`session` | `sessionPath`, `quote` | `quotePath`, `product` | `productPath`, `pinnedRuleSet` | `pinnedRuleSetPath`, `candidateRuleSet?` | `candidateRuleSetPath?`) — Replays a session quote against its pinned ruleset and optionally diffs a candidate ruleset.
-- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`) — Checks non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` defaults to `false` on passing scenarios).
+- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`) — Checks `validateProductInputs` cross-validation, non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` defaults to `false` on passing scenarios).
 
 ### Read-Only Live Tools (4)
 
-- `kinetik_live_list_sessions` (`status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `tenantId?`) — Lists live checkout sessions with keyset cursor pagination.
+- `kinetik_live_list_sessions` (`status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `includeFullDetails?`, `tenantId?`) — Lists live checkout sessions with keyset cursor pagination. Returns compact summaries by default (`limit: 20`); pass `includeFullDetails: true` or call `kinetik_live_get_session` for full session payloads.
 - `kinetik_live_get_session` (`sessionId`, `tenantId?`) — Fetches a live checkout session, `currentStep`, `availableTransitions`, `pendingPayment`, quote summary, and payment ledger.
 - `kinetik_live_get_session_audit` (`sessionId`, `tenantId?`) — Fetches `/v1/checkout/sessions/:id/audit` cryptographic quote-vs-charge audit record.
-- `kinetik_live_reconcile_preview` (`maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?`) — Previews stuck transitions, expiring holds, and shortfalls with `dryRun: true` enforced (never mutates live state).
+- `kinetik_live_reconcile_preview` (`maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?`) — Calls `GET /v1/admin/reconciliation` (accepts no `dryRun` argument; strictly read-only, never mutates live state) and returns `{ ok: true, dryRun: true, report }`.
 
 ### Resources (3)
 
 - `kinetik://tokens/w3c`
 - `kinetik://archetypes/rules`
-- `kinetik://ui/taxonomy`
+- `kinetik://ui/taxonomy` (compile-time exhaustive against `@maetek/kinetik-ui` prop types via `defineTaxonomyEntry`, including `brand`, `hideSidebarLabel`/`showSidebarLabel`, `closeLabel`, `queuedLabel`, `values`, `defaultPaymentMethodId`, `showPaymentMethodInput`, `showRawTelemetry`, and `renderPaymentMethod`)
 
 A companion Agent Skill is bundled at `skill/SKILL.md`.
 

@@ -12,8 +12,9 @@ Stripe PaymentIntents adapter implementing `@maetek/kinetik-core`'s `PaymentAdap
 - Partial and full refunds (`refund`).
 - Tenant-scoped payment intent lookup (`getPaymentIntent`).
 - 3-D Secure: payments that need authentication return status `requires_action` with a `clientSecret` for `stripe.handleNextAction`.
+- **Error Sanitization:** `StripeCardError` maps to static cardholder-safe decline messages (`402 PAYMENT_FAILED`) keyed by `decline_code`/`code` without raw upstream `cause`. Non-card Stripe errors return static sanitized messages (no `cus_*`, `pi_*`, `pm_*`, `sess_*`, or idempotency keys in HTTP responses) and attach the raw upstream error via a non-enumerable `cause` property for server-side `onError` logging.
 - Webhooks for the server's `/v1/webhooks/payments` route (`parseWebhook`; requires the `webhookSecret` option).
-- Webhook signature verification helper (`verifyWebhookEvent`) for your own routes.
+- Webhook signature verification helper (`verifyWebhookEvent`) for your own routes (surfaces `error.message` in `WEBHOOK_SIGNATURE_INVALID`).
 
 ## Stripe Limits & Recommended Setup
 
