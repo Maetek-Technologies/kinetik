@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ack-command"
+description = "Enables the ack_command command without any pre-configured scope."
+commands.allow = ["ack_command"]
+
+[[permission]]
+identifier = "deny-ack-command"
+description = "Denies the ack_command command without any pre-configured scope."
+commands.deny = ["ack_command"]

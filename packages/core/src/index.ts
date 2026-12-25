@@ -108,6 +108,7 @@ export {
 export {
   type ConditionEvalDetail,
   type ConditionEvaluationResult,
+  type EvaluatePricingOptions,
   evaluateConditionGroup,
   evaluatePricing,
   PRICING_PHASE_ORDER,
@@ -155,6 +156,13 @@ export {
   type PendingTransition,
   PendingTransitionSchema,
   RESERVED_CONTEXT_KEYS,
+  type SessionPaymentEntry,
+  SessionPaymentEntrySchema,
+  type SessionPaymentKind,
+  SessionPaymentKindSchema,
+  SessionPaymentStatusSchema,
+  type SessionTelemetrySnapshot,
+  SessionTelemetrySnapshotSchema,
   type TransitionHistoryEntry,
   TransitionHistoryEntrySchema,
   type UiStep,
@@ -173,6 +181,8 @@ export {
   type WorkflowGraphIssue,
   type WorkflowStateNode,
   WorkflowStateNodeSchema,
+  type WorkflowStateTimeout,
+  WorkflowStateTimeoutSchema,
   type WorkflowTransition,
   WorkflowTransitionSchema,
 } from './workflow/schema';
@@ -211,6 +221,8 @@ export {
 export type {
   CapturePaymentInput,
   CreatePaymentHoldInput,
+  CustomerPage,
+  EnsurePaymentCustomerInput,
   EventBusAdapter,
   EventSubscriber,
   IdempotencyRecord,
@@ -220,12 +232,14 @@ export type {
   ListProductsOptions,
   ListSessionsOptions,
   PaymentAdapter,
+  PaymentCustomerRecord,
   PaymentIntentRecord,
   PaymentIntentStatus,
   PaymentWebhookEvent,
   PaymentWebhookRequest,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
+  SessionPage,
   StorageAdapter,
   StoredQuote,
 } from './adapters/contracts';
@@ -245,6 +259,21 @@ export type {
   ReconciliationStuckOutcome,
   ReconciliationSummary,
   ShortfallItem,
+  SweepOptions,
+  SweepReport,
+  SweepSummary,
+  SweepTimeoutItem,
+  SweepTimeoutOutcome,
 } from './reconciliation/types';
 export { canonicalJson } from './primitives/canonical-json';
-export { planRuleSetVersion, planWorkflowVersion } from './primitives/versioning';
+export {
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+  type KeysetCursor,
+} from './primitives/cursor';
+export {
+  type SaveDefinitionOptions,
+  planProductVersion,
+  planRuleSetVersion,
+  planWorkflowVersion,
+} from './primitives/versioning';

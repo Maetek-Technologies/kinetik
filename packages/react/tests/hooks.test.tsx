@@ -3,7 +3,12 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import { type FetchLike, createKinetikClient } from '@maetek/kinetik-client';
+import {
+  type FetchLike,
+  KinetikClientError,
+  type StreamSessionOptions,
+  createKinetikClient,
+} from '@maetek/kinetik-client';
 import type {
   CheckoutWorkflow,
   GeoPoint,
@@ -14,7 +19,7 @@ import type {
 import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KinetikProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
 
 afterEach(() => {
@@ -37,6 +42,7 @@ const product: OnDemandService = {
   tenantId: TENANT_ID,
   slug: 'metroride-standard',
   name: 'MetroRide Standard',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_ride',
@@ -126,10 +132,16 @@ const workflow: CheckoutWorkflow = {
       uiStepSchema: { stepType: 'awaiting_assignment', title: 'Finding driver' },
       transitions: [
         {
+          event: 'CLAIM',
+          target: 'PreAuthHold',
+          allowedActors: ['operator', 'system'],
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
+        },
+        {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator', 'system'],
-          effects: [{ type: 'CAPTURE_PAYMENT' }],
+          effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
         },
       ],
     },
@@ -191,6 +203,11 @@ async function createTestEnv() {
     getAuthToken: () => 'op',
     fetch: serverFetch,
   });
+  const anonymousClient = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
+    tenantId: TENANT_ID,
+    fetch: serverFetch,
+  });
 
   const wrapper = ({ children }: { children: ReactNode }) => (
     <KinetikProvider client={customerClient} tenantId={TENANT_ID}>
@@ -198,7 +215,7 @@ async function createTestEnv() {
     </KinetikProvider>
   );
 
-  return { customerClient, operatorClient, payments, wrapper };
+  return { anonymousClient, customerClient, operatorClient, payments, storage, wrapper };
 }
 
 describe('@maetek/kinetik-react hooks', () => {
@@ -240,6 +257,50 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(result.current.quote).toBeNull();
   });
 
+  it('useQuote with estimateOnly calls client.estimateQuote and populates breakdown', async () => {
+    const { anonymousClient, storage } = await createTestEnv();
+    const estimateSpy = vi.spyOn(anonymousClient, 'estimateQuote');
+    const createQuoteSpy = vi.spyOn(anonymousClient, 'createQuote');
+    const saveQuoteSpy = vi.spyOn(storage, 'saveQuote');
+
+    const anonWrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={anonymousClient} tenantId={TENANT_ID}>
+        {children}
+      </KinetikProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ origin }: { origin: GeoPoint }) =>
+        useQuote(
+          'metroride-standard',
+          { origin, destination: DROPOFF, vehicleTier: 'standard' },
+          {
+            estimateOnly: true,
+            debounceMs: 10,
+            environment: { geofences: { downtown: GEOFENCE } },
+          },
+        ),
+      { initialProps: { origin: PICKUP }, wrapper: anonWrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.breakdown?.totalMinor).toBe(1500);
+    });
+    expect(result.current.quote).toBeNull();
+    expect(result.current.rejections).toHaveLength(0);
+    expect(estimateSpy).toHaveBeenCalledTimes(1);
+    expect(createQuoteSpy).not.toHaveBeenCalled();
+    expect(saveQuoteSpy).not.toHaveBeenCalled();
+
+    rerender({ origin: OUTSIDE });
+    await waitFor(() => {
+      expect(result.current.rejections).toHaveLength(1);
+    });
+    expect(result.current.rejections[0]?.code).toBe('OUT_OF_ZONE');
+    expect(result.current.breakdown).toBeNull();
+    expect(result.current.quote).toBeNull();
+  });
+
   it('manages checkout session state, idempotent transitions, and live SSE telemetry', async () => {
     const { customerClient, operatorClient, wrapper } = await createTestEnv();
 
@@ -264,8 +325,9 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(result.current.session?.currentState).toBe('PreAuthHold');
     expect(result.current.currentStep?.stepType).toBe('awaiting_assignment');
 
-    // Operator sends telemetry ping over live SSE
+    // Operator claims session and sends telemetry ping over live SSE
     await act(async () => {
+      await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
       await operatorClient.publishTelemetry(session.id, {
         coordinates: PICKUP,
         etaSeconds: 120,
@@ -323,5 +385,278 @@ describe('@maetek/kinetik-react hooks', () => {
       const confirmed = await result.current.confirmPayment();
       expect(confirmed.session.currentState).toBe('PreAuthHold');
     });
+  });
+
+  it('hydrates latestTelemetry immediately from persisted session.latestTelemetry on initial load and session.snapshot', async () => {
+    const { customerClient, operatorClient, wrapper } = await createTestEnv();
+
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    await customerClient.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+
+    // Claim session and publish telemetry BEFORE mounting useCheckoutSession
+    await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
+    await operatorClient.publishTelemetry(session.id, {
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+
+    // 1. Mount without SSE (stream: false) -> hydrates latestTelemetry from client.getSession
+    const { result: nonStreamResult, unmount: unmountNonStream } = renderHook(
+      () => useCheckoutSession(session.id, { stream: false }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(nonStreamResult.current.isLoading).toBe(false);
+    });
+    expect(nonStreamResult.current.latestTelemetry?.type).toBe('session.telemetry');
+    expect(nonStreamResult.current.latestTelemetry?.sessionId).toBe(session.id);
+    expect(nonStreamResult.current.latestTelemetry?.data).toMatchObject({
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+    unmountNonStream();
+
+    // 2. Mount with SSE (stream: true) while getSession is pending -> hydrates directly from SSE session.snapshot
+    let releaseGetSession!: () => void;
+    const holdGetSession = new Promise<void>((resolve) => {
+      releaseGetSession = resolve;
+    });
+    const origGetSession = customerClient.getSession.bind(customerClient);
+    vi.spyOn(customerClient, 'getSession').mockImplementationOnce(async (id, opts) => {
+      await holdGetSession;
+      return origGetSession(id, opts);
+    });
+
+    const { result: streamResult } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(streamResult.current.connectionState).toBe('open');
+      expect(streamResult.current.latestTelemetry?.type).toBe('session.telemetry');
+    });
+    expect(streamResult.current.isLoading).toBe(true);
+    expect(streamResult.current.latestTelemetry?.data).toMatchObject({
+      coordinates: PICKUP,
+      heading: 135,
+      etaSeconds: 95,
+    });
+
+    releaseGetSession();
+    await waitFor(() => {
+      expect(streamResult.current.isLoading).toBe(false);
+    });
+    expect(streamResult.current.quoteSummary?.inputs).toEqual({
+      origin: PICKUP,
+      destination: DROPOFF,
+      vehicleTier: 'standard',
+    });
+  });
+
+  it('reloads step, transitions, and pendingPayment when reconnect snapshot has a newer state or revision', async () => {
+    const { customerClient, payments, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session: initialSession } = await customerClient.createSession({ quoteId: quote.id });
+
+    let streamHandlers: StreamSessionOptions | null = null;
+    vi.spyOn(customerClient, 'subscribeSession').mockImplementation((_id, options) => {
+      streamHandlers = options;
+      return { close: vi.fn(), done: Promise.resolve() };
+    });
+    const getSessionSpy = vi.spyOn(customerClient, 'getSession');
+
+    const { result } = renderHook(() => useCheckoutSession(initialSession.id), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.currentStep?.stepType).toBe('payment_authorization');
+    });
+    expect(result.current.availableTransitions.map((t) => t.event)).toEqual(['AUTHORIZE']);
+    expect(result.current.pendingPayment).toBeNull();
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+
+    // Initial SSE open + snapshot matching current state/revision must not trigger a duplicate reload
+    act(() => {
+      streamHandlers?.onStateChange?.('open');
+      streamHandlers?.onEvent({
+        id: 'evt_snap_1',
+        type: 'session.snapshot',
+        tenantId: TENANT_ID,
+        sessionId: initialSession.id,
+        timestamp: '2026-12-22T08:00:01Z',
+        data: { session: initialSession },
+      });
+    });
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+
+    // Server enters 3DS pending while SSE is disconnected (same currentState, newer revision)
+    await expect(
+      customerClient.dispatchEvent(initialSession.id, {
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_3ds' },
+      }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_ACTION_REQUIRED' });
+    const pendingView = await customerClient.getSession(initialSession.id);
+    const paymentIntentId = pendingView.pendingPayment?.paymentIntentId ?? '';
+    expect(paymentIntentId).not.toBe('');
+    getSessionSpy.mockClear();
+
+    act(() => {
+      streamHandlers?.onStateChange?.('reconnecting');
+      streamHandlers?.onStateChange?.('open');
+      streamHandlers?.onEvent({
+        id: 'evt_snap_2',
+        type: 'session.snapshot',
+        tenantId: TENANT_ID,
+        sessionId: initialSession.id,
+        timestamp: '2026-12-22T08:00:02Z',
+        data: { session: pendingView.session },
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.pendingPayment?.paymentIntentId).toBe(paymentIntentId);
+    });
+    expect(result.current.pendingPayment?.clientSecret).toBe(`${paymentIntentId}_secret`);
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+
+    // Server finishes 3DS and advances to PreAuthHold while SSE is disconnected
+    payments.completeCustomerAction(TENANT_ID, paymentIntentId);
+    const heldView = await customerClient.confirmPayment(initialSession.id);
+    expect(heldView.session.currentState).toBe('PreAuthHold');
+    getSessionSpy.mockClear();
+
+    act(() => {
+      streamHandlers?.onStateChange?.('reconnecting');
+      streamHandlers?.onStateChange?.('open');
+      streamHandlers?.onEvent({
+        id: 'evt_snap_3',
+        type: 'session.snapshot',
+        tenantId: TENANT_ID,
+        sessionId: initialSession.id,
+        timestamp: '2026-12-22T08:00:03Z',
+        data: { session: heldView.session },
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.session?.currentState).toBe('PreAuthHold');
+      expect(result.current.currentStep?.stepType).toBe('awaiting_assignment');
+    });
+    expect(result.current.availableTransitions).toEqual([]);
+    expect(result.current.pendingPayment).toBeNull();
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears stream connection error when SSE transitions back to open', async () => {
+    const { customerClient, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+
+    let streamHandlers: StreamSessionOptions | null = null;
+    vi.spyOn(customerClient, 'subscribeSession').mockImplementation((_id, options) => {
+      streamHandlers = options;
+      return { close: vi.fn(), done: Promise.resolve() };
+    });
+
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+
+    act(() => {
+      streamHandlers?.onStateChange?.('open');
+      streamHandlers?.onStateChange?.('reconnecting');
+      streamHandlers?.onError?.(new Error('Stream dropped'));
+    });
+
+    expect(result.current.error?.message).toBe('Stream dropped');
+
+    act(() => {
+      streamHandlers?.onStateChange?.('open');
+    });
+
+    expect(result.current.connectionState).toBe('open');
+    expect(result.current.error).toBeNull();
+  });
+
+  it('preserves user action error (e.g. 402 PAYMENT_FAILED) when SSE stream emits open', async () => {
+    const { customerClient, payments, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+
+    let streamHandlers: StreamSessionOptions | null = null;
+    vi.spyOn(customerClient, 'subscribeSession').mockImplementation((_id, options) => {
+      streamHandlers = options;
+      return { close: vi.fn(), done: Promise.resolve() };
+    });
+
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+
+    act(() => {
+      streamHandlers?.onStateChange?.('open');
+    });
+
+    payments.injectFault({
+      operation: 'createHold',
+      mode: 'declined',
+      times: 1,
+      message: 'Card declined',
+    });
+
+    await act(async () => {
+      await expect(
+        result.current.dispatchEvent('AUTHORIZE', { paymentMethodId: 'pm_card' }),
+      ).rejects.toMatchObject({ status: 402, code: 'PAYMENT_FAILED' });
+    });
+
+    expect(result.current.error).toBeInstanceOf(KinetikClientError);
+    expect((result.current.error as KinetikClientError).status).toBe(402);
+    expect((result.current.error as KinetikClientError).code).toBe('PAYMENT_FAILED');
+
+    // SSE reconnects and emits open (and snapshot) -> user action error must stay visible
+    const latestView = await customerClient.getSession(session.id);
+    act(() => {
+      streamHandlers?.onStateChange?.('reconnecting');
+      streamHandlers?.onStateChange?.('open');
+      streamHandlers?.onEvent({
+        id: 'evt_snap_after_fail',
+        type: 'session.snapshot',
+        tenantId: TENANT_ID,
+        sessionId: session.id,
+        timestamp: '2026-12-22T08:00:05Z',
+        data: { session: latestView.session },
+      });
+    });
+
+    expect(result.current.connectionState).toBe('open');
+    expect(result.current.error).toBeInstanceOf(KinetikClientError);
+    expect((result.current.error as KinetikClientError).code).toBe('PAYMENT_FAILED');
   });
 });

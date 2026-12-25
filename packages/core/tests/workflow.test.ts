@@ -1,12 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CheckoutSessionSchema,
+  type CheckoutWorkflow,
+  CheckoutWorkflowSchema,
+  type EnsurePaymentCustomerInput,
   KinetikWorkflowError,
+  type PaymentAdapter,
+  type PaymentCustomerRecord,
+  PendingTransitionSchema,
+  type SessionPaymentEntry,
+  SessionPaymentEntrySchema,
+  WorkflowEffectTypeSchema,
   canTransition,
   createCheckoutSession,
+  findReservedContextKeys,
   getAvailableTransitions,
   safeValidateWorkflow,
   transitionSession,
   validateWorkflow,
+  validateWorkflowGraph,
 } from '../src/index';
 import {
   linearRetailWorkflow,
@@ -17,6 +29,7 @@ import {
 
 const customer = { id: 'usr_cust_1', role: 'customer' as const };
 const operator = { id: 'usr_drv_1', role: 'operator' as const };
+const admin = { id: 'usr_admin_1', role: 'admin' as const };
 
 describe('checkout workflow state machine', () => {
   it('executes linear retail flow (Cart -> Pay -> Receipt)', () => {
@@ -88,9 +101,13 @@ describe('checkout workflow state machine', () => {
       timestamp: '2026-12-22T08:00:45Z',
     });
     expect(s2.session.currentState).toBe('DispatchMatch');
-    expect(s2.session.context.operatorId).toBe('drv_42');
-    expect(s2.effectsToExecute.map((e) => e.type)).toEqual(['SEND_NOTIFICATION']);
-    session = s2.session;
+    expect(s2.session.context.operatorId).toBeUndefined();
+    expect(s2.effectsToExecute.map((e) => e.type)).toEqual([
+      'ASSIGN_OPERATOR',
+      'SEND_NOTIFICATION',
+    ]);
+    // Server executeEffects applies ASSIGN_OPERATOR onto session.operatorId
+    session = { ...s2.session, operatorId: 'drv_42' };
 
     // Stage 3 -> 4: DispatchMatch -> InProgressMetering
     const s3 = transitionSession(metrorideCheckoutWorkflow, session, {
@@ -283,22 +300,29 @@ describe('checkout workflow state machine', () => {
     });
     expect(danglingTarget.success).toBe(false);
 
-    const terminalWithOutgoing = safeValidateWorkflow({
+    const terminalToNonTerminal = safeValidateWorkflow({
       id: 'wf_bad_term',
       tenantId: 'tnt',
       name: 'Bad Terminal',
-      initialState: 'Done',
+      initialState: 'Active',
       states: {
+        Active: {
+          id: 'Active',
+          label: 'Active',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [{ event: 'FINISH', target: 'Done', allowedActors: ['customer'] }],
+        },
         Done: {
           id: 'Done',
           label: 'Done',
           terminal: true,
           uiStepSchema: { stepType: 'receipt' },
-          transitions: [{ event: 'RESTART', target: 'Done', allowedActors: ['system'] }],
+          transitions: [{ event: 'REOPEN', target: 'Active', allowedActors: ['system'] }],
         },
       },
     });
-    expect(terminalWithOutgoing.success).toBe(false);
+    expect(terminalToNonTerminal.success).toBe(false);
 
     const inescapableLoop = safeValidateWorkflow({
       id: 'wf_loop',
@@ -366,5 +390,975 @@ describe('checkout workflow state machine', () => {
       },
     });
     expect(orphanState.success).toBe(false);
+  });
+
+  it('reserves paymentCustomerId, paymentIntents, and operatorId in RESERVED_CONTEXT_KEYS', () => {
+    expect(
+      findReservedContextKeys({
+        paymentCustomerId: 'cus_1',
+        paymentIntents: [],
+        operatorId: 'op_1',
+      }),
+    ).toEqual(['paymentCustomerId', 'paymentIntents', 'operatorId']);
+
+    expect(WorkflowEffectTypeSchema.safeParse('ASSIGN_OPERATOR').success).toBe(true);
+    expect(
+      CheckoutWorkflowSchema.safeParse({
+        ...linearRetailWorkflow,
+        initialContextSchema: {
+          type: 'object',
+          properties: { promoSource: { type: 'string' } },
+        },
+      }).success,
+    ).toBe(true);
+
+    const init = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_reserved_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+    expect(CheckoutSessionSchema.safeParse({ ...init.session, operatorId: 'drv_1' }).success).toBe(
+      true,
+    );
+    expect(
+      PendingTransitionSchema.safeParse({
+        id: 'sess_reserved_1:1',
+        kind: 'event',
+        event: 'ASSIGN',
+        payload: {},
+        actor: { id: 'sys', role: 'system' },
+        startedAt: '2026-12-22T10:00:00Z',
+        leaseExpiresAt: '2026-12-22T10:00:30Z',
+        effects: [],
+        nextEffectIndex: 0,
+        attempt: 1,
+        effectsExecuted: [],
+        outcome: {
+          currentState: 'Cart',
+          status: 'active',
+          operatorId: 'drv_1',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          updatedAt: '2026-12-22T10:00:00Z',
+        },
+      }).success,
+    ).toBe(true);
+
+    // operatorId in payload is rejected on transitions without ASSIGN_OPERATOR
+    expect(
+      canTransition(linearRetailWorkflow, init.session, {
+        event: 'PROCEED_TO_PAY',
+        actor: customer,
+        payload: { operatorId: 'drv_spoof' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    // operatorId in payload is permitted through canTransition ONLY on ASSIGN_OPERATOR transitions,
+    // and transitionSession never copies reserved keys into session.context.
+    const assignWorkflow: CheckoutWorkflow = {
+      id: 'wf_assign_op',
+      tenantId: 'tnt',
+      name: 'Assign Op',
+      version: 1,
+      initialState: 'Open',
+      states: {
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          transitions: [
+            {
+              event: 'CLAIM',
+              target: 'Assigned',
+              allowedActors: ['operator', 'system'],
+              payloadSchema: {
+                type: 'object',
+                properties: { operatorId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+          ],
+        },
+        Assigned: {
+          id: 'Assigned',
+          label: 'Assigned',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+    const openInit = createCheckoutSession(assignWorkflow, {
+      id: 'sess_claim_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+    expect(
+      canTransition(assignWorkflow, openInit.session, {
+        event: 'CLAIM',
+        actor: operator,
+        payload: { operatorId: 'drv_other' },
+      }).allowed,
+    ).toBe(true);
+    // Other reserved keys remain rejected even when ASSIGN_OPERATOR is present
+    expect(
+      canTransition(assignWorkflow, openInit.session, {
+        event: 'CLAIM',
+        actor: operator,
+        payload: { operatorId: 'drv_other', capturedAmountMinor: 0 },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    const claimed = transitionSession(assignWorkflow, openInit.session, {
+      event: 'CLAIM',
+      actor: operator,
+      payload: { operatorId: 'drv_other' },
+      timestamp: '2026-12-22T10:01:00Z',
+    });
+    expect(claimed.session.context.operatorId).toBeUndefined();
+  });
+
+  it('merges only payloadSchema-declared properties into session.context', () => {
+    const wfStrict: CheckoutWorkflow = {
+      id: 'wf_payload_hygiene_strict',
+      tenantId: 'tnt',
+      name: 'Payload Hygiene Strict',
+      version: 1,
+      initialState: 'Open',
+      states: {
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [
+            {
+              event: 'SUBMIT',
+              target: 'Done',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                properties: {
+                  note: { type: 'string' },
+                },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    const strictSession = createCheckoutSession(wfStrict, {
+      id: 'sess_strict_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    }).session;
+
+    // Undeclared key is rejected when additionalProperties is omitted
+    expect(
+      canTransition(wfStrict, strictSession, {
+        event: 'SUBMIT',
+        actor: customer,
+        payload: { note: 'leave at door', sneaky: 1 },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    // Even when additionalProperties: true explicitly permits extra keys in payload,
+    // only properties declared in payloadSchema.properties are merged into session.context.
+    const wfLoose: CheckoutWorkflow = {
+      ...wfStrict,
+      id: 'wf_payload_hygiene_loose',
+      states: {
+        ...wfStrict.states,
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'collect_inputs' },
+          transitions: [
+            {
+              event: 'SUBMIT',
+              target: 'Done',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                additionalProperties: true,
+                properties: {
+                  note: { type: 'string' },
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const looseSession = createCheckoutSession(wfLoose, {
+      id: 'sess_loose_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-22T10:00:00Z',
+    }).session;
+
+    const result = transitionSession(wfLoose, looseSession, {
+      event: 'SUBMIT',
+      actor: customer,
+      payload: { note: 'leave at door', sneaky: 1 },
+      timestamp: '2026-12-22T10:01:00Z',
+    });
+    expect(result.session.context).toEqual({ note: 'leave at door' });
+    expect(Object.hasOwn(result.session.context, 'sneaky')).toBe(false);
+  });
+
+  it('prefers caller-role failure over unauthorized-actor failure when multiple transitions share an event', () => {
+    const wfSharedEvent: CheckoutWorkflow = {
+      id: 'wf_shared_event',
+      tenantId: 'tnt',
+      name: 'Shared Event',
+      version: 1,
+      initialState: 'Active',
+      states: {
+        Active: {
+          id: 'Active',
+          label: 'Active',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'CANCEL',
+              target: 'Done',
+              allowedActors: ['admin'],
+            },
+            {
+              event: 'CANCEL',
+              target: 'Done',
+              allowedActors: ['customer'],
+              guard: {
+                all: [{ fact: 'context.cancellable', operator: 'eq', value: true }],
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    };
+
+    const { session } = createCheckoutSession(wfSharedEvent, {
+      id: 'sess_shared_1',
+      productId: sneakerProduct.id,
+      initialContext: { cancellable: false },
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+
+    const customerCheck = canTransition(wfSharedEvent, session, {
+      event: 'CANCEL',
+      actor: customer,
+    });
+    expect(customerCheck).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    const operatorCheck = canTransition(wfSharedEvent, session, {
+      event: 'CANCEL',
+      actor: operator,
+    });
+    expect(operatorCheck).toMatchObject({ allowed: false, code: 'UNAUTHORIZED_ACTOR' });
+  });
+
+  it('exposes session.operatorId and session.customerId to valueFromFact guards', () => {
+    const wfGuarded: CheckoutWorkflow = {
+      id: 'wf_fact_guard',
+      tenantId: 'tnt',
+      name: 'Fact Guard',
+      version: 1,
+      initialState: 'Assigned',
+      states: {
+        Assigned: {
+          id: 'Assigned',
+          label: 'Assigned',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'START_TRIP',
+              target: 'Done',
+              allowedActors: ['operator'],
+              guard: {
+                all: [
+                  {
+                    fact: 'actor.id',
+                    operator: 'eq',
+                    valueFromFact: 'session.operatorId',
+                  },
+                ],
+              },
+            },
+            {
+              event: 'CUSTOMER_CONFIRM',
+              target: 'Done',
+              allowedActors: ['customer'],
+              guard: {
+                all: [
+                  {
+                    fact: 'actor.id',
+                    operator: 'eq',
+                    valueFromFact: 'session.customerId',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    const { session: baseSession } = createCheckoutSession(wfGuarded, {
+      id: 'sess_guarded_1',
+      productId: metrorideStandardProduct.id,
+      customerId: 'usr_cust_1',
+      timestamp: '2026-12-22T10:00:00Z',
+    });
+
+    // Unassigned session: undefined === undefined must not match
+    expect(
+      canTransition(wfGuarded, baseSession, {
+        event: 'START_TRIP',
+        actor: operator,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    const assignedSession = {
+      ...baseSession,
+      operatorId: 'usr_drv_1',
+    };
+
+    // Assigned operator succeeds
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'START_TRIP',
+        actor: operator,
+      }).allowed,
+    ).toBe(true);
+
+    // Different operator fails guard
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'START_TRIP',
+        actor: { id: 'usr_drv_2', role: 'operator' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    // Owning customer succeeds, different customer fails guard
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'CUSTOMER_CONFIRM',
+        actor: customer,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      canTransition(wfGuarded, assignedSession, {
+        event: 'CUSTOMER_CONFIRM',
+        actor: { id: 'usr_cust_other', role: 'customer' },
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+  });
+
+  it('allows declared terminal-to-terminal transitions (e.g. Paid -> Refunded) while setting status completed', () => {
+    const wfPostCompletion: CheckoutWorkflow = {
+      id: 'wf_post_completion_refund',
+      tenantId: 'tnt',
+      name: 'Post-Completion Refund Workflow',
+      version: 1,
+      initialState: 'Checkout',
+      states: {
+        Checkout: {
+          id: 'Checkout',
+          label: 'Checkout',
+          terminal: false,
+          uiStepSchema: { stepType: 'payment_authorization' },
+          transitions: [
+            {
+              event: 'PAY',
+              target: 'Paid',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CAPTURE_PAYMENT' }, { type: 'COLLECT_PAYMENT_SHORTFALL' }],
+            },
+          ],
+        },
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'REFUND',
+              target: 'Refunded',
+              allowedActors: ['admin'],
+              effects: [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Refunded: {
+          id: 'Refunded',
+          label: 'Refunded',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    };
+
+    expect(validateWorkflowGraph(wfPostCompletion)).toEqual([]);
+    expect(validateWorkflow(wfPostCompletion).id).toBe('wf_post_completion_refund');
+
+    const { session: initial } = createCheckoutSession(wfPostCompletion, {
+      id: 'sess_post_refund_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-24T10:00:00Z',
+    });
+
+    const paid = transitionSession(wfPostCompletion, initial, {
+      event: 'PAY',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00Z',
+    });
+    expect(paid.session.currentState).toBe('Paid');
+    expect(paid.session.status).toBe('completed');
+    expect(paid.effectsToExecute.map((e) => e.type)).toEqual([
+      'CAPTURE_PAYMENT',
+      'COLLECT_PAYMENT_SHORTFALL',
+    ]);
+
+    expect(
+      getAvailableTransitions(wfPostCompletion, paid.session, admin).map((t) => t.event),
+    ).toEqual(['REFUND']);
+    expect(getAvailableTransitions(wfPostCompletion, paid.session, customer)).toEqual([]);
+
+    const refunded = transitionSession(wfPostCompletion, paid.session, {
+      event: 'REFUND',
+      actor: admin,
+      timestamp: '2026-12-24T10:05:00Z',
+    });
+    expect(refunded.session.currentState).toBe('Refunded');
+    expect(refunded.session.status).toBe('completed');
+    expect(refunded.effectsToExecute.map((e) => e.type)).toEqual(['REFUND_PAYMENT']);
+    expect(getAvailableTransitions(wfPostCompletion, refunded.session, admin)).toEqual([]);
+  });
+
+  it('rejects terminal state transitioning to a non-terminal state in validateWorkflowGraph', () => {
+    const issues = validateWorkflowGraph({
+      initialState: 'InProgress',
+      states: {
+        InProgress: {
+          id: 'InProgress',
+          label: 'In Progress',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'COMPLETE',
+              target: 'Paid',
+              allowedActors: ['operator'],
+            },
+          ],
+        },
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'REOPEN',
+              target: 'InProgress',
+              allowedActors: ['admin'],
+            },
+          ],
+        },
+      },
+    });
+
+    expect(issues.map((i) => i.code)).toContain('TERMINAL_TO_NON_TERMINAL');
+    expect(
+      safeValidateWorkflow({
+        id: 'wf_term_to_non_term',
+        tenantId: 'tnt',
+        name: 'Invalid Terminal To Non-Terminal',
+        version: 1,
+        initialState: 'InProgress',
+        states: {
+          InProgress: {
+            id: 'InProgress',
+            label: 'In Progress',
+            terminal: false,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [{ event: 'COMPLETE', target: 'Paid', allowedActors: ['operator'] }],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [{ event: 'REOPEN', target: 'InProgress', allowedActors: ['admin'] }],
+          },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('still rejects events on terminal states with no declared transitions', () => {
+    const { session: initial } = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_terminal_leaf_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-24T10:00:00Z',
+    });
+    const pay = transitionSession(linearRetailWorkflow, initial, {
+      event: 'PROCEED_TO_PAY',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00Z',
+    });
+    const receipt = transitionSession(linearRetailWorkflow, pay.session, {
+      event: 'SUBMIT_PAYMENT',
+      actor: customer,
+      payload: { paymentMethodId: 'pm_card_visa' },
+      timestamp: '2026-12-24T10:02:00Z',
+    });
+
+    expect(receipt.session.currentState).toBe('Receipt');
+    expect(receipt.session.status).toBe('completed');
+    expect(getAvailableTransitions(linearRetailWorkflow, receipt.session, admin)).toEqual([]);
+    expect(
+      canTransition(linearRetailWorkflow, receipt.session, {
+        event: 'REFUND',
+        actor: admin,
+      }),
+    ).toMatchObject({ allowed: false, code: 'TRANSITION_FROM_TERMINAL_STATE' });
+    expect(() =>
+      transitionSession(linearRetailWorkflow, receipt.session, {
+        event: 'REFUND',
+        actor: admin,
+        timestamp: '2026-12-24T10:03:00Z',
+      }),
+    ).toThrow(KinetikWorkflowError);
+  });
+
+  it('validates SessionPaymentEntrySchema, COLLECT_PAYMENT_SHORTFALL, and PaymentAdapter.ensureCustomer contract', async () => {
+    expect(WorkflowEffectTypeSchema.safeParse('COLLECT_PAYMENT_SHORTFALL').success).toBe(true);
+
+    const validEntry: SessionPaymentEntry = {
+      paymentIntentId: 'pi_shortfall_1',
+      kind: 'shortfall',
+      status: 'captured',
+      currency: 'USD',
+      authorizedAmountMinor: 500,
+      capturedAmountMinor: 500,
+      refundedAmountMinor: 0,
+      paymentMethodId: 'pm_card_visa',
+      createdAt: '2026-12-24T10:00:00Z',
+      updatedAt: '2026-12-24T10:00:05Z',
+    };
+    expect(SessionPaymentEntrySchema.parse(validEntry)).toEqual(validEntry);
+    expect(
+      SessionPaymentEntrySchema.safeParse({
+        ...validEntry,
+        kind: 'invalid_kind',
+      }).success,
+    ).toBe(false);
+
+    const ensureCustomerFn: NonNullable<PaymentAdapter['ensureCustomer']> = async (
+      input: EnsurePaymentCustomerInput,
+    ): Promise<PaymentCustomerRecord> => ({
+      provider: 'memory',
+      paymentCustomerId: `cus_${input.tenantId}_${input.customerId}`,
+    });
+    const provisioned = await ensureCustomerFn({
+      tenantId: 'tnt_1',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+      name: 'Demo Rider',
+      idempotencyKey: 'idem_cus_1',
+    });
+    expect(provisioned).toEqual({
+      provider: 'memory',
+      paymentCustomerId: 'cus_tnt_1_cust_1',
+    });
+  });
+
+  it('computes stateTimeoutAt on state entry and clears it when transitioning to a state without timeout', () => {
+    const timedWorkflow = validateWorkflow({
+      id: 'wf_timed_dispatch',
+      tenantId: 'tnt',
+      name: 'Timed Dispatch',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          uiStepSchema: { stepType: 'collect_inputs' },
+          timeout: {
+            afterSeconds: 120,
+            event: 'QUOTE_EXPIRED',
+            payload: { reason: 'quote_timeout' },
+          },
+          transitions: [
+            {
+              event: 'AUTHORIZE',
+              target: 'PreAuthHold',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+            {
+              event: 'QUOTE_EXPIRED',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+            },
+          ],
+        },
+        PreAuthHold: {
+          id: 'PreAuthHold',
+          label: 'Awaiting Driver',
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 300,
+            event: 'DISPATCH_TIMEOUT',
+            payload: { reason: 'no_driver_available' },
+          },
+          transitions: [
+            {
+              event: 'DRIVER_ACCEPTED',
+              target: 'InProgress',
+              allowedActors: ['operator'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+            {
+              event: 'DISPATCH_TIMEOUT',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+              effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        InProgress: {
+          id: 'InProgress',
+          label: 'In Progress',
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'COMPLETE',
+              target: 'Completed',
+              allowedActors: ['operator'],
+              effects: [{ type: 'CAPTURE_PAYMENT' }],
+            },
+          ],
+        },
+        Completed: {
+          id: 'Completed',
+          label: 'Completed',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+        },
+        Cancelled: {
+          id: 'Cancelled',
+          label: 'Cancelled',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+        },
+      },
+    });
+
+    const created = createCheckoutSession(timedWorkflow, {
+      id: 'sess_timed_1',
+      productId: metrorideStandardProduct.id,
+      timestamp: '2026-12-24T10:00:00.000Z',
+    });
+    expect(created.session.stateEnteredAt).toBe('2026-12-24T10:00:00.000Z');
+    expect(created.session.stateTimeoutAt).toBe('2026-12-24T10:02:00.000Z');
+
+    const held = transitionSession(timedWorkflow, created.session, {
+      event: 'AUTHORIZE',
+      actor: customer,
+      timestamp: '2026-12-24T10:01:00.000Z',
+    });
+    expect(held.session.currentState).toBe('PreAuthHold');
+    expect(held.session.stateEnteredAt).toBe('2026-12-24T10:01:00.000Z');
+    expect(held.session.stateTimeoutAt).toBe('2026-12-24T10:06:00.000Z');
+
+    const accepted = transitionSession(timedWorkflow, held.session, {
+      event: 'DRIVER_ACCEPTED',
+      actor: operator,
+      timestamp: '2026-12-24T10:02:30.000Z',
+    });
+    expect(accepted.session.currentState).toBe('InProgress');
+    expect(accepted.session.stateEnteredAt).toBe('2026-12-24T10:02:30.000Z');
+    expect(accepted.session.stateTimeoutAt).toBeNull();
+  });
+
+  it('rejects state timeout whose event has no system-allowed transition', () => {
+    const missingEventIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'NO_SUCH_EVENT' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(missingEventIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_EVENT');
+
+    const customerOnlyIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'CANCEL' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(customerOnlyIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_EVENT');
+
+    const parsed = safeValidateWorkflow({
+      id: 'wf_bad_timeout',
+      tenantId: 'tnt',
+      name: 'Bad Timeout',
+      version: 1,
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 60, event: 'CANCEL' },
+          transitions: [{ event: 'CANCEL', target: 'Done', allowedActors: ['customer'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it('rejects state timeout whose payload contains reserved keys or fails payloadSchema', () => {
+    const reservedIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { capturedAmountMinor: 0 },
+          },
+          transitions: [{ event: 'EXPIRE', target: 'Done', allowedActors: ['system'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(reservedIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    const operatorWithoutAssignIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { operatorId: 'drv_fallback' },
+          },
+          transitions: [{ event: 'EXPIRE', target: 'Done', allowedActors: ['system'] }],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(operatorWithoutAssignIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    const schemaMismatchIssues = validateWorkflowGraph({
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'EXPIRE',
+            payload: { reason: 123 },
+          },
+          transitions: [
+            {
+              event: 'EXPIRE',
+              target: 'Done',
+              allowedActors: ['system'],
+              payloadSchema: {
+                type: 'object',
+                required: ['reason'],
+                properties: { reason: { type: 'string' } },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    });
+    expect(schemaMismatchIssues.map((i) => i.code)).toContain('INVALID_TIMEOUT_PAYLOAD');
+
+    expect(
+      safeValidateWorkflow({
+        id: 'wf_bad_timeout_payload',
+        tenantId: 'tnt',
+        name: 'Bad Timeout Payload',
+        version: 1,
+        initialState: 'Waiting',
+        states: {
+          Waiting: {
+            id: 'Waiting',
+            label: 'Waiting',
+            terminal: false,
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            timeout: {
+              afterSeconds: 60,
+              event: 'EXPIRE',
+              payload: { reason: 123 },
+            },
+            transitions: [
+              {
+                event: 'EXPIRE',
+                target: 'Done',
+                allowedActors: ['system'],
+                payloadSchema: {
+                  type: 'object',
+                  required: ['reason'],
+                  properties: { reason: { type: 'string' } },
+                },
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+            transitions: [],
+          },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Valid operatorId when transition emits ASSIGN_OPERATOR and payload matches payloadSchema
+    const validAssignTimeout = safeValidateWorkflow({
+      id: 'wf_valid_timeout_assign',
+      tenantId: 'tnt',
+      name: 'Valid Timeout Assign',
+      version: 1,
+      initialState: 'Waiting',
+      states: {
+        Waiting: {
+          id: 'Waiting',
+          label: 'Waiting',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: {
+            afterSeconds: 60,
+            event: 'FALLBACK_ASSIGN',
+            payload: { operatorId: 'drv_fallback' },
+          },
+          transitions: [
+            {
+              event: 'FALLBACK_ASSIGN',
+              target: 'Done',
+              allowedActors: ['system'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+              payloadSchema: {
+                type: 'object',
+                required: ['operatorId'],
+                properties: { operatorId: { type: 'string' } },
+              },
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    });
+    expect(validAssignTimeout.success).toBe(true);
   });
 });

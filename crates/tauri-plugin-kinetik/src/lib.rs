@@ -42,6 +42,19 @@ fn ack_command(state: State<'_, QueueState>, idempotency_key: String) -> Result<
 }
 
 #[tauri::command]
+fn record_command_attempt(
+    state: State<'_, QueueState>,
+    idempotency_key: String,
+    last_error: Option<String>,
+) -> Result<Option<QueuedCommand>, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "offline queue mutex poisoned".to_string())?;
+    guard.record_attempt(&idempotency_key, last_error)
+}
+
+#[tauri::command]
 fn clear_commands(state: State<'_, QueueState>) -> Result<usize, String> {
     let mut guard = state
         .0
@@ -56,6 +69,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             enqueue_command,
             list_commands,
             ack_command,
+            record_command_attempt,
             clear_commands,
         ])
         .setup(|app, _api| {
@@ -76,6 +90,7 @@ pub fn init_with_path<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
             enqueue_command,
             list_commands,
             ack_command,
+            record_command_attempt,
             clear_commands,
         ])
         .setup(move |app, _api| {

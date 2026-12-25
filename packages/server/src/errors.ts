@@ -125,21 +125,30 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
 
   if (err instanceof KinetikError) {
     let status = 400;
-    if (
+    if (err.code === 'INVALID_CURSOR') {
+      status = 400;
+    } else if (
       err.code === 'PAYMENT_FAILED' ||
       err.code === 'PAYMENT_ACTION_REQUIRED' ||
       err.code === 'PAYMENT_INCREMENT_UNAVAILABLE' ||
       err.code === 'PAYMENT_INCREMENT_DECLINED'
     ) {
       status = 402;
+    } else if (err.code === 'MISSING_CUSTOM_EFFECT_HANDLER') {
+      status = 500;
+    } else if (err.code === 'PAYMENT_CONFIGURATION_ERROR') {
+      status = 502;
     } else if (err.code === 'PAYMENT_INDETERMINATE') {
       status = 503;
     } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {
       status = 403;
     } else if (
+      err.code === 'FINAL_QUOTE_INELIGIBLE' ||
       err.code === 'INVALID_QUOTE_TOTAL' ||
       err.code === 'MISSING_PAYMENT_AMOUNT' ||
-      err.code === 'INVALID_SLOT_BOOKING'
+      err.code === 'INVALID_SLOT_BOOKING' ||
+      err.code === 'INVALID_INITIAL_CONTEXT' ||
+      err.code === 'INVALID_TRANSITION_PAYLOAD'
     ) {
       status = 422;
     } else if (
@@ -151,8 +160,10 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     } else if (
       err.code === 'DUPLICATE_SLUG' ||
       err.code === 'CONFLICT' ||
+      err.code === 'VERSION_CONFLICT' ||
       err.code === 'OUT_OF_STOCK' ||
-      err.code === 'IDENTITY_CONFLICT'
+      err.code === 'IDENTITY_CONFLICT' ||
+      err.code === 'OPERATOR_ALREADY_ASSIGNED'
     ) {
       status = 409;
     }
@@ -170,14 +181,13 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
     };
   }
 
-  const message = err instanceof Error ? err.message : 'An unexpected internal error occurred';
   return {
     status: 500,
     body: {
       ok: false,
       error: {
         code: 'INTERNAL_ERROR',
-        message,
+        message: 'An unexpected internal error occurred',
       },
     },
   };

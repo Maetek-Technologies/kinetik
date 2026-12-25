@@ -13,14 +13,15 @@ import {
   runTokensBuildCommand,
 } from './commands/tokens';
 import { type ValidationKind, runValidateCommand } from './commands/validate';
-import { MCP_SERVER_VERSION, startMcpStdioServer } from './mcp';
+import { MCP_SERVER_VERSION, type McpRuntimeConfig, startMcpStdioServer } from './mcp';
 
 export interface CliIo {
   cwd?: string;
+  env?: Record<string, string | undefined>;
   stdout?: (chunk: string) => void;
   stderr?: (chunk: string) => void;
   fetch?: typeof globalThis.fetch;
-  startMcp?: () => Promise<void>;
+  startMcp?: (config?: McpRuntimeConfig) => Promise<void>;
 }
 
 interface ParsedArgs {
@@ -37,6 +38,7 @@ const VALUE_FLAGS = new Set([
   'kind',
   'input',
   'url',
+  'api-url',
   'token',
   'tenant',
   'max-age-hours',
@@ -141,11 +143,11 @@ function formatHelp(): string {
     '  kinetik init [--name <name>] [--force] [--json]',
     '  kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]',
     '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]',
-    '  kinetik validate [--config <path>] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
+    '  kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
     '  kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json>] [--json]',
     '  kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] [--json]',
     '  kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] [--json]',
-    '  kinetik mcp',
+    '  kinetik mcp [--api-url <url>] [--token <token>] [--tenant <id>]',
     '',
     'Global flags:',
     '  --json       Emit machine-readable JSON only to stdout',
@@ -273,6 +275,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         configPath: getStringFlag(flags, 'config'),
         file,
         kind,
+        strict: flags.strict === true || flags.strict === 'true',
       });
       if (jsonMode) {
         writeJson(stdout, result);
@@ -280,6 +283,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         stdout(
           `${renderAnsiBadge('agent', result.ok ? 'Valid' : 'Invalid')}: ${result.validCount}/${result.checkedFiles} passed\n`,
         );
+        for (const warning of result.warnings) {
+          stderr(`Warning [${warning.code}] (${warning.path}): ${warning.message}\n`);
+        }
       }
       return result.ok ? 0 : 1;
     }
@@ -414,10 +420,22 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     }
 
     if (command === 'mcp') {
+      const env = io.env ?? process.env;
+      const apiUrl =
+        getStringFlag(flags, 'api-url') ?? getStringFlag(flags, 'url') ?? env.KINETIK_API_URL;
+      const token = getStringFlag(flags, 'token') ?? env.KINETIK_API_TOKEN;
+      const tenantId = getStringFlag(flags, 'tenant') ?? env.KINETIK_TENANT_ID;
+      const mcpConfig: McpRuntimeConfig = {
+        cwd,
+        ...(apiUrl ? { apiUrl } : {}),
+        ...(token ? { token } : {}),
+        ...(tenantId ? { tenantId } : {}),
+        ...(io.fetch ? { fetchImpl: io.fetch } : {}),
+      };
       if (io.startMcp) {
-        await io.startMcp();
+        await io.startMcp(mcpConfig);
       } else {
-        await startMcpStdioServer();
+        await startMcpStdioServer(mcpConfig);
       }
       return 0;
     }

@@ -8,6 +8,7 @@ import type {
 } from '@maetek/kinetik-core';
 
 export const METRORIDE_TENANT_ID = 'tnt_metroride';
+export const DEMO_DRIVER_ID = 'drv_42';
 
 export const DEMO_TOKENS = {
   admin: 'metroride_admin',
@@ -47,9 +48,7 @@ export const metrorideDemoCustomer: Customer = {
   attributes: {
     loyaltyTier: 'gold',
   },
-  paymentCustomers: {
-    stripe: 'cus_metroride_demo_rider',
-  },
+  paymentCustomers: {},
   savedAddresses: [
     {
       id: 'addr_home',
@@ -117,6 +116,7 @@ export const metrorideStandardProduct: OnDemandService = {
   tenantId: METRORIDE_TENANT_ID,
   slug: 'metroride-standard',
   name: 'MetroRide Standard',
+  version: 1,
   description: 'Affordable everyday rides for up to 4 passengers.',
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
@@ -141,6 +141,7 @@ export const metrorideXlProduct: OnDemandService = {
   tenantId: METRORIDE_TENANT_ID,
   slug: 'metroride-xl',
   name: 'MetroRide XL',
+  version: 1,
   description: 'Spacious SUV/van rides for up to 6 passengers.',
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
@@ -436,17 +437,34 @@ export const metrorideWorkflow: CheckoutWorkflow = {
       terminal: false,
       uiStepSchema: { stepType: 'awaiting_assignment', title: 'Finding a nearby driver' },
       onEnterEffects: [{ type: 'EMIT_DISPATCH_EVENT' }],
+      timeout: {
+        afterSeconds: 300,
+        event: 'DISPATCH_TIMEOUT',
+        payload: { cancellationReason: 'no_driver_available' },
+      },
       transitions: [
         {
           event: 'OPERATOR_ASSIGNED',
           target: 'DispatchMatch',
-          allowedActors: ['operator', 'system'],
+          allowedActors: ['operator', 'system', 'admin'],
           payloadSchema: {
             type: 'object',
-            required: ['operatorId'],
             properties: { operatorId: { type: 'string', minLength: 1 } },
           },
-          effects: [{ type: 'SEND_NOTIFICATION', params: { template: 'driver_matched' } }],
+          effects: [
+            { type: 'ASSIGN_OPERATOR' },
+            { type: 'SEND_NOTIFICATION', params: { template: 'driver_matched' } },
+          ],
+        },
+        {
+          event: 'DISPATCH_TIMEOUT',
+          target: 'Cancelled',
+          allowedActors: ['system'],
+          payloadSchema: {
+            type: 'object',
+            properties: { cancellationReason: { type: 'string', minLength: 1 } },
+          },
+          effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
         },
         {
           event: 'CANCEL',
@@ -466,12 +484,28 @@ export const metrorideWorkflow: CheckoutWorkflow = {
           event: 'TRIP_STARTED',
           target: 'InProgressMetering',
           allowedActors: ['operator', 'system'],
-          guard: { all: [{ fact: 'context.operatorId', operator: 'exists', value: true }] },
+          guard: {
+            all: [
+              { fact: 'session.operatorId', operator: 'exists', value: true },
+              {
+                any: [
+                  { fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' },
+                  { fact: 'actor.role', operator: 'eq', value: 'system' },
+                ],
+              },
+            ],
+          },
         },
         {
           event: 'CANCEL',
           target: 'Cancelled',
           allowedActors: ['customer', 'operator', 'system'],
+          guard: {
+            any: [
+              { fact: 'actor.role', operator: 'in', value: ['customer', 'system'] },
+              { fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' },
+            ],
+          },
           effects: [{ type: 'CUSTOM', params: { name: 'metroride_cancel_with_policy' } }],
         },
       ],
@@ -486,6 +520,17 @@ export const metrorideWorkflow: CheckoutWorkflow = {
           event: 'TRIP_COMPLETED',
           target: 'FinalCaptureAndTip',
           allowedActors: ['operator', 'system'],
+          guard: {
+            all: [
+              { fact: 'session.operatorId', operator: 'exists', value: true },
+              {
+                any: [
+                  { fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' },
+                  { fact: 'actor.role', operator: 'eq', value: 'system' },
+                ],
+              },
+            ],
+          },
           payloadSchema: {
             type: 'object',
             required: ['actualDistanceMiles', 'actualDurationMinutes'],
@@ -495,7 +540,11 @@ export const metrorideWorkflow: CheckoutWorkflow = {
               tipMinor: { type: 'integer', minimum: 0 },
             },
           },
-          effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+          effects: [
+            { type: 'RECALCULATE_FINAL_QUOTE' },
+            { type: 'CAPTURE_PAYMENT' },
+            { type: 'COLLECT_PAYMENT_SHORTFALL' },
+          ],
         },
       ],
     },
@@ -504,6 +553,27 @@ export const metrorideWorkflow: CheckoutWorkflow = {
       label: 'Final Capture & Tip',
       terminal: true,
       uiStepSchema: { stepType: 'post_fulfillment', title: 'Trip complete — receipt & tip' },
+      transitions: [
+        {
+          event: 'REFUND',
+          target: 'Refunded',
+          allowedActors: ['admin', 'system'],
+          payloadSchema: {
+            type: 'object',
+            properties: {
+              refundAmountMinor: { type: 'integer', minimum: 1 },
+              reason: { type: 'string', minLength: 1 },
+            },
+          },
+          effects: [{ type: 'REFUND_PAYMENT' }],
+        },
+      ],
+    },
+    Refunded: {
+      id: 'Refunded',
+      label: 'Refunded',
+      terminal: true,
+      uiStepSchema: { stepType: 'receipt', title: 'Ride fare refunded' },
       transitions: [],
     },
     Cancelled: {

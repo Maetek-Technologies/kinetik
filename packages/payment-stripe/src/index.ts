@@ -3,6 +3,7 @@ export type {
   StripeChargeCardDetailsLike,
   StripeChargeLike,
   StripeClientLike,
+  StripeCustomerLike,
   StripeExceededHoldPolicy,
   StripePaymentAdapterBaseOptions,
   StripePaymentAdapterConfig,

@@ -1,7 +1,10 @@
 import {
+  KINETIK_DARK_THEME_OVERRIDES,
   KINETIK_TARGET_PRESETS,
+  KINETIK_W3C_TOKENS,
   type KinetikUiTarget,
   type TargetTokenPreset,
+  flattenTokens,
 } from '@maetek/kinetik-tokens';
 import { type CSSProperties, type ReactNode, createContext, useContext, useMemo } from 'react';
 
@@ -56,7 +59,25 @@ export function detectKinetikTarget(): KinetikUiTarget {
   return 'web';
 }
 
-type CssVarStyle = CSSProperties & Record<`--${string}`, string>;
+type CssVarMap = Record<`--${string}`, string>;
+type CssVarStyle = CSSProperties & CssVarMap;
+
+const LIGHT_COLOR_CSS_VARS: CssVarMap = Object.fromEntries(
+  flattenTokens(KINETIK_W3C_TOKENS.color, 'color').map((token) => [
+    token.cssVar as `--${string}`,
+    String(token.value),
+  ]),
+);
+
+const DARK_COLOR_CSS_VARS: CssVarMap = {
+  ...LIGHT_COLOR_CSS_VARS,
+  ...Object.fromEntries(
+    flattenTokens(KINETIK_DARK_THEME_OVERRIDES).map((token) => [
+      token.cssVar as `--${string}`,
+      String(token.value),
+    ]),
+  ),
+};
 
 /**
  * Provides the active Kinetik target (`web` | `desktop` | `mobile`) and theme (`light` | `dark`)
@@ -82,8 +103,12 @@ export function KinetikTargetProvider({
     [preset, resolvedTarget, theme],
   );
 
+  const themeColorVars = theme === 'dark' ? DARK_COLOR_CSS_VARS : LIGHT_COLOR_CSS_VARS;
+
   const mergedStyle: CssVarStyle = {
+    ...themeColorVars,
     '--kinetik-color-brand-primary': preset.accentHex,
+    '--kinetik-color-brand-foreground': preset.brandForegroundHex,
     '--kinetik-control-min-height': preset.controlMinHeight,
     '--kinetik-row-height': preset.rowHeight,
     '--kinetik-container-padding': preset.containerPadding,

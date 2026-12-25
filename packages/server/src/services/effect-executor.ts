@@ -1,17 +1,29 @@
 import {
   type CheckoutSession,
   type CurrencyCode,
+  type Customer,
   type EventBusAdapter,
   KinetikError,
+  type KinetikStreamEvent,
+  KinetikWorkflowError,
   type PaymentAdapter,
+  type PaymentCustomerRecord,
   type PaymentIntentRecord,
   type PaymentIntentStatus,
+  type SessionPaymentEntry,
+  SessionPaymentEntrySchema,
+  type SessionPaymentKind,
   type StorageAdapter,
   type WorkflowActor,
   type WorkflowEffect,
   evaluatePricing,
 } from '@maetek/kinetik-core';
-import type { CustomEffectHandler, ExecutedEffectRecord } from '../types';
+import {
+  type CustomEffectHandler,
+  type ExecutedEffectRecord,
+  type FinalMetricsResolver,
+  isBackOfficeRole,
+} from '../types';
 import { SessionInventory, resolveInventoryTarget } from './inventory';
 
 export interface ExecuteEffectsInput {
@@ -26,7 +38,18 @@ export interface ExecuteEffectsInput {
   /** Payment created by an earlier run of effects[0], which waited for the customer. */
   awaitedPaymentIntentId?: string;
   allowClientPricingContext?: boolean;
+  /** Stable identifier of the pending transition (independent of retry attempt) for mid-effect progress tracking. */
+  transitionId?: string;
   idempotencyKey?: string;
+  /**
+   * Invoked after irreversible sub-operations (e.g. per-intent refunds) so partial context can be
+   * persisted before continuing. Receives any events buffered up to that checkpoint so the caller
+   * can publish them strictly after the checkpoint write succeeds.
+   */
+  onContextProgress?: (
+    context: Record<string, unknown>,
+    pendingEvents?: KinetikStreamEvent[],
+  ) => Promise<void> | void;
   timestamp: string;
   /** The current time, for expiries. `timestamp` stays the same when a transition is resumed. */
   now: () => string;
@@ -36,11 +59,13 @@ export interface ExecuteEffectsInput {
   eventBus: EventBusAdapter;
   generateId: (prefix: string) => string;
   customEffectHandlers?: Record<string, CustomEffectHandler>;
+  resolveFinalMetrics?: FinalMetricsResolver;
 }
 
 export interface ExecuteEffectsResult {
   session: CheckoutSession;
   effectsExecuted: ExecutedEffectRecord[];
+  pendingEvents: KinetikStreamEvent[];
 }
 
 function asNonNegativeInt(value: unknown): number | undefined {
@@ -65,6 +90,343 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Resolves an already-stored PSP customer reference from `Customer.paymentCustomers`. */
+export function findExistingPaymentCustomer(
+  paymentCustomers: Record<string, string> | undefined,
+): PaymentCustomerRecord | null {
+  if (!paymentCustomers) {
+    return null;
+  }
+  if (typeof paymentCustomers.stripe === 'string' && paymentCustomers.stripe.length > 0) {
+    return { provider: 'stripe', paymentCustomerId: paymentCustomers.stripe };
+  }
+  if (typeof paymentCustomers.default === 'string' && paymentCustomers.default.length > 0) {
+    return { provider: 'default', paymentCustomerId: paymentCustomers.default };
+  }
+  for (const [provider, id] of Object.entries(paymentCustomers)) {
+    if (typeof id === 'string' && id.length > 0) {
+      return { provider, paymentCustomerId: id };
+    }
+  }
+  return null;
+}
+
+export interface EnsureStoredPaymentCustomerInput {
+  tenantId: string;
+  customerId: string;
+  existingCustomer: Customer | null;
+  createCustomerIfMissing: boolean;
+  defaultIdentities?: Customer['identities'];
+  idempotencyKey?: string;
+  nowIso: string;
+  storage: StorageAdapter;
+  payments: PaymentAdapter;
+}
+
+export interface EnsureStoredPaymentCustomerResult {
+  customer: Customer;
+  provider: string;
+  paymentCustomerId: string;
+}
+
+/**
+ * Returns an existing entry from `Customer.paymentCustomers` or provisions one via
+ * `payments.ensureCustomer` and persists it on the stored `Customer`.
+ */
+export async function ensureStoredPaymentCustomer(
+  input: EnsureStoredPaymentCustomerInput,
+): Promise<EnsureStoredPaymentCustomerResult> {
+  const {
+    tenantId,
+    customerId,
+    existingCustomer,
+    createCustomerIfMissing,
+    defaultIdentities,
+    idempotencyKey,
+    nowIso,
+    storage,
+    payments,
+  } = input;
+
+  if (existingCustomer) {
+    const existingMatch = findExistingPaymentCustomer(existingCustomer.paymentCustomers);
+    if (existingMatch) {
+      return {
+        customer: existingCustomer,
+        provider: existingMatch.provider,
+        paymentCustomerId: existingMatch.paymentCustomerId,
+      };
+    }
+  }
+
+  if (!existingCustomer && !createCustomerIfMissing) {
+    throw new KinetikError('CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`, {
+      customerId,
+    });
+  }
+
+  if (!payments.ensureCustomer) {
+    throw new KinetikError(
+      'PAYMENT_CONFIGURATION_ERROR',
+      'The payment adapter does not implement ensureCustomer',
+    );
+  }
+
+  const baseCustomer: Customer = existingCustomer ?? {
+    id: customerId,
+    tenantId,
+    status: 'active',
+    profile: {},
+    identities: defaultIdentities ?? [],
+    attributes: {},
+    paymentCustomers: {},
+    savedAddresses: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const email =
+    baseCustomer.profile.email ??
+    baseCustomer.identities.find(
+      (identity) => typeof identity.email === 'string' && identity.email.length > 0,
+    )?.email;
+  const name = baseCustomer.profile.displayName;
+  const phone = baseCustomer.profile.phone;
+  const effectiveIdempotencyKey = idempotencyKey
+    ? `ensure_customer:${tenantId}:${customerId}:${idempotencyKey}`
+    : `ensure_customer:${tenantId}:${customerId}`;
+
+  const ensured = await payments.ensureCustomer({
+    tenantId,
+    customerId,
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+    ...(phone ? { phone } : {}),
+    idempotencyKey: effectiveIdempotencyKey,
+  });
+
+  const latest = (await storage.getCustomerById(tenantId, customerId)) ?? baseCustomer;
+  const existingForProvider = latest.paymentCustomers[ensured.provider];
+  if (typeof existingForProvider === 'string' && existingForProvider.length > 0) {
+    return {
+      customer: latest,
+      provider: ensured.provider,
+      paymentCustomerId: existingForProvider,
+    };
+  }
+
+  const updated: Customer = {
+    ...latest,
+    paymentCustomers: {
+      ...latest.paymentCustomers,
+      [ensured.provider]: ensured.paymentCustomerId,
+    },
+    updatedAt: nowIso,
+  };
+  const saved = await storage.saveCustomer(tenantId, updated);
+  return {
+    customer: saved,
+    provider: ensured.provider,
+    paymentCustomerId: ensured.paymentCustomerId,
+  };
+}
+
+const REFUND_PROGRESS_KEY = '__kinetikRefundProgress';
+
+interface RefundProgressState {
+  key: string;
+  refundedByIntent: Record<string, number>;
+}
+
+/** Reports whether an in-flight multi-step external payment operation has already moved funds. */
+export function hasInFlightExternalProgress(context: Record<string, unknown>): boolean {
+  return (
+    Object.hasOwn(context, REFUND_PROGRESS_KEY) &&
+    context[REFUND_PROGRESS_KEY] !== undefined &&
+    isPlainRecord(context[REFUND_PROGRESS_KEY])
+  );
+}
+
+/** Strips any transient internal progress metadata before starting a fresh transition. */
+export function stripInFlightExternalProgress(
+  context: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!Object.hasOwn(context, REFUND_PROGRESS_KEY)) {
+    return context;
+  }
+  const { [REFUND_PROGRESS_KEY]: _ignored, ...rest } = context;
+  return rest;
+}
+
+/** Keeps internal progress metadata aligned with the trusted persisted journal on resume. */
+export function preserveInFlightExternalProgress(
+  targetContext: Record<string, unknown>,
+  trustedJournalContext: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const cleaned = stripInFlightExternalProgress(targetContext);
+  if (trustedJournalContext && hasInFlightExternalProgress(trustedJournalContext)) {
+    return {
+      ...cleaned,
+      [REFUND_PROGRESS_KEY]: trustedJournalContext[REFUND_PROGRESS_KEY],
+    };
+  }
+  return cleaned;
+}
+
+function readRefundProgress(
+  context: Record<string, unknown>,
+  progressKey: string,
+): Record<string, number> {
+  const raw = context[REFUND_PROGRESS_KEY];
+  if (!isPlainRecord(raw) || raw.key !== progressKey || !isPlainRecord(raw.refundedByIntent)) {
+    return {};
+  }
+  const parsed: Record<string, number> = {};
+  for (const [paymentIntentId, amount] of Object.entries(raw.refundedByIntent)) {
+    const validAmount = asNonNegativeInt(amount);
+    if (paymentIntentId.length > 0 && validAmount !== undefined && validAmount > 0) {
+      parsed[paymentIntentId] = validAmount;
+    }
+  }
+  return parsed;
+}
+
+function readPaymentEntries(context: Record<string, unknown>): SessionPaymentEntry[] {
+  const raw = context.paymentIntents;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const entries: SessionPaymentEntry[] = [];
+  for (const item of raw) {
+    const parsed = SessionPaymentEntrySchema.safeParse(item);
+    if (parsed.success) {
+      entries.push({ ...parsed.data });
+    }
+  }
+  return entries;
+}
+
+function findPaymentEntry(
+  context: Record<string, unknown>,
+  paymentIntentId: string,
+): SessionPaymentEntry | undefined {
+  return readPaymentEntries(context).find((entry) => entry.paymentIntentId === paymentIntentId);
+}
+
+function entryFromIntent(
+  intent: PaymentIntentRecord,
+  kind: SessionPaymentKind,
+  existing?: SessionPaymentEntry,
+): SessionPaymentEntry {
+  const paymentMethodId = asString(intent.paymentMethodId) ?? asString(existing?.paymentMethodId);
+  return {
+    paymentIntentId: intent.id,
+    kind: existing?.kind ?? kind,
+    status: intent.status,
+    currency: intent.currency,
+    authorizedAmountMinor: intent.authorizedAmountMinor,
+    capturedAmountMinor: intent.capturedAmountMinor,
+    refundedAmountMinor: intent.refundedAmountMinor,
+    ...(paymentMethodId ? { paymentMethodId } : {}),
+    createdAt: existing?.createdAt ?? intent.createdAt,
+    updatedAt: intent.updatedAt,
+  };
+}
+
+/** Inserts or updates a PaymentIntent entry in `context.paymentIntents` by `paymentIntentId`. */
+export function upsertPaymentEntry(
+  context: Record<string, unknown>,
+  entry: SessionPaymentEntry,
+): SessionPaymentEntry[] {
+  const existing = readPaymentEntries(context);
+  const index = existing.findIndex((item) => item.paymentIntentId === entry.paymentIntentId);
+  const next =
+    index >= 0
+      ? [
+          ...existing.slice(0, index),
+          {
+            ...entry,
+            createdAt: existing[index]?.createdAt ?? entry.createdAt,
+          },
+          ...existing.slice(index + 1),
+        ]
+      : [...existing, entry];
+  context.paymentIntents = next;
+  return next;
+}
+
+/** Recomputes top-level aggregate payment fields on `context` from `context.paymentIntents`. */
+export function syncAggregatePaymentFields(context: Record<string, unknown>): void {
+  const entries = readPaymentEntries(context);
+  if (entries.length === 0) {
+    return;
+  }
+
+  const primary =
+    entries.find((entry) => entry.kind === 'hold' || entry.kind === 'direct') ?? entries[0];
+  if (!asString(context.paymentIntentId) && primary) {
+    context.paymentIntentId = primary.paymentIntentId;
+  }
+
+  const totalAuthorized = entries.reduce(
+    (sum, entry) => sum + (entry.status === 'failed' ? 0 : entry.authorizedAmountMinor),
+    0,
+  );
+  const totalCaptured = entries.reduce((sum, entry) => sum + entry.capturedAmountMinor, 0);
+  const totalRefunded = entries.reduce((sum, entry) => sum + entry.refundedAmountMinor, 0);
+
+  if (totalAuthorized > 0 || context.authorizedAmountMinor !== undefined) {
+    context.authorizedAmountMinor = totalAuthorized;
+  }
+
+  const hasCaptureState = entries.some(
+    (entry) => entry.status === 'captured' || entry.status === 'refunded',
+  );
+  if (totalCaptured > 0 || hasCaptureState || context.capturedAmountMinor !== undefined) {
+    context.capturedAmountMinor = totalCaptured;
+  }
+
+  const hasRefundState = entries.some((entry) => entry.status === 'refunded');
+  if (totalRefunded > 0 || hasRefundState || context.refundedAmountMinor !== undefined) {
+    context.refundedAmountMinor = totalRefunded;
+  }
+
+  if (totalCaptured > 0) {
+    context.paymentStatus = totalRefunded >= totalCaptured ? 'refunded' : 'captured';
+  } else if (hasCaptureState) {
+    context.paymentStatus = entries.every(
+      (entry) => entry.status === 'refunded' || entry.status === 'failed',
+    )
+      ? 'refunded'
+      : 'captured';
+  } else if (entries.some((entry) => entry.status === 'authorized')) {
+    context.paymentStatus = 'authorized';
+  } else if (entries.some((entry) => entry.status === 'requires_action')) {
+    context.paymentStatus = 'requires_action';
+  } else if (entries.some((entry) => entry.status === 'processing')) {
+    context.paymentStatus = 'processing';
+  } else if (entries.every((entry) => entry.status === 'released')) {
+    context.paymentStatus = 'released';
+  } else {
+    context.paymentStatus = entries[entries.length - 1]?.status ?? context.paymentStatus;
+  }
+}
+
+function applyPayloadMetrics(
+  target: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): void {
+  if (typeof payload.actualDistanceMiles === 'number') {
+    target.distanceMiles = payload.actualDistanceMiles;
+  }
+  if (typeof payload.actualDurationMinutes === 'number') {
+    target.durationMinutes = payload.actualDurationMinutes;
+  }
+  if (isPlainRecord(payload.actualMetrics)) {
+    Object.assign(target, payload.actualMetrics);
+  }
+}
+
 function requireAmount(...candidates: unknown[]): number {
   for (const candidate of candidates) {
     const amount = asNonNegativeInt(candidate);
@@ -83,12 +445,24 @@ export class CustomerActionRequiredError extends KinetikError {
   constructor(
     sessionId: string,
     public readonly paymentIntentId: string,
+    public readonly pendingEvent?: KinetikStreamEvent,
   ) {
     super(
       'PAYMENT_ACTION_REQUIRED',
       'The customer must authenticate this payment; load the session to get pendingPayment',
       { sessionId, paymentIntentId },
     );
+  }
+}
+
+/** An awaited payment failed or was abandoned after customer authentication. */
+export class PaymentFailedError extends KinetikError {
+  constructor(
+    message: string,
+    details: Record<string, unknown>,
+    public readonly pendingEvent?: KinetikStreamEvent,
+  ) {
+    super('PAYMENT_FAILED', message, details);
   }
 }
 
@@ -114,22 +488,27 @@ async function obtainPayment(
   awaitedPaymentIntentId: string | undefined,
   create: () => Promise<PaymentIntentRecord>,
 ): Promise<PaymentIntentRecord> {
-  const { tenantId, session, payments, eventBus, timestamp } = input;
-  const publishStatus = (intent: PaymentIntentRecord, status: PaymentIntentStatus) =>
-    eventBus.publish({
-      id: input.generateId('evt'),
-      type: 'payment.updated',
-      tenantId,
-      sessionId: session.id,
-      timestamp,
-      data: { paymentIntentId: intent.id, status, currency: intent.currency },
-    });
+  const { tenantId, session, payments, timestamp } = input;
+  const buildStatusEvent = (
+    intent: PaymentIntentRecord,
+    status: PaymentIntentStatus,
+  ): KinetikStreamEvent => ({
+    id: input.generateId('evt'),
+    type: 'payment.updated',
+    tenantId,
+    sessionId: session.id,
+    timestamp,
+    data: { paymentIntentId: intent.id, status, currency: intent.currency },
+  });
 
   if (!awaitedPaymentIntentId) {
     const intent = await create();
     if (intent.status === 'requires_action') {
-      await publishStatus(intent, intent.status);
-      throw new CustomerActionRequiredError(session.id, intent.id);
+      throw new CustomerActionRequiredError(
+        session.id,
+        intent.id,
+        buildStatusEvent(intent, intent.status),
+      );
     }
     requireStatus(operation, intent, [required]);
     return intent;
@@ -167,11 +546,14 @@ async function obtainPayment(
       );
     }
   }
-  await publishStatus(intent, 'failed');
-  throw new KinetikError('PAYMENT_FAILED', 'The customer did not complete the payment', {
-    operation,
-    paymentIntentId: intent.id,
-  });
+  throw new PaymentFailedError(
+    'The customer did not complete the payment',
+    {
+      operation,
+      paymentIntentId: intent.id,
+    },
+    buildStatusEvent(intent, 'failed'),
+  );
 }
 
 export async function executeEffects(input: ExecuteEffectsInput): Promise<ExecuteEffectsResult> {
@@ -183,15 +565,25 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     timestamp,
     storage,
     payments,
-    eventBus,
     generateId,
     customEffectHandlers,
   } = input;
 
-  const firstEffectIndex = input.firstEffectIndex ?? 0;
-  const trustedActor = input.actor !== undefined && input.actor.role !== 'customer';
-  const payloadAmount = trustedActor ? payload.amountMinor : undefined;
+  const pendingEvents: KinetikStreamEvent[] = [];
+  const eventBus: EventBusAdapter = {
+    publish: async (event) => {
+      pendingEvents.push(event);
+    },
+    subscribe: input.eventBus.subscribe.bind(input.eventBus),
+    subscribeTenant: input.eventBus.subscribeTenant.bind(input.eventBus),
+  };
 
+  const firstEffectIndex = input.firstEffectIndex ?? 0;
+  const trustedBackOffice = input.actor !== undefined && isBackOfficeRole(input.actor.role);
+  const canSupplyMeteredUsage = input.actor !== undefined && input.actor.role !== 'customer';
+  const payloadAmount = trustedBackOffice ? payload.amountMinor : undefined;
+
+  let operatorId = input.session.operatorId;
   const context: Record<string, unknown> = { ...input.session.context };
   const effectsExecuted: ExecutedEffectRecord[] = [];
   const inventory = new SessionInventory(
@@ -202,6 +594,40 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     input.inventoryTtlSeconds,
   );
   const hasReservation = () => context.inventoryReserved === true;
+
+  const resolvePaymentCustomerId = async (
+    effectParams: Record<string, unknown> | undefined,
+    skipAutoProvision: boolean,
+  ): Promise<string | undefined> => {
+    let paymentCustomerId = asString(context.paymentCustomerId);
+    let storedCustomer: Customer | null = null;
+    if (!paymentCustomerId && input.session.customerId) {
+      storedCustomer = await storage.getCustomerById(tenantId, input.session.customerId);
+      paymentCustomerId = findExistingPaymentCustomer(
+        storedCustomer?.paymentCustomers,
+      )?.paymentCustomerId;
+    }
+    if (
+      !paymentCustomerId &&
+      !skipAutoProvision &&
+      payments.ensureCustomer &&
+      input.session.customerId &&
+      effectParams?.autoProvisionCustomer !== false &&
+      storedCustomer?.status !== 'suspended'
+    ) {
+      const ensured = await ensureStoredPaymentCustomer({
+        tenantId,
+        customerId: input.session.customerId,
+        existingCustomer: storedCustomer,
+        createCustomerIfMissing: true,
+        nowIso: input.now(),
+        storage,
+        payments,
+      });
+      paymentCustomerId = ensured.paymentCustomerId;
+    }
+    return paymentCustomerId;
+  };
 
   for (let offset = 0; offset < effects.length; offset += 1) {
     const effect = effects[offset];
@@ -229,14 +655,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        let paymentCustomerId = asString(context.paymentCustomerId);
-        if (!paymentCustomerId && input.session.customerId) {
-          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
-          paymentCustomerId =
-            customer?.paymentCustomers.stripe ??
-            customer?.paymentCustomers.default ??
-            Object.values(customer?.paymentCustomers ?? {})[0];
-        }
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
 
         let holdBufferPercent = 0;
         if (effect.params?.holdBufferPercent !== undefined) {
@@ -285,8 +707,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
 
         context.paymentIntentId = intent.id;
-        context.paymentStatus = intent.status;
-        context.authorizedAmountMinor = intent.authorizedAmountMinor;
+        upsertPaymentEntry(
+          context,
+          entryFromIntent(intent, 'hold', findPaymentEntry(context, intent.id)),
+        );
+        syncAggregatePaymentFields(context);
         if (hasReservation()) {
           await inventory.lockForPayment(true);
           context.inventoryReservedUntil = undefined;
@@ -332,11 +757,19 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           payload.actualDistanceMiles !== undefined ||
           payload.actualDurationMinutes !== undefined ||
           payload.actualMetrics !== undefined;
-        if (hasMeteredPayload && !trustedActor && !input.allowClientPricingContext) {
-          throw new KinetikError(
-            'UNTRUSTED_PRICING_INPUT',
-            'Customers cannot supply the metered usage that determines their final price',
-          );
+        if (hasMeteredPayload) {
+          if (!canSupplyMeteredUsage && !input.allowClientPricingContext) {
+            throw new KinetikError(
+              'UNTRUSTED_PRICING_INPUT',
+              'Customers cannot supply the metered usage that determines their final price',
+            );
+          }
+          if (input.actor?.role === 'operator' && effect.params?.allowOperatorMetrics === false) {
+            throw new KinetikError(
+              'UNTRUSTED_PRICING_INPUT',
+              'Operators are not permitted to supply metered usage for this transition',
+            );
+          }
         }
 
         const storedQuote = await storage.getQuoteById(tenantId, input.session.quoteId);
@@ -360,17 +793,33 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
-        const mergedMetrics: Record<string, unknown> = {
-          ...(storedQuote.cartContext.metrics ?? {}),
-        };
-        if (typeof payload.actualDistanceMiles === 'number') {
-          mergedMetrics.distanceMiles = payload.actualDistanceMiles;
-        }
-        if (typeof payload.actualDurationMinutes === 'number') {
-          mergedMetrics.durationMinutes = payload.actualDurationMinutes;
-        }
-        if (isPlainRecord(payload.actualMetrics)) {
-          Object.assign(mergedMetrics, payload.actualMetrics);
+        const mergedMetrics: Record<string, unknown> = isPlainRecord(context.finalMetrics)
+          ? { ...context.finalMetrics }
+          : { ...(storedQuote.cartContext.metrics ?? {}) };
+        applyPayloadMetrics(mergedMetrics, payload);
+        if (input.resolveFinalMetrics) {
+          const updatedSession: CheckoutSession = {
+            ...input.session,
+            ...(operatorId !== undefined ? { operatorId } : {}),
+            context,
+          };
+          const resolvedMetrics = await input.resolveFinalMetrics({
+            tenantId,
+            session: updatedSession,
+            quote: storedQuote,
+            product,
+            effect,
+            payload,
+            actor: input.actor,
+            currentMetrics: { ...mergedMetrics },
+            timestamp,
+          });
+          if (isPlainRecord(resolvedMetrics)) {
+            Object.assign(mergedMetrics, resolvedMetrics);
+          }
+          if (trustedBackOffice && hasMeteredPayload) {
+            applyPayloadMetrics(mergedMetrics, payload);
+          }
         }
 
         const recalculated = evaluatePricing(
@@ -384,6 +833,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             timestamp,
           },
           ruleSet,
+          { skipEligibility: effect.params?.enforceEligibility !== true },
         );
 
         if (!recalculated.eligible) {
@@ -442,14 +892,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
         const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
 
-        let paymentCustomerId = asString(context.paymentCustomerId);
-        if (!paymentCustomerId && input.session.customerId) {
-          const customer = await storage.getCustomerById(tenantId, input.session.customerId);
-          paymentCustomerId =
-            customer?.paymentCustomers.stripe ??
-            customer?.paymentCustomers.default ??
-            Object.values(customer?.paymentCustomers ?? {})[0];
-        }
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
 
         const capture = () =>
           payments.capture({
@@ -479,14 +925,17 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         );
 
         context.paymentIntentId = intent.id;
-        context.paymentStatus = intent.status;
-        context.capturedAmountMinor = intent.capturedAmountMinor;
+        const existingCaptureEntry = findPaymentEntry(context, intent.id);
+        const captureKind: SessionPaymentKind =
+          existingCaptureEntry?.kind ?? (paymentIntentId ? 'hold' : 'direct');
+        upsertPaymentEntry(context, entryFromIntent(intent, captureKind, existingCaptureEntry));
         const shortfallMinor = intent.shortfallMinor ?? 0;
         if (shortfallMinor > 0) {
           context.paymentShortfallMinor = shortfallMinor;
         } else {
           context.paymentShortfallMinor = undefined;
         }
+        syncAggregatePaymentFields(context);
         if (hasReservation()) {
           await inventory.commit();
           context.inventoryReservedUntil = undefined;
@@ -519,6 +968,137 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         break;
       }
 
+      case 'COLLECT_PAYMENT_SHORTFALL': {
+        const shortfallMinor = asNonNegativeInt(context.paymentShortfallMinor) ?? 0;
+        if (shortfallMinor <= 0) {
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: { reason: 'No payment shortfall to collect' },
+          });
+          break;
+        }
+
+        const onFailureRaw = effect.params?.onFailure;
+        if (
+          onFailureRaw !== undefined &&
+          onFailureRaw !== 'fail' &&
+          onFailureRaw !== 'record_shortfall'
+        ) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'COLLECT_PAYMENT_SHORTFALL onFailure must be "fail" or "record_shortfall"',
+            { onFailure: onFailureRaw },
+          );
+        }
+        const onFailure: 'fail' | 'record_shortfall' =
+          onFailureRaw === 'record_shortfall' ? 'record_shortfall' : 'fail';
+
+        const paymentMethodId =
+          asString(context.paymentMethodId) ??
+          asString(payload.paymentMethodId) ??
+          readPaymentEntries(context).find((entry) => entry.paymentMethodId)?.paymentMethodId;
+        if (!paymentMethodId && !awaitedPaymentIntentId) {
+          throw new KinetikError(
+            'MISSING_PAYMENT_METHOD',
+            'COLLECT_PAYMENT_SHORTFALL requires paymentMethodId in session context or event payload',
+          );
+        }
+
+        const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+        );
+
+        const primaryPaymentIntentId = asString(context.paymentIntentId);
+        const collectShortfall = () =>
+          payments.capture({
+            tenantId,
+            sessionId: input.session.id,
+            paymentMethodId,
+            ...(paymentCustomerId ? { paymentCustomerId } : {}),
+            amountMinor: shortfallMinor,
+            currency,
+            idempotencyKey: effectIdempotencyKey,
+            metadata: {
+              quoteId: input.session.quoteId,
+              effectIndex: i,
+              paymentKind: 'shortfall',
+              ...(primaryPaymentIntentId ? { primaryPaymentIntentId } : {}),
+            },
+          });
+
+        let intent: PaymentIntentRecord;
+        try {
+          intent = await obtainPayment(
+            input,
+            'capture',
+            'captured',
+            awaitedPaymentIntentId,
+            collectShortfall,
+          );
+        } catch (error) {
+          if (
+            onFailure === 'record_shortfall' &&
+            !(error instanceof CustomerActionRequiredError) &&
+            error instanceof KinetikError &&
+            error.code === 'PAYMENT_FAILED'
+          ) {
+            if (error instanceof PaymentFailedError && error.pendingEvent) {
+              pendingEvents.push(error.pendingEvent);
+            }
+            effectsExecuted.push({
+              type: effect.type,
+              status: 'skipped',
+              details: {
+                reason: error.message,
+                shortfallMinor,
+                onFailure: 'record_shortfall',
+                errorCode: error.code,
+              },
+            });
+            break;
+          }
+          throw error;
+        }
+
+        upsertPaymentEntry(
+          context,
+          entryFromIntent(intent, 'shortfall', findPaymentEntry(context, intent.id)),
+        );
+        const remainingShortfall = Math.max(0, shortfallMinor - intent.capturedAmountMinor);
+        context.paymentShortfallMinor = remainingShortfall;
+        syncAggregatePaymentFields(context);
+
+        await eventBus.publish({
+          id: generateId('evt'),
+          type: 'payment.updated',
+          tenantId,
+          sessionId: input.session.id,
+          timestamp,
+          data: {
+            paymentIntentId: intent.id,
+            kind: 'shortfall',
+            status: intent.status,
+            capturedAmountMinor: intent.capturedAmountMinor,
+            currency: intent.currency,
+            remainingShortfallMinor: remainingShortfall,
+          },
+        });
+
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          details: {
+            paymentIntentId: intent.id,
+            capturedAmountMinor: intent.capturedAmountMinor,
+            remainingShortfallMinor: remainingShortfall,
+          },
+        });
+        break;
+      }
+
       case 'RELEASE_PAYMENT_HOLD': {
         const paymentIntentId = asString(context.paymentIntentId);
         if (!paymentIntentId) {
@@ -539,7 +1119,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         });
         requireStatus('release', intent, ['released']);
 
-        context.paymentStatus = intent.status;
+        const existingHoldEntry = findPaymentEntry(context, intent.id);
+        upsertPaymentEntry(
+          context,
+          entryFromIntent(intent, existingHoldEntry?.kind ?? 'hold', existingHoldEntry),
+        );
+        syncAggregatePaymentFields(context);
         if (hasReservation()) {
           // In case the workflow has no RELEASE_INVENTORY, the stock lapses instead of staying locked.
           await inventory.unlock();
@@ -567,50 +1152,287 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       }
 
       case 'REFUND_PAYMENT': {
-        const paymentIntentId = asString(context.paymentIntentId);
-        if (!paymentIntentId) {
+        const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
+        const paramRefundAmount = effect.params?.amountMinor;
+        let requestedAmountMinor: number | undefined;
+        if (payloadRefundAmount !== undefined) {
+          if (
+            typeof payloadRefundAmount !== 'number' ||
+            !Number.isInteger(payloadRefundAmount) ||
+            payloadRefundAmount <= 0
+          ) {
+            throw new KinetikError(
+              'PAYMENT_FAILED',
+              `Refund amount (${String(payloadRefundAmount)}) must be a positive integer`,
+              { refundAmountMinor: payloadRefundAmount },
+            );
+          }
+          requestedAmountMinor = payloadRefundAmount;
+        } else if (paramRefundAmount !== undefined) {
+          if (
+            typeof paramRefundAmount !== 'number' ||
+            !Number.isInteger(paramRefundAmount) ||
+            paramRefundAmount <= 0
+          ) {
+            throw new KinetikError(
+              'INVALID_EFFECT_PARAMS',
+              `REFUND_PAYMENT amountMinor (${String(paramRefundAmount)}) must be a positive integer`,
+              { amountMinor: paramRefundAmount },
+            );
+          }
+          requestedAmountMinor = paramRefundAmount;
+        }
+        const reason = asString(payload.reason) ?? asString(effect.params?.reason);
+
+        const ledgerEntries = readPaymentEntries(context);
+        if (ledgerEntries.length === 0) {
+          const paymentIntentId = asString(context.paymentIntentId);
+          if (!paymentIntentId) {
+            effectsExecuted.push({
+              type: effect.type,
+              status: 'skipped',
+              details: { reason: 'No paymentIntentId on session context' },
+            });
+            break;
+          }
+
+          const intent = await payments.refund({
+            tenantId,
+            sessionId: input.session.id,
+            paymentIntentId,
+            amountMinor: requestedAmountMinor,
+            idempotencyKey: effectIdempotencyKey
+              ? `${effectIdempotencyKey}:${paymentIntentId}`
+              : undefined,
+            reason,
+          });
+          // A partially refunded payment stays "captured".
+          requireStatus('refund', intent, ['refunded', 'captured']);
+
+          upsertPaymentEntry(context, entryFromIntent(intent, 'direct'));
+          syncAggregatePaymentFields(context);
+          delete context[REFUND_PROGRESS_KEY];
+
+          await eventBus.publish({
+            id: generateId('evt'),
+            type: 'payment.updated',
+            tenantId,
+            sessionId: input.session.id,
+            timestamp,
+            data: {
+              paymentIntentId: intent.id,
+              status: intent.status,
+              refundedAmountMinor: intent.refundedAmountMinor,
+              currency: intent.currency,
+            },
+          });
+
           effectsExecuted.push({
             type: effect.type,
-            status: 'skipped',
-            details: { reason: 'No paymentIntentId on session context' },
+            status: 'executed',
+            details: {
+              paymentIntentId: intent.id,
+              refundedAmountMinor: intent.refundedAmountMinor,
+              refunds: [
+                {
+                  paymentIntentId: intent.id,
+                  amountMinor: requestedAmountMinor ?? intent.refundedAmountMinor,
+                  status: intent.status,
+                },
+              ],
+            },
           });
           break;
         }
 
-        const payloadRefundAmount = trustedActor ? payload.refundAmountMinor : undefined;
-        const intent = await payments.refund({
-          tenantId,
-          sessionId: input.session.id,
-          paymentIntentId,
-          amountMinor:
-            asNonNegativeInt(payloadRefundAmount) ?? asNonNegativeInt(effect.params?.amountMinor),
-          idempotencyKey: effectIdempotencyKey,
-          reason: asString(payload.reason) ?? asString(effect.params?.reason),
-        });
-        // A partially refunded payment stays "captured".
-        requireStatus('refund', intent, ['refunded', 'captured']);
+        const progressKey = input.transitionId
+          ? `${input.transitionId}:${effect.type}:${i}`
+          : (effectIdempotencyKey ?? `${effect.type}:${i}`);
+        const completedByIntent = readRefundProgress(context, progressKey);
+        const alreadyRefundedInEffect = Object.values(completedByIntent).reduce(
+          (sum, amt) => sum + amt,
+          0,
+        );
 
-        context.paymentStatus = intent.status;
-        context.refundedAmountMinor = intent.refundedAmountMinor;
+        const orderedEntries = ledgerEntries
+          .map((entry, index) => ({ entry, index }))
+          .sort((a, b) => {
+            const tierA = a.entry.kind === 'shortfall' ? 0 : 1;
+            const tierB = b.entry.kind === 'shortfall' ? 0 : 1;
+            if (tierA !== tierB) {
+              return tierA - tierB;
+            }
+            const timeA = Date.parse(a.entry.createdAt);
+            const timeB = Date.parse(b.entry.createdAt);
+            if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+              return timeB - timeA;
+            }
+            return b.index - a.index;
+          })
+          .map(({ entry }) => entry);
 
-        await eventBus.publish({
-          id: generateId('evt'),
-          type: 'payment.updated',
-          tenantId,
-          sessionId: input.session.id,
-          timestamp,
-          data: {
+        const refundableEntries = orderedEntries.filter(
+          (entry) =>
+            !Object.hasOwn(completedByIntent, entry.paymentIntentId) &&
+            (entry.status === 'captured' || entry.status === 'refunded') &&
+            entry.capturedAmountMinor - entry.refundedAmountMinor > 0,
+        );
+
+        const refundedIntents: Array<{
+          paymentIntentId: string;
+          amountMinor: number;
+          status: PaymentIntentStatus;
+        }> = [];
+        for (const [paymentIntentId, amountMinor] of Object.entries(completedByIntent)) {
+          const existingEntry = findPaymentEntry(context, paymentIntentId);
+          refundedIntents.push({
+            paymentIntentId,
+            amountMinor,
+            status: existingEntry?.status ?? 'refunded',
+          });
+        }
+
+        let remaining =
+          requestedAmountMinor !== undefined
+            ? requestedAmountMinor - alreadyRefundedInEffect
+            : undefined;
+
+        if (remaining !== undefined && remaining <= 0) {
+          delete context[REFUND_PROGRESS_KEY];
+          syncAggregatePaymentFields(context);
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'executed',
+            details: {
+              paymentIntentId:
+                asString(context.paymentIntentId) ?? refundedIntents[0]?.paymentIntentId,
+              refundedAmountMinor: context.refundedAmountMinor,
+              refunds: refundedIntents,
+            },
+          });
+          break;
+        }
+
+        if (refundableEntries.length === 0) {
+          if (alreadyRefundedInEffect > 0 && remaining === undefined) {
+            delete context[REFUND_PROGRESS_KEY];
+            syncAggregatePaymentFields(context);
+            effectsExecuted.push({
+              type: effect.type,
+              status: 'executed',
+              details: {
+                paymentIntentId:
+                  asString(context.paymentIntentId) ?? refundedIntents[0]?.paymentIntentId,
+                refundedAmountMinor: context.refundedAmountMinor,
+                refunds: refundedIntents,
+              },
+            });
+            break;
+          }
+          throw new KinetikError(
+            'PAYMENT_FAILED',
+            'No refundable captured payment intents are available on this session',
+            { sessionId: input.session.id },
+          );
+        }
+
+        const totalAvailableRefundable = refundableEntries.reduce(
+          (sum, entry) => sum + (entry.capturedAmountMinor - entry.refundedAmountMinor),
+          0,
+        );
+        if (remaining !== undefined && remaining > totalAvailableRefundable) {
+          throw new KinetikError(
+            'PAYMENT_FAILED',
+            `Refund amount (${requestedAmountMinor}) exceeds total refundable amount (${totalAvailableRefundable + alreadyRefundedInEffect})`,
+            {
+              requestedAmountMinor,
+              refundableAmountMinor: totalAvailableRefundable + alreadyRefundedInEffect,
+            },
+          );
+        }
+
+        for (let idx = 0; idx < refundableEntries.length; idx += 1) {
+          const entry = refundableEntries[idx];
+          if (!entry) {
+            continue;
+          }
+          if (remaining !== undefined && remaining <= 0) {
+            break;
+          }
+
+          const entryRefundable = entry.capturedAmountMinor - entry.refundedAmountMinor;
+          const refundAmountForEntry =
+            remaining === undefined ? entryRefundable : Math.min(remaining, entryRefundable);
+          if (refundAmountForEntry <= 0) {
+            continue;
+          }
+
+          const intent = await payments.refund({
+            tenantId,
+            sessionId: input.session.id,
+            paymentIntentId: entry.paymentIntentId,
+            amountMinor: refundAmountForEntry,
+            idempotencyKey: effectIdempotencyKey
+              ? `${effectIdempotencyKey}:${entry.paymentIntentId}`
+              : undefined,
+            reason,
+          });
+          // A partially refunded payment stays "captured".
+          requireStatus('refund', intent, ['refunded', 'captured']);
+
+          upsertPaymentEntry(context, entryFromIntent(intent, entry.kind, entry));
+          syncAggregatePaymentFields(context);
+
+          completedByIntent[entry.paymentIntentId] = refundAmountForEntry;
+          const progressState: RefundProgressState = {
+            key: progressKey,
+            refundedByIntent: { ...completedByIntent },
+          };
+          context[REFUND_PROGRESS_KEY] = progressState;
+
+          if (remaining !== undefined) {
+            remaining -= refundAmountForEntry;
+          }
+
+          refundedIntents.push({
             paymentIntentId: intent.id,
+            amountMinor: refundAmountForEntry,
             status: intent.status,
-            refundedAmountMinor: intent.refundedAmountMinor,
-            currency: intent.currency,
-          },
-        });
+          });
+
+          await eventBus.publish({
+            id: generateId('evt'),
+            type: 'payment.updated',
+            tenantId,
+            sessionId: input.session.id,
+            timestamp,
+            data: {
+              paymentIntentId: intent.id,
+              status: intent.status,
+              refundedAmountMinor: intent.refundedAmountMinor,
+              currency: intent.currency,
+            },
+          });
+
+          const hasMoreIntentsToRefund =
+            (remaining === undefined || remaining > 0) && idx + 1 < refundableEntries.length;
+          if (hasMoreIntentsToRefund && input.onContextProgress) {
+            const checkpointEvents = pendingEvents.splice(0);
+            await input.onContextProgress({ ...context }, checkpointEvents);
+          }
+        }
+
+        delete context[REFUND_PROGRESS_KEY];
 
         effectsExecuted.push({
           type: effect.type,
           status: 'executed',
-          details: { paymentIntentId: intent.id, refundedAmountMinor: intent.refundedAmountMinor },
+          details: {
+            paymentIntentId:
+              asString(context.paymentIntentId) ?? refundedIntents[0]?.paymentIntentId,
+            refundedAmountMinor: context.refundedAmountMinor,
+            refunds: refundedIntents,
+          },
         });
         break;
       }
@@ -726,24 +1548,57 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         break;
       }
 
+      case 'ASSIGN_OPERATOR': {
+        const assignee =
+          input.actor?.role === 'operator'
+            ? asString(input.actor.id)
+            : (asString(payload.operatorId) ?? asString(effect.params?.operatorId));
+        if (!assignee) {
+          throw new KinetikWorkflowError(
+            'INVALID_TRANSITION_PAYLOAD',
+            'ASSIGN_OPERATOR requires operatorId in payload or effect params',
+            { fromState: input.session.currentState, actorRole: input.actor?.role },
+          );
+        }
+
+        const existingOperatorId = operatorId ?? asString(context.operatorId);
+        if (existingOperatorId && existingOperatorId !== assignee) {
+          throw new KinetikError(
+            'OPERATOR_ALREADY_ASSIGNED',
+            `Checkout session "${input.session.id}" is already assigned to another operator`,
+            { sessionId: input.session.id },
+          );
+        }
+
+        operatorId = assignee;
+        context.operatorId = assignee;
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          details: { operatorId: assignee },
+        });
+        break;
+      }
+
       case 'CUSTOM': {
         const handlerName = asString(effect.params?.name);
         const handler = handlerName ? customEffectHandlers?.[handlerName] : undefined;
-        if (!handler) {
-          effectsExecuted.push({
-            type: effect.type,
-            status: 'skipped',
-            details: {
-              reason: handlerName
-                ? `No handler registered for "${handlerName}"`
-                : 'Missing params.name',
+        if (!handlerName || !handler) {
+          throw new KinetikError(
+            'MISSING_CUSTOM_EFFECT_HANDLER',
+            handlerName
+              ? `No custom effect handler registered for "${handlerName}"`
+              : 'CUSTOM workflow effect is missing params.name',
+            {
+              sessionId: input.session.id,
+              ...(handlerName ? { handlerName } : {}),
             },
-          });
-          break;
+          );
         }
 
         const updatedSession: CheckoutSession = {
           ...input.session,
+          ...(operatorId !== undefined ? { operatorId } : {}),
           context,
         };
         const details = await handler({
@@ -772,9 +1627,11 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   return {
     session: {
       ...input.session,
+      ...(operatorId !== undefined ? { operatorId } : {}),
       context,
       updatedAt: timestamp,
     },
     effectsExecuted,
+    pendingEvents,
   };
 }

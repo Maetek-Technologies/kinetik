@@ -14,21 +14,28 @@ import {
   KinetikValidationError,
   KinetikWorkflowError,
   type PendingTransition,
+  RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
+  type SaveDefinitionOptions,
   SavedAddressSchema,
   type StockLevel,
   type StoredQuote,
+  type SweepOptions,
+  type SweepReport,
   type WorkflowActor,
   buildPricingAuditRecord,
   canTransition,
   createCheckoutSession,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
   evaluatePricing,
   findReservedContextKeys,
   formatSlotSku,
   getAvailableTransitions,
   replaySessionPricing,
   transitionSession,
+  validateAgainstJsonSchema,
   validateCustomer,
   validateProduct,
   validateProductInputs,
@@ -37,19 +44,29 @@ import {
 } from '@maetek/kinetik-core';
 import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
+import {
+  ensureStoredPaymentCustomer,
+  findExistingPaymentCustomer,
+} from './services/effect-executor';
 import { trackedSku } from './services/inventory';
 import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
+import { sweepTenant } from './services/sweeper';
 import { TransitionRunner, withoutPending } from './services/transition-runner';
-import type {
-  ApiSuccessEnvelope,
-  ExecutedEffectRecord,
-  KinetikAuthContext,
-  KinetikServerConfig,
-  PendingPayment,
-  SessionAction,
+import {
+  type ApiSuccessEnvelope,
+  type ExecutedEffectRecord,
+  type KinetikAuthContext,
+  type KinetikServerConfig,
+  type KinetikSweeperConfig,
+  type PendingPayment,
+  type SessionAction,
+  type SessionQuoteSummary,
+  isBackOfficeRole,
 } from './types';
+
+const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
 
 type AppVariables = {
   auth: KinetikAuthContext;
@@ -82,6 +99,23 @@ async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
   return body;
 }
 
+async function readOptionalJsonBody(c: AppContext): Promise<Record<string, unknown>> {
+  const rawText = await c.req.text();
+  if (rawText.trim().length === 0) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
+  }
+  return parsed;
+}
+
 function success<T>(data: T): ApiSuccessEnvelope<T> {
   return { ok: true, data };
 }
@@ -89,19 +123,123 @@ function success<T>(data: T): ApiSuccessEnvelope<T> {
 /** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
 const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
 
+/** Stateless anonymous price estimates when `config.publicEstimates !== false`. */
+const PUBLIC_ESTIMATE_PATH = '/v1/quotes/estimate';
+
 const DEFAULT_CORS_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
 const DEFAULT_CORS_HEADERS = [
   'Authorization',
   'Content-Type',
   'X-Kinetik-Tenant',
   'Idempotency-Key',
+  'If-Match',
   'Last-Event-ID',
 ] as const;
+const DEFAULT_CORS_EXPOSE_HEADERS = ['ETag', 'X-Idempotency-Replayed'] as const;
+
+function parseIfMatchHeader(raw: string | undefined): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  const match = /^(?:W\/)?"(\d+)"$|^(\d+)$/.exec(trimmed);
+  const digits = match?.[1] ?? match?.[2];
+  if (digits === undefined) {
+    throw new HttpError(
+      400,
+      'INVALID_HEADER',
+      'If-Match header must be an integer version ETag such as "3", W/"3", or 3',
+    );
+  }
+  const parsed = Number(digits);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new HttpError(
+      400,
+      'INVALID_HEADER',
+      'If-Match header must be a non-negative integer version',
+    );
+  }
+  return parsed;
+}
+
+function parseSaveDefinitionRequest(
+  rawIfMatch: string | undefined,
+  body: Record<string, unknown>,
+): { definitionBody: Record<string, unknown>; options?: SaveDefinitionOptions } {
+  const headerExpectedVersion = parseIfMatchHeader(rawIfMatch);
+  const {
+    expectedVersion: rawExpectedVersion,
+    allowAutoIncrement: rawAllowAutoIncrement,
+    ...rest
+  } = body;
+
+  let bodyExpectedVersion: number | null | undefined;
+  if (rawExpectedVersion !== undefined) {
+    if (rawExpectedVersion === null) {
+      bodyExpectedVersion = null;
+    } else if (
+      typeof rawExpectedVersion === 'number' &&
+      Number.isSafeInteger(rawExpectedVersion) &&
+      rawExpectedVersion >= 0
+    ) {
+      bodyExpectedVersion = rawExpectedVersion;
+    } else {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'expectedVersion must be null or a non-negative integer',
+      );
+    }
+  }
+
+  if (headerExpectedVersion !== undefined && bodyExpectedVersion !== undefined) {
+    const normalizedBody = bodyExpectedVersion === null ? 0 : bodyExpectedVersion;
+    if (headerExpectedVersion !== normalizedBody) {
+      throw new HttpError(
+        400,
+        'CONFLICTING_VERSION_EXPECTATION',
+        'If-Match header and body.expectedVersion disagree',
+        { details: { ifMatch: headerExpectedVersion, expectedVersion: bodyExpectedVersion } },
+      );
+    }
+  }
+
+  let allowAutoIncrement: boolean | undefined;
+  if (rawAllowAutoIncrement !== undefined) {
+    if (typeof rawAllowAutoIncrement !== 'boolean') {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
+    }
+    allowAutoIncrement = rawAllowAutoIncrement;
+  }
+
+  const expectedVersion =
+    bodyExpectedVersion !== undefined ? bodyExpectedVersion : headerExpectedVersion;
+  const options: SaveDefinitionOptions | undefined =
+    expectedVersion !== undefined || allowAutoIncrement !== undefined
+      ? {
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
+        }
+      : undefined;
+
+  return { definitionBody: rest, options };
+}
 
 function requireAdmin(auth: KinetikAuthContext): void {
   if (auth.role !== 'admin') {
     throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
   }
+}
+
+function parsePositiveVersionParam(raw: string): number {
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
+  }
+  return parsed;
 }
 
 const MAX_STOCK = 2_147_483_647;
@@ -130,20 +268,157 @@ function requireSameRequest(storedHash: string | undefined, requestHash: string)
 
 /** The session fields a transition changes. */
 function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
-  const { currentState, status, context, history, processedIdempotencyKeys, updatedAt } = session;
-  return { currentState, status, context, history, processedIdempotencyKeys, updatedAt };
+  const {
+    currentState,
+    status,
+    operatorId,
+    stateEnteredAt,
+    stateTimeoutAt,
+    latestTelemetry,
+    context,
+    history,
+    processedIdempotencyKeys,
+    updatedAt,
+  } = session;
+  return {
+    currentState,
+    status,
+    ...(operatorId !== undefined ? { operatorId } : {}),
+    ...(stateEnteredAt !== undefined ? { stateEnteredAt } : {}),
+    ...(stateTimeoutAt !== undefined ? { stateTimeoutAt } : {}),
+    ...(latestTelemetry !== undefined ? { latestTelemetry } : {}),
+    context,
+    history,
+    processedIdempotencyKeys,
+    updatedAt,
+  };
 }
 
-function formatSseFrame(event: {
+function toQuoteSummary(quote: StoredQuote): SessionQuoteSummary {
+  return {
+    id: quote.id,
+    productSlug: quote.productSlug,
+    inputs: quote.cartContext.inputs,
+    subtotalMinor: quote.result.subtotalMinor,
+    totalMinor: quote.result.totalMinor,
+    currency: quote.result.currency,
+  };
+}
+
+interface SseFramePayload {
   id: string;
   type: string;
   timestamp: string;
   sessionId: string;
   tenantId: string;
   data: Record<string, unknown>;
-}): string {
+}
+
+interface SseStreamWriter {
+  sendEvent: (event: SseFramePayload) => void;
+  sendComment: (comment: string) => void;
+}
+
+function formatSseFrame(event: SseFramePayload): string {
   const payload = JSON.stringify(event);
   return `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`;
+}
+
+const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
+
+function createSseResponse(
+  reqSignal: AbortSignal,
+  keepAliveMs: number,
+  subscribe: (writer: SseStreamWriter) => () => void,
+): Response {
+  const encoder = new TextEncoder();
+  let unsubscribe: (() => void) | null = null;
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  let onAbort: (() => void) | null = null;
+  let closed = false;
+
+  const cleanup = () => {
+    closed = true;
+    if (keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    if (onAbort !== null) {
+      reqSignal.removeEventListener('abort', onAbort);
+      onAbort = null;
+    }
+    if (unsubscribe !== null) {
+      const unsub = unsubscribe;
+      unsubscribe = null;
+      unsub();
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      const enqueueRaw = (raw: string) => {
+        if (closed) {
+          return;
+        }
+        try {
+          controller.enqueue(encoder.encode(raw));
+        } catch {
+          cleanup();
+        }
+      };
+
+      const writer: SseStreamWriter = {
+        sendEvent: (event) => enqueueRaw(formatSseFrame(event)),
+        sendComment: (comment) => enqueueRaw(`: ${comment}\n\n`),
+      };
+
+      unsubscribe = subscribe(writer);
+      if (closed) {
+        cleanup();
+        return;
+      }
+
+      if (reqSignal.aborted) {
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // stream already closed
+        }
+        return;
+      }
+
+      onAbort = () => {
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // stream already closed
+        }
+      };
+      reqSignal.addEventListener('abort', onAbort, { once: true });
+
+      if (Number.isFinite(keepAliveMs) && keepAliveMs > 0) {
+        const timer = setInterval(() => {
+          writer.sendComment('keep-alive');
+        }, keepAliveMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        keepAliveTimer = timer;
+      }
+    },
+    cancel: () => {
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    },
+  });
 }
 
 export class Kinetik {
@@ -155,6 +430,8 @@ export class Kinetik {
   private readonly generateId: (prefix: string) => string;
   private readonly defaultQuoteTtlSeconds: number;
   private readonly runner: TransitionRunner;
+  private sweeperTimer: ReturnType<typeof setInterval> | null = null;
+  private sweeperInFlight = false;
 
   constructor(config: KinetikServerConfig) {
     this.config = config;
@@ -166,6 +443,7 @@ export class Kinetik {
       payments: config.payments,
       eventBus: config.eventBus,
       customEffectHandlers: config.customEffectHandlers,
+      resolveFinalMetrics: config.resolveFinalMetrics,
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,
@@ -200,6 +478,208 @@ export class Kinetik {
     );
   }
 
+  /**
+   * Executes a unified tenant sweep: fires due declarative state timeouts as `system:timeout`
+   * through the CAS-safe transition pipeline, then runs `reconcile()`.
+   */
+  async sweep(tenantId: string, options?: SweepOptions): Promise<SweepReport> {
+    return sweepTenant(
+      {
+        storage: this.config.storage,
+        now: this.now,
+        isLeased: (pending) => this.runner.isLeased(pending),
+        loadSessionWorkflow: (session) => this.loadSessionWorkflow(session),
+        dispatchSystemEvent: async ({
+          tenantId: targetTenantId,
+          session,
+          workflow,
+          event,
+          payload,
+          actor,
+          idempotencyKey,
+        }) => {
+          const auth: KinetikAuthContext = {
+            userId: actor.id,
+            role: actor.role,
+            tenantId: targetTenantId,
+          };
+          const requestHash = await hashRequest(actor.id, { event, payload });
+          const result = await this.dispatchEventInternal({
+            auth,
+            session,
+            workflow,
+            eventName: event,
+            payload,
+            scopedEventKey: idempotencyKey,
+            requestHash,
+          });
+          return { session: result.session, replayed: result.replayed };
+        },
+        reconcile: (targetTenantId, reconcileOptions) =>
+          this.reconcile(targetTenantId, reconcileOptions),
+      },
+      tenantId,
+      options,
+    );
+  }
+
+  /**
+   * Starts the periodic background sweeper configured in `config.sweeper` (or the given override).
+   * Calls `.unref?.()` on the timer so Node processes and test runners do not hang on exit.
+   */
+  startSweeper(overrideConfig?: KinetikSweeperConfig): void {
+    const sweeperConfig = overrideConfig ?? this.config.sweeper;
+    if (!sweeperConfig) {
+      throw new KinetikError(
+        'INVALID_SWEEPER_CONFIG',
+        'Sweeper configuration with intervalMs and tenantIds is required to start the sweeper',
+      );
+    }
+    if (!Number.isFinite(sweeperConfig.intervalMs) || sweeperConfig.intervalMs <= 0) {
+      throw new KinetikError(
+        'INVALID_SWEEPER_CONFIG',
+        'Sweeper intervalMs must be a positive finite number',
+      );
+    }
+
+    this.stopSweeper();
+
+    const runTick = async () => {
+      if (this.sweeperInFlight) {
+        return;
+      }
+      this.sweeperInFlight = true;
+      try {
+        for (const tenantId of sweeperConfig.tenantIds) {
+          try {
+            const report = await this.sweep(tenantId, sweeperConfig.options);
+            sweeperConfig.onSweepComplete?.(report);
+          } catch (error) {
+            if (sweeperConfig.onSweepError) {
+              sweeperConfig.onSweepError(error, tenantId);
+            } else {
+              this.notifyOnError(error, { method: 'SWEEP', path: 'sweeper', tenantId });
+            }
+          }
+        }
+      } finally {
+        this.sweeperInFlight = false;
+      }
+    };
+
+    const timer = setInterval(() => {
+      void runTick();
+    }, sweeperConfig.intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.sweeperTimer = timer;
+  }
+
+  /** Stops the periodic background sweeper if it is running. */
+  stopSweeper(): void {
+    if (this.sweeperTimer !== null) {
+      clearInterval(this.sweeperTimer);
+      this.sweeperTimer = null;
+    }
+  }
+
+  private notifyOnError(
+    error: unknown,
+    context: { method: string; path: string; tenantId?: string },
+  ): void {
+    try {
+      Promise.resolve(this.config.onError?.(error, context)).catch(() => {});
+    } catch {
+      // Ignore errors thrown synchronously by user-provided onError callbacks.
+    }
+  }
+
+  private canOperatorAccessSession(
+    workflow: CheckoutWorkflow | null,
+    session: CheckoutSession,
+    auth: KinetikAuthContext,
+    action: SessionAction,
+  ): boolean {
+    if (this.config.operatorSessionAccess === 'tenant_wide') {
+      return true;
+    }
+    const assignedOperatorId =
+      session.operatorId ??
+      (typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+        ? session.context.operatorId
+        : undefined);
+    if (action === 'telemetry') {
+      return assignedOperatorId !== undefined && assignedOperatorId === auth.userId;
+    }
+    if (assignedOperatorId !== undefined) {
+      return assignedOperatorId === auth.userId;
+    }
+    if (!workflow) {
+      return false;
+    }
+    const currentNode = workflow.states[session.currentState];
+    if (!currentNode || currentNode.terminal || session.status === 'completed') {
+      return false;
+    }
+    return currentNode.transitions.some((transition) => {
+      if (!transition.allowedActors.includes('operator')) {
+        return false;
+      }
+      if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
+        return true;
+      }
+      const targetNode = workflow.states[transition.target];
+      return Boolean(
+        targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'),
+      );
+    });
+  }
+
+  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+    const { tenantId, workflowId, workflowVersion } = session;
+    return (
+      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
+      (await this.config.storage.getWorkflowById(tenantId, workflowId))
+    );
+  }
+
+  private async canAccessSession(
+    auth: KinetikAuthContext,
+    rawSession: CheckoutSession,
+    action: SessionAction,
+    workflowCache?: Map<string, CheckoutWorkflow | null>,
+  ): Promise<boolean> {
+    const clean = withoutPending(rawSession);
+    let allowed = true;
+    if (auth.role === 'customer') {
+      allowed = clean.customerId === auth.userId;
+    } else if (auth.role === 'operator') {
+      const assignedOperatorId =
+        clean.operatorId ??
+        (typeof clean.context.operatorId === 'string' && clean.context.operatorId.length > 0
+          ? clean.context.operatorId
+          : undefined);
+      let workflow: CheckoutWorkflow | null = null;
+      if (
+        this.config.operatorSessionAccess !== 'tenant_wide' &&
+        action !== 'telemetry' &&
+        assignedOperatorId === undefined
+      ) {
+        const cacheKey = `${clean.workflowId}:${clean.workflowVersion}`;
+        if (workflowCache?.has(cacheKey)) {
+          workflow = workflowCache.get(cacheKey) ?? null;
+        } else {
+          workflow = await this.findSessionWorkflow(clean);
+          workflowCache?.set(cacheKey, workflow);
+        }
+      }
+      allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
+    }
+    if (allowed && this.config.authorizeSession) {
+      allowed = await this.config.authorizeSession({ auth, session: clean, action });
+    }
+    return allowed;
+  }
+
   /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
   private async loadSession(
     auth: KinetikAuthContext,
@@ -207,15 +687,7 @@ export class Kinetik {
     action: SessionAction,
   ): Promise<CheckoutSession> {
     const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-    const allowed =
-      session !== null &&
-      (auth.role !== 'customer' || session.customerId === auth.userId) &&
-      (await (this.config.authorizeSession?.({
-        auth,
-        session: withoutPending(session),
-        action,
-      }) ?? true));
-    if (!session || !allowed) {
+    if (!session || !(await this.canAccessSession(auth, session, action))) {
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
     return session;
@@ -239,12 +711,186 @@ export class Kinetik {
     );
   }
 
+  private async evaluateQuoteRequest(
+    auth: KinetikAuthContext,
+    body: Record<string, unknown>,
+    options: { lookupStoredCustomer: boolean },
+  ) {
+    const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
+    const productId = typeof body.productId === 'string' ? body.productId : undefined;
+    if (!productSlug && !productId) {
+      throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
+    }
+
+    const product = productId
+      ? await this.config.storage.getProductById(auth.tenantId, productId)
+      : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
+
+    if (!product || !product.active) {
+      throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
+    }
+
+    const ruleSetId =
+      typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
+    if (!ruleSetId) {
+      throw new HttpError(
+        400,
+        'MISSING_RULESET',
+        `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
+      );
+    }
+
+    if (!isBackOfficeRole(auth.role) && ruleSetId !== product.defaultRuleSetId) {
+      throw new HttpError(
+        403,
+        'RULESET_NOT_ALLOWED',
+        "Customers and operators can only be quoted with the product's default ruleset",
+      );
+    }
+
+    const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
+    if (!ruleSet) {
+      throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
+    }
+
+    const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
+    const inputCheck = validateProductInputs(product, inputs);
+    if (!inputCheck.success) {
+      throw inputCheck.error;
+    }
+
+    const timestamp = this.now();
+    let storedCustomer: Customer | null = null;
+    if (options.lookupStoredCustomer) {
+      const requestedCustomerId =
+        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
+          ? body.customer.id
+          : undefined;
+      const targetCustomerId = isBackOfficeRole(auth.role)
+        ? (requestedCustomerId ?? auth.customerId)
+        : (auth.customerId ?? auth.userId);
+      storedCustomer = targetCustomerId
+        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
+        : null;
+    }
+
+    const quoteContext = await resolveQuoteContext({
+      auth,
+      body,
+      product,
+      inputs,
+      timestamp,
+      config: this.config,
+      storedCustomer,
+    });
+
+    const cartParsed = CartContextSchema.safeParse({
+      quantity: body.quantity ?? 1,
+      inputs,
+      metrics: quoteContext.metrics,
+      promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
+      customer: quoteContext.customer,
+      metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
+    });
+    if (!cartParsed.success) {
+      throw new KinetikValidationError(
+        'Invalid cart context',
+        cartParsed.error.issues.map((i) => ({
+          path: i.path.join('.'),
+          message: i.message,
+          code: i.code,
+        })),
+      );
+    }
+    const cartContext: CartContext = cartParsed.data;
+
+    const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
+    if (!envParsed.success) {
+      throw new KinetikValidationError(
+        'Invalid environment context',
+        envParsed.error.issues.map((i) => ({
+          path: i.path.join('.'),
+          message: i.message,
+          code: i.code,
+        })),
+      );
+    }
+    const environmentContext: EnvironmentContext = envParsed.data;
+
+    const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
+    if (!result.eligible) {
+      throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
+        details: {
+          rejections: result.rejections,
+          trace: result.trace,
+        },
+      });
+    }
+
+    if (result.totalMinor < 0) {
+      throw new HttpError(
+        422,
+        'INVALID_QUOTE_TOTAL',
+        `Quote total cannot be negative (${result.totalMinor})`,
+      );
+    }
+
+    return {
+      product,
+      ruleSet,
+      cartContext,
+      environmentContext,
+      result,
+      timestamp,
+    };
+  }
+
   private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
     const stock = await this.config.storage.getStockLevel(tenantId, sku, this.now());
     if (!stock) {
       throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
     }
     return stock;
+  }
+
+  private async ensureCustomerPaymentProfile(
+    tenantId: string,
+    customerId: string,
+    existing: Customer | null,
+    options: {
+      createIfMissing: boolean;
+      defaultIdentities?: Customer['identities'];
+      idempotencyKey?: string;
+    },
+  ): Promise<{ customer: Customer; provider: string; paymentCustomerId: string }> {
+    if (existing) {
+      const found = findExistingPaymentCustomer(existing.paymentCustomers);
+      if (found) {
+        return {
+          customer: existing,
+          provider: found.provider,
+          paymentCustomerId: found.paymentCustomerId,
+        };
+      }
+    }
+    if (!this.config.payments.ensureCustomer) {
+      throw new HttpError(
+        501,
+        'PAYMENT_CUSTOMER_UNSUPPORTED',
+        'The payment adapter does not support customer provisioning',
+      );
+    }
+    return ensureStoredPaymentCustomer({
+      tenantId,
+      customerId,
+      existingCustomer: existing,
+      createCustomerIfMissing: options.createIfMissing,
+      defaultIdentities: options.defaultIdentities,
+      idempotencyKey: options.idempotencyKey,
+      nowIso: this.now(),
+      storage: this.config.storage,
+      payments: this.config.payments,
+    });
   }
 
   private requireUnlocked(session: CheckoutSession): void {
@@ -257,12 +903,28 @@ export class Kinetik {
     }
   }
 
+  private async loadQuoteSummary(
+    tenantId: string,
+    session: CheckoutSession,
+    preloadedQuote?: StoredQuote | null,
+  ): Promise<SessionQuoteSummary | null> {
+    if (!session.quoteId) {
+      return null;
+    }
+    const quote =
+      preloadedQuote?.id === session.quoteId
+        ? preloadedQuote
+        : await this.config.storage.getQuoteById(tenantId, session.quoteId);
+    return quote ? toQuoteSummary(quote) : null;
+  }
+
   private async completeSessionCreation(
     auth: KinetikAuthContext,
     session: CheckoutSession,
     workflow: CheckoutWorkflow,
     effectsExecuted: ExecutedEffectRecord[],
     idempotency: { key: string; scope: string; requestHash: string } | undefined,
+    preloadedQuote?: StoredQuote | null,
   ) {
     const timestamp = this.now();
     await this.config.eventBus.publish({
@@ -279,6 +941,7 @@ export class Kinetik {
       },
     });
 
+    const quoteSummary = await this.loadQuoteSummary(auth.tenantId, session, preloadedQuote);
     const responseBody = success({
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
@@ -287,6 +950,7 @@ export class Kinetik {
         role: auth.role,
       }),
       effectsExecuted,
+      quoteSummary,
     });
 
     if (idempotency) {
@@ -355,7 +1019,11 @@ export class Kinetik {
 
   private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
     const session = withoutPending(stored);
-    const workflow = await this.loadSessionWorkflow(session);
+    const [workflow, pendingPayment, quoteSummary] = await Promise.all([
+      this.loadSessionWorkflow(session),
+      this.describePendingPayment(auth, stored),
+      this.loadQuoteSummary(auth.tenantId, session),
+    ]);
     return {
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
@@ -363,7 +1031,8 @@ export class Kinetik {
         id: auth.userId,
         role: auth.role,
       }),
-      pendingPayment: await this.describePendingPayment(auth, stored),
+      pendingPayment,
+      quoteSummary,
     };
   }
 
@@ -487,6 +1156,17 @@ export class Kinetik {
     }
 
     const keys = pending.outcome.processedIdempotencyKeys;
+    const allowedPayloadKeys = check.transition.payloadSchema?.properties
+      ? Object.keys(check.transition.payloadSchema.properties)
+      : Object.keys(payload);
+    const mergedPayload: Record<string, unknown> = {};
+    if (isDefinitive) {
+      for (const key of allowedPayloadKeys) {
+        if (!RESERVED_CONTEXT_KEY_SET.has(key) && Object.hasOwn(payload, key)) {
+          mergedPayload[key] = payload[key];
+        }
+      }
+    }
     return this.runner.resume(auth.tenantId, session, {
       ...pending,
       actor,
@@ -494,7 +1174,7 @@ export class Kinetik {
       outcome: {
         ...pending.outcome,
         context: isDefinitive
-          ? { ...pending.outcome.context, ...payload }
+          ? { ...pending.outcome.context, ...mergedPayload }
           : pending.outcome.context,
         processedIdempotencyKeys:
           request.idempotencyKey && !keys.includes(request.idempotencyKey)
@@ -504,9 +1184,124 @@ export class Kinetik {
     });
   }
 
+  /** Shared CAS-safe event transition pipeline used by HTTP event dispatch and system timeouts. */
+  private async dispatchEventInternal(params: {
+    auth: KinetikAuthContext;
+    session: CheckoutSession;
+    workflow: CheckoutWorkflow;
+    eventName: string;
+    payload: Record<string, unknown>;
+    scopedEventKey?: string;
+    requestHash: string;
+  }): Promise<{
+    session: CheckoutSession;
+    fromState: string;
+    effectsExecuted: ExecutedEffectRecord[];
+    replayed: boolean;
+    timestamp: string;
+  }> {
+    const { auth, workflow, eventName, payload, scopedEventKey, requestHash } = params;
+    let session = params.session;
+    const nowIso = this.now();
+    const actor: WorkflowActor = { id: auth.userId, role: auth.role };
+    const fromState = session.currentState;
+
+    this.requireUnlocked(session);
+
+    let finalSession: CheckoutSession;
+    let effectsExecuted: ExecutedEffectRecord[] = [];
+    let replayed = false;
+
+    const waiting = session.pendingTransition;
+    if (waiting?.awaitingPayment && waiting.kind === 'event') {
+      const isRetry =
+        waiting.event === eventName &&
+        (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
+      if (!isRetry) {
+        // The caller changed direction (e.g. another card or timeout). Check that the new event is
+        // valid before canceling the payment they were asked to authenticate.
+        transitionSession(workflow, session, {
+          event: eventName,
+          actor,
+          payload,
+          timestamp: nowIso,
+        });
+        session = await this.runner.abandon(
+          auth.tenantId,
+          session,
+          waiting,
+          waiting.awaitingPayment.paymentIntentId,
+        );
+      }
+    }
+
+    if (session.pendingTransition) {
+      const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
+        event: eventName,
+        payload,
+        idempotencyKey: scopedEventKey,
+        requestHash,
+      });
+      finalSession = result.session;
+      effectsExecuted = result.effectsExecuted;
+    } else {
+      const transitioned = transitionSession(workflow, session, {
+        event: eventName,
+        actor,
+        payload,
+        idempotencyKey: scopedEventKey,
+        timestamp: nowIso,
+      });
+      replayed = transitioned.replayed;
+      finalSession = transitioned.session;
+
+      if (!replayed) {
+        const result = await this.runner.start(auth.tenantId, session, {
+          kind: 'event',
+          event: eventName,
+          payload,
+          actor,
+          idempotencyKey: scopedEventKey,
+          requestHash,
+          startedAt: nowIso,
+          effects: transitioned.effectsToExecute,
+          outcome: toOutcome(transitioned.session),
+        });
+        finalSession = result.session;
+        effectsExecuted = result.effectsExecuted;
+      }
+    }
+
+    if (!replayed) {
+      await this.publishTransition(
+        finalSession,
+        eventName,
+        fromState,
+        actor,
+        effectsExecuted,
+        nowIso,
+      );
+    }
+
+    return {
+      session: finalSession,
+      fromState,
+      effectsExecuted,
+      replayed,
+      timestamp: nowIso,
+    };
+  }
+
   private registerErrorHandling(): void {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
+      if (mapped.status === 500) {
+        this.notifyOnError(err, {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: c.get('auth')?.tenantId,
+        });
+      }
       return c.json(mapped.body, mapped.status as 400);
     });
 
@@ -534,6 +1329,10 @@ export class Kinetik {
           : null;
       const allowMethods = (corsCfg.allowMethods ?? DEFAULT_CORS_METHODS).join(', ');
       const allowHeaders = (corsCfg.allowHeaders ?? DEFAULT_CORS_HEADERS).join(', ');
+      const exposeHeaderList = (corsCfg.exposeHeaders ?? DEFAULT_CORS_EXPOSE_HEADERS).filter(
+        Boolean,
+      );
+      const exposeHeaders = exposeHeaderList.join(', ');
       const maxAge = String(corsCfg.maxAge ?? 86_400);
 
       this.app.use('*', async (c, next) => {
@@ -562,6 +1361,27 @@ export class Kinetik {
 
         if (allowedOrigin !== null) {
           c.res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+          if (exposeHeaderList.length > 0) {
+            const existingExpose = c.res.headers.get('Access-Control-Expose-Headers');
+            if (!existingExpose) {
+              c.res.headers.set('Access-Control-Expose-Headers', exposeHeaders);
+            } else {
+              const seen = new Set(
+                existingExpose
+                  .split(',')
+                  .map((v) => v.trim().toLowerCase())
+                  .filter(Boolean),
+              );
+              const merged = [existingExpose];
+              for (const header of exposeHeaderList) {
+                if (!seen.has(header.toLowerCase())) {
+                  seen.add(header.toLowerCase());
+                  merged.push(header);
+                }
+              }
+              c.res.headers.set('Access-Control-Expose-Headers', merged.join(', '));
+            }
+          }
           if (origin !== null) {
             const existingVary = c.res.headers.get('Vary');
             if (!existingVary) {
@@ -589,7 +1409,11 @@ export class Kinetik {
 
     // Authentication & tenant boundary middleware for all remaining /v1/* routes
     this.app.use('/v1/*', async (c, next) => {
-      if (c.req.path === '/v1/health' || c.req.path === PAYMENT_WEBHOOK_PATH) {
+      if (
+        c.req.path === '/v1/health' ||
+        c.req.path === PAYMENT_WEBHOOK_PATH ||
+        c.req.path === PUBLIC_ESTIMATE_PATH
+      ) {
         await next();
         return;
       }
@@ -632,9 +1456,18 @@ export class Kinetik {
         pending.lastFailure !== 'definitive' &&
         (awaitedId === undefined || awaitedId === event?.paymentIntentId)
       ) {
+        if (this.runner.isLeased(pending)) {
+          return c.json(success({ received: true, status: 'already_in_progress' }));
+        }
         try {
           await this.finishPending(session, pending);
         } catch (error) {
+          if (
+            error instanceof HttpError &&
+            (error.code === 'TRANSITION_IN_PROGRESS' || error.code === 'SESSION_CONFLICT')
+          ) {
+            return c.json(success({ received: true, status: 'already_in_progress' }));
+          }
           // A certain outcome, such as a failed payment, is recorded. The provider retries the rest.
           if (!(error instanceof KinetikError) || error.code === 'PAYMENT_INDETERMINATE') {
             throw error;
@@ -649,8 +1482,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const product = validateProduct({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveProduct(auth.tenantId, product);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const product = validateProduct({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveProduct(auth.tenantId, product, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ product: saved }), 201);
     });
 
@@ -666,8 +1504,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const ruleSet = validateRuleSet({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const ruleSet = validateRuleSet({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveRuleSet(auth.tenantId, ruleSet, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ ruleSet: saved }), 201);
     });
 
@@ -678,12 +1521,49 @@ export class Kinetik {
       return c.json(success({ ruleSets }));
     });
 
+    this.app.get('/v1/admin/rulesets/:ruleSetId/versions', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const ruleSetId = c.req.param('ruleSetId');
+      const versions = await this.config.storage.listRuleSetVersions(auth.tenantId, ruleSetId);
+      if (versions.length === 0) {
+        throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
+      }
+      return c.json(success({ versions }));
+    });
+
+    this.app.get('/v1/admin/rulesets/:ruleSetId/versions/:version', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const ruleSetId = c.req.param('ruleSetId');
+      const version = parsePositiveVersionParam(c.req.param('version'));
+      const ruleSet = await this.config.storage.getRuleSetVersion(
+        auth.tenantId,
+        ruleSetId,
+        version,
+      );
+      if (!ruleSet) {
+        throw new HttpError(
+          404,
+          'RULESET_NOT_FOUND',
+          `RuleSet "${ruleSetId}" version ${version} not found`,
+        );
+      }
+      c.header('ETag', `"${ruleSet.version}"`);
+      return c.json(success({ ruleSet }));
+    });
+
     this.app.post('/v1/admin/workflows', async (c) => {
       const auth = c.get('auth');
       requireAdmin(auth);
       const body = await readJsonBody(c);
-      const workflow = validateWorkflow({ ...body, tenantId: auth.tenantId });
-      const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow);
+      const { definitionBody, options } = parseSaveDefinitionRequest(
+        c.req.header('If-Match'),
+        body,
+      );
+      const workflow = validateWorkflow({ ...definitionBody, tenantId: auth.tenantId });
+      const saved = await this.config.storage.saveWorkflow(auth.tenantId, workflow, options);
+      c.header('ETag', `"${saved.version}"`);
       return c.json(success({ workflow: saved }), 201);
     });
 
@@ -692,6 +1572,38 @@ export class Kinetik {
       requireAdmin(auth);
       const workflows = await this.config.storage.listWorkflows(auth.tenantId);
       return c.json(success({ workflows }));
+    });
+
+    this.app.get('/v1/admin/workflows/:workflowId/versions', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const workflowId = c.req.param('workflowId');
+      const versions = await this.config.storage.listWorkflowVersions(auth.tenantId, workflowId);
+      if (versions.length === 0) {
+        throw new HttpError(404, 'WORKFLOW_NOT_FOUND', `Workflow "${workflowId}" not found`);
+      }
+      return c.json(success({ versions }));
+    });
+
+    this.app.get('/v1/admin/workflows/:workflowId/versions/:version', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const workflowId = c.req.param('workflowId');
+      const version = parsePositiveVersionParam(c.req.param('version'));
+      const workflow = await this.config.storage.getWorkflowVersion(
+        auth.tenantId,
+        workflowId,
+        version,
+      );
+      if (!workflow) {
+        throw new HttpError(
+          404,
+          'WORKFLOW_NOT_FOUND',
+          `Workflow "${workflowId}" version ${version} not found`,
+        );
+      }
+      c.header('ETag', `"${workflow.version}"`);
+      return c.json(success({ workflow }));
     });
 
     // Inventory
@@ -790,6 +1702,36 @@ export class Kinetik {
       return c.json(success({ report }));
     });
 
+    // Unified sweep: due state timeouts + interrupted payment reconciliation
+    this.app.post('/v1/admin/sweep', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readOptionalJsonBody(c);
+      const parseOptionalBool = (field: string): boolean | undefined => {
+        if (body[field] === undefined) {
+          return undefined;
+        }
+        if (typeof body[field] !== 'boolean') {
+          throw new HttpError(400, 'INVALID_SWEEP_OPTIONS', `"${field}" must be a boolean`);
+        }
+        return body[field];
+      };
+      const report = await this.sweep(auth.tenantId, {
+        dryRun: parseOptionalBool('dryRun') ?? false,
+        skipTimeouts: parseOptionalBool('skipTimeouts'),
+        skipReconciliation: parseOptionalBool('skipReconciliation'),
+        ...(body.timeoutLimit !== undefined ? { timeoutLimit: body.timeoutLimit as number } : {}),
+        ...(body.maxAutoResumeAgeHours !== undefined
+          ? { maxAutoResumeAgeHours: body.maxAutoResumeAgeHours as number }
+          : {}),
+        ...(body.holdWarningHours !== undefined
+          ? { holdWarningHours: body.holdWarningHours as number }
+          : {}),
+        ...(body.limit !== undefined ? { limit: body.limit as number } : {}),
+      });
+      return c.json(success({ report }));
+    });
+
     // Catalog lookup
     this.app.get('/v1/catalog/products/:slug', async (c) => {
       const auth = c.get('auth');
@@ -827,127 +1769,63 @@ export class Kinetik {
       return c.json(success({ product, workflow, inventory }));
     });
 
+    // Stateless anonymous pricing estimate
+    this.app.post(PUBLIC_ESTIMATE_PATH, async (c) => {
+      if (this.config.publicEstimates === false) {
+        throw new HttpError(404, 'NOT_FOUND', `Route ${c.req.method} ${c.req.path} not found`);
+      }
+
+      const body = await readJsonBody(c);
+      const headerTenant = c.req.header('X-Kinetik-Tenant')?.trim();
+      const bodyTenant = typeof body.tenantId === 'string' ? body.tenantId.trim() : undefined;
+      const defaultTenant =
+        typeof this.config.publicEstimates === 'object' &&
+        this.config.publicEstimates !== null &&
+        typeof this.config.publicEstimates.defaultTenantId === 'string'
+          ? this.config.publicEstimates.defaultTenantId.trim()
+          : undefined;
+      const tenantId =
+        (headerTenant && headerTenant.length > 0 ? headerTenant : undefined) ??
+        (bodyTenant && bodyTenant.length > 0 ? bodyTenant : undefined) ??
+        (defaultTenant && defaultTenant.length > 0 ? defaultTenant : undefined);
+
+      if (!tenantId) {
+        throw new HttpError(
+          400,
+          'MISSING_TENANT',
+          'Tenant ID is required via X-Kinetik-Tenant header, body.tenantId, or publicEstimates.defaultTenantId',
+        );
+      }
+
+      const auth: KinetikAuthContext = {
+        userId: 'anonymous',
+        role: 'customer',
+        tenantId,
+      };
+      c.set('auth', auth);
+
+      const { product, ruleSet, result } = await this.evaluateQuoteRequest(auth, body, {
+        lookupStoredCustomer: false,
+      });
+
+      return c.json(
+        success({
+          estimate: result,
+          productId: product.id,
+          productSlug: product.slug,
+          ruleSetId: ruleSet.id,
+          ruleSetVersion: ruleSet.version,
+        }),
+      );
+    });
+
     // Pricing quote evaluation
     this.app.post('/v1/quotes', async (c) => {
       const auth = c.get('auth');
       const body = await readJsonBody(c);
 
-      const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
-      const productId = typeof body.productId === 'string' ? body.productId : undefined;
-      if (!productSlug && !productId) {
-        throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
-      }
-
-      const product = productId
-        ? await this.config.storage.getProductById(auth.tenantId, productId)
-        : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
-
-      if (!product || !product.active) {
-        throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
-      }
-
-      const ruleSetId =
-        typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
-      if (!ruleSetId) {
-        throw new HttpError(
-          400,
-          'MISSING_RULESET',
-          `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
-        );
-      }
-
-      if (auth.role === 'customer' && ruleSetId !== product.defaultRuleSetId) {
-        throw new HttpError(
-          403,
-          'RULESET_NOT_ALLOWED',
-          "Customers can only be quoted with the product's default ruleset",
-        );
-      }
-
-      const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
-      if (!ruleSet) {
-        throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
-      }
-
-      const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
-      const inputCheck = validateProductInputs(product, inputs);
-      if (!inputCheck.success) {
-        throw inputCheck.error;
-      }
-
-      const timestamp = this.now();
-      const requestedCustomerId =
-        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
-          ? body.customer.id
-          : undefined;
-      const targetCustomerId =
-        auth.role === 'customer'
-          ? (auth.customerId ?? auth.userId)
-          : (requestedCustomerId ?? auth.customerId);
-      const storedCustomer = targetCustomerId
-        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
-        : null;
-
-      const quoteContext = await resolveQuoteContext({
-        auth,
-        body,
-        product,
-        inputs,
-        timestamp,
-        config: this.config,
-        storedCustomer,
-      });
-
-      const cartParsed = CartContextSchema.safeParse({
-        quantity: body.quantity ?? 1,
-        inputs,
-        metrics: quoteContext.metrics,
-        promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
-        customer: quoteContext.customer,
-        metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
-      });
-      if (!cartParsed.success) {
-        throw new KinetikValidationError(
-          'Invalid cart context',
-          cartParsed.error.issues.map((i) => ({
-            path: i.path.join('.'),
-            message: i.message,
-            code: i.code,
-          })),
-        );
-      }
-      const cartContext: CartContext = cartParsed.data;
-
-      const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
-      if (!envParsed.success) {
-        throw new KinetikValidationError(
-          'Invalid environment context',
-          envParsed.error.issues.map((i) => ({
-            path: i.path.join('.'),
-            message: i.message,
-            code: i.code,
-          })),
-        );
-      }
-      const environmentContext: EnvironmentContext = envParsed.data;
-
-      const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
-      if (!result.eligible) {
-        throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
-          details: {
-            rejections: result.rejections,
-            trace: result.trace,
-          },
-        });
-      }
-
-      if (result.totalMinor < 0) {
-        throw new HttpError(
-          422,
-          'INVALID_QUOTE_TOTAL',
-          `Quote total cannot be negative (${result.totalMinor})`,
-        );
-      }
+      const { product, ruleSet, cartContext, environmentContext, result, timestamp } =
+        await this.evaluateQuoteRequest(auth, body, { lookupStoredCustomer: true });
 
       const requestedTtlSeconds =
         typeof body.ttlSeconds === 'number' &&
@@ -955,10 +1833,9 @@ export class Kinetik {
         body.ttlSeconds > 0
           ? body.ttlSeconds
           : this.defaultQuoteTtlSeconds;
-      const ttlSeconds =
-        auth.role === 'customer'
-          ? Math.min(requestedTtlSeconds, this.defaultQuoteTtlSeconds)
-          : requestedTtlSeconds;
+      const ttlSeconds = !isBackOfficeRole(auth.role)
+        ? Math.min(requestedTtlSeconds, this.defaultQuoteTtlSeconds)
+        : requestedTtlSeconds;
       const expiresAt = new Date(Date.parse(timestamp) + ttlSeconds * 1000).toISOString();
 
       const storedQuote: StoredQuote = {
@@ -977,6 +1854,60 @@ export class Kinetik {
 
       const saved = await this.config.storage.saveQuote(auth.tenantId, storedQuote);
       return c.json(success({ quote: saved }), 201);
+    });
+
+    // Stored quote retrieval (owning customer, authorized session operator, or back-office)
+    this.app.get('/v1/quotes/:quoteId', async (c) => {
+      const auth = c.get('auth');
+      const quoteId = c.req.param('quoteId');
+      const quote = await this.config.storage.getQuoteById(auth.tenantId, quoteId);
+      if (!quote) {
+        throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${quoteId}" not found`);
+      }
+
+      let allowed = false;
+      if (isBackOfficeRole(auth.role)) {
+        allowed = true;
+      } else if (auth.role === 'customer') {
+        allowed = quote.cartContext.customer?.id === auth.userId;
+      } else if (auth.role === 'operator') {
+        const workflowCache = new Map<string, CheckoutWorkflow | null>();
+        const checkedIds = new Set<string>();
+        const assignedSessions = await this.config.storage.listSessions(auth.tenantId, {
+          operatorId: auth.userId,
+          limit: 500,
+        });
+        for (const session of assignedSessions) {
+          checkedIds.add(session.id);
+          if (
+            session.quoteId === quoteId &&
+            (await this.canAccessSession(auth, session, 'read', workflowCache))
+          ) {
+            allowed = true;
+            break;
+          }
+        }
+        if (!allowed) {
+          const recentSessions = await this.config.storage.listSessions(auth.tenantId, {
+            limit: 500,
+          });
+          for (const session of recentSessions) {
+            if (checkedIds.has(session.id) || session.quoteId !== quoteId) {
+              continue;
+            }
+            if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
+              allowed = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!allowed) {
+        throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${quoteId}" not found`);
+      }
+
+      return c.json(success({ quote }));
     });
 
     // Checkout session creation
@@ -1033,10 +1964,13 @@ export class Kinetik {
       }
 
       const quoteId = typeof body.quoteId === 'string' ? body.quoteId : undefined;
-      const initialContext: Record<string, unknown> = isPlainRecord(body.initialContext)
+      if (body.initialContext !== undefined && !isPlainRecord(body.initialContext)) {
+        throw new HttpError(422, 'INVALID_INITIAL_CONTEXT', 'initialContext must be a JSON object');
+      }
+      const rawInitialContext: Record<string, unknown> = isPlainRecord(body.initialContext)
         ? { ...body.initialContext }
         : {};
-      const reservedKeys = findReservedContextKeys(initialContext);
+      const reservedKeys = findReservedContextKeys(rawInitialContext);
       if (reservedKeys.length > 0) {
         throw new HttpError(
           422,
@@ -1049,11 +1983,31 @@ export class Kinetik {
       let productId = typeof body.productId === 'string' ? body.productId : undefined;
       let customerId = typeof body.customerId === 'string' ? body.customerId : undefined;
 
+      if (auth.role === 'operator' && customerId !== undefined && customerId !== auth.userId) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Operators cannot create checkout sessions for another customer',
+        );
+      }
+
+      let quote: StoredQuote | null = null;
       if (quoteId) {
-        const quote = await this.config.storage.getQuoteById(tenantId, quoteId);
+        quote = await this.config.storage.getQuoteById(tenantId, quoteId);
         const quotedFor = quote?.cartContext.customer?.id;
         if (!quote || (auth.role === 'customer' && quotedFor !== auth.userId)) {
           throw new HttpError(404, 'QUOTE_NOT_FOUND', `Quote "${quoteId}" not found`);
+        }
+        if (
+          auth.role === 'operator' &&
+          typeof quotedFor === 'string' &&
+          quotedFor !== auth.userId
+        ) {
+          throw new HttpError(
+            403,
+            'FORBIDDEN',
+            'Operators cannot create checkout sessions for another customer',
+          );
         }
         if (Date.parse(quote.expiresAt) <= Date.parse(nowIso)) {
           throw new HttpError(
@@ -1064,9 +2018,6 @@ export class Kinetik {
         }
         productId = quote.productId;
         customerId ??= typeof quotedFor === 'string' ? quotedFor : undefined;
-        initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
-        initialContext.quotedTotalMinor = quote.result.totalMinor;
-        initialContext.currency = quote.result.currency;
       }
       if (auth.role === 'customer') {
         customerId = auth.userId;
@@ -1090,14 +2041,56 @@ export class Kinetik {
           `No workflowId supplied and product "${product.slug}" has no defaultWorkflowId`,
         );
       }
-      if (auth.role === 'customer' && workflowId !== product.defaultWorkflowId) {
+      if (!isBackOfficeRole(auth.role) && workflowId !== product.defaultWorkflowId) {
         throw new HttpError(
           403,
           'WORKFLOW_NOT_ALLOWED',
-          "Customers can only check out with the product's default workflow",
+          "Customers and operators can only check out with the product's default workflow",
         );
       }
       const workflow = await this.loadWorkflow(tenantId, workflowId);
+
+      const initialContext: Record<string, unknown> = {};
+      if (isBackOfficeRole(auth.role)) {
+        Object.assign(initialContext, rawInitialContext);
+      } else if (!workflow.initialContextSchema) {
+        const suppliedKeys = Object.keys(rawInitialContext);
+        if (suppliedKeys.length > 0) {
+          throw new HttpError(
+            422,
+            'INVALID_INITIAL_CONTEXT',
+            `Workflow "${workflow.id}" does not declare initialContextSchema; initialContext keys are not allowed (${suppliedKeys.join(', ')})`,
+          );
+        }
+      } else {
+        const schema =
+          workflow.initialContextSchema.additionalProperties === undefined
+            ? { ...workflow.initialContextSchema, additionalProperties: false }
+            : workflow.initialContextSchema;
+        const validation = validateAgainstJsonSchema(schema, rawInitialContext);
+        if (!validation.valid) {
+          const summary = validation.errors
+            .map((e) => `${e.path || 'initialContext'}: ${e.message}`)
+            .join('; ');
+          throw new HttpError(
+            422,
+            'INVALID_INITIAL_CONTEXT',
+            `Invalid initialContext for workflow "${workflow.id}": ${summary}`,
+            { issues: validation.errors },
+          );
+        }
+        for (const key of Object.keys(workflow.initialContextSchema.properties)) {
+          if (Object.hasOwn(rawInitialContext, key) && !RESERVED_CONTEXT_KEY_SET.has(key)) {
+            initialContext[key] = rawInitialContext[key];
+          }
+        }
+      }
+
+      if (quote) {
+        initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
+        initialContext.quotedTotalMinor = quote.result.totalMinor;
+        initialContext.currency = quote.result.currency;
+      }
 
       if (idempotency && !sessionId) {
         sessionId = this.generateId('sess');
@@ -1149,6 +2142,7 @@ export class Kinetik {
           workflow,
           result.effectsExecuted,
           idempotency,
+          quote,
         ),
         201,
       );
@@ -1181,32 +2175,94 @@ export class Kinetik {
         limit = Math.min(parsed, 100);
       }
 
+      const rawCursor = c.req.query('cursor');
+      const cursor = rawCursor !== undefined && rawCursor !== '' ? rawCursor : undefined;
+      if (cursor !== undefined) {
+        decodeKeysetCursor(cursor);
+      }
+
       const requestedCustomerId = c.req.query('customerId')?.trim() || undefined;
       const customerId = auth.role === 'customer' ? auth.userId : requestedCustomerId;
       const operatorId = c.req.query('operatorId')?.trim() || undefined;
 
-      const sessions = await this.config.storage.listSessions(auth.tenantId, {
-        state,
-        status: statusRaw,
-        customerId,
-        operatorId,
-        limit,
-      });
-
-      const visible: CheckoutSession[] = [];
-      for (const session of sessions) {
-        const clean = withoutPending(session);
-        const allowed = await (this.config.authorizeSession?.({
-          auth,
-          session: clean,
-          action: 'read',
-        }) ?? true);
-        if (allowed) {
-          visible.push(clean);
-        }
+      if (
+        auth.role === 'operator' &&
+        this.config.operatorSessionAccess !== 'tenant_wide' &&
+        operatorId !== undefined &&
+        operatorId !== auth.userId
+      ) {
+        return c.json(success({ sessions: [], nextCursor: null }));
       }
 
-      return c.json(success({ sessions: visible }));
+      const mayFilter =
+        Boolean(this.config.authorizeSession) ||
+        (auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide');
+
+      if (!mayFilter) {
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          state,
+          status: statusRaw,
+          customerId,
+          operatorId,
+          limit,
+          cursor,
+        });
+        return c.json(
+          success({
+            sessions: page.sessions.map((session) => withoutPending(session)),
+            nextCursor: page.nextCursor,
+          }),
+        );
+      }
+
+      const batchLimit = Math.min(500, Math.max(limit * 4, 50));
+      const maxPageScans = 20;
+      const workflowCache = new Map<string, CheckoutWorkflow | null>();
+      const visible: CheckoutSession[] = [];
+      let pageCursor: string | undefined = cursor;
+      let foundExtraVisible = false;
+      let lastStorageNextCursor: string | null = null;
+
+      for (let scan = 0; scan < maxPageScans; scan += 1) {
+        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
+          state,
+          status: statusRaw,
+          customerId,
+          operatorId,
+          limit: batchLimit,
+          cursor: pageCursor,
+        });
+        lastStorageNextCursor = page.nextCursor;
+
+        for (const session of page.sessions) {
+          if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
+            if (visible.length < limit) {
+              visible.push(withoutPending(session));
+            } else {
+              foundExtraVisible = true;
+              break;
+            }
+          }
+        }
+
+        if (foundExtraVisible || page.nextCursor === null) {
+          break;
+        }
+        pageCursor = page.nextCursor;
+      }
+
+      const lastVisible = visible[visible.length - 1];
+      let nextCursor: string | null = null;
+      if (foundExtraVisible && lastVisible) {
+        nextCursor = encodeKeysetCursor(
+          new Date(lastVisible.updatedAt).toISOString(),
+          lastVisible.id,
+        );
+      } else if (!foundExtraVisible && lastStorageNextCursor !== null) {
+        nextCursor = lastStorageNextCursor;
+      }
+
+      return c.json(success({ sessions: visible, nextCursor }));
     });
 
     // Customer self-service routes
@@ -1325,6 +2381,33 @@ export class Kinetik {
       return c.json(success({ customer: saved }));
     });
 
+    this.app.post('/v1/customers/me/payment-customer', async (c) => {
+      const auth = c.get('auth');
+      await readOptionalJsonBody(c);
+      const customerId = auth.customerId ?? auth.userId;
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!existing && auth.role !== 'customer') {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      if (existing?.status === 'suspended') {
+        throw new HttpError(403, 'CUSTOMER_SUSPENDED', `Customer "${customerId}" is suspended`);
+      }
+      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
+        createIfMissing: auth.role === 'customer',
+        defaultIdentities: auth.identity
+          ? [
+              {
+                provider: auth.identity.provider,
+                subject: auth.identity.subject,
+                linkedAt: this.now(),
+              },
+            ]
+          : [],
+        idempotencyKey: c.req.header('Idempotency-Key'),
+      });
+      return c.json(success(ensured));
+    });
+
     // Admin customer & multi-IdP identity linking routes
     this.app.get('/v1/admin/customers', async (c) => {
       const auth = c.get('auth');
@@ -1356,13 +2439,21 @@ export class Kinetik {
         limit = Math.min(parsed, 100);
       }
 
-      const customers = await this.config.storage.listCustomers(auth.tenantId, {
+      const rawCursor = c.req.query('cursor');
+      const cursor = rawCursor !== undefined && rawCursor !== '' ? rawCursor : undefined;
+      if (cursor !== undefined) {
+        decodeKeysetCursor(cursor);
+      }
+
+      const page = await this.config.storage.listCustomersPage(auth.tenantId, {
         status: statusRaw as Customer['status'] | undefined,
         email: c.req.query('email')?.trim() || undefined,
         provider: c.req.query('provider')?.trim() || undefined,
+        query: c.req.query('query')?.trim() || undefined,
         limit,
+        cursor,
       });
-      return c.json(success({ customers }));
+      return c.json(success({ customers: page.customers, nextCursor: page.nextCursor }));
     });
 
     this.app.post('/v1/admin/customers', async (c) => {
@@ -1465,6 +2556,22 @@ export class Kinetik {
         subject,
       );
       return c.json(success({ customer }));
+    });
+
+    this.app.post('/v1/admin/customers/:customerId/payment-customer', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      await readOptionalJsonBody(c);
+      const customerId = c.req.param('customerId');
+      const existing = await this.config.storage.getCustomerById(auth.tenantId, customerId);
+      if (!existing) {
+        throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
+      }
+      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
+        createIfMissing: false,
+        idempotencyKey: c.req.header('Idempotency-Key'),
+      });
+      return c.json(success(ensured));
     });
 
     // Session retrieval
@@ -1626,7 +2733,7 @@ export class Kinetik {
       const scope = `session_event:${sessionId}:${auth.userId}`;
       const scopedEventKey = idempotencyKey ? `${auth.userId}:${idempotencyKey}` : undefined;
 
-      let session = await this.loadSession(auth, sessionId, 'event');
+      const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
       const requestHash = await hashRequest(auth.userId, body);
 
@@ -1661,87 +2768,23 @@ export class Kinetik {
         );
       }
       const payload = isPlainRecord(body.payload) ? body.payload : {};
-
-      const nowIso = this.now();
       const actor: WorkflowActor = { id: auth.userId, role: auth.role };
-      const fromState = session.currentState;
 
-      this.requireUnlocked(session);
-
-      let finalSession: CheckoutSession;
-      let effectsExecuted: ExecutedEffectRecord[] = [];
-      let replayed = false;
-
-      const waiting = session.pendingTransition;
-      if (waiting?.awaitingPayment && waiting.kind === 'event') {
-        const isRetry =
-          waiting.event === eventName &&
-          (await hashRequest('', waiting.payload)) === (await hashRequest('', payload));
-        if (!isRetry) {
-          // The customer changed their mind, e.g. to another card. Check that the new event is
-          // valid before canceling the payment they were asked to authenticate.
-          transitionSession(workflow, session, {
-            event: eventName,
-            actor,
-            payload,
-            timestamp: nowIso,
-          });
-          session = await this.runner.abandon(
-            auth.tenantId,
-            session,
-            waiting,
-            waiting.awaitingPayment.paymentIntentId,
-          );
-        }
-      }
-
-      if (session.pendingTransition) {
-        const result = await this.resumeEvent(auth, workflow, session, session.pendingTransition, {
-          event: eventName,
-          payload,
-          idempotencyKey: scopedEventKey,
-          requestHash,
-        });
-        finalSession = result.session;
-        effectsExecuted = result.effectsExecuted;
-      } else {
-        const transitioned = transitionSession(workflow, session, {
-          event: eventName,
-          actor,
-          payload,
-          idempotencyKey: scopedEventKey,
-          timestamp: nowIso,
-        });
-        replayed = transitioned.replayed;
-        finalSession = transitioned.session;
-
-        if (!replayed) {
-          const result = await this.runner.start(auth.tenantId, session, {
-            kind: 'event',
-            event: eventName,
-            payload,
-            actor,
-            idempotencyKey: scopedEventKey,
-            requestHash,
-            startedAt: nowIso,
-            effects: transitioned.effectsToExecute,
-            outcome: toOutcome(transitioned.session),
-          });
-          finalSession = result.session;
-          effectsExecuted = result.effectsExecuted;
-        }
-      }
-
-      if (!replayed) {
-        await this.publishTransition(
-          finalSession,
-          eventName,
-          fromState,
-          actor,
-          effectsExecuted,
-          nowIso,
-        );
-      }
+      const {
+        session: finalSession,
+        fromState,
+        effectsExecuted,
+        replayed,
+        timestamp: nowIso,
+      } = await this.dispatchEventInternal({
+        auth,
+        session,
+        workflow,
+        eventName,
+        payload,
+        scopedEventKey,
+        requestHash,
+      });
 
       if (replayed) {
         c.header('X-Idempotency-Replayed', 'true');
@@ -1815,12 +2858,31 @@ export class Kinetik {
         telemetryData.etaSeconds = body.etaSeconds;
       }
 
+      const timestamp = this.now();
+      if (!session.pendingTransition) {
+        const expectedRevision = session.revision ?? 0;
+        await this.config.storage
+          .compareAndSaveSession(
+            auth.tenantId,
+            {
+              ...session,
+              revision: expectedRevision + 1,
+              latestTelemetry: {
+                timestamp,
+                data: telemetryData,
+              },
+            },
+            expectedRevision,
+          )
+          .catch(() => false);
+      }
+
       const event = {
         id: this.generateId('evt'),
         type: 'session.telemetry' as const,
         tenantId: auth.tenantId,
         sessionId: session.id,
-        timestamp: this.now(),
+        timestamp,
         data: telemetryData,
       };
       await this.config.eventBus.publish(event);
@@ -1833,96 +2895,59 @@ export class Kinetik {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
       const session = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
+      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
 
-      const encoder = new TextEncoder();
-      let unsubscribe: (() => void) | null = null;
-      let closed = false;
+      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+        // Subscribe before sending snapshot so no in-flight transition is missed.
+        const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
+          writer.sendEvent(event);
+        });
 
-      const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          const cleanup = () => {
-            if (closed) {
-              return;
-            }
-            closed = true;
-            if (unsubscribe) {
-              unsubscribe();
-              unsubscribe = null;
-            }
-          };
+        writer.sendEvent({
+          id: this.generateId('evt'),
+          type: 'session.snapshot',
+          tenantId: auth.tenantId,
+          sessionId: session.id,
+          timestamp: this.now(),
+          data: { session },
+        });
 
-          const enqueueEvent = (event: {
-            id: string;
-            type: string;
-            timestamp: string;
-            sessionId: string;
-            tenantId: string;
-            data: Record<string, unknown>;
-          }) => {
-            if (closed) {
-              return;
-            }
-            try {
-              controller.enqueue(encoder.encode(formatSseFrame(event)));
-            } catch {
-              cleanup();
-            }
-          };
+        return unsub;
+      });
+    });
 
-          // Subscribe before sending snapshot so no in-flight transition is missed.
-          unsubscribe = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
-            enqueueEvent(event);
-          });
+    // Real-time tenant-wide Server-Sent Events stream for admin/system operators
+    this.app.get('/v1/admin/events/stream', async (c) => {
+      const auth = c.get('auth');
+      if (!isBackOfficeRole(auth.role)) {
+        throw new HttpError(
+          403,
+          'ADMIN_REQUIRED',
+          'This endpoint requires the admin or system role',
+        );
+      }
 
-          enqueueEvent({
-            id: this.generateId('evt'),
-            type: 'session.snapshot',
-            tenantId: auth.tenantId,
-            sessionId: session.id,
-            timestamp: this.now(),
-            data: { session },
-          });
+      const typesRaw = c.req.query('types')?.trim();
+      const allowedTypes = typesRaw
+        ? new Set(
+            typesRaw
+              .split(',')
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0),
+          )
+        : null;
+      const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
 
-          const signal = c.req.raw.signal;
-          if (signal.aborted) {
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // stream already closed
-            }
+      return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+        const unsub = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+          if (allowedTypes && allowedTypes.size > 0 && !allowedTypes.has(event.type)) {
             return;
           }
+          writer.sendEvent(event);
+        });
 
-          signal.addEventListener(
-            'abort',
-            () => {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // stream already closed
-              }
-            },
-            { once: true },
-          );
-        },
-        cancel: () => {
-          closed = true;
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = null;
-          }
-        },
-      });
-
-      return new Response(stream, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-        },
+        writer.sendComment('connected');
+        return unsub;
       });
     });
   }

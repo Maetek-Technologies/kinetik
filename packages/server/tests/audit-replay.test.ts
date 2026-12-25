@@ -11,6 +11,7 @@ import { TENANT, setup } from './harness';
 describe('pricing audit and time-travel replay HTTP endpoints', () => {
   it('returns signed audit records, enforces ownership, and replays pinned vs candidate rulesets', async () => {
     const t = await setup({
+      paymentOptions: { autoIncrementAuthorization: true },
       config: {
         allowClientPricingContext: true,
         auditSigningSecret: 'audit-hmac-secret',
@@ -49,7 +50,11 @@ describe('pricing audit and time-travel replay HTTP endpoints', () => {
                 event: 'COMPLETE',
                 target: 'Done',
                 allowedActors: ['operator'],
-                effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+                effects: [
+                  { type: 'ASSIGN_OPERATOR' },
+                  { type: 'RECALCULATE_FINAL_QUOTE' },
+                  { type: 'CAPTURE_PAYMENT' },
+                ],
               },
             ],
           },
@@ -83,10 +88,14 @@ describe('pricing audit and time-travel replay HTTP endpoints', () => {
     // Run as alice using a product whose defaultWorkflowId is metered_audit_wf
     const origMetered = await t.storage.getProductById(TENANT, 'metered');
     if (origMetered) {
-      await t.storage.saveProduct(TENANT, {
-        ...origMetered,
-        defaultWorkflowId: 'metered_audit_wf',
-      });
+      await t.storage.saveProduct(
+        TENANT,
+        {
+          ...origMetered,
+          defaultWorkflowId: 'metered_audit_wf',
+        },
+        { expectedVersion: origMetered.version },
+      );
     }
     const q2 = await t.call('alice', 'POST', '/v1/quotes', {
       productId: 'metered',

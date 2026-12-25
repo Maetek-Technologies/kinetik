@@ -29,7 +29,7 @@
     "@maetek/kinetik-core": "workspace:*",
     "@maetek/kinetik-payment-stripe": "workspace:*",
     "@maetek/kinetik-server": "workspace:*",
-    "drizzle-orm": "^0.41.0",
+    "drizzle-orm": "^0.45.2",
     "pg": "^8.13.1"
   },
   "devDependencies": {

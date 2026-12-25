@@ -27,6 +27,7 @@ describe('useCheckoutSessions', () => {
       workflowVersion: 1,
       productId: 'prod_1',
       customerId: 'cust_1',
+      operatorId: 'op_1',
       currentState,
       status: 'active',
       context: {},

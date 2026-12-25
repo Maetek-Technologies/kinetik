@@ -3,6 +3,7 @@ import {
   type CheckoutWorkflow,
   type Customer,
   type CustomerIdentity,
+  type CustomerPage,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
@@ -11,10 +12,15 @@ import {
   type ListSessionsOptions,
   type Product,
   type RuleSet,
+  type SaveDefinitionOptions,
+  type SessionPage,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
   isReservationActive,
+  planProductVersion,
   planReservation,
   planRuleSetVersion,
   planWorkflowVersion,
@@ -48,25 +54,36 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly customers = new Map<string, Map<string, Customer>>();
   private readonly customerIdentities = new Map<string, Map<string, string>>();
 
-  async saveProduct(tenantId: string, product: Product): Promise<Product> {
+  async saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product> {
     const bucket = getOrCreateBucket(this.products, tenantId);
     const slugIndex = getOrCreateBucket(this.productSlugs, tenantId);
 
-    const existingOwner = slugIndex.get(product.slug);
-    if (existingOwner !== undefined && existingOwner !== product.id) {
+    const previous = bucket.get(product.id) ?? null;
+    const previousVersion = previous ? ((previous as { version?: number }).version ?? 1) : null;
+    const saved = planProductVersion(previous, product, options);
+
+    if (previous !== null && saved.version === previousVersion) {
+      return deepClone(saved);
+    }
+
+    const existingOwner = slugIndex.get(saved.slug);
+    if (existingOwner !== undefined && existingOwner !== saved.id) {
       throw new KinetikError(
         'DUPLICATE_SLUG',
-        `Product slug "${product.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
-        { tenantId, slug: product.slug, existingProductId: existingOwner },
+        `Product slug "${saved.slug}" is already used by product "${existingOwner}" in tenant "${tenantId}"`,
+        { tenantId, slug: saved.slug, existingProductId: existingOwner },
       );
     }
 
-    const previous = bucket.get(product.id);
-    if (previous && previous.slug !== product.slug) {
+    if (previous && previous.slug !== saved.slug) {
       slugIndex.delete(previous.slug);
     }
 
-    const cloned = deepClone(product);
+    const cloned = deepClone(saved);
     bucket.set(cloned.id, cloned);
     slugIndex.set(cloned.slug, cloned.id);
     return deepClone(cloned);
@@ -95,11 +112,15 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return filtered.map((item) => deepClone(item));
   }
 
-  async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
+  async saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet> {
     const versions = getOrCreateBucket(this.ruleSets, tenantId);
     const existing = versions.get(ruleSet.id) ?? [];
     const latest = existing.at(-1) ?? null;
-    const saved = planRuleSetVersion(latest, ruleSet);
+    const saved = planRuleSetVersion(latest, ruleSet, options);
     if (saved !== latest) {
       versions.set(ruleSet.id, [...existing, deepClone(saved)]);
     }
@@ -109,6 +130,18 @@ export class MemoryStorageAdapter implements StorageAdapter {
   async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
     const latest = this.ruleSets.get(tenantId)?.get(ruleSetId)?.at(-1);
     return latest ? deepClone(latest) : null;
+  }
+
+  private listSortedVersions<T extends { version: number }>(
+    bucket: Map<string, Map<string, T[]>>,
+    tenantId: string,
+    id: string,
+  ): T[] {
+    const versions = bucket.get(tenantId)?.get(id);
+    if (!versions) {
+      return [];
+    }
+    return [...versions].sort((a, b) => b.version - a.version).map((item) => deepClone(item));
   }
 
   async getRuleSetVersion(
@@ -121,17 +154,25 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
+  async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
+    return this.listSortedVersions(this.ruleSets, tenantId, ruleSetId);
+  }
+
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
     return Array.from(this.ruleSets.get(tenantId)?.values() ?? []).flatMap((versions) =>
       versions.slice(-1).map((item) => deepClone(item)),
     );
   }
 
-  async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
+  async saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow> {
     const versions = getOrCreateBucket(this.workflows, tenantId);
     const existing = versions.get(workflow.id) ?? [];
     const latest = existing.at(-1) ?? null;
-    const saved = planWorkflowVersion(latest, workflow);
+    const saved = planWorkflowVersion(latest, workflow, options);
     if (saved !== latest) {
       versions.set(workflow.id, [...existing, deepClone(saved)]);
     }
@@ -151,6 +192,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
     const versions = this.workflows.get(tenantId)?.get(workflowId);
     const found = versions?.find((item) => item.version === version);
     return found ? deepClone(found) : null;
+  }
+
+  async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
+    return this.listSortedVersions(this.workflows, tenantId, workflowId);
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
@@ -198,45 +243,122 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
-  async listSessions(
+  private matchesSessionFilters(
+    session: CheckoutSession,
+    options: ListSessionsOptions,
+    dueBeforeMs?: number,
+  ): boolean {
+    if (options.state !== undefined && session.currentState !== options.state) {
+      return false;
+    }
+    if (options.status !== undefined && session.status !== options.status) {
+      return false;
+    }
+    if (options.customerId !== undefined && session.customerId !== options.customerId) {
+      return false;
+    }
+    if (
+      options.operatorId !== undefined &&
+      (session.operatorId ?? session.context.operatorId) !== options.operatorId
+    ) {
+      return false;
+    }
+    if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
+      return false;
+    }
+    if (options.hasPendingTransition === false && session.pendingTransition !== undefined) {
+      return false;
+    }
+    if (
+      options.paymentStatus !== undefined &&
+      session.context.paymentStatus !== options.paymentStatus
+    ) {
+      return false;
+    }
+    if (dueBeforeMs !== undefined) {
+      if (!session.stateTimeoutAt) {
+        return false;
+      }
+      const timeoutMs = Date.parse(session.stateTimeoutAt);
+      if (!Number.isFinite(timeoutMs) || timeoutMs > dueBeforeMs) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async listSessionsPage(
     tenantId: string,
     options: ListSessionsOptions = {},
-  ): Promise<CheckoutSession[]> {
+  ): Promise<SessionPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    if (options.dueTimeoutBefore !== undefined) {
+      if (cursor !== undefined) {
+        throw new KinetikError(
+          'INVALID_CURSOR',
+          'Cursor pagination cannot be combined with dueTimeoutBefore',
+        );
+      }
+      return {
+        sessions: await this.listSessions(tenantId, options),
+        nextCursor: null,
+      };
+    }
+
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
-      if (options.state !== undefined && session.currentState !== options.state) {
+      if (!this.matchesSessionFilters(session, options)) {
         return false;
       }
-      if (options.status !== undefined && session.status !== options.status) {
-        return false;
-      }
-      if (options.customerId !== undefined && session.customerId !== options.customerId) {
-        return false;
-      }
-      if (options.operatorId !== undefined && session.context.operatorId !== options.operatorId) {
-        return false;
-      }
-      if (options.hasPendingTransition === true && session.pendingTransition === undefined) {
-        return false;
-      }
-      if (options.hasPendingTransition === false && session.pendingTransition !== undefined) {
-        return false;
-      }
-      if (
-        options.paymentStatus !== undefined &&
-        session.context.paymentStatus !== options.paymentStatus
-      ) {
-        return false;
+      if (cursor !== undefined && cursorMs !== undefined) {
+        const sessionMs = Date.parse(session.updatedAt);
+        if (sessionMs > cursorMs || (sessionMs === cursorMs && session.id >= cursor.id)) {
+          return false;
+        }
       }
       return true;
     });
 
     sessions.sort((a, b) => {
-      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      const timeCmp = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
       if (timeCmp !== 0) {
         return timeCmp;
       }
-      return b.id.localeCompare(a.id);
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    });
+
+    const hasMore = sessions.length > limit;
+    const pageItems = sessions.slice(0, limit).map((session) => deepClone(session));
+    const lastItem = pageItems[pageItems.length - 1];
+    const nextCursor =
+      hasMore && lastItem
+        ? encodeKeysetCursor(new Date(lastItem.updatedAt).toISOString(), lastItem.id)
+        : null;
+
+    return { sessions: pageItems, nextCursor };
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    if (options.dueTimeoutBefore === undefined) {
+      return (await this.listSessionsPage(tenantId, options)).sessions;
+    }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const dueBeforeMs = Date.parse(options.dueTimeoutBefore);
+    const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) =>
+      this.matchesSessionFilters(session, options, dueBeforeMs),
+    );
+
+    sessions.sort((a, b) => {
+      const timeCmp = Date.parse(a.stateTimeoutAt ?? '') - Date.parse(b.stateTimeoutAt ?? '');
+      if (timeCmp !== 0) {
+        return timeCmp;
+      }
+      return a.id.localeCompare(b.id);
     });
 
     return sessions.slice(0, limit).map((session) => deepClone(session));
@@ -422,36 +544,82 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return found ? deepClone(found) : null;
   }
 
-  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+  private matchesCustomerFilters(customer: Customer, options: ListCustomersOptions): boolean {
+    if (options.status !== undefined && customer.status !== options.status) {
+      return false;
+    }
+    if (
+      options.email !== undefined &&
+      customer.profile.email?.toLowerCase() !== options.email.toLowerCase()
+    ) {
+      return false;
+    }
+    if (
+      options.provider !== undefined &&
+      !customer.identities.some((id) => id.provider === options.provider)
+    ) {
+      return false;
+    }
+    const needle = options.query?.trim().toLowerCase();
+    if (needle !== undefined && needle.length > 0) {
+      const matched =
+        customer.id.toLowerCase().includes(needle) ||
+        (customer.profile.email?.toLowerCase().includes(needle) ?? false) ||
+        (customer.profile.displayName?.toLowerCase().includes(needle) ?? false) ||
+        (customer.profile.phone?.toLowerCase().includes(needle) ?? false) ||
+        customer.identities.some(
+          (identity) => identity.email?.toLowerCase().includes(needle) ?? false,
+        );
+      if (!matched) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async listCustomersPage(
+    tenantId: string,
+    options: ListCustomersOptions = {},
+  ): Promise<CustomerPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
     const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
-    const emailFilter = options.email?.toLowerCase();
+    const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const customers = Array.from(this.customers.get(tenantId)?.values() ?? []).filter(
       (customer) => {
-        if (options.status !== undefined && customer.status !== options.status) {
+        if (!this.matchesCustomerFilters(customer, options)) {
           return false;
         }
-        if (emailFilter !== undefined && customer.profile.email?.toLowerCase() !== emailFilter) {
-          return false;
-        }
-        if (
-          options.provider !== undefined &&
-          !customer.identities.some((id) => id.provider === options.provider)
-        ) {
-          return false;
+        if (cursor !== undefined && cursorMs !== undefined) {
+          const customerMs = Date.parse(customer.updatedAt);
+          if (customerMs > cursorMs || (customerMs === cursorMs && customer.id >= cursor.id)) {
+            return false;
+          }
         }
         return true;
       },
     );
 
     customers.sort((a, b) => {
-      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      const timeCmp = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
       if (timeCmp !== 0) {
         return timeCmp;
       }
-      return b.id.localeCompare(a.id);
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
     });
 
-    return customers.slice(0, limit).map((customer) => deepClone(customer));
+    const hasMore = customers.length > limit;
+    const pageItems = customers.slice(0, limit).map((customer) => deepClone(customer));
+    const lastItem = pageItems[pageItems.length - 1];
+    const nextCursor =
+      hasMore && lastItem
+        ? encodeKeysetCursor(new Date(lastItem.updatedAt).toISOString(), lastItem.id)
+        : null;
+
+    return { customers: pageItems, nextCursor };
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    return (await this.listCustomersPage(tenantId, options)).customers;
   }
 
   async linkCustomerIdentity(

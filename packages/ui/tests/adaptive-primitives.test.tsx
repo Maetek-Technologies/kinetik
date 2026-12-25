@@ -69,6 +69,49 @@ describe('KinetikTargetProvider & detectKinetikTarget', () => {
       `web:light:${KINETIK_TARGET_PRESETS.web.accentHex}`,
     );
   });
+
+  it('KinetikTargetProvider injects dark theme CSS variables and brand foreground variable', () => {
+    const { container, rerender } = render(
+      <KinetikTargetProvider target="web" theme="light">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-canvas')).toBe('#F8FAFC');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-elevated')).toBe('#FFFFFF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-primary')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-border-default')).toBe('#CBD5E1');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-status-error')).toBe('#DC2626');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#00C6FF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
+
+    rerender(
+      <KinetikTargetProvider target="desktop" theme="dark">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-canvas')).toBe('#020617');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-elevated')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-surface-subtle')).toBe('#1E293B');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-primary')).toBe('#F8FAFC');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-secondary')).toBe('#CBD5E1');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-text-inverse')).toBe('#0F172A');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-border-default')).toBe('#334155');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-status-error')).toBe('#DC2626');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#0052FF');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#F8FAFC');
+
+    rerender(
+      <KinetikTargetProvider target="mobile" theme="dark">
+        <TargetReadout />
+      </KinetikTargetProvider>,
+    );
+
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-primary')).toBe('#FF5500');
+    expect(wrapper.style.getPropertyValue('--kinetik-color-brand-foreground')).toBe('#0F172A');
+  });
 });
 
 describe('Kinetik.Page', () => {
@@ -125,6 +168,20 @@ describe('Kinetik.Page', () => {
     );
 
     expect(document.querySelector('[data-kinetik-layout="web-responsive"]')).not.toBeNull();
+  });
+
+  it('KinetikPage mobile uses max(16px, env(safe-area-inset-bottom, 0px))', () => {
+    render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Page title="Mobile Safe Area">
+          <p>Content</p>
+        </Kinetik.Page>
+      </Kinetik.TargetProvider>,
+    );
+
+    const page = document.querySelector('[data-kinetik-component="page"]') as HTMLElement;
+    expect(page).not.toBeNull();
+    expect(page.style.paddingBottom).toBe('max(16px, env(safe-area-inset-bottom, 0px))');
   });
 });
 
@@ -221,6 +278,72 @@ describe('Kinetik.DataGrid', () => {
 
     expect(screen.getByText('Nothing queued.')).toBeTruthy();
   });
+
+  it('KinetikDataGrid moves DOM focus across rows with ArrowDown/ArrowUp and does not call onRowSelect when pressing Enter/Space on an inner button', () => {
+    const onRowSelect = vi.fn();
+    const onActionClick = vi.fn();
+
+    const actionColumns: KinetikDataGridColumn<RecordRow>[] = [
+      ...COLUMNS,
+      {
+        key: 'actions',
+        header: 'Actions',
+        render: (row) => (
+          <button type="button" onClick={() => onActionClick(row.id)}>
+            Inspect {row.id}
+          </button>
+        ),
+      },
+    ];
+
+    render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.DataGrid
+          data={SAMPLE_ROWS}
+          columns={actionColumns}
+          getRowKey={(row) => row.id}
+          onRowSelect={onRowSelect}
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    const rows = Array.from(document.querySelectorAll('tbody tr')) as HTMLElement[];
+    expect(rows).toHaveLength(3);
+
+    rows[0]?.focus();
+    expect(document.activeElement).toBe(rows[0]);
+
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(rows[1]);
+
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(rows[2]);
+
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(rows[1]);
+
+    const innerButton = screen.getByRole('button', { name: 'Inspect r2' });
+    innerButton.focus();
+    expect(document.activeElement).toBe(innerButton);
+
+    const enterAllowed = fireEvent.keyDown(innerButton, { key: 'Enter' });
+    expect(enterAllowed).toBe(true);
+    fireEvent.click(innerButton);
+
+    const spaceAllowed = fireEvent.keyDown(innerButton, { key: ' ' });
+    expect(spaceAllowed).toBe(true);
+    fireEvent.click(innerButton);
+
+    expect(onActionClick).toHaveBeenCalledTimes(2);
+    expect(onActionClick).toHaveBeenNthCalledWith(1, 'r2');
+    expect(onActionClick).toHaveBeenNthCalledWith(2, 'r2');
+    expect(onRowSelect).not.toHaveBeenCalled();
+
+    rows[1]?.focus();
+    fireEvent.keyDown(rows[1] as HTMLElement, { key: 'Enter' });
+    expect(onRowSelect).toHaveBeenCalledTimes(1);
+    expect(onRowSelect).toHaveBeenCalledWith(SAMPLE_ROWS[1]);
+  });
 });
 
 describe('Kinetik.Action', () => {
@@ -259,6 +382,61 @@ describe('Kinetik.Action', () => {
     button = screen.getByRole('button', { name: 'Continue' });
     expect(button.getAttribute('data-kinetik-action-mode')).toBe('button');
     expect(button.style.minHeight).toBe('40px');
+  });
+
+  it('KinetikAction uses CSS custom properties instead of hardcoded hex', () => {
+    render(
+      <Kinetik.TargetProvider target="web" theme="dark">
+        <Kinetik.Action label="Primary CTA" variant="primary" />
+        <Kinetik.Action label="Secondary CTA" variant="secondary" />
+        <Kinetik.Action label="Danger CTA" variant="danger" />
+      </Kinetik.TargetProvider>,
+    );
+
+    const primary = screen.getByRole('button', { name: 'Primary CTA' });
+    const secondary = screen.getByRole('button', { name: 'Secondary CTA' });
+    const danger = screen.getByRole('button', { name: 'Danger CTA' });
+
+    expect(primary.style.backgroundColor).toBe('var(--kinetik-color-brand-primary)');
+    expect(primary.style.color).toBe('var(--kinetik-color-brand-foreground)');
+
+    expect(secondary.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(secondary.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(secondary.style.border).toBe('1px solid var(--kinetik-color-border-default)');
+
+    expect(danger.style.backgroundColor).toBe('var(--kinetik-color-status-error)');
+    expect(danger.style.color).toBe('var(--kinetik-color-status-error-foreground)');
+
+    for (const btn of [primary, secondary, danger]) {
+      const styleAttr = btn.getAttribute('style') ?? '';
+      expect(styleAttr).not.toMatch(/#[0-9a-f]{3,8}/i);
+      expect(styleAttr).not.toMatch(/rgb\(/i);
+    }
+  });
+
+  it('KinetikAction accepts type="submit" without onClick', () => {
+    const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+
+    render(
+      <Kinetik.TargetProvider target="mobile">
+        <form onSubmit={onSubmit}>
+          <Kinetik.Action label="Book Ride" type="submit" />
+          <Kinetik.Action label="Reset Form" type="reset" variant="secondary" />
+          <Kinetik.Action label="Default Button" />
+        </form>
+      </Kinetik.TargetProvider>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Book Ride' });
+    const resetBtn = screen.getByRole('button', { name: 'Reset Form' });
+    const defaultBtn = screen.getByRole('button', { name: 'Default Button' });
+
+    expect(submitBtn.getAttribute('type')).toBe('submit');
+    expect(resetBtn.getAttribute('type')).toBe('reset');
+    expect(defaultBtn.getAttribute('type')).toBe('button');
+
+    fireEvent.click(submitBtn);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -302,9 +480,9 @@ describe('Kinetik.Sheet', () => {
         </Kinetik.Sheet>
       </Kinetik.TargetProvider>,
     );
-    expect(screen.getByRole('dialog').getAttribute('data-kinetik-sheet-mode')).toBe(
-      'docked-inspector',
-    );
+    expect(
+      screen.getByRole('region', { name: 'Inspector' }).getAttribute('data-kinetik-sheet-mode'),
+    ).toBe('docked-inspector');
 
     rerender(
       <Kinetik.TargetProvider target="web">
@@ -314,6 +492,59 @@ describe('Kinetik.Sheet', () => {
       </Kinetik.TargetProvider>,
     );
     expect(screen.getByRole('dialog').getAttribute('data-kinetik-sheet-mode')).toBe('modal');
+  });
+
+  it('KinetikSheet positions fixed at bottom on mobile, sets aria-modal on web, and renders non-modal aside without aria-modal on desktop', () => {
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Mobile Drawer">
+          <p>Drawer Content</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+
+    const mobileSheet = screen.getByRole('dialog', { name: 'Mobile Drawer' });
+    expect(mobileSheet.style.position).toBe('fixed');
+    expect(mobileSheet.style.left).toBe('0px');
+    expect(mobileSheet.style.right).toBe('0px');
+    expect(mobileSheet.style.bottom).toBe('0px');
+    expect(mobileSheet.style.zIndex).toBe('50');
+    expect(mobileSheet.style.paddingBottom).toBe('max(16px, env(safe-area-inset-bottom, 0px))');
+    expect(mobileSheet.getAttribute('aria-modal')).toBe('true');
+    expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).not.toBeNull();
+
+    rerender(
+      <Kinetik.TargetProvider target="web">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Web Modal">
+          <p>Modal Content</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+
+    const webSheet = screen.getByRole('dialog', { name: 'Web Modal' });
+    expect(webSheet.getAttribute('aria-modal')).toBe('true');
+    expect(webSheet.style.position).toBe('fixed');
+    expect(webSheet.style.top).toBe('50%');
+    expect(webSheet.style.left).toBe('50%');
+    expect(webSheet.style.transform).toBe('translate(-50%, -50%)');
+    expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).not.toBeNull();
+
+    rerender(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.Sheet open={true} onClose={onClose} title="Desktop Inspector">
+          <p>Inspector Content</p>
+        </Kinetik.Sheet>
+      </Kinetik.TargetProvider>,
+    );
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).toBeNull();
+    const desktopSheet = screen.getByRole('region', { name: 'Desktop Inspector' });
+    expect(desktopSheet.tagName).toBe('ASIDE');
+    expect(desktopSheet.getAttribute('data-kinetik-sheet-mode')).toBe('docked-inspector');
+    expect(desktopSheet.hasAttribute('aria-modal')).toBe(false);
   });
 });
 

@@ -19,6 +19,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { z } from 'zod';
+import { collectCustomEffectNames } from './validate';
 
 const SimulationEventSchema = z.object({
   event: z.string().min(1),
@@ -26,7 +27,7 @@ const SimulationEventSchema = z.object({
     id: z.string().min(1),
     role: z.enum(['customer', 'operator', 'admin', 'system']),
   }),
-  payload: z.record(z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
   idempotencyKey: z.string().min(1).optional(),
   timestamp: z.string().min(1).optional(),
 });
@@ -37,13 +38,14 @@ export const SimulationInputSchema = z.object({
   cart: z.unknown(),
   environment: z.unknown().optional(),
   workflow: z.unknown().optional(),
+  registeredCustomEffects: z.array(z.string()).optional(),
   session: z
     .object({
       id: z.string().min(1).optional(),
       productId: z.string().min(1).optional(),
       quoteId: z.string().min(1).optional(),
       timestamp: z.string().min(1).optional(),
-      initialContext: z.record(z.unknown()).optional(),
+      initialContext: z.record(z.string(), z.unknown()).optional(),
     })
     .optional(),
   events: z.array(SimulationEventSchema).optional(),
@@ -60,6 +62,7 @@ export interface WorkflowSimulationSummary {
   initialState: string;
   finalState: string;
   steps: SimulatedTransitionStep[];
+  requiredCustomEffects: string[];
   error?: {
     event: string;
     message: string;
@@ -112,6 +115,31 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
     }
 
     const workflow = validateWorkflow(spec.workflow);
+    const customEffects = collectCustomEffectNames(workflow, spec.registeredCustomEffects);
+    if (customEffects.issues.length > 0) {
+      const summaryMessage = customEffects.issues
+        .map((issue) => `${issue.code} (${issue.path}): ${issue.message}`)
+        .join('; ');
+      return {
+        ok: false,
+        command: 'simulate',
+        quote,
+        workflowRun: {
+          initialState: workflow.initialState,
+          finalState: workflow.initialState,
+          steps: [],
+          requiredCustomEffects: customEffects.requiredCustomEffects,
+          error: {
+            event: '$workflow',
+            message: summaryMessage,
+          },
+        },
+        error: {
+          message: summaryMessage,
+        },
+      };
+    }
+
     const timestamp = spec.session?.timestamp ?? environment.timestamp;
     const { session: initialSession } = createCheckoutSession(workflow, {
       id: spec.session?.id ?? 'sim_session_1',
@@ -154,6 +182,7 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
             initialState: initialSession.currentState,
             finalState: currentSession.currentState,
             steps,
+            requiredCustomEffects: customEffects.requiredCustomEffects,
             error: {
               event: step.event,
               message: error instanceof Error ? error.message : String(error),
@@ -171,6 +200,7 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
         initialState: initialSession.currentState,
         finalState: currentSession.currentState,
         steps,
+        requiredCustomEffects: customEffects.requiredCustomEffects,
       },
     };
   } catch (error) {
@@ -191,8 +221,8 @@ const InvariantInputSchema = z.object({
     z.object({
       id: z.string().min(1),
       description: z.string().optional(),
-      cart: z.record(z.unknown()),
-      environment: z.record(z.unknown()).optional(),
+      cart: z.record(z.string(), z.unknown()),
+      environment: z.record(z.string(), z.unknown()).optional(),
       expectEligible: z.boolean().optional(),
       minTotalMinor: z.number().int().optional(),
       maxTotalMinor: z.number().int().optional(),

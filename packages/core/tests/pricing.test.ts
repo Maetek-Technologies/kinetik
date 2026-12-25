@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   KinetikRuleError,
   KinetikValidationError,
+  RuleConditionSchema,
+  evaluateConditionGroup,
   evaluatePricing,
   resolveFact,
   safeValidateRuleSet,
@@ -302,5 +304,111 @@ describe('pricing & rules engine (MetroRide)', () => {
     expect(resolveFact(obj, '__proto__.polluted')).toBeUndefined();
     expect(resolveFact(obj, 'constructor.prototype')).toBeUndefined();
     expect(resolveFact(obj, 'nested.prototype')).toBeUndefined();
+  });
+
+  it('evaluates valueFromFact comparisons and rejects undefined-vs-undefined equality or prototype paths', () => {
+    const leaf = {
+      fact: 'actor.id',
+      operator: 'eq' as const,
+      valueFromFact: 'session.operatorId',
+    };
+    expect(
+      evaluateConditionGroup(
+        { all: [leaf] },
+        { actor: { id: 'drv_1' }, session: { operatorId: 'drv_1' } },
+      ).matched,
+    ).toBe(true);
+    expect(
+      evaluateConditionGroup(
+        { all: [leaf] },
+        { actor: { id: 'drv_2' }, session: { operatorId: 'drv_1' } },
+      ).matched,
+    ).toBe(false);
+    expect(evaluateConditionGroup({ all: [leaf] }, { actor: {}, session: {} }).matched).toBe(false);
+    expect(
+      evaluateConditionGroup(
+        {
+          all: [
+            {
+              fact: 'actor.id',
+              operator: 'neq' as const,
+              valueFromFact: 'session.operatorId',
+            },
+          ],
+        },
+        { actor: {}, session: {} },
+      ).matched,
+    ).toBe(false);
+    expect(
+      evaluateConditionGroup(
+        {
+          all: [
+            {
+              fact: 'actor.id',
+              operator: 'eq' as const,
+              valueFromFact: '__proto__.polluted',
+            },
+          ],
+        },
+        { actor: { id: undefined } },
+      ).matched,
+    ).toBe(false);
+
+    // Schema validation: valueFromFact accepted, exists works without value/valueFromFact,
+    // other operators require at least one of value or valueFromFact.
+    expect(RuleConditionSchema.safeParse(leaf).success).toBe(true);
+    expect(RuleConditionSchema.safeParse({ fact: 'actor.id', operator: 'exists' }).success).toBe(
+      true,
+    );
+    expect(RuleConditionSchema.safeParse({ fact: 'actor.id', operator: 'eq' }).success).toBe(false);
+  });
+
+  it('skips eligibility phase when skipEligibility is true', () => {
+    const ruleSetWith30MileMax = {
+      ...metrorideRuleSet,
+      rules: metrorideRuleSet.rules.map((rule) =>
+        rule.id === 'elig_max_distance'
+          ? {
+              ...rule,
+              conditions: {
+                all: [{ fact: 'metrics.distanceMiles', operator: 'gt' as const, value: 30 }],
+              },
+            }
+          : rule,
+      ),
+    };
+    const cart = {
+      quantity: 1,
+      inputs: {
+        origin: DOWNTOWN_PICKUP,
+        destination: DOWNTOWN_DROPOFF,
+        vehicleTier: 'standard',
+        passengerCount: 2,
+      },
+      metrics: { distanceMiles: 50, durationMinutes: 60 },
+    };
+    const env = {
+      timestamp: '2026-12-22T14:00:00Z',
+      hourOfDay: 14,
+      geofences: { downtown: METRORIDE_GEOFENCE },
+    };
+
+    const defaultQuote = evaluatePricing(metrorideStandardProduct, cart, env, ruleSetWith30MileMax);
+    expect(defaultQuote.eligible).toBe(false);
+    expect(defaultQuote.rejections.map((r) => r.code)).toEqual(['MAX_DISTANCE_EXCEEDED']);
+    expect(defaultQuote.totalMinor).toBe(0);
+
+    const meteredQuote = evaluatePricing(
+      metrorideStandardProduct,
+      cart,
+      env,
+      ruleSetWith30MileMax,
+      { skipEligibility: true },
+    );
+    expect(meteredQuote.eligible).toBe(true);
+    expect(meteredQuote.rejections).toEqual([]);
+    expect(meteredQuote.totalMinor).toBeGreaterThan(0);
+    expect(meteredQuote.trace.some((entry) => entry.phase === 'eligibility')).toBe(false);
+    assertQuoteInvariants(meteredQuote);
   });
 });

@@ -1,5 +1,12 @@
 import { KINETIK_TOKENS, type KinetikUiTarget } from '@maetek/kinetik-tokens';
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useMemo, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useKinetikTarget } from '../target-provider';
 
 export interface KinetikDataGridColumn<T> {
@@ -82,6 +89,7 @@ export function KinetikDataGrid<T>({
   const { target: resolvedTarget, preset } = useKinetikTarget(target);
   const [sortCriteria, setSortCriteria] = useState<SortCriterion[]>([]);
   const [focusedIndex, setFocusedIndex] = useState<number>(0);
+  const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const sortedData = useMemo(() => {
     if (sortCriteria.length === 0) {
@@ -138,14 +146,29 @@ export function KinetikDataGrid<T>({
     return match.direction === 'asc' ? 'ascending' : 'descending';
   };
 
+  const isInteractiveDescendant = (
+    eventTarget: EventTarget | null,
+    currentTarget: EventTarget | null,
+  ): boolean =>
+    eventTarget !== currentTarget &&
+    eventTarget instanceof Element &&
+    eventTarget.closest('button, a, input, select, textarea') !== null;
+
   const handleTableRowKeyDown = (event: KeyboardEvent<HTMLTableRowElement>, index: number) => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setFocusedIndex(Math.min(index + 1, sortedData.length - 1));
+      const nextIndex = Math.min(index + 1, sortedData.length - 1);
+      setFocusedIndex(nextIndex);
+      rowRefs.current[nextIndex]?.focus();
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setFocusedIndex(Math.max(index - 1, 0));
+      const nextIndex = Math.max(index - 1, 0);
+      setFocusedIndex(nextIndex);
+      rowRefs.current[nextIndex]?.focus();
     } else if (event.key === 'Enter' || event.key === ' ') {
+      if (isInteractiveDescendant(event.target, event.currentTarget)) {
+        return;
+      }
       const row = sortedData[index];
       if (row && onRowSelect) {
         event.preventDefault();
@@ -360,11 +383,17 @@ export function KinetikDataGrid<T>({
               return (
                 <tr
                   key={key}
+                  ref={(element) => {
+                    rowRefs.current[index] = element;
+                  }}
                   data-kinetik-row-key={key}
                   data-kinetik-focused={isFocused ? 'true' : undefined}
                   tabIndex={0}
                   onFocus={() => setFocusedIndex(index)}
-                  onClick={() => {
+                  onClick={(event) => {
+                    if (isInteractiveDescendant(event.target, event.currentTarget)) {
+                      return;
+                    }
                     setFocusedIndex(index);
                     onRowSelect?.(row);
                   }}

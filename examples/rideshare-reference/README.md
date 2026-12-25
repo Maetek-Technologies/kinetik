@@ -3,7 +3,7 @@
 Runnable two-sided ride-share reference implementation showcasing:
 - **Standard** and **XL** `on_demand_service` product definitions with custom JSON Schema inputs (`origin`, `destination`, `vehicleTier`, `passengerCount`).
 - Deterministic 4-phase pricing rules: downtown geofence eligibility, passenger capacity checks, base + per-mile + per-minute rates, peak-hour `1.35x` surge, `10%` Platinum loyalty discount (`customer.loyaltyTier === 'platinum'`), minimum fare floors, platform fee, and municipal transit tax.
-- Seeded demo customer (`metrorideDemoCustomer`: `Alex Rivera`, `gold` tier, `stripe: 'cus_metroride_demo_rider'`, saved addresses *Home (Mission)* and *Work (Financial District)*).
+- Seeded demo customer (`metrorideDemoCustomer`: `Alex Rivera`, `gold` tier, `paymentCustomers: {}` auto-provisioned on first payment hold, saved addresses *Home (Mission)* and *Work (Financial District)*).
 - 5-stage stateful checkout workflow: `Quote → PreAuthHold → DispatchMatch → InProgressMetering → FinalCaptureAndTip`, plus cancellation fee policy (`metroride_cancel_with_policy`: free within `120s` or on operator cancel; `$5.00` fee captured on late customer cancel after `DispatchMatch`).
 - Live SSE session streaming, dispatch queue discovery (`listSessions`), and operator GPS telemetry via `@maetek/kinetik-client`.
 - **Production server (`src/server.ts`, deployed at `https://api.kinetik.build`):** Supports PostgreSQL (`DATABASE_URL` via `@maetek/kinetik-adapter-postgres`), locked-down production auth (`NODE_ENV=production` disables demo tokens), optional OIDC/JWKS identity verification (`OIDC_ISSUER` + `OIDC_JWKS_URI`), `CORS_ORIGINS`, optional Stripe test/live mode (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`), and graceful `SIGTERM` shutdown.

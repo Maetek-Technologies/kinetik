@@ -697,6 +697,7 @@ export function RuleSandbox({ product, ruleSet, onChange }: RuleSandboxProps) {
         <QuoteReceiptCard
           breakdown={quoteResult.result?.eligible ? quoteResult.result : null}
           rejections={quoteResult.result?.rejections ?? []}
+          showRejectionCodes
         />
 
         {quoteResult.result ? (

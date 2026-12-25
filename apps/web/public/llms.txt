@@ -45,12 +45,12 @@ pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-mem
 
 - [REST & SSE API Reference](https://docs.kinetik.build/docs/reference/rest-and-sse): HTTP routes, Server-Sent Events streams, and idempotency semantics.
 - [Built-in & Custom Effects](https://docs.kinetik.build/docs/reference/effects): Declarative workflow side effects executed atomically by the transition runner.
-- [CLI & MCP Reference (@maetek/kinetik-cli)](https://docs.kinetik.build/docs/reference/cli-and-mcp): Machine-readable --json CLI commands and stdio MCP server tools for coding agents.
+- [CLI & MCP Reference (@maetek/kinetik-cli)](https://docs.kinetik.build/docs/reference/cli-and-mcp): Machine-readable --json CLI commands and 13 stdio MCP server tools (design-time + live read-only) for coding agents.
 
 ## MCP Server
 
-Expose tokens, UI taxonomy, layout archetype validators, and in-process pricing/workflow simulation over stdio JSON-RPC 2.0:
+Expose 13 MCP tools (tokens, UI taxonomy, layout archetype validators, in-process pricing/workflow simulation, replay, invariant checks, and 4 read-only live session/audit/reconciliation tools) over stdio JSON-RPC 2.0:
 
 ```bash
-npx @maetek/kinetik-cli mcp
+npx @maetek/kinetik-cli mcp [--api-url <url> --token <token>]
 ```

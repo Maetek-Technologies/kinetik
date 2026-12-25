@@ -1,20 +1,25 @@
 import type {
   CheckoutSession,
   CheckoutWorkflow,
+  CurrencyCode,
   Customer,
   CustomerProfile,
   CustomerStatus,
   EnvironmentContext,
   GeoPoint,
   KinetikStreamEvent,
+  KinetikStreamEventType,
   PaymentIntentStatus,
   PricingAuditRecord,
   Product,
+  QuoteResult,
   ReconciliationReport,
   RuleSet,
+  SaveDefinitionOptions,
   SavedAddress,
   SessionReplayResult,
   StoredQuote,
+  SweepReport,
   UiStep,
   WorkflowEffectType,
   WorkflowTransition,
@@ -37,6 +42,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export interface SaveDefinitionRequestOptions extends RequestOptions, SaveDefinitionOptions {}
+
 export interface ExecutedEffectSummary {
   type: WorkflowEffectType;
   status: 'executed' | 'skipped';
@@ -57,6 +64,10 @@ export interface CatalogProductResponse {
 
 export interface ReconciliationResponse {
   report: ReconciliationReport;
+}
+
+export interface SweepResponse {
+  report: SweepReport;
 }
 
 export interface SessionAuditResponse {
@@ -91,6 +102,41 @@ export interface CreateQuoteResponse {
   quote: StoredQuote;
 }
 
+export interface GetQuoteResponse {
+  quote: StoredQuote;
+}
+
+export interface SessionQuoteSummary {
+  id: string;
+  productSlug: string;
+  inputs: Record<string, unknown>;
+  subtotalMinor: number;
+  totalMinor: number;
+  currency: CurrencyCode;
+}
+
+export interface EstimateQuoteRequest {
+  tenantId?: string;
+  productSlug?: string;
+  productId?: string;
+  ruleSetId?: string;
+  quantity?: number;
+  inputs?: Record<string, unknown>;
+  metrics?: Record<string, unknown>;
+  promoCodes?: string[];
+  customer?: Record<string, unknown>;
+  environment?: Partial<EnvironmentContext>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EstimateQuoteResponse {
+  estimate: QuoteResult;
+  productId: string;
+  productSlug: string;
+  ruleSetId: string;
+  ruleSetVersion: number;
+}
+
 export interface CreateSessionRequest {
   quoteId?: string;
   productId?: string;
@@ -105,6 +151,7 @@ export interface CreateSessionResponse {
   currentStep: UiStep | null;
   availableTransitions: WorkflowTransition[];
   effectsExecuted: ExecutedEffectSummary[];
+  quoteSummary: SessionQuoteSummary | null;
 }
 
 export interface GetSessionResponse {
@@ -112,18 +159,43 @@ export interface GetSessionResponse {
   currentStep: UiStep | null;
   availableTransitions: WorkflowTransition[];
   pendingPayment: PendingPayment | null;
+  quoteSummary: SessionQuoteSummary | null;
 }
 
 export interface ListSessionsResponse {
   sessions: CheckoutSession[];
+  nextCursor: string | null;
+}
+
+export interface ListRuleSetVersionsResponse {
+  versions: RuleSet[];
+}
+
+export interface GetRuleSetVersionResponse {
+  ruleSet: RuleSet;
+}
+
+export interface ListWorkflowVersionsResponse {
+  versions: CheckoutWorkflow[];
+}
+
+export interface GetWorkflowVersionResponse {
+  workflow: CheckoutWorkflow;
 }
 
 export interface GetCustomerResponse {
   customer: Customer;
 }
 
+export interface EnsurePaymentCustomerResponse {
+  customer: Customer;
+  provider: string;
+  paymentCustomerId: string;
+}
+
 export interface ListCustomersResponse {
   customers: Customer[];
+  nextCursor: string | null;
 }
 
 export interface UpdateCustomerMeRequest {
@@ -194,8 +266,19 @@ export interface StreamSessionOptions {
   initialRetryDelayMs?: number;
   maxRetryDelayMs?: number;
   maxRetries?: number;
+  /**
+   * Maximum milliseconds an open SSE stream may remain silent (receiving neither data frames
+   * nor `: keep-alive` comments) before aborting the connection and reconnecting.
+   * Pass `0` to disable. Default: `45_000`.
+   */
+  idleTimeoutMs?: number;
   lastEventId?: string;
   signal?: AbortSignal;
+}
+
+export interface StreamTenantEventsOptions extends StreamSessionOptions {
+  /** Optional subset of event types to stream (`?types=a,b`). */
+  types?: readonly KinetikStreamEventType[];
 }
 
 export interface SessionSubscription {

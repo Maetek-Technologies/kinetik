@@ -31,6 +31,7 @@ const metrorideProduct: OnDemandService = {
   tenantId: TENANT_ID,
   slug: 'metroride-standard',
   name: 'MetroRide Standard',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultWorkflowId: 'wf_metroride_trip',
@@ -211,6 +212,7 @@ const metrorideWorkflow: CheckoutWorkflow = {
             required: ['operatorId'],
             properties: { operatorId: { type: 'string', minLength: 1 } },
           },
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
         },
         {
           event: 'CANCEL',
@@ -283,7 +285,10 @@ const metrorideWorkflow: CheckoutWorkflow = {
 function createTestHarness(initialNow = '2026-12-22T08:00:00Z') {
   let currentNow = initialNow;
   const storage = new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: () => currentNow });
+  const payments = new MemoryPaymentAdapter({
+    now: () => currentNow,
+    autoIncrementAuthorization: true,
+  });
   const eventBus = new MemoryEventBusAdapter();
 
   const users: Record<string, KinetikAuthContext> = {
@@ -739,6 +744,7 @@ describe('@maetek/kinetik-server end-to-end (MetroRide & Retail)', () => {
       tenantId: TENANT_ID,
       slug: 'runner-sneaker',
       name: 'Runner Sneaker',
+      version: 1,
       archetype: 'physical',
       baseCurrency: 'USD',
       defaultWorkflowId: 'wf_retail',

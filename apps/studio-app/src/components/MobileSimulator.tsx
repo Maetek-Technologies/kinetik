@@ -278,6 +278,32 @@ export function MobileSimulator({ product, ruleSet, workflow }: MobileSimulatorP
         now: () => '2026-12-22T18:00:00Z',
         // In-browser sandbox: the author switches actors and sets trip facts.
         allowClientPricingContext: true,
+        customEffectHandlers: {
+          metroride_cancel_with_policy: async ({
+            tenantId,
+            session: activeSession,
+            payments: activePayments,
+            idempotencyKey,
+          }) => {
+            const paymentIntentId =
+              typeof activeSession.context.paymentIntentId === 'string' &&
+              activeSession.context.paymentIntentId.length > 0
+                ? activeSession.context.paymentIntentId
+                : undefined;
+            if (!paymentIntentId) {
+              return { feeApplied: false, feeMinor: 0 };
+            }
+            const released = await activePayments.releaseHold({
+              tenantId,
+              sessionId: activeSession.id,
+              paymentIntentId,
+              idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_release` : undefined,
+            });
+            activeSession.context.cancellationFeeMinor = 0;
+            activeSession.context.paymentStatus = released.status;
+            return { feeApplied: false, feeMinor: 0 };
+          },
+        },
         auth: {
           verifyRequest: () => {
             const currentRole = actorRoleRef.current;

@@ -38,6 +38,7 @@ const product: OnDemandService = {
   tenantId: TENANT_ID,
   slug: 'city-ride',
   name: 'City Ride',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultWorkflowId: 'wf_ride',
@@ -136,10 +137,20 @@ const workflow: CheckoutWorkflow = {
       uiStepSchema: { stepType: 'live_fulfillment' },
       transitions: [
         {
+          event: 'CLAIM',
+          target: 'Matched',
+          allowedActors: ['operator'],
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
+        },
+        {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator'],
-          effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+          effects: [
+            { type: 'ASSIGN_OPERATOR' },
+            { type: 'RECALCULATE_FINAL_QUOTE' },
+            { type: 'CAPTURE_PAYMENT' },
+          ],
         },
       ],
     },
@@ -155,7 +166,10 @@ const workflow: CheckoutWorkflow = {
 
 function createHarness() {
   const storage = new MemoryStorageAdapter();
-  const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+  const payments = new MemoryPaymentAdapter({
+    now: () => '2026-12-22T08:00:00Z',
+    autoIncrementAuthorization: true,
+  });
   const eventBus = new MemoryEventBusAdapter();
   const users: Record<string, KinetikAuthContext> = {
     tok_admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
@@ -189,7 +203,7 @@ function createHarness() {
       fetch: serverFetch,
     });
 
-  return { makeClient, payments };
+  return { makeClient, payments, serverFetch };
 }
 
 describe('@maetek/kinetik-client', () => {
@@ -281,6 +295,7 @@ describe('@maetek/kinetik-client', () => {
     expect(replayAuth.replayed).toBe(true);
     expect(harness.payments.listIntents(TENANT_ID)).toHaveLength(1);
 
+    await operator.dispatchEvent(session.id, { event: 'CLAIM' });
     await operator.publishTelemetry(session.id, {
       coordinates: PICKUP,
       heading: 90,
@@ -465,9 +480,328 @@ describe('@maetek/kinetik-client', () => {
     expect(linked.identities.some((id) => id.provider === 'clerk')).toBe(true);
 
     const listed = await adminClient.admin.listCustomers({ provider: 'clerk' });
-    expect(listed.map((c) => c.id)).toEqual(['u_cust']);
+    expect(listed.customers.map((c) => c.id)).toEqual(['u_cust']);
+    expect(listed.nextCursor).toBeNull();
 
     const unlinked = await adminClient.admin.unlinkCustomerIdentity('u_cust', 'clerk', 'clerk_123');
     expect(unlinked.identities.some((id) => id.provider === 'clerk')).toBe(false);
+
+    const ensuredSelf = await customerClient.ensurePaymentCustomer();
+    expect(ensuredSelf.provider).toBe('memory');
+    expect(ensuredSelf.paymentCustomerId).toBe(`cus_mem_${TENANT_ID}_u_cust`);
+    expect(ensuredSelf.customer.paymentCustomers).toEqual({
+      memory: `cus_mem_${TENANT_ID}_u_cust`,
+    });
+
+    const ensuredAdmin = await adminClient.admin.ensurePaymentCustomer('u_cust');
+    expect(ensuredAdmin.paymentCustomerId).toBe(ensuredSelf.paymentCustomerId);
+  });
+
+  it('estimates quotes without auth token or when getAuthToken returns null', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+
+    const noTokenClient = createKinetikClient({
+      baseUrl: 'https://kinetik.test/',
+      tenantId: TENANT_ID,
+      fetch: harness.serverFetch,
+    });
+    const nullTokenClient = createKinetikClient({
+      baseUrl: 'https://kinetik.test/',
+      tenantId: TENANT_ID,
+      getAuthToken: () => null,
+      fetch: harness.serverFetch,
+    });
+
+    const first = await noTokenClient.estimateQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    expect(first.estimate.totalMinor).toBe(1000);
+    expect(first.productId).toBe('prod_ride');
+    expect(first.productSlug).toBe('city-ride');
+    expect(first.ruleSetId).toBe('rs_ride');
+    expect(first.ruleSetVersion).toBe(1);
+
+    const second = await nullTokenClient.estimateQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    expect(second.estimate.totalMinor).toBe(1200);
+  });
+
+  it('calls POST /v1/admin/sweep via admin.sweep()', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const report = await admin.admin.sweep({ dryRun: true });
+    expect(report.tenantId).toBe(TENANT_ID);
+    expect(report.dryRun).toBe(true);
+    expect(report.summary.scannedTimeoutCount).toBe(0);
+    expect(report.reconciliation?.dryRun).toBe(true);
+  });
+
+  it('streams tenant-wide events across sessions via subscribeTenantEvents with optional types filter', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const allTenantEvents: KinetikStreamEvent[] = [];
+    const dispatchOnlyEvents: KinetikStreamEvent[] = [];
+
+    const allSub = admin.subscribeTenantEvents({
+      onEvent: (event) => allTenantEvents.push(event),
+    });
+    const dispatchSub = admin.subscribeTenantEvents({
+      types: ['dispatch.requested'],
+      onEvent: (event) => dispatchOnlyEvents.push(event),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    const q1 = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 2 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const s1 = await customer.createSession({ quoteId: q1.quote.id });
+
+    const q2 = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const s2 = await customer.createSession({ quoteId: q2.quote.id });
+
+    await customer.dispatchEvent(s1.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card_1' },
+    });
+    await customer.dispatchEvent(s2.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card_2' },
+    });
+    await operator.dispatchEvent(s1.session.id, { event: 'CLAIM' });
+    await operator.publishTelemetry(s1.session.id, {
+      coordinates: PICKUP,
+      speedKmh: 25,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    allSub.close();
+    dispatchSub.close();
+    await Promise.all([allSub.done, dispatchSub.done]);
+
+    expect(new Set(allTenantEvents.map((e) => e.sessionId))).toEqual(
+      new Set([s1.session.id, s2.session.id]),
+    );
+    expect(allTenantEvents.map((e) => e.type)).toContain('payment.updated');
+    expect(allTenantEvents.map((e) => e.type)).toContain('dispatch.requested');
+    expect(allTenantEvents.map((e) => e.type)).toContain('session.transitioned');
+    expect(allTenantEvents.map((e) => e.type)).toContain('session.telemetry');
+
+    expect(dispatchOnlyEvents).toHaveLength(2);
+    expect(dispatchOnlyEvents.map((e) => e.sessionId)).toEqual([s1.session.id, s2.session.id]);
+    expect(dispatchOnlyEvents.every((e) => e.type === 'dispatch.requested')).toBe(true);
+
+    // Non-admin callers receive 403 error callback on subscribeTenantEvents
+    const customerErrors: unknown[] = [];
+    const forbiddenSub = customer.subscribeTenantEvents({
+      maxRetries: 0,
+      onEvent: () => {},
+      onError: (err) => customerErrors.push(err),
+    });
+    await forbiddenSub.done;
+    expect(customerErrors).toHaveLength(1);
+    expect(customerErrors[0]).toBeInstanceOf(KinetikClientError);
+    expect((customerErrors[0] as KinetikClientError).status).toBe(403);
+  });
+
+  it('retrieves stored quotes via getQuote and exposes quoteSummary on createSession and getSession', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const quoteInputs = { origin: PICKUP, destination: DROPOFF, vehicleTier: 'xl' };
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: quoteInputs,
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+
+    const fetchedQuote = await customer.getQuote(quote.id);
+    expect(fetchedQuote.quote.id).toBe(quote.id);
+    expect(fetchedQuote.quote.cartContext.inputs).toEqual(quoteInputs);
+
+    // Unassigned operator before session exists gets 404 QUOTE_NOT_FOUND
+    await expect(operator.getQuote(quote.id)).rejects.toMatchObject({
+      status: 404,
+      code: 'QUOTE_NOT_FOUND',
+    });
+
+    const created = await customer.createSession({ quoteId: quote.id });
+    expect(created.quoteSummary).toEqual({
+      id: quote.id,
+      productSlug: 'city-ride',
+      inputs: quoteInputs,
+      subtotalMinor: 1000,
+      totalMinor: 1000,
+      currency: 'USD',
+    });
+
+    const fetchedSession = await customer.getSession(created.session.id);
+    expect(fetchedSession.quoteSummary).toEqual(created.quoteSummary);
+  });
+
+  it('forwards expectedVersion and allowAutoIncrement on admin definition upserts', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const p1 = await admin.admin.upsertProduct(product, { expectedVersion: null });
+    expect(p1.version).toBe(1);
+    const rs1 = await admin.admin.upsertRuleSet(ruleSet, { expectedVersion: null });
+    expect(rs1.version).toBe(1);
+    const wf1 = await admin.admin.upsertWorkflow(workflow, { expectedVersion: null });
+    expect(wf1.version).toBe(1);
+
+    const p2 = await admin.admin.upsertProduct(
+      { ...p1, name: 'City Ride v2' },
+      { expectedVersion: 1 },
+    );
+    expect(p2.version).toBe(2);
+
+    await expect(
+      admin.admin.upsertProduct({ ...p1, name: 'Stale Ride' }, { expectedVersion: 1 }),
+    ).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+    const rs2 = await admin.admin.upsertRuleSet(
+      { ...rs1, name: 'City Ride Pricing v2' },
+      { expectedVersion: 1 },
+    );
+    expect(rs2.version).toBe(2);
+    await expect(
+      admin.admin.upsertRuleSet({ ...rs1, name: 'Stale Pricing' }, { expectedVersion: 1 }),
+    ).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+    const wf2 = await admin.admin.upsertWorkflow(
+      { ...wf1, name: 'Ride Flow v2' },
+      { allowAutoIncrement: true },
+    );
+    expect(wf2.version).toBe(2);
+
+    const rsVersions = await admin.admin.listRuleSetVersions(rs1.id);
+    expect(rsVersions.map((v) => v.version)).toEqual([2, 1]);
+    expect((await admin.admin.getRuleSetVersion(rs1.id, 1)).name).toBe(rs1.name);
+    expect((await admin.admin.getRuleSetVersion(rs1.id, 2)).name).toBe('City Ride Pricing v2');
+
+    const wfVersions = await admin.admin.listWorkflowVersions(wf1.id);
+    expect(wfVersions.map((v) => v.version)).toEqual([2, 1]);
+    expect((await admin.admin.getWorkflowVersion(wf1.id, 1)).name).toBe(wf1.name);
+    expect((await admin.admin.getWorkflowVersion(wf1.id, 2)).name).toBe('Ride Flow v2');
+
+    await expect(admin.admin.getRuleSetVersion(rs1.id, 0)).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_VERSION',
+    });
+    await expect(admin.admin.listWorkflowVersions('wf_missing')).rejects.toMatchObject({
+      status: 404,
+      code: 'WORKFLOW_NOT_FOUND',
+    });
+  });
+
+  it('paginates listSessions with cursor and nextCursor and surfaces 400 INVALID_CURSOR', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const { quote } = await customer.createQuote({
+        productSlug: 'city-ride',
+        inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+        metrics: { distanceMiles: 2 + i },
+        environment: { geofences: { downtown: GEOFENCE } },
+      });
+      const { session } = await customer.createSession({ quoteId: quote.id });
+      createdIds.push(session.id);
+    }
+
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await customer.listSessions({ limit: 2, cursor });
+      collected.push(...page.sessions.map((s) => s.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    expect(collected).toHaveLength(5);
+    expect(new Set(collected)).toEqual(new Set(createdIds));
+
+    await expect(customer.listSessions({ cursor: '%%%bad%%%' })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_CURSOR',
+    });
+  });
+
+  it('paginates and searches admin.listCustomers with cursor, query, and 400 INVALID_CURSOR', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const cust = await admin.admin.upsertCustomer({
+        id: `cust_paged_${i}`,
+        profile: {
+          displayName: i === 2 ? 'Promo 100% Winner' : `Customer ${i}`,
+          email: `c${i}@example.com`,
+        },
+        createdAt: `2026-12-24T09:0${i}:00.000Z`,
+        updatedAt: `2026-12-24T09:0${i}:00.000Z`,
+      });
+      createdIds.push(cust.id);
+    }
+
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await admin.admin.listCustomers({ limit: 2, cursor });
+      collected.push(...page.customers.map((c) => c.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    expect(collected).toHaveLength(5);
+    expect(new Set(collected)).toEqual(new Set(createdIds));
+
+    const searched = await admin.admin.listCustomers({ query: '100%' });
+    expect(searched.customers.map((c) => c.id)).toEqual(['cust_paged_2']);
+    expect(searched.nextCursor).toBeNull();
+
+    await expect(admin.admin.listCustomers({ cursor: '%%%bad%%%' })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_CURSOR',
+    });
   });
 });

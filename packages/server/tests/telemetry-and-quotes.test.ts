@@ -1,0 +1,673 @@
+import {
+  MemoryEventBusAdapter,
+  MemoryPaymentAdapter,
+  MemoryStorageAdapter,
+} from '@maetek/kinetik-adapter-memory';
+import {
+  CheckoutSessionSchema,
+  type GeoPoint,
+  type KinetikStreamEvent,
+  validateProduct,
+  validateRuleSet,
+  validateWorkflow,
+} from '@maetek/kinetik-core';
+import { describe, expect, it } from 'vitest';
+import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
+
+const TENANT = 'tnt_rides';
+const OTHER_TENANT = 'tnt_other';
+const ORIGIN: GeoPoint = { lat: 37.7749, lng: -122.4194 };
+const DESTINATION: GeoPoint = { lat: 37.7897, lng: -122.4014 };
+
+interface ParsedFrame {
+  id: string;
+  event: string;
+  data: KinetikStreamEvent;
+}
+
+function parseSseFrames(text: string): ParsedFrame[] {
+  const frames: ParsedFrame[] = [];
+  for (const block of text.split('\n\n')) {
+    const trimmed = block.trim();
+    if (!trimmed) {
+      continue;
+    }
+    let id = '';
+    let event = '';
+    let rawData = '';
+    for (const line of trimmed.split('\n')) {
+      if (line.startsWith(':')) {
+        continue;
+      }
+      if (line.startsWith('id: ')) {
+        id = line.slice(4);
+      } else if (line.startsWith('event: ')) {
+        event = line.slice(7);
+      } else if (line.startsWith('data: ')) {
+        rawData = line.slice(6);
+      }
+    }
+    if (event && rawData) {
+      frames.push({ id, event, data: JSON.parse(rawData) as KinetikStreamEvent });
+    }
+  }
+  return frames;
+}
+
+async function readSnapshotFrame(response: Response): Promise<ParsedFrame> {
+  const controller = new AbortController();
+  const reader = response.body?.getReader();
+  expect(reader).toBeDefined();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (parseSseFrames(buffer).length < 1) {
+    const chunk = await reader?.read();
+    if (!chunk || chunk.done) {
+      break;
+    }
+    buffer += decoder.decode(chunk.value, { stream: true });
+  }
+  await reader?.cancel();
+  controller.abort();
+  const frames = parseSseFrames(buffer);
+  expect(frames.length).toBeGreaterThanOrEqual(1);
+  return frames[0] as ParsedFrame;
+}
+
+async function createFixture(overrides: Partial<KinetikServerConfig> = {}) {
+  const storage = new MemoryStorageAdapter();
+  const payments = new MemoryPaymentAdapter();
+  const eventBus = new MemoryEventBusAdapter();
+  let nowMs = Date.parse('2026-12-24T15:00:00.000Z');
+
+  for (const tid of [TENANT, OTHER_TENANT]) {
+    await storage.saveRuleSet(
+      tid,
+      validateRuleSet({
+        id: 'rs_ride',
+        tenantId: tid,
+        name: 'Ride Pricing',
+        version: 1,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'base',
+            name: 'Base',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions: {},
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1800 }],
+          },
+        ],
+      }),
+    );
+
+    await storage.saveProduct(
+      tid,
+      validateProduct({
+        id: 'prod_ride',
+        tenantId: tid,
+        slug: 'ride',
+        name: 'MetroRide',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_ride',
+        defaultWorkflowId: 'wf_ride',
+        active: true,
+        inputSchema: {
+          type: 'object',
+          required: ['origin', 'destination', 'vehicleTier'],
+          properties: {
+            origin: { type: 'object', format: 'coordinates', properties: {} },
+            destination: { type: 'object', format: 'coordinates', properties: {} },
+            vehicleTier: { type: 'string', enum: ['standard', 'xl'] },
+          },
+        },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: true,
+          supportsLiveMetering: true,
+          serviceTiers: [
+            { code: 'standard', label: 'Standard', capacity: 4 },
+            { code: 'xl', label: 'XL', capacity: 6 },
+          ],
+        },
+      }),
+    );
+
+    await storage.saveWorkflow(
+      tid,
+      validateWorkflow({
+        id: 'wf_ride',
+        tenantId: tid,
+        name: 'Ride Workflow',
+        version: 1,
+        initialState: 'Quote',
+        states: {
+          Quote: {
+            id: 'Quote',
+            label: 'Quote',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'REQUEST_RIDE',
+                target: 'Searching',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          Searching: {
+            id: 'Searching',
+            label: 'Searching',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'ACCEPT_RIDE',
+                target: 'Active',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          Active: {
+            id: 'Active',
+            label: 'Active',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'SLOW_CHECKPOINT',
+                target: 'EnRoute',
+                allowedActors: ['operator'],
+                effects: [{ type: 'CUSTOM', params: { name: 'slowCheckpoint' } }],
+              },
+              {
+                event: 'COMPLETE_RIDE',
+                target: 'Completed',
+                allowedActors: ['operator'],
+                effects: [{ type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          EnRoute: {
+            id: 'EnRoute',
+            label: 'En Route',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'COMPLETE_RIDE',
+                target: 'Completed',
+                allowedActors: ['operator'],
+                effects: [{ type: 'CAPTURE_PAYMENT' }],
+              },
+            ],
+          },
+          Completed: {
+            id: 'Completed',
+            label: 'Completed',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+  }
+
+  const tokens: Record<string, KinetikAuthContext> = {
+    'Bearer admin': { userId: 'u_admin', role: 'admin', tenantId: TENANT },
+    'Bearer system': { userId: 'u_system', role: 'system', tenantId: TENANT },
+    'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId: TENANT },
+    'Bearer rider2': { userId: 'u_rider_2', role: 'customer', tenantId: TENANT },
+    'Bearer driver1': { userId: 'u_driver_1', role: 'operator', tenantId: TENANT },
+    'Bearer driver2': { userId: 'u_driver_2', role: 'operator', tenantId: TENANT },
+    'Bearer other_admin': { userId: 'u_other_admin', role: 'admin', tenantId: OTHER_TENANT },
+  };
+
+  let seq = 0;
+  const server = createKinetikServer({
+    storage,
+    payments,
+    eventBus,
+    sseKeepAliveMs: 0,
+    now: () => new Date(nowMs).toISOString(),
+    generateId: (prefix) => `${prefix}_${++seq}`,
+    auth: {
+      verifyRequest: (req) => tokens[req.headers.get('Authorization') ?? ''] ?? null,
+    },
+    ...overrides,
+  });
+
+  function advanceSeconds(seconds: number): void {
+    nowMs += seconds * 1000;
+  }
+
+  return { server, storage, payments, eventBus, advanceSeconds };
+}
+
+describe('Telemetry snapshots & quote retrieval', () => {
+  it('persists latestTelemetry on session and delivers it in GET session and SSE session.snapshot', async () => {
+    const { server, storage, advanceSeconds } = await createFixture();
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    expect(qRes.status).toBe(201);
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    expect(sRes.status).toBe(201);
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+    });
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+
+    // First telemetry ping at T+30s
+    advanceSeconds(30);
+    const tel1Res = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.776, lng: -122.418 },
+        heading: 45,
+        speedKmh: 32,
+        etaSeconds: 240,
+      }),
+    });
+    expect(tel1Res.status).toBe(202);
+
+    // Second telemetry ping at T+60s overwrites latestTelemetry
+    advanceSeconds(30);
+    const latestCoords = { lat: 37.781, lng: -122.412 };
+    const tel2Res = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: latestCoords,
+        heading: 60,
+        speedKmh: 40,
+        etaSeconds: 120,
+      }),
+    });
+    expect(tel2Res.status).toBe(202);
+
+    const expectedLatest = {
+      timestamp: '2026-12-24T15:01:00.000Z',
+      data: {
+        coordinates: latestCoords,
+        actorId: 'u_driver_1',
+        actorRole: 'operator',
+        heading: 60,
+        speedKmh: 40,
+        etaSeconds: 120,
+      },
+    };
+
+    // Stored session validates against CheckoutSessionSchema and contains latestTelemetry
+    const stored = await storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    const schemaCheck = CheckoutSessionSchema.safeParse(stored);
+    expect(schemaCheck.success).toBe(true);
+    expect(stored?.latestTelemetry).toEqual(expectedLatest);
+
+    // GET /v1/checkout/sessions/:sessionId delivers latestTelemetry
+    const getRes = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer rider1' },
+    });
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      data: { session: { latestTelemetry?: unknown } };
+    };
+    expect(getBody.data.session.latestTelemetry).toEqual(expectedLatest);
+
+    // SSE session.snapshot delivers latestTelemetry immediately on connect/reconnect
+    const streamRes = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${sessionId}/stream`, {
+        headers: { Authorization: 'Bearer rider1' },
+      }),
+    );
+    expect(streamRes.status).toBe(200);
+    const snapshotFrame = await readSnapshotFrame(streamRes);
+    expect(snapshotFrame.event).toBe('session.snapshot');
+    expect(
+      (snapshotFrame.data.data.session as { latestTelemetry?: unknown }).latestTelemetry,
+    ).toEqual(expectedLatest);
+
+    // Subsequent transition preserves latestTelemetry across commit
+    advanceSeconds(60);
+    const completeRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'COMPLETE_RIDE', payload: {} }),
+    });
+    expect(completeRes.status).toBe(200);
+    const completedGet = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer rider1' },
+    });
+    const completedBody = (await completedGet.json()) as {
+      data: { session: { currentState: string; latestTelemetry?: unknown } };
+    };
+    expect(completedBody.data.session.currentState).toBe('Completed');
+    expect(completedBody.data.session.latestTelemetry).toEqual(expectedLatest);
+  });
+
+  it('skips telemetry persistence gracefully if a transition lease is active while still publishing live event', async () => {
+    let releaseCheckpoint!: () => void;
+    const checkpointEntered = new Promise<void>((resolveEntry) => {
+      releaseCheckpoint = () => {};
+      void resolveEntry;
+    });
+    let markEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const blockPromise = new Promise<void>((resolve) => {
+      releaseCheckpoint = resolve;
+    });
+    void checkpointEntered;
+
+    const { server, storage, eventBus } = await createFixture({
+      customEffectHandlers: {
+        slowCheckpoint: async () => {
+          markEntered();
+          await blockPromise;
+          return { checkpoint: 'ok' };
+        },
+      },
+    });
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+    });
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+
+    const liveTelemetryEvents: KinetikStreamEvent[] = [];
+    const unsub = eventBus.subscribe(TENANT, sessionId, (evt) => {
+      if (evt.type === 'session.telemetry') {
+        liveTelemetryEvents.push(evt);
+      }
+    });
+
+    // Start a transition that holds an active pendingTransition lease
+    const transitionPromise = server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'SLOW_CHECKPOINT', payload: {} }),
+    });
+
+    await enteredPromise;
+
+    const leasedBeforeTelemetry = await storage.getSessionById(TENANT, sessionId);
+    expect(leasedBeforeTelemetry?.pendingTransition).toBeDefined();
+    const leasedRevision = leasedBeforeTelemetry?.revision;
+
+    // Publish telemetry while transition lease is active
+    const telRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.779, lng: -122.415 },
+        speedKmh: 28,
+      }),
+    });
+    expect(telRes.status).toBe(202);
+    expect(liveTelemetryEvents).toHaveLength(1);
+    expect(liveTelemetryEvents[0]?.data.coordinates).toEqual({ lat: 37.779, lng: -122.415 });
+
+    // Storage revision and pendingTransition must be untouched so the leased transition commits cleanly
+    const leasedAfterTelemetry = await storage.getSessionById(TENANT, sessionId);
+    expect(leasedAfterTelemetry?.revision).toBe(leasedRevision);
+    expect(leasedAfterTelemetry?.pendingTransition).toBeDefined();
+    expect(leasedAfterTelemetry?.latestTelemetry).toBeUndefined();
+
+    releaseCheckpoint();
+    const transitionRes = await transitionPromise;
+    expect(transitionRes.status).toBe(200);
+
+    // Also verify best-effort CAS false return (concurrent revision bump after loadSession) does not fail live publish
+    const origCompareAndSave = storage.compareAndSaveSession.bind(storage);
+    let forcedConflict = false;
+    storage.compareAndSaveSession = async (tid, sess, expectedRev) => {
+      if (!forcedConflict) {
+        forcedConflict = true;
+        return false;
+      }
+      return origCompareAndSave(tid, sess, expectedRev);
+    };
+
+    const casConflictTelRes = await server.app.request(
+      `/v1/checkout/sessions/${sessionId}/telemetry`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          coordinates: { lat: 37.782, lng: -122.411 },
+          etaSeconds: 60,
+        }),
+      },
+    );
+    expect(casConflictTelRes.status).toBe(202);
+    expect(forcedConflict).toBe(true);
+    expect(liveTelemetryEvents).toHaveLength(2);
+
+    unsub();
+  });
+
+  it('returns quote inputs on GET /v1/quotes/:quoteId and session quoteSummary for authorized customer and assigned operator', async () => {
+    const { server } = await createFixture();
+
+    const quoteInputs = {
+      origin: ORIGIN,
+      destination: DESTINATION,
+      vehicleTier: 'xl',
+    };
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: quoteInputs,
+      }),
+    });
+    expect(qRes.status).toBe(201);
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    // Owning customer, admin, and system can fetch GET /v1/quotes/:quoteId immediately
+    for (const token of ['Bearer rider1', 'Bearer admin', 'Bearer system']) {
+      const res = await server.app.request(`/v1/quotes/${quoteId}`, {
+        headers: { Authorization: token },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        data: { quote: { id: string; cartContext: { inputs: Record<string, unknown> } } };
+      };
+      expect(body.data.quote.id).toBe(quoteId);
+      expect(body.data.quote.cartContext.inputs).toEqual(quoteInputs);
+    }
+
+    // Unrelated customer, unassigned operator (no session yet), cross-tenant admin, and missing quote all get 404 QUOTE_NOT_FOUND
+    for (const [token, id] of [
+      ['Bearer rider2', quoteId],
+      ['Bearer driver1', quoteId],
+      ['Bearer other_admin', quoteId],
+      ['Bearer admin', 'qt_nonexistent'],
+    ] as const) {
+      const res = await server.app.request(`/v1/quotes/${id}`, {
+        headers: { Authorization: token },
+      });
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe('QUOTE_NOT_FOUND');
+    }
+
+    // Create checkout session -> CreateSessionResponse includes quoteSummary
+    const createRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    expect(createRes.status).toBe(201);
+    const expectedSummary = {
+      id: quoteId,
+      productSlug: 'ride',
+      inputs: quoteInputs,
+      subtotalMinor: 1800,
+      totalMinor: 1800,
+      currency: 'USD',
+    };
+    const createBody = (await createRes.json()) as {
+      data: { session: { id: string }; quoteSummary: unknown };
+    };
+    expect(createBody.data.quoteSummary).toEqual(expectedSummary);
+    const sessionId = createBody.data.session.id;
+
+    // Session is in Quote state (not claimable by operator yet) -> driver1 still receives 404 QUOTE_NOT_FOUND
+    const driverBeforeSearch = await server.app.request(`/v1/quotes/${quoteId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(driverBeforeSearch.status).toBe(404);
+    expect(((await driverBeforeSearch.json()) as { error: { code: string } }).error.code).toBe(
+      'QUOTE_NOT_FOUND',
+    );
+
+    // Rider requests ride -> Searching state exposes operator self-claim (ASSIGN_OPERATOR), so operators in pool can view quote & session
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+    });
+
+    const driverDuringSearch = await server.app.request(`/v1/quotes/${quoteId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(driverDuringSearch.status).toBe(200);
+
+    // Driver 1 accepts ride -> Driver 1 is assigned; Driver 2 is excluded
+    const acceptRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+    expect(acceptRes.status).toBe(200);
+
+    const assignedQuoteRes = await server.app.request(`/v1/quotes/${quoteId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(assignedQuoteRes.status).toBe(200);
+    expect(
+      (
+        (await assignedQuoteRes.json()) as {
+          data: { quote: { cartContext: { inputs: Record<string, unknown> } } };
+        }
+      ).data.quote.cartContext.inputs,
+    ).toEqual(quoteInputs);
+
+    const assignedSessionRes = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(assignedSessionRes.status).toBe(200);
+    expect(
+      ((await assignedSessionRes.json()) as { data: { quoteSummary: unknown } }).data.quoteSummary,
+    ).toEqual(expectedSummary);
+
+    const riderSessionRes = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer rider1' },
+    });
+    expect(riderSessionRes.status).toBe(200);
+    expect(
+      ((await riderSessionRes.json()) as { data: { quoteSummary: unknown } }).data.quoteSummary,
+    ).toEqual(expectedSummary);
+
+    // Unassigned operator driver2 and unrelated customer rider2 receive 404 QUOTE_NOT_FOUND
+    for (const token of ['Bearer driver2', 'Bearer rider2']) {
+      const deniedRes = await server.app.request(`/v1/quotes/${quoteId}`, {
+        headers: { Authorization: token },
+      });
+      expect(deniedRes.status).toBe(404);
+      expect(((await deniedRes.json()) as { error: { code: string } }).error.code).toBe(
+        'QUOTE_NOT_FOUND',
+      );
+    }
+
+    // Session created without quoteId returns quoteSummary: null
+    const noQuoteSessionRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'prod_ride', customerId: 'u_rider_1' }),
+    });
+    expect(noQuoteSessionRes.status).toBe(201);
+    const noQuoteBody = (await noQuoteSessionRes.json()) as {
+      data: { session: { id: string }; quoteSummary: unknown };
+    };
+    expect(noQuoteBody.data.quoteSummary).toBeNull();
+
+    // Custom authorizeSession denying operator read also blocks GET /v1/quotes/:quoteId with 404
+    const restricted = await createFixture({
+      operatorSessionAccess: 'tenant_wide',
+      authorizeSession: ({ auth: caller, action }) =>
+        !(caller.role === 'operator' && action === 'read'),
+    });
+    const rqRes = await restricted.server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productSlug: 'ride', inputs: quoteInputs }),
+    });
+    const rQuoteId = ((await rqRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+    await restricted.server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId: rQuoteId }),
+    });
+    const deniedByHook = await restricted.server.app.request(`/v1/quotes/${rQuoteId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(deniedByHook.status).toBe(404);
+    expect(((await deniedByHook.json()) as { error: { code: string } }).error.code).toBe(
+      'QUOTE_NOT_FOUND',
+    );
+  });
+});

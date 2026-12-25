@@ -3,6 +3,7 @@ import type { InventoryReservation, StockLevel } from '../inventory/reservations
 import type { QuoteResult } from '../pricing/engine';
 import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema';
 import type { CurrencyCode } from '../primitives/money';
+import type { SaveDefinitionOptions } from '../primitives/versioning';
 import type { Product } from '../products/schema';
 import type { CheckoutSession, CheckoutWorkflow } from '../workflow/schema';
 
@@ -44,18 +45,37 @@ export interface ListSessionsOptions {
   operatorId?: string;
   hasPendingTransition?: boolean;
   paymentStatus?: PaymentIntentStatus;
+  /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
+  dueTimeoutBefore?: string;
   limit?: number;
+  cursor?: string;
+}
+
+export interface SessionPage {
+  sessions: CheckoutSession[];
+  nextCursor: string | null;
 }
 
 export interface ListCustomersOptions {
   status?: CustomerStatus;
   email?: string;
   provider?: string;
+  query?: string;
   limit?: number;
+  cursor?: string;
+}
+
+export interface CustomerPage {
+  customers: Customer[];
+  nextCursor: string | null;
 }
 
 export interface StorageAdapter {
-  saveProduct(tenantId: string, product: Product): Promise<Product>;
+  saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product>;
   getProductById(tenantId: string, productId: string): Promise<Product | null>;
   getProductBySlug(tenantId: string, slug: string): Promise<Product | null>;
   listProducts(tenantId: string, options?: ListProductsOptions): Promise<Product[]>;
@@ -64,10 +84,16 @@ export interface StorageAdapter {
    * Stores the ruleset as decided by planRuleSetVersion() and returns it with its final version.
    * Stored versions must never be changed or deleted: quotes depend on them.
    */
-  saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet>;
+  saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet>;
   /** The latest version. */
   getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null>;
   getRuleSetVersion(tenantId: string, ruleSetId: string, version: number): Promise<RuleSet | null>;
+  /** All stored versions of a ruleset, ordered newest first (`version DESC`). */
+  listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]>;
   /** The latest version of each ruleset. */
   listRuleSets(tenantId: string): Promise<RuleSet[]>;
 
@@ -75,7 +101,11 @@ export interface StorageAdapter {
    * Stores the workflow as decided by planWorkflowVersion() and returns it with its final version.
    * Stored versions must never be changed or deleted: running sessions depend on them.
    */
-  saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow>;
+  saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow>;
   /** The latest version. */
   getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null>;
   getWorkflowVersion(
@@ -83,6 +113,8 @@ export interface StorageAdapter {
     workflowId: string,
     version: number,
   ): Promise<CheckoutWorkflow | null>;
+  /** All stored versions of a workflow, ordered newest first (`version DESC`). */
+  listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]>;
   /** The latest version of each workflow. */
   listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]>;
 
@@ -105,6 +137,8 @@ export interface StorageAdapter {
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
+  /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(updatedAt DESC, id DESC)`. */
+  listSessionsPage(tenantId: string, options?: ListSessionsOptions): Promise<SessionPage>;
 
   getIdempotencyRecord(
     tenantId: string,
@@ -147,6 +181,8 @@ export interface StorageAdapter {
     subject: string,
   ): Promise<Customer | null>;
   listCustomers(tenantId: string, options?: ListCustomersOptions): Promise<Customer[]>;
+  /** Lists a keyset-paginated page of tenant-scoped customers ordered by `(updatedAt DESC, id DESC)`. */
+  listCustomersPage(tenantId: string, options?: ListCustomersOptions): Promise<CustomerPage>;
   linkCustomerIdentity(
     tenantId: string,
     customerId: string,
@@ -250,6 +286,21 @@ export interface RefundPaymentInput {
   reason?: string;
 }
 
+export interface EnsurePaymentCustomerInput {
+  tenantId: string;
+  customerId: string;
+  email?: string;
+  name?: string;
+  phone?: string;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface PaymentCustomerRecord {
+  provider: string;
+  paymentCustomerId: string;
+}
+
 /**
  * Implementations must be idempotent per idempotencyKey, and must throw:
  * - KinetikError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
@@ -267,6 +318,11 @@ export interface PaymentAdapter {
   releaseHold(input: ReleasePaymentHoldInput): Promise<PaymentIntentRecord>;
   refund(input: RefundPaymentInput): Promise<PaymentIntentRecord>;
   getPaymentIntent(tenantId: string, paymentIntentId: string): Promise<PaymentIntentRecord | null>;
+  /**
+   * Provisions or returns a provider-side customer record (e.g. Stripe `cus_*`) for the given
+   * Kinetik customer. Implementations must be idempotent per idempotencyKey.
+   */
+  ensureCustomer?(input: EnsurePaymentCustomerInput): Promise<PaymentCustomerRecord>;
   /**
    * Verifies a webhook and returns the payment it is about, or null for irrelevant events. Must
    * throw a KinetikError when the signature is invalid.
@@ -299,4 +355,5 @@ export type EventSubscriber = (event: KinetikStreamEvent) => void;
 export interface EventBusAdapter {
   publish(event: KinetikStreamEvent): Promise<void>;
   subscribe(tenantId: string, sessionId: string, handler: EventSubscriber): () => void;
+  subscribeTenant(tenantId: string, handler: EventSubscriber): () => void;
 }

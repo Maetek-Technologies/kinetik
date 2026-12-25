@@ -3,6 +3,7 @@ import {
   type CheckoutWorkflow,
   type Customer,
   type CustomerIdentity,
+  type CustomerPage,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
@@ -11,14 +12,19 @@ import {
   type ListSessionsOptions,
   type Product,
   type RuleSet,
+  type SaveDefinitionOptions,
+  type SessionPage,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+  planProductVersion,
   planReservation,
   planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, desc, eq, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, lte, ne, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
@@ -60,24 +66,7 @@ function getPgErrorCode(error: unknown): string | undefined {
 }
 
 const MAX_VERSION_ATTEMPTS = 50;
-
-/** Inserts the next version of a definition, unless it equals the latest one. */
-async function storeVersion<T>(
-  label: string,
-  loadLatest: () => Promise<T | null>,
-  plan: (latest: T | null) => T,
-  /** Returns false if another save took this version number. */
-  insert: (next: T) => Promise<boolean>,
-): Promise<T> {
-  for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
-    const latest = await loadLatest();
-    const next = plan(latest);
-    if (next === latest || (await insert(next))) {
-      return next;
-    }
-  }
-  throw new KinetikError('CONFLICT', `${label} is being changed by other requests; try again`);
-}
+const RETRY_VERSION_WRITE = Symbol('RETRY_VERSION_WRITE');
 
 type ReservationRow = typeof kinetikReservations.$inferSelect;
 
@@ -98,6 +87,10 @@ function isActiveSql(now: string) {
 
 const reservedUnitsSql = sql<number>`coalesce(sum(${kinetikReservations.quantity}), 0)::integer`;
 
+function escapeLikePattern(query: string): string {
+  return `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+}
+
 export class PostgresStorageAdapter implements StorageAdapter {
   private readonly db: KinetikPostgresDb;
 
@@ -105,38 +98,94 @@ export class PostgresStorageAdapter implements StorageAdapter {
     this.db = options.db;
   }
 
-  async saveProduct(tenantId: string, product: Product): Promise<Product> {
-    try {
-      await this.db
-        .insert(kinetikProducts)
-        .values({
-          tenantId,
-          id: product.id,
-          slug: product.slug,
-          active: product.active,
-          definition: product,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [kinetikProducts.tenantId, kinetikProducts.id],
-          set: {
-            slug: product.slug,
-            active: product.active,
-            definition: product,
-            updatedAt: new Date(),
+  async saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product> {
+    for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.db.transaction(
+          async (tx) => {
+            const rows = await tx
+              .select({ definition: kinetikProducts.definition })
+              .from(kinetikProducts)
+              .where(
+                and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.id, product.id)),
+              )
+              .for('update');
+            const existing = rows[0]?.definition ?? null;
+            const existingVersion = existing
+              ? ((existing as { version?: number }).version ?? 1)
+              : null;
+            const saved = planProductVersion(existing, product, options);
+
+            if (existing === null) {
+              const inserted = await tx
+                .insert(kinetikProducts)
+                .values({
+                  tenantId,
+                  id: saved.id,
+                  slug: saved.slug,
+                  active: saved.active,
+                  definition: saved,
+                  updatedAt: new Date(),
+                })
+                .onConflictDoNothing({
+                  target: [kinetikProducts.tenantId, kinetikProducts.id],
+                })
+                .returning({ id: kinetikProducts.id });
+              if (inserted.length === 0) {
+                throw RETRY_VERSION_WRITE;
+              }
+              return saved;
+            }
+
+            if (saved.version === existingVersion) {
+              return saved;
+            }
+
+            const updated = await tx
+              .update(kinetikProducts)
+              .set({
+                slug: saved.slug,
+                active: saved.active,
+                definition: saved,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(kinetikProducts.tenantId, tenantId),
+                  eq(kinetikProducts.id, saved.id),
+                  sql`coalesce((${kinetikProducts.definition}->>'version')::bigint, 1) = ${existingVersion}`,
+                ),
+              )
+              .returning({ id: kinetikProducts.id });
+            if (updated.length === 0) {
+              throw RETRY_VERSION_WRITE;
+            }
+            return saved;
           },
-        });
-      return product;
-    } catch (error) {
-      if (getPgErrorCode(error) === '23505') {
-        throw new KinetikError(
-          'DUPLICATE_SLUG',
-          `Product slug "${product.slug}" is already used by another product in tenant "${tenantId}"`,
-          { tenantId, slug: product.slug },
+          { isolationLevel: 'read committed' },
         );
+      } catch (error) {
+        if (error === RETRY_VERSION_WRITE) {
+          continue;
+        }
+        if (getPgErrorCode(error) === '23505') {
+          throw new KinetikError(
+            'DUPLICATE_SLUG',
+            `Product slug "${product.slug}" is already used by another product in tenant "${tenantId}"`,
+            { tenantId, slug: product.slug },
+          );
+        }
+        throw error;
       }
-      throw error;
     }
+    throw new KinetikError(
+      'VERSION_CONFLICT',
+      `Product "${product.id}" is being changed by other requests; try again`,
+    );
   }
 
   async getProductById(tenantId: string, productId: string): Promise<Product | null> {
@@ -169,46 +218,90 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows.map((row) => row.definition);
   }
 
-  async saveRuleSet(tenantId: string, ruleSet: RuleSet): Promise<RuleSet> {
-    const saved = await storeVersion(
-      `RuleSet "${ruleSet.id}"`,
-      async () => {
-        const rows = await this.db
-          .select({ definition: kinetikRuleSetVersions.definition })
-          .from(kinetikRuleSetVersions)
-          .where(
-            and(
-              eq(kinetikRuleSetVersions.tenantId, tenantId),
-              eq(kinetikRuleSetVersions.id, ruleSet.id),
-            ),
-          )
-          .orderBy(desc(kinetikRuleSetVersions.version))
-          .limit(1);
-        return rows[0]?.definition ?? null;
-      },
-      (latest) => planRuleSetVersion(latest, ruleSet),
-      async (definition) => {
-        const { id, version } = definition;
-        const inserted = await this.db
-          .insert(kinetikRuleSetVersions)
-          .values({ tenantId, id, version, definition })
-          .onConflictDoNothing()
-          .returning({ version: kinetikRuleSetVersions.version });
-        return inserted.length > 0;
-      },
+  async saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet> {
+    for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.db.transaction(
+          async (tx) => {
+            const currentRows = await tx
+              .select({ definition: kinetikRuleSets.definition })
+              .from(kinetikRuleSets)
+              .where(
+                and(eq(kinetikRuleSets.tenantId, tenantId), eq(kinetikRuleSets.id, ruleSet.id)),
+              )
+              .for('update');
+            const versionRows = await tx
+              .select({ definition: kinetikRuleSetVersions.definition })
+              .from(kinetikRuleSetVersions)
+              .where(
+                and(
+                  eq(kinetikRuleSetVersions.tenantId, tenantId),
+                  eq(kinetikRuleSetVersions.id, ruleSet.id),
+                ),
+              )
+              .orderBy(desc(kinetikRuleSetVersions.version))
+              .limit(1);
+            const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
+
+            const saved = planRuleSetVersion(latest, ruleSet, options);
+            if (saved !== latest) {
+              if (latest === null) {
+                const claimed = await tx
+                  .insert(kinetikRuleSets)
+                  .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
+                  .onConflictDoNothing({
+                    target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
+                  })
+                  .returning({ id: kinetikRuleSets.id });
+                if (claimed.length === 0) {
+                  throw RETRY_VERSION_WRITE;
+                }
+              }
+              const inserted = await tx
+                .insert(kinetikRuleSetVersions)
+                .values({
+                  tenantId,
+                  id: saved.id,
+                  version: saved.version,
+                  definition: saved,
+                })
+                .onConflictDoNothing()
+                .returning({ version: kinetikRuleSetVersions.version });
+              if (inserted.length === 0) {
+                throw RETRY_VERSION_WRITE;
+              }
+            }
+
+            // Also when nothing changed, in case an earlier save was interrupted before this step.
+            const values = { definition: saved, updatedAt: new Date() };
+            await tx
+              .insert(kinetikRuleSets)
+              .values({ tenantId, id: saved.id, ...values })
+              .onConflictDoUpdate({
+                target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
+                set: values,
+                // A concurrent save may already have published a later version.
+                setWhere: sql`(${kinetikRuleSets.definition}->>'version')::bigint < ${saved.version}`,
+              });
+            return saved;
+          },
+          { isolationLevel: 'read committed' },
+        );
+      } catch (error) {
+        if (error === RETRY_VERSION_WRITE) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new KinetikError(
+      'CONFLICT',
+      `RuleSet "${ruleSet.id}" is being changed by other requests; try again`,
     );
-    // Also when nothing changed, in case an earlier save was interrupted before this step.
-    const values = { definition: saved, updatedAt: new Date() };
-    await this.db
-      .insert(kinetikRuleSets)
-      .values({ tenantId, id: saved.id, ...values })
-      .onConflictDoUpdate({
-        target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
-        set: values,
-        // A concurrent save may already have published a later version.
-        setWhere: sql`(${kinetikRuleSets.definition}->>'version')::bigint < ${saved.version}`,
-      });
-    return saved;
   }
 
   async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
@@ -239,6 +332,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.definition ?? null;
   }
 
+  async listRuleSetVersions(tenantId: string, ruleSetId: string): Promise<RuleSet[]> {
+    const rows = await this.db
+      .select({ definition: kinetikRuleSetVersions.definition })
+      .from(kinetikRuleSetVersions)
+      .where(
+        and(
+          eq(kinetikRuleSetVersions.tenantId, tenantId),
+          eq(kinetikRuleSetVersions.id, ruleSetId),
+        ),
+      )
+      .orderBy(desc(kinetikRuleSetVersions.version));
+    return rows.map((row) => row.definition);
+  }
+
   async listRuleSets(tenantId: string): Promise<RuleSet[]> {
     const rows = await this.db
       .select({ definition: kinetikRuleSets.definition })
@@ -247,46 +354,90 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows.map((row) => row.definition);
   }
 
-  async saveWorkflow(tenantId: string, workflow: CheckoutWorkflow): Promise<CheckoutWorkflow> {
-    const saved = await storeVersion(
-      `Workflow "${workflow.id}"`,
-      async () => {
-        const rows = await this.db
-          .select({ definition: kinetikWorkflowVersions.definition })
-          .from(kinetikWorkflowVersions)
-          .where(
-            and(
-              eq(kinetikWorkflowVersions.tenantId, tenantId),
-              eq(kinetikWorkflowVersions.id, workflow.id),
-            ),
-          )
-          .orderBy(desc(kinetikWorkflowVersions.version))
-          .limit(1);
-        return rows[0]?.definition ?? null;
-      },
-      (latest) => planWorkflowVersion(latest, workflow),
-      async (definition) => {
-        const { id, version } = definition;
-        const inserted = await this.db
-          .insert(kinetikWorkflowVersions)
-          .values({ tenantId, id, version, definition })
-          .onConflictDoNothing()
-          .returning({ version: kinetikWorkflowVersions.version });
-        return inserted.length > 0;
-      },
+  async saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow> {
+    for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.db.transaction(
+          async (tx) => {
+            const currentRows = await tx
+              .select({ definition: kinetikWorkflows.definition })
+              .from(kinetikWorkflows)
+              .where(
+                and(eq(kinetikWorkflows.tenantId, tenantId), eq(kinetikWorkflows.id, workflow.id)),
+              )
+              .for('update');
+            const versionRows = await tx
+              .select({ definition: kinetikWorkflowVersions.definition })
+              .from(kinetikWorkflowVersions)
+              .where(
+                and(
+                  eq(kinetikWorkflowVersions.tenantId, tenantId),
+                  eq(kinetikWorkflowVersions.id, workflow.id),
+                ),
+              )
+              .orderBy(desc(kinetikWorkflowVersions.version))
+              .limit(1);
+            const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
+
+            const saved = planWorkflowVersion(latest, workflow, options);
+            if (saved !== latest) {
+              if (latest === null) {
+                const claimed = await tx
+                  .insert(kinetikWorkflows)
+                  .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
+                  .onConflictDoNothing({
+                    target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
+                  })
+                  .returning({ id: kinetikWorkflows.id });
+                if (claimed.length === 0) {
+                  throw RETRY_VERSION_WRITE;
+                }
+              }
+              const inserted = await tx
+                .insert(kinetikWorkflowVersions)
+                .values({
+                  tenantId,
+                  id: saved.id,
+                  version: saved.version,
+                  definition: saved,
+                })
+                .onConflictDoNothing()
+                .returning({ version: kinetikWorkflowVersions.version });
+              if (inserted.length === 0) {
+                throw RETRY_VERSION_WRITE;
+              }
+            }
+
+            // Also when nothing changed, in case an earlier save was interrupted before this step.
+            const values = { definition: saved, updatedAt: new Date() };
+            await tx
+              .insert(kinetikWorkflows)
+              .values({ tenantId, id: saved.id, ...values })
+              .onConflictDoUpdate({
+                target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
+                set: values,
+                // A concurrent save may already have published a later version.
+                setWhere: sql`(${kinetikWorkflows.definition}->>'version')::bigint < ${saved.version}`,
+              });
+            return saved;
+          },
+          { isolationLevel: 'read committed' },
+        );
+      } catch (error) {
+        if (error === RETRY_VERSION_WRITE) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new KinetikError(
+      'CONFLICT',
+      `Workflow "${workflow.id}" is being changed by other requests; try again`,
     );
-    // Also when nothing changed, in case an earlier save was interrupted before this step.
-    const values = { definition: saved, updatedAt: new Date() };
-    await this.db
-      .insert(kinetikWorkflows)
-      .values({ tenantId, id: saved.id, ...values })
-      .onConflictDoUpdate({
-        target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
-        set: values,
-        // A concurrent save may already have published a later version.
-        setWhere: sql`(${kinetikWorkflows.definition}->>'version')::bigint < ${saved.version}`,
-      });
-    return saved;
   }
 
   async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
@@ -315,6 +466,20 @@ export class PostgresStorageAdapter implements StorageAdapter {
       )
       .limit(1);
     return rows[0]?.definition ?? null;
+  }
+
+  async listWorkflowVersions(tenantId: string, workflowId: string): Promise<CheckoutWorkflow[]> {
+    const rows = await this.db
+      .select({ definition: kinetikWorkflowVersions.definition })
+      .from(kinetikWorkflowVersions)
+      .where(
+        and(
+          eq(kinetikWorkflowVersions.tenantId, tenantId),
+          eq(kinetikWorkflowVersions.id, workflowId),
+        ),
+      )
+      .orderBy(desc(kinetikWorkflowVersions.version));
+    return rows.map((row) => row.definition);
   }
 
   async listWorkflows(tenantId: string): Promise<CheckoutWorkflow[]> {
@@ -357,6 +522,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
   }
 
   async saveSession(tenantId: string, session: CheckoutSession): Promise<CheckoutSession> {
+    const stateTimeoutAt = session.stateTimeoutAt ? new Date(session.stateTimeoutAt) : null;
     await this.db
       .insert(kinetikSessions)
       .values({
@@ -366,6 +532,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         productId: session.productId,
         currentState: session.currentState,
         status: session.status,
+        stateTimeoutAt,
         payload: session,
         updatedAt: new Date(session.updatedAt),
       })
@@ -376,6 +543,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
           productId: session.productId,
           currentState: session.currentState,
           status: session.status,
+          stateTimeoutAt,
           payload: session,
           updatedAt: new Date(session.updatedAt),
         },
@@ -393,6 +561,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       productId: session.productId,
       currentState: session.currentState,
       status: session.status,
+      stateTimeoutAt: session.stateTimeoutAt ? new Date(session.stateTimeoutAt) : null,
       payload: session,
       updatedAt: new Date(session.updatedAt),
     };
@@ -429,11 +598,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.payload ?? null;
   }
 
-  async listSessions(
-    tenantId: string,
-    options: ListSessionsOptions = {},
-  ): Promise<CheckoutSession[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+  private buildSessionFilterConditions(tenantId: string, options: ListSessionsOptions) {
     const conditions = [eq(kinetikSessions.tenantId, tenantId)];
 
     if (options.state !== undefined) {
@@ -447,7 +612,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     }
     if (options.operatorId !== undefined) {
       conditions.push(
-        sql`${kinetikSessions.payload}->'context'->>'operatorId' = ${options.operatorId}`,
+        sql`coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${options.operatorId}`,
       );
     }
     if (options.hasPendingTransition === true) {
@@ -461,12 +626,78 @@ export class PostgresStorageAdapter implements StorageAdapter {
         sql`${kinetikSessions.payload}->'context'->>'paymentStatus' = ${options.paymentStatus}`,
       );
     }
+    if (options.dueTimeoutBefore !== undefined) {
+      conditions.push(isNotNull(kinetikSessions.stateTimeoutAt));
+      conditions.push(lte(kinetikSessions.stateTimeoutAt, new Date(options.dueTimeoutBefore)));
+    }
 
+    return conditions;
+  }
+
+  async listSessionsPage(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<SessionPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    if (options.dueTimeoutBefore !== undefined) {
+      if (cursor !== undefined) {
+        throw new KinetikError(
+          'INVALID_CURSOR',
+          'Cursor pagination cannot be combined with dueTimeoutBefore',
+        );
+      }
+      return {
+        sessions: await this.listSessions(tenantId, options),
+        nextCursor: null,
+      };
+    }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const conditions = this.buildSessionFilterConditions(tenantId, options);
+    if (cursor !== undefined) {
+      conditions.push(
+        sql`(${kinetikSessions.updatedAt}, ${kinetikSessions.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
+      );
+    }
+
+    const rows = await this.db
+      .select({
+        id: kinetikSessions.id,
+        updatedAt: kinetikSessions.updatedAt,
+        payload: kinetikSessions.payload,
+      })
+      .from(kinetikSessions)
+      .where(and(...conditions))
+      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeKeysetCursor(lastRow.updatedAt.toISOString(), lastRow.id) : null;
+
+    return {
+      sessions: pageRows.map((row) => row.payload),
+      nextCursor,
+    };
+  }
+
+  async listSessions(
+    tenantId: string,
+    options: ListSessionsOptions = {},
+  ): Promise<CheckoutSession[]> {
+    if (options.dueTimeoutBefore === undefined) {
+      return (await this.listSessionsPage(tenantId, options)).sessions;
+    }
+
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+    const conditions = this.buildSessionFilterConditions(tenantId, options);
     const rows = await this.db
       .select({ payload: kinetikSessions.payload })
       .from(kinetikSessions)
       .where(and(...conditions))
-      .orderBy(desc(kinetikSessions.updatedAt), desc(kinetikSessions.id))
+      .orderBy(asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id))
       .limit(limit);
 
     return rows.map((row) => row.payload);
@@ -827,8 +1058,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows[0]?.payload ?? null;
   }
 
-  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+  private buildCustomerFilterConditions(tenantId: string, options: ListCustomersOptions) {
     const conditions = [eq(kinetikCustomers.tenantId, tenantId)];
 
     if (options.status !== undefined) {
@@ -847,14 +1077,67 @@ export class PostgresStorageAdapter implements StorageAdapter {
         )`,
       );
     }
+    const trimmedQuery = options.query?.trim();
+    if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
+      const pattern = escapeLikePattern(trimmedQuery);
+      conditions.push(
+        sql`(
+          ${kinetikCustomers.id} ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.email} ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.payload}->'profile'->>'displayName' ILIKE ${pattern} ESCAPE '\\'
+          OR ${kinetikCustomers.payload}->'profile'->>'phone' ILIKE ${pattern} ESCAPE '\\'
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(${kinetikCustomers.payload}->'identities') = 'array' THEN ${kinetikCustomers.payload}->'identities' ELSE '[]'::jsonb END
+            ) AS elem
+            WHERE elem->>'email' ILIKE ${pattern} ESCAPE '\\'
+          )
+        )`,
+      );
+    }
+
+    return conditions;
+  }
+
+  async listCustomersPage(
+    tenantId: string,
+    options: ListCustomersOptions = {},
+  ): Promise<CustomerPage> {
+    const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const conditions = this.buildCustomerFilterConditions(tenantId, options);
+    if (cursor !== undefined) {
+      conditions.push(
+        sql`(${kinetikCustomers.updatedAt}, ${kinetikCustomers.id}) < (${cursor.updatedAt}::timestamptz, ${cursor.id})`,
+      );
+    }
 
     const rows = await this.db
-      .select({ payload: kinetikCustomers.payload })
+      .select({
+        id: kinetikCustomers.id,
+        updatedAt: kinetikCustomers.updatedAt,
+        payload: kinetikCustomers.payload,
+      })
       .from(kinetikCustomers)
       .where(and(...conditions))
       .orderBy(desc(kinetikCustomers.updatedAt), desc(kinetikCustomers.id))
-      .limit(limit);
-    return rows.map((row) => row.payload);
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeKeysetCursor(lastRow.updatedAt.toISOString(), lastRow.id) : null;
+
+    return {
+      customers: pageRows.map((row) => row.payload),
+      nextCursor,
+    };
+  }
+
+  async listCustomers(tenantId: string, options: ListCustomersOptions = {}): Promise<Customer[]> {
+    return (await this.listCustomersPage(tenantId, options)).customers;
   }
 
   async linkCustomerIdentity(

@@ -90,13 +90,19 @@ async function main() {
         ]
       : undefined;
 
-  const { fetch } = await createMetroRideApp({
+  const sweeperIntervalMs = Number(process.env.SWEEPER_INTERVAL_MS ?? 30_000);
+  const { kinetik, fetch } = await createMetroRideApp({
     storage,
     payments,
     tokens,
     extraAuthProviders,
     corsOrigins,
+    sweeperIntervalMs,
   });
+
+  if (Number.isFinite(sweeperIntervalMs) && sweeperIntervalMs > 0) {
+    kinetik.startSweeper();
+  }
 
   const server = serve({ fetch, port }, (info) => {
     const activeRoles = tokens
@@ -122,6 +128,7 @@ async function main() {
     }
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
+    kinetik.stopSweeper();
     server.close((err) => {
       if (err) {
         console.error('Error closing HTTP server:', err);

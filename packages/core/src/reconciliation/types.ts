@@ -84,3 +84,50 @@ export interface ReconciliationReport {
   expiringHolds: ExpiringHoldItem[];
   shortfalls: ShortfallItem[];
 }
+
+export interface SweepOptions extends ReconciliationOptions {
+  /** When true, skips firing due state timeouts and only runs reconciliation. Default: false. */
+  skipTimeouts?: boolean;
+  /** When true, skips payment/pending-transition reconciliation and only fires due timeouts. Default: false. */
+  skipReconciliation?: boolean;
+  /** Maximum number of due timeout sessions to process in one sweep. Default: 200 (max 500). */
+  timeoutLimit?: number;
+}
+
+export type SweepTimeoutOutcome =
+  | 'fired'
+  | 'dry_run_would_fire'
+  | 'skipped_raced'
+  | 'skipped_pending'
+  | 'skipped_no_timeout'
+  | 'failed';
+
+export interface SweepTimeoutItem {
+  sessionId: string;
+  fromState: string;
+  event?: string;
+  stateTimeoutAt: string;
+  outcome: SweepTimeoutOutcome;
+  toState?: string;
+  reason?: string;
+}
+
+export interface SweepSummary {
+  scannedTimeoutCount: number;
+  firedTimeoutCount: number;
+  skippedTimeoutCount: number;
+  failedTimeoutCount: number;
+  reconciledResumedCount: number;
+  reconciledFailedCount: number;
+  expiringHoldCount: number;
+  shortfallCount: number;
+}
+
+export interface SweepReport {
+  tenantId: string;
+  sweptAt: string;
+  dryRun: boolean;
+  timeouts: SweepTimeoutItem[];
+  reconciliation: ReconciliationReport | null;
+  summary: SweepSummary;
+}

@@ -10,6 +10,8 @@ import type {
   RuleSet,
   SessionReplayResult,
   StockLevel,
+  SweepOptions,
+  SweepReport,
   ValidationIssue,
 } from '@maetek/kinetik-core';
 import { KinetikClientError } from './errors';
@@ -23,23 +25,34 @@ import type {
   CreateSessionResponse,
   DispatchEventRequest,
   DispatchEventResponse,
+  EnsurePaymentCustomerResponse,
+  EstimateQuoteRequest,
+  EstimateQuoteResponse,
   FetchLike,
   GetCustomerResponse,
+  GetQuoteResponse,
+  GetRuleSetVersionResponse,
   GetSessionResponse,
+  GetWorkflowVersionResponse,
   HealthResponse,
   KinetikClientConfig,
   LinkCustomerIdentityRequest,
   ListCustomersResponse,
+  ListRuleSetVersionsResponse,
   ListSessionsResponse,
+  ListWorkflowVersionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   ReconciliationResponse,
   ReplaySessionRequest,
   ReplaySessionResponse,
   RequestOptions,
+  SaveDefinitionRequestOptions,
   SessionAuditResponse,
   SessionSubscription,
   StreamSessionOptions,
+  StreamTenantEventsOptions,
+  SweepResponse,
   UpdateCustomerMeRequest,
 } from './types';
 
@@ -76,19 +89,30 @@ interface EnvelopeError {
 type ApiEnvelope<T> = EnvelopeSuccess<T> | EnvelopeError;
 
 export interface KinetikAdminClient {
-  upsertProduct(product: Product, options?: RequestOptions): Promise<Product>;
+  upsertProduct(product: Product, options?: SaveDefinitionRequestOptions): Promise<Product>;
   listProducts(options?: { activeOnly?: boolean } & RequestOptions): Promise<Product[]>;
-  upsertRuleSet(ruleSet: RuleSet, options?: RequestOptions): Promise<RuleSet>;
+  upsertRuleSet(ruleSet: RuleSet, options?: SaveDefinitionRequestOptions): Promise<RuleSet>;
   listRuleSets(options?: RequestOptions): Promise<RuleSet[]>;
-  upsertWorkflow(workflow: CheckoutWorkflow, options?: RequestOptions): Promise<CheckoutWorkflow>;
+  listRuleSetVersions(ruleSetId: string, options?: RequestOptions): Promise<RuleSet[]>;
+  getRuleSetVersion(ruleSetId: string, version: number, options?: RequestOptions): Promise<RuleSet>;
+  upsertWorkflow(
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionRequestOptions,
+  ): Promise<CheckoutWorkflow>;
   listWorkflows(options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+  listWorkflowVersions(workflowId: string, options?: RequestOptions): Promise<CheckoutWorkflow[]>;
+  getWorkflowVersion(
+    workflowId: string,
+    version: number,
+    options?: RequestOptions,
+  ): Promise<CheckoutWorkflow>;
   listStock(options?: RequestOptions): Promise<StockLevel[]>;
   getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
   /** Replaces the on-hand count, e.g. after a stocktake. Use adjustStock for deliveries. */
   setStock(sku: string, onHand: number, options?: RequestOptions): Promise<StockLevel>;
   /** Adds or removes units. Not idempotent: after a timeout, check getStock before retrying. */
   adjustStock(sku: string, delta: number, options?: RequestOptions): Promise<StockLevel>;
-  listCustomers(options?: ListCustomersOptions & RequestOptions): Promise<Customer[]>;
+  listCustomers(options?: ListCustomersOptions & RequestOptions): Promise<ListCustomersResponse>;
   getCustomer(customerId: string, options?: RequestOptions): Promise<Customer>;
   upsertCustomer(
     customer: Partial<Customer> & { id?: string },
@@ -110,12 +134,17 @@ export interface KinetikAdminClient {
     subject: string,
     options?: RequestOptions,
   ): Promise<Customer>;
+  ensurePaymentCustomer(
+    customerId: string,
+    options?: RequestOptions,
+  ): Promise<EnsurePaymentCustomerResponse>;
   getReconciliationReport(
     options?: Omit<ReconciliationOptions, 'dryRun'> & RequestOptions,
   ): Promise<ReconciliationReport>;
   runReconciliation(
     options?: ReconciliationOptions & RequestOptions,
   ): Promise<ReconciliationReport>;
+  sweep(options?: SweepOptions & RequestOptions): Promise<SweepReport>;
   replaySession(
     sessionId: string,
     input?: ReplaySessionRequest,
@@ -143,10 +172,11 @@ export class KinetikClient {
 
     this.admin = {
       upsertProduct: async (product, options) => {
-        const res = await this.request<{ product: Product }>('POST', '/v1/admin/products', {
-          body: product,
-          options,
-        });
+        const res = await this.request<{ product: Product }>(
+          'POST',
+          '/v1/admin/products',
+          this.buildDefinitionSaveRequest(product, options),
+        );
         return res.product;
       },
       listProducts: async (options) => {
@@ -159,10 +189,11 @@ export class KinetikClient {
         return res.products;
       },
       upsertRuleSet: async (ruleSet, options) => {
-        const res = await this.request<{ ruleSet: RuleSet }>('POST', '/v1/admin/rulesets', {
-          body: ruleSet,
-          options,
-        });
+        const res = await this.request<{ ruleSet: RuleSet }>(
+          'POST',
+          '/v1/admin/rulesets',
+          this.buildDefinitionSaveRequest(ruleSet, options),
+        );
         return res.ruleSet;
       },
       listRuleSets: async (options) => {
@@ -171,11 +202,27 @@ export class KinetikClient {
         });
         return res.ruleSets;
       },
+      listRuleSetVersions: async (ruleSetId, options) => {
+        const res = await this.request<ListRuleSetVersionsResponse>(
+          'GET',
+          `/v1/admin/rulesets/${encodeURIComponent(ruleSetId)}/versions`,
+          { options },
+        );
+        return res.versions;
+      },
+      getRuleSetVersion: async (ruleSetId, version, options) => {
+        const res = await this.request<GetRuleSetVersionResponse>(
+          'GET',
+          `/v1/admin/rulesets/${encodeURIComponent(ruleSetId)}/versions/${encodeURIComponent(String(version))}`,
+          { options },
+        );
+        return res.ruleSet;
+      },
       upsertWorkflow: async (workflow, options) => {
         const res = await this.request<{ workflow: CheckoutWorkflow }>(
           'POST',
           '/v1/admin/workflows',
-          { body: workflow, options },
+          this.buildDefinitionSaveRequest(workflow, options),
         );
         return res.workflow;
       },
@@ -186,6 +233,22 @@ export class KinetikClient {
           { options },
         );
         return res.workflows;
+      },
+      listWorkflowVersions: async (workflowId, options) => {
+        const res = await this.request<ListWorkflowVersionsResponse>(
+          'GET',
+          `/v1/admin/workflows/${encodeURIComponent(workflowId)}/versions`,
+          { options },
+        );
+        return res.versions;
+      },
+      getWorkflowVersion: async (workflowId, version, options) => {
+        const res = await this.request<GetWorkflowVersionResponse>(
+          'GET',
+          `/v1/admin/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(String(version))}`,
+          { options },
+        );
+        return res.workflow;
       },
       listStock: async (options) => {
         const res = await this.request<{ stock: StockLevel[] }>('GET', '/v1/admin/inventory', {
@@ -202,14 +265,15 @@ export class KinetikClient {
         if (options?.status !== undefined) query.set('status', options.status);
         if (options?.email !== undefined) query.set('email', options.email);
         if (options?.provider !== undefined) query.set('provider', options.provider);
+        if (options?.query !== undefined) query.set('query', options.query);
         if (options?.limit !== undefined) query.set('limit', String(options.limit));
+        if (options?.cursor !== undefined) query.set('cursor', options.cursor);
         const qs = query.toString();
-        const res = await this.request<ListCustomersResponse>(
+        return this.request<ListCustomersResponse>(
           'GET',
           `/v1/admin/customers${qs ? `?${qs}` : ''}`,
           { options },
         );
-        return res.customers;
       },
       getCustomer: async (customerId, options) => {
         const res = await this.request<GetCustomerResponse>(
@@ -250,6 +314,13 @@ export class KinetikClient {
         );
         return res.customer;
       },
+      ensurePaymentCustomer: async (customerId, options) => {
+        return this.request<EnsurePaymentCustomerResponse>(
+          'POST',
+          `/v1/admin/customers/${encodeURIComponent(customerId)}/payment-customer`,
+          { options },
+        );
+      },
       getReconciliationReport: async (options) => {
         const query = new URLSearchParams();
         if (options?.maxAutoResumeAgeHours !== undefined) {
@@ -289,6 +360,27 @@ export class KinetikClient {
         );
         return res.report;
       },
+      sweep: async (options) => {
+        const res = await this.request<SweepResponse>('POST', '/v1/admin/sweep', {
+          body: {
+            ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+            ...(options?.skipTimeouts !== undefined ? { skipTimeouts: options.skipTimeouts } : {}),
+            ...(options?.skipReconciliation !== undefined
+              ? { skipReconciliation: options.skipReconciliation }
+              : {}),
+            ...(options?.timeoutLimit !== undefined ? { timeoutLimit: options.timeoutLimit } : {}),
+            ...(options?.maxAutoResumeAgeHours !== undefined
+              ? { maxAutoResumeAgeHours: options.maxAutoResumeAgeHours }
+              : {}),
+            ...(options?.holdWarningHours !== undefined
+              ? { holdWarningHours: options.holdWarningHours }
+              : {}),
+            ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+          },
+          options,
+        });
+        return res.report;
+      },
       replaySession: async (sessionId, input, options) => {
         const res = await this.request<ReplaySessionResponse>(
           'POST',
@@ -300,6 +392,34 @@ export class KinetikClient {
         );
         return res.replay;
       },
+    };
+  }
+
+  private buildDefinitionSaveRequest<T extends object>(
+    definition: T,
+    options?: SaveDefinitionRequestOptions,
+  ): { body: Record<string, unknown>; options?: RequestOptions } {
+    if (!options) {
+      return { body: definition as Record<string, unknown> };
+    }
+    const { expectedVersion, allowAutoIncrement, ...requestOptions } = options;
+    const body: Record<string, unknown> = { ...(definition as Record<string, unknown>) };
+    const headers: Record<string, string> = { ...(requestOptions.headers ?? {}) };
+
+    if (expectedVersion !== undefined) {
+      body.expectedVersion = expectedVersion;
+      const hasIfMatch = Object.keys(headers).some((key) => key.toLowerCase() === 'if-match');
+      if (!hasIfMatch) {
+        headers['If-Match'] = expectedVersion === null ? '"0"' : `"${expectedVersion}"`;
+      }
+    }
+    if (allowAutoIncrement !== undefined) {
+      body.allowAutoIncrement = allowAutoIncrement;
+    }
+
+    return {
+      body,
+      options: { ...requestOptions, headers },
     };
   }
 
@@ -318,6 +438,7 @@ export class KinetikClient {
   private async buildHeaders(
     options?: RequestOptions,
     includeJson = false,
+    includeAuth = true,
   ): Promise<Record<string, string>> {
     const headers: Record<string, string> = { ...this.defaultHeaders };
 
@@ -329,7 +450,7 @@ export class KinetikClient {
       headers['X-Kinetik-Tenant'] = this.tenantId;
     }
 
-    if (this.getAuthToken) {
+    if (includeAuth && this.getAuthToken) {
       const token = await this.getAuthToken();
       if (token) {
         headers.Authorization = `Bearer ${token}`;
@@ -350,11 +471,11 @@ export class KinetikClient {
   private async request<T>(
     method: string,
     path: string,
-    params: { body?: unknown; options?: RequestOptions } = {},
+    params: { body?: unknown; options?: RequestOptions; includeAuth?: boolean } = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const hasBody = params.body !== undefined;
-    const headers = await this.buildHeaders(params.options, hasBody);
+    const headers = await this.buildHeaders(params.options, hasBody, params.includeAuth ?? true);
 
     const response = await this.fetchImpl(url, {
       method,
@@ -416,6 +537,23 @@ export class KinetikClient {
     });
   }
 
+  async getQuote(quoteId: string, options?: RequestOptions): Promise<GetQuoteResponse> {
+    return this.request<GetQuoteResponse>('GET', `/v1/quotes/${encodeURIComponent(quoteId)}`, {
+      options,
+    });
+  }
+
+  async estimateQuote(
+    input: EstimateQuoteRequest,
+    options?: RequestOptions,
+  ): Promise<EstimateQuoteResponse> {
+    return this.request<EstimateQuoteResponse>('POST', '/v1/quotes/estimate', {
+      body: input,
+      options,
+      includeAuth: false,
+    });
+  }
+
   async createSession(
     input: CreateSessionRequest,
     options?: RequestOptions,
@@ -446,6 +584,9 @@ export class KinetikClient {
     }
     if (params?.limit !== undefined) {
       query.set('limit', String(params.limit));
+    }
+    if (params?.cursor !== undefined) {
+      query.set('cursor', params.cursor);
     }
     const qs = query.toString();
     return this.request<ListSessionsResponse>('GET', `/v1/checkout/sessions${qs ? `?${qs}` : ''}`, {
@@ -540,8 +681,33 @@ export class KinetikClient {
     });
   }
 
+  async ensurePaymentCustomer(options?: RequestOptions): Promise<EnsurePaymentCustomerResponse> {
+    return this.request<EnsurePaymentCustomerResponse>(
+      'POST',
+      '/v1/customers/me/payment-customer',
+      {
+        options,
+      },
+    );
+  }
+
   subscribeSession(sessionId: string, options: StreamSessionOptions): SessionSubscription {
     const url = `${this.baseUrl}/v1/checkout/sessions/${encodeURIComponent(sessionId)}/stream`;
+    return subscribeToSessionStream({
+      url,
+      fetchImpl: this.fetchImpl,
+      buildHeaders: () => this.buildHeaders(),
+      options,
+    });
+  }
+
+  subscribeTenantEvents(options: StreamTenantEventsOptions): SessionSubscription {
+    const query = new URLSearchParams();
+    if (options.types && options.types.length > 0) {
+      query.set('types', options.types.join(','));
+    }
+    const qs = query.toString();
+    const url = `${this.baseUrl}/v1/admin/events/stream${qs ? `?${qs}` : ''}`;
     return subscribeToSessionStream({
       url,
       fetchImpl: this.fetchImpl,

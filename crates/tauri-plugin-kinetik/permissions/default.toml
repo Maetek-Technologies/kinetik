@@ -1,0 +1,11 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Default permissions for the Kinetik offline command queue plugin."
+permissions = [
+  "allow-enqueue-command",
+  "allow-list-commands",
+  "allow-ack-command",
+  "allow-record-command-attempt",
+  "allow-clear-commands",
+]

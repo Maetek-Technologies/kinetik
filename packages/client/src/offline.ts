@@ -1,0 +1,220 @@
+import type { KinetikClient } from './client';
+import { KinetikClientError } from './errors';
+import type { PublishTelemetryRequest } from './types';
+
+export type QueuedCommandKind = 'transition' | 'telemetry';
+
+export interface QueuedOperatorCommand {
+  idempotencyKey: string;
+  sessionId: string;
+  kind: QueuedCommandKind;
+  event?: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface OfflineQueueBridge {
+  enqueue(command: QueuedOperatorCommand): Promise<QueuedOperatorCommand>;
+  list(): Promise<QueuedOperatorCommand[]>;
+  ack(idempotencyKey: string): Promise<boolean>;
+  recordAttempt(idempotencyKey: string, lastError?: string): Promise<QueuedOperatorCommand | null>;
+  clear(): Promise<number>;
+}
+
+export interface OfflineCommandQueue extends OfflineQueueBridge {}
+
+export interface DroppedOfflineCommand {
+  command: QueuedOperatorCommand;
+  code: string;
+  message: string;
+}
+
+export interface FlushResult {
+  flushed: number;
+  remaining: number;
+  dropped: DroppedOfflineCommand[];
+  error?: string;
+}
+
+export interface FlushOfflineQueueOptions {
+  dropSessionOnPermanentError?: boolean;
+}
+
+export type OfflineSyncErrorKind = 'permanent' | 'transient';
+
+const PERMANENT_HTTP_STATUSES = new Set([400, 403, 404, 422]);
+const TRANSIENT_CONFLICT_CODES = new Set([
+  'TRANSITION_IN_PROGRESS',
+  'REQUEST_IN_PROGRESS',
+  'SESSION_CONFLICT',
+]);
+
+export function classifyOfflineSyncError(error: unknown): OfflineSyncErrorKind {
+  if (!(error instanceof KinetikClientError)) {
+    return 'transient';
+  }
+
+  if (PERMANENT_HTTP_STATUSES.has(error.status)) {
+    return 'permanent';
+  }
+
+  if (error.status === 409) {
+    return TRANSIENT_CONFLICT_CODES.has(error.code) ? 'transient' : 'permanent';
+  }
+
+  return 'transient';
+}
+
+export function generateIdempotencyKey(): string {
+  const globalCrypto = globalThis.crypto;
+  if (globalCrypto && typeof globalCrypto.randomUUID === 'function') {
+    return globalCrypto.randomUUID();
+  }
+  return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function cloneCommand(command: QueuedOperatorCommand): QueuedOperatorCommand {
+  return {
+    ...command,
+    payload: { ...command.payload },
+  };
+}
+
+export function createOfflineCommandQueue(bridge?: OfflineQueueBridge): OfflineCommandQueue {
+  if (bridge) {
+    return {
+      enqueue: (command) => bridge.enqueue(command),
+      list: () => bridge.list(),
+      ack: (idempotencyKey) => bridge.ack(idempotencyKey),
+      recordAttempt: (idempotencyKey, lastError) => bridge.recordAttempt(idempotencyKey, lastError),
+      clear: () => bridge.clear(),
+    };
+  }
+
+  let items: QueuedOperatorCommand[] = [];
+
+  return {
+    enqueue: async (command) => {
+      const existing = items.find((entry) => entry.idempotencyKey === command.idempotencyKey);
+      if (existing) {
+        return cloneCommand(existing);
+      }
+      const copy = cloneCommand(command);
+      items = [...items, copy];
+      return cloneCommand(copy);
+    },
+    list: async () => items.map(cloneCommand),
+    ack: async (idempotencyKey) => {
+      const before = items.length;
+      items = items.filter((entry) => entry.idempotencyKey !== idempotencyKey);
+      return items.length !== before;
+    },
+    recordAttempt: async (idempotencyKey, lastError) => {
+      let updated: QueuedOperatorCommand | null = null;
+      items = items.map((entry) => {
+        if (entry.idempotencyKey !== idempotencyKey) {
+          return entry;
+        }
+        const { lastError: _prev, ...base } = entry;
+        const next: QueuedOperatorCommand = {
+          ...base,
+          payload: { ...entry.payload },
+          attempts: entry.attempts + 1,
+          ...(lastError !== undefined ? { lastError } : {}),
+        };
+        updated = cloneCommand(next);
+        return next;
+      });
+      return updated;
+    },
+    clear: async () => {
+      const count = items.length;
+      items = [];
+      return count;
+    },
+  };
+}
+
+export async function flushOfflineQueue(
+  queue: OfflineCommandQueue,
+  client: KinetikClient,
+  options?: FlushOfflineQueueOptions,
+): Promise<FlushResult> {
+  const dropSessionOnPermanentError = options?.dropSessionOnPermanentError ?? true;
+  const pending = await queue.list();
+  const dropped: DroppedOfflineCommand[] = [];
+  const droppedSessions = new Map<string, { code: string; message: string }>();
+  let flushed = 0;
+
+  for (const command of pending) {
+    const sessionDropReason = droppedSessions.get(command.sessionId);
+    if (sessionDropReason) {
+      await queue.ack(command.idempotencyKey);
+      dropped.push({
+        command,
+        code: sessionDropReason.code,
+        message: sessionDropReason.message,
+      });
+      continue;
+    }
+
+    try {
+      if (command.kind === 'transition') {
+        if (!command.event) {
+          await queue.ack(command.idempotencyKey);
+          dropped.push({
+            command,
+            code: 'MISSING_EVENT',
+            message: 'Queued transition command is missing event name',
+          });
+          continue;
+        }
+        await client.dispatchEvent(
+          command.sessionId,
+          { event: command.event, payload: command.payload },
+          { idempotencyKey: command.idempotencyKey },
+        );
+      } else {
+        await client.publishTelemetry(
+          command.sessionId,
+          command.payload as unknown as PublishTelemetryRequest,
+          { idempotencyKey: command.idempotencyKey },
+        );
+      }
+      await queue.ack(command.idempotencyKey);
+      flushed += 1;
+    } catch (err) {
+      const classification = classifyOfflineSyncError(err);
+      const message = err instanceof Error ? err.message : String(err);
+
+      if (classification === 'permanent') {
+        const code = err instanceof KinetikClientError ? err.code : 'PERMANENT_ERROR';
+        await queue.ack(command.idempotencyKey);
+        dropped.push({ command, code, message });
+        if (dropSessionOnPermanentError) {
+          droppedSessions.set(command.sessionId, { code, message });
+        }
+        continue;
+      }
+
+      if (typeof queue.recordAttempt === 'function') {
+        await queue.recordAttempt(command.idempotencyKey, message);
+      }
+      const remaining = (await queue.list()).length;
+      return {
+        flushed,
+        remaining,
+        dropped,
+        error: message,
+      };
+    }
+  }
+
+  return {
+    flushed,
+    remaining: (await queue.list()).length,
+    dropped,
+  };
+}

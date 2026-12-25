@@ -103,12 +103,12 @@ export function App({
   const refreshDispatchQueue = useCallback(async (client: KinetikClient) => {
     setQueueLoading(true);
     try {
-      const [offersRes, assignedRes] = await Promise.all([
+      const [offersRes, activeRes] = await Promise.all([
         client.listSessions({ state: 'PreAuthHold', status: 'active', limit: 20 }),
-        client.listSessions({ operatorId: OPERATOR_ID, status: 'active', limit: 20 }),
+        client.listSessions({ status: 'active', limit: 20 }),
       ]);
       setPendingOffers(offersRes.sessions);
-      setAssignedTrips(assignedRes.sessions);
+      setAssignedTrips(activeRes.sessions.filter((item) => Boolean(item.operatorId)));
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -583,9 +583,7 @@ export function App({
                     type="button"
                     className="primary"
                     disabled={busy}
-                    onClick={() =>
-                      void sendOrQueueTransition('OPERATOR_ASSIGNED', { operatorId: OPERATOR_ID })
-                    }
+                    onClick={() => void sendOrQueueTransition('OPERATOR_ASSIGNED')}
                   >
                     Accept Dispatch
                   </button>

@@ -110,10 +110,21 @@ export const kinetikSessions = pgTable(
     productId: text('product_id').notNull(),
     currentState: text('current_state').notNull(),
     status: text('status').notNull(),
+    stateTimeoutAt: timestamp('state_timeout_at', { withTimezone: true }),
     payload: jsonb('payload').$type<CheckoutSession>().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [primaryKey({ columns: [table.tenantId, table.id] })],
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.id] }),
+    index('kinetik_sessions_timeout_idx')
+      .on(table.tenantId, table.stateTimeoutAt)
+      .where(sql`state_timeout_at IS NOT NULL`),
+    index('kinetik_sessions_tenant_updated_id_idx').on(
+      table.tenantId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
+  ],
 );
 
 export const kinetikIdempotencyKeys = pgTable(
@@ -186,6 +197,11 @@ export const kinetikCustomers = pgTable(
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
     index('kinetik_customers_tenant_email_idx').on(table.tenantId, sql`lower(${table.email})`),
+    index('kinetik_customers_tenant_updated_id_idx').on(
+      table.tenantId,
+      table.updatedAt.desc(),
+      table.id.desc(),
+    ),
   ],
 );
 

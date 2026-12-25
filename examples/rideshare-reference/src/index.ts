@@ -1,5 +1,6 @@
 export { createMetroRideApp, type MetroRideApp, type MetroRideAppOptions } from './app';
 export {
+  DEMO_DRIVER_ID,
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
   DOWNTOWN_PICKUP,

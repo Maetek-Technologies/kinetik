@@ -512,7 +512,6 @@ function BookingWorkspace({
                 void runDriverAction(async () => {
                   const res = await driverClient.dispatchEvent(sessionId, {
                     event: 'OPERATOR_ASSIGNED',
-                    payload: { operatorId: 'drv_42' },
                   });
                   setActiveState(res.toState);
                 })
@@ -592,18 +591,22 @@ function BookingWorkspace({
               const amountMinor =
                 s.currentState === 'Cancelled'
                   ? Number(s.context.cancellationFeeMinor ?? 0)
-                  : Number(
-                      s.context.finalChargeMinor ??
-                        s.context.capturedAmountMinor ??
-                        s.context.quotedTotalMinor ??
-                        0,
-                    );
+                  : s.currentState === 'Refunded'
+                    ? Number(s.context.refundedAmountMinor ?? 0)
+                    : Number(
+                        s.context.finalChargeMinor ??
+                          s.context.capturedAmountMinor ??
+                          s.context.quotedTotalMinor ??
+                          0,
+                      );
               const amountLabel =
                 s.currentState === 'Cancelled'
                   ? `Cancel fee ${formatMinorUnits(amountMinor, currency)}`
-                  : s.status === 'completed'
-                    ? `Charged ${formatMinorUnits(amountMinor, currency)}`
-                    : `Quoted ${formatMinorUnits(amountMinor, currency)}`;
+                  : s.currentState === 'Refunded'
+                    ? `Refunded ${formatMinorUnits(amountMinor, currency)}`
+                    : s.status === 'completed'
+                      ? `Charged ${formatMinorUnits(amountMinor, currency)}`
+                      : `Quoted ${formatMinorUnits(amountMinor, currency)}`;
 
               return (
                 <li key={s.id} className="history-item">

@@ -32,6 +32,7 @@ const ProductBaseSchema = z.object({
   tenantId: z.string().min(1),
   slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Slug must be lowercase kebab-case'),
   name: z.string().min(1),
+  version: z.number().int().positive().default(1),
   description: z.string().optional(),
   baseCurrency: CurrencyCodeSchema,
   inputSchema: JsonSchemaObjectSchema,
@@ -76,7 +77,7 @@ export const OnDemandServiceFulfillmentConfigSchema = z
       for (const tier of config.serviceTiers) {
         if (seen.has(tier.code)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['serviceTiers'],
             message: `Duplicate service tier code "${tier.code}"`,
           });
@@ -107,7 +108,7 @@ export const TimeSlotResourceFulfillmentConfigSchema = z
   .superRefine((config, ctx) => {
     if (config.maxBookingSlots !== undefined && config.maxBookingSlots < config.minBookingSlots) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['maxBookingSlots'],
         message: `maxBookingSlots (${config.maxBookingSlots}) must be >= minBookingSlots (${config.minBookingSlots})`,
       });

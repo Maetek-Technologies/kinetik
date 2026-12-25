@@ -128,7 +128,6 @@ describe('MetroRide production hardening', () => {
       expect(queue.sessions.some((s) => s.id === session.id)).toBe(true);
       await driver.dispatchEvent(session.id, {
         event: 'OPERATOR_ASSIGNED',
-        payload: { operatorId: 'drv_42' },
       });
       return session.id;
     };

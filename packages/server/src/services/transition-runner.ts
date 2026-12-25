@@ -1,13 +1,21 @@
 import {
   type CheckoutSession,
   KinetikError,
+  type KinetikStreamEvent,
   type PaymentIntentStatus,
   type PendingTransition,
   type WorkflowEffect,
 } from '@maetek/kinetik-core';
 import { HttpError } from '../errors';
 import type { ExecutedEffectRecord, KinetikServerConfig } from '../types';
-import { CustomerActionRequiredError, executeEffects } from './effect-executor';
+import {
+  CustomerActionRequiredError,
+  PaymentFailedError,
+  executeEffects,
+  hasInFlightExternalProgress,
+  preserveInFlightExternalProgress,
+  stripInFlightExternalProgress,
+} from './effect-executor';
 import { OutOfStockError, SessionInventory } from './inventory';
 
 /**
@@ -17,6 +25,7 @@ import { OutOfStockError, SessionInventory } from './inventory';
 const EXTERNAL_EFFECTS: ReadonlySet<WorkflowEffect['type']> = new Set([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
+  'COLLECT_PAYMENT_SHORTFALL',
   'RELEASE_PAYMENT_HOLD',
   'REFUND_PAYMENT',
   'COMMIT_INVENTORY',
@@ -41,7 +50,10 @@ export type NewPendingTransition = Pick<
 >;
 
 export interface TransitionRunnerConfig
-  extends Pick<KinetikServerConfig, 'storage' | 'payments' | 'eventBus' | 'customEffectHandlers'> {
+  extends Pick<
+    KinetikServerConfig,
+    'storage' | 'payments' | 'eventBus' | 'customEffectHandlers' | 'resolveFinalMetrics'
+  > {
   now: () => string;
   generateId: (prefix: string) => string;
   leaseSeconds: number;
@@ -72,9 +84,30 @@ export function withoutPending(session: CheckoutSession): CheckoutSession {
 }
 
 function hasExternalProgress(pending: PendingTransition): boolean {
-  return pending.effectsExecuted.some(
-    (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
+  return (
+    pending.effectsExecuted.some(
+      (record) => record.status === 'executed' && EXTERNAL_EFFECTS.has(record.type),
+    ) || hasInFlightExternalProgress(pending.outcome.context)
   );
+}
+
+function resolveAssignOperatorTarget(
+  transition: Pick<PendingTransition, 'actor' | 'payload' | 'effects'>,
+): string | undefined {
+  if (transition.actor.role === 'operator') {
+    return transition.actor.id;
+  }
+  if (
+    typeof transition.payload.operatorId === 'string' &&
+    transition.payload.operatorId.length > 0
+  ) {
+    return transition.payload.operatorId;
+  }
+  const assignEffect = transition.effects.find((effect) => effect.type === 'ASSIGN_OPERATOR');
+  return typeof assignEffect?.params?.operatorId === 'string' &&
+    assignEffect.params.operatorId.length > 0
+    ? assignEffect.params.operatorId
+    : undefined;
 }
 
 function isDefinitiveFailure(error: unknown): boolean {
@@ -105,8 +138,13 @@ export class TransitionRunner {
     const expectedRevision = isNew ? null : (base.revision ?? 0);
     const revision = isNew ? 0 : (base.revision ?? 0) + 1;
 
+    const sanitizedOutcome = {
+      ...transition.outcome,
+      context: stripInFlightExternalProgress(transition.outcome.context),
+    };
+
     if (transition.effects.length === 0) {
-      const session = { ...withoutPending(base), ...transition.outcome, revision };
+      const session = { ...withoutPending(base), ...sanitizedOutcome, revision };
       await this.write(tenantId, session, expectedRevision);
       return { session, effectsExecuted: [] };
     }
@@ -116,6 +154,7 @@ export class TransitionRunner {
       revision,
       pendingTransition: {
         ...transition,
+        outcome: sanitizedOutcome,
         // The revision never repeats, so a later attempt can never reuse this attempt's keys.
         id: `${base.id}:${revision}`,
         leaseExpiresAt: this.leaseExpiry(),
@@ -124,7 +163,39 @@ export class TransitionRunner {
         effectsExecuted: [],
       },
     };
-    await this.write(tenantId, claimed, expectedRevision);
+    try {
+      await this.write(tenantId, claimed, expectedRevision);
+    } catch (error) {
+      if (
+        error instanceof SessionConflictError &&
+        transition.effects.some((effect) => effect.type === 'ASSIGN_OPERATOR')
+      ) {
+        const latest = await this.config.storage.getSessionById(tenantId, base.id);
+        const intendedAssignee = resolveAssignOperatorTarget(transition);
+        const latestOperatorId =
+          latest?.operatorId ??
+          (typeof latest?.context.operatorId === 'string' && latest.context.operatorId.length > 0
+            ? latest.context.operatorId
+            : undefined);
+        const pendingAssign = latest?.pendingTransition?.effects.some(
+          (effect) => effect.type === 'ASSIGN_OPERATOR',
+        )
+          ? latest.pendingTransition
+          : undefined;
+        const pendingAssignee = pendingAssign
+          ? resolveAssignOperatorTarget(pendingAssign)
+          : undefined;
+        const winningAssignee = latestOperatorId ?? pendingAssignee;
+        if (winningAssignee && winningAssignee !== intendedAssignee) {
+          throw new KinetikError(
+            'OPERATOR_ALREADY_ASSIGNED',
+            `Checkout session "${base.id}" is already assigned to another operator`,
+            { sessionId: base.id },
+          );
+        }
+      }
+      throw error;
+    }
     return this.run(tenantId, claimed);
   }
 
@@ -134,7 +205,17 @@ export class TransitionRunner {
     session: CheckoutSession,
     pending: PendingTransition,
   ): Promise<TransitionRunResult> {
-    return this.run(tenantId, await this.claim(tenantId, session, pending));
+    const sanitizedPending: PendingTransition = {
+      ...pending,
+      outcome: {
+        ...pending.outcome,
+        context: preserveInFlightExternalProgress(
+          pending.outcome.context,
+          session.pendingTransition?.outcome.context,
+        ),
+      },
+    };
+    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending));
   }
 
   /**
@@ -201,6 +282,8 @@ export class TransitionRunner {
   private async run(tenantId: string, claimed: CheckoutSession): Promise<TransitionRunResult> {
     let current = claimed;
     let pending = claimed.pendingTransition as PendingTransition;
+    const pendingEvents: KinetikStreamEvent[] = [];
+    let committed: CheckoutSession;
 
     try {
       while (pending.nextEffectIndex < pending.effects.length) {
@@ -215,7 +298,30 @@ export class TransitionRunner {
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
             payload: pending.payload,
             actor: pending.actor,
+            transitionId: pending.id,
             idempotencyKey: `${pending.id}:a${pending.attempt}`,
+            onContextProgress: async (progressContext, progressEvents) => {
+              pending = {
+                ...pending,
+                leaseExpiresAt: this.leaseExpiry(),
+                outcome: {
+                  ...pending.outcome,
+                  context: progressContext,
+                },
+              };
+              const next: CheckoutSession = {
+                ...current,
+                revision: (current.revision ?? 0) + 1,
+                pendingTransition: pending,
+              };
+              await this.write(tenantId, next, current.revision ?? 0);
+              current = next;
+              if (progressEvents && progressEvents.length > 0) {
+                for (const event of progressEvents) {
+                  await this.config.eventBus.publish(event);
+                }
+              }
+            },
             timestamp: pending.startedAt,
             now: this.config.now,
             inventoryTtlSeconds: this.config.inventoryTtlSeconds,
@@ -224,6 +330,7 @@ export class TransitionRunner {
             eventBus: this.config.eventBus,
             generateId: this.config.generateId,
             customEffectHandlers: this.config.customEffectHandlers,
+            resolveFinalMetrics: this.config.resolveFinalMetrics,
             allowClientPricingContext: this.config.allowClientPricingContext,
           });
         let result: Awaited<ReturnType<typeof execute>>;
@@ -245,9 +352,16 @@ export class TransitionRunner {
           ...rest,
           nextEffectIndex: index + 1,
           leaseExpiresAt: this.leaseExpiry(),
-          outcome: { ...pending.outcome, context: result.session.context },
+          outcome: {
+            ...pending.outcome,
+            ...(result.session.operatorId !== undefined
+              ? { operatorId: result.session.operatorId }
+              : {}),
+            context: result.session.context,
+          },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
         };
+        pendingEvents.push(...result.pendingEvents);
 
         // The commit below records the last effect.
         if (EXTERNAL_EFFECTS.has(effect.type) && index + 1 < pending.effects.length) {
@@ -261,22 +375,42 @@ export class TransitionRunner {
         }
       }
 
-      const committed: CheckoutSession = {
+      committed = {
         ...withoutPending(current),
         ...pending.outcome,
         revision: (current.revision ?? 0) + 1,
       };
       await this.write(tenantId, committed, current.revision ?? 0);
-      return { session: committed, effectsExecuted: pending.effectsExecuted };
     } catch (error) {
       if (error instanceof CustomerActionRequiredError) {
         const awaitingPayment = { paymentIntentId: error.paymentIntentId };
-        await this.recordFailure(tenantId, current, { ...pending, awaitingPayment }, false);
+        const persisted = await this.recordFailure(
+          tenantId,
+          current,
+          { ...pending, awaitingPayment },
+          false,
+        );
+        if (persisted && error.pendingEvent) {
+          await this.config.eventBus.publish(error.pendingEvent);
+        }
       } else if (!(error instanceof SessionConflictError)) {
-        await this.recordFailure(tenantId, current, pending, isDefinitiveFailure(error));
+        const persisted = await this.recordFailure(
+          tenantId,
+          current,
+          pending,
+          isDefinitiveFailure(error),
+        );
+        if (persisted && error instanceof PaymentFailedError && error.pendingEvent) {
+          await this.config.eventBus.publish(error.pendingEvent);
+        }
       }
       throw error;
     }
+
+    for (const event of pendingEvents) {
+      await this.config.eventBus.publish(event);
+    }
+    return { session: committed, effectsExecuted: pending.effectsExecuted };
   }
 
   private inventoryOf(tenantId: string, sessionId: string): SessionInventory {
@@ -374,15 +508,16 @@ export class TransitionRunner {
     current: CheckoutSession,
     pending: PendingTransition,
     definitive: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const next = this.afterFailure(current, pending, definitive);
     try {
       if (definitive) {
         await this.giveBackInventory(tenantId, current.id, pending);
       }
-      await this.config.storage.compareAndSaveSession(tenantId, next, current.revision ?? 0);
+      return await this.config.storage.compareAndSaveSession(tenantId, next, current.revision ?? 0);
     } catch {
       // The journal is still stored. It becomes resumable when the lease expires.
+      return false;
     }
   }
 

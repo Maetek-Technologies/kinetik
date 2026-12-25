@@ -1,11 +1,16 @@
 import type {
   CheckoutSession,
+  CurrencyCode,
   EventBusAdapter,
   PaymentAdapter,
   PaymentIntentStatus,
   Product,
   StorageAdapter,
+  StoredQuote,
+  SweepOptions,
+  SweepReport,
   ValidationIssue,
+  WorkflowActor,
   WorkflowActorRole,
   WorkflowEffect,
   WorkflowEffectType,
@@ -47,6 +52,15 @@ export interface ExecutedEffectRecord {
   details?: Record<string, unknown>;
 }
 
+export interface SessionQuoteSummary {
+  id: string;
+  productSlug: string;
+  inputs: Record<string, unknown>;
+  subtotalMinor: number;
+  totalMinor: number;
+  currency: CurrencyCode;
+}
+
 export interface EffectExecutionContext {
   tenantId: string;
   session: CheckoutSession;
@@ -76,7 +90,7 @@ export interface PricingContextRequest {
   product: Product;
   /** Product inputs, already validated against the product's inputSchema. */
   inputs: Record<string, unknown>;
-  /** What the client sent. Untrusted when auth.role is "customer". */
+  /** What the client sent. Untrusted when auth.role is not admin or system. */
   requested: ResolvedPricingContext;
   timestamp: string;
 }
@@ -84,6 +98,23 @@ export interface PricingContextRequest {
 export type PricingContextResolver = (
   request: PricingContextRequest,
 ) => Promise<ResolvedPricingContext> | ResolvedPricingContext;
+
+export interface FinalMetricsRequest {
+  tenantId: string;
+  session: CheckoutSession;
+  quote: StoredQuote;
+  product: Product;
+  effect: WorkflowEffect;
+  payload: Record<string, unknown>;
+  actor?: WorkflowActor;
+  /** Baseline metrics (previous context.finalMetrics or initial quote metrics) plus any allowed payload overrides. */
+  currentMetrics: Record<string, unknown>;
+  timestamp: string;
+}
+
+export type FinalMetricsResolver = (
+  request: FinalMetricsRequest,
+) => Promise<Record<string, unknown>> | Record<string, unknown>;
 
 export type SessionAction = 'read' | 'event' | 'telemetry' | 'stream';
 
@@ -98,7 +129,26 @@ export interface KinetikCorsConfig {
   origins?: '*' | readonly string[];
   allowMethods?: readonly string[];
   allowHeaders?: readonly string[];
+  exposeHeaders?: readonly string[];
   maxAge?: number;
+}
+
+export interface KinetikPublicEstimatesConfig {
+  /** Fallback tenant ID when neither `X-Kinetik-Tenant` nor `body.tenantId` is supplied. */
+  defaultTenantId?: string;
+}
+
+export interface KinetikSweeperConfig {
+  /** Interval in milliseconds between automatic sweep runs. Must be a positive number. */
+  intervalMs: number;
+  /** Tenants to sweep on each tick. */
+  tenantIds: readonly string[];
+  /** Optional default sweep options passed to `sweep()` on each tick. */
+  options?: SweepOptions;
+  /** Optional callback invoked after each tenant sweep completes. */
+  onSweepComplete?: (report: SweepReport) => void;
+  /** Optional callback invoked if a tenant sweep throws an unexpected error. */
+  onSweepError?: (error: unknown, tenantId: string) => void;
 }
 
 export interface KinetikServerConfig {
@@ -108,20 +158,39 @@ export interface KinetikServerConfig {
   auth: KinetikAuthConfig;
   /** Enables CORS headers and preflight `OPTIONS` handling before auth middleware. */
   cors?: boolean | KinetikCorsConfig;
+  /**
+   * Enables stateless anonymous price estimates at `POST /v1/quotes/estimate`.
+   * Pass `false` to disable (`404`), or `{ defaultTenantId }` to provide a fallback tenant.
+   * Default: `true`.
+   */
+  publicEstimates?: boolean | KinetikPublicEstimatesConfig;
   now?: () => string;
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;
   customEffectHandlers?: Record<string, CustomEffectHandler>;
   /**
    * Computes trip distance, surge, geofences, loyalty tier and similar facts on the server. Its
-   * result replaces whatever a customer sent; operator, system and admin values take precedence.
+   * result replaces whatever a customer or operator sent; admin and system values take precedence.
    */
   resolvePricingContext?: PricingContextResolver;
   /**
-   * Lets customers supply metrics, environment and customer attributes, and so choose their own
-   * price. For local simulators and tests only. Default: false.
+   * Computes final metered usage (e.g. from server-side telemetry) during
+   * `RECALCULATE_FINAL_QUOTE`. Returned metrics merge over baseline and operator-supplied metrics.
+   */
+  resolveFinalMetrics?: FinalMetricsResolver;
+  /**
+   * Lets non-back-office callers supply metrics, environment and customer attributes, and so choose
+   * their own price. For local simulators and tests only. Default: false.
    */
   allowClientPricingContext?: boolean;
+  /**
+   * Controls which checkout sessions an `operator` may access by default (before `authorizeSession`).
+   * - `'assigned_only'` (default): operators can only access sessions assigned to them
+   *   (`session.operatorId === auth.userId`), or unassigned sessions whose current workflow state
+   *   exposes a self-claim transition (`allowedActors` includes `'operator'` and emits `ASSIGN_OPERATOR`).
+   * - `'tenant_wide'`: operators can access all sessions in their tenant unless restricted by `authorizeSession`.
+   */
+  operatorSessionAccess?: 'assigned_only' | 'tenant_wide';
   /**
    * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
    * that customers own the session, and cannot widen it.
@@ -144,6 +213,24 @@ export interface KinetikServerConfig {
   auditSigningSecret?: string;
   /** Optional key identifier included in signed pricing audit records. */
   auditSigningKeyId?: string;
+  /**
+   * Optional periodic background sweeper configuration. Call `startSweeper()` to start and
+   * `stopSweeper()` to stop.
+   */
+  sweeper?: KinetikSweeperConfig;
+  /**
+   * Interval in milliseconds between `: keep-alive\n\n` SSE comment heartbeats emitted on
+   * session and admin SSE streams. Pass `0` to disable. Default: `15_000`.
+   */
+  sseKeepAliveMs?: number;
+  /**
+   * Optional callback invoked when a request fails with an unhandled 500 error.
+   * Receives the raw error and request context before a sanitized response is sent.
+   */
+  onError?: (
+    error: unknown,
+    context: { method: string; path: string; tenantId?: string },
+  ) => void | Promise<void>;
 }
 
 export interface ApiSuccessEnvelope<T> {
@@ -161,4 +248,9 @@ export interface ApiErrorPayload {
 export interface ApiErrorEnvelope {
   ok: false;
   error: ApiErrorPayload;
+}
+
+/** Returns true for trusted back-office roles (`admin` and `system`). */
+export function isBackOfficeRole(role: WorkflowActorRole): boolean {
+  return role === 'admin' || role === 'system';
 }

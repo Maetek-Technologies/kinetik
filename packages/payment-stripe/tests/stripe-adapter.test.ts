@@ -5,7 +5,7 @@ import {
   type OnDemandService,
   type RuleSet,
 } from '@maetek/kinetik-core';
-import { createKinetikServer } from '@maetek/kinetik-server';
+import { createKinetikServer, mapErrorToHttp } from '@maetek/kinetik-server';
 import Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -274,6 +274,14 @@ function createMockStripeClient(options: MockStripeOptions = {}) {
         return JSON.parse(raw) as Stripe.Event;
       }),
     },
+    customers: {
+      create: vi.fn(async (params, reqOptions) =>
+        withIdempotency(reqOptions?.idempotencyKey, 'customers.create', params, async () => ({
+          id: `cus_stripe_${++seq}`,
+          metadata: (params.metadata as Record<string, string>) ?? {},
+        })),
+      ),
+    },
   };
 
   return { client, intents };
@@ -282,11 +290,15 @@ function createMockStripeClient(options: MockStripeOptions = {}) {
 function createMeteredServerFixture(options: {
   client: StripeClientLike;
   holdBufferPercent?: number;
+  autoIncrementAuthorization?: boolean;
+  allowOvercapture?: boolean;
   onExceededHold?: 'capture_authorized' | 'fail';
 }) {
   const storage = new MemoryStorageAdapter();
   const payments = new StripePaymentAdapter({
     client: options.client,
+    autoIncrementAuthorization: options.autoIncrementAuthorization,
+    allowOvercapture: options.allowOvercapture,
     onExceededHold: options.onExceededHold,
     now: () => '2026-12-22T08:00:00Z',
   });
@@ -297,6 +309,7 @@ function createMeteredServerFixture(options: {
     tenantId: 'tnt_metroride',
     slug: 'ride-standard',
     name: 'Ride Standard',
+    version: 1,
     archetype: 'on_demand_service',
     baseCurrency: 'USD',
     defaultRuleSetId: 'rs_ride',
@@ -375,7 +388,11 @@ function createMeteredServerFixture(options: {
             event: 'COMPLETE',
             target: 'FinalCaptureAndTip',
             allowedActors: ['operator'],
-            effects: [{ type: 'RECALCULATE_FINAL_QUOTE' }, { type: 'CAPTURE_PAYMENT' }],
+            effects: [
+              { type: 'ASSIGN_OPERATOR' },
+              { type: 'RECALCULATE_FINAL_QUOTE' },
+              { type: 'CAPTURE_PAYMENT' },
+            ],
           },
         ],
       },
@@ -418,10 +435,128 @@ function createMeteredServerFixture(options: {
 }
 
 describe('StripePaymentAdapter', () => {
+  it('omits incremental authorization and overcapture options by default on createHold', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({
+      client,
+      now: () => '2026-12-24T12:00:00Z',
+    });
+
+    const hold = await adapter.createHold({
+      tenantId: 'tnt_metroride',
+      sessionId: 'sess_default_hold',
+      amountMinor: 1000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card_visa',
+      idempotencyKey: 'idem_default_hold_1',
+    });
+
+    expect(hold.status).toBe('authorized');
+    const createCallParams = vi.mocked(client.paymentIntents.create).mock.calls[0]?.[0];
+    expect(createCallParams).not.toHaveProperty('payment_method_options');
+
+    const captured = await adapter.capture({
+      tenantId: 'tnt_metroride',
+      sessionId: 'sess_default_hold',
+      paymentIntentId: hold.id,
+      amountMinor: 1500,
+      currency: 'USD',
+      idempotencyKey: 'idem_default_cap_1',
+    });
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(1000);
+    expect(captured.shortfallMinor).toBe(500);
+  });
+
+  it('maps Stripe feature-ineligibility 400 error to PAYMENT_CONFIGURATION_ERROR', async () => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.create = vi.fn(async () => {
+      throw stripeHttpError('This account is not eligible for the requested card features', {
+        type: 'StripeInvalidRequestError',
+        code: 'payment_intent_invalid_parameter',
+        statusCode: 400,
+      });
+    });
+
+    const adapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: true,
+      now: () => '2026-12-24T12:00:00Z',
+    });
+
+    let thrown: unknown;
+    try {
+      await adapter.createHold({
+        tenantId: 'tnt_metroride',
+        sessionId: 'sess_ineligible',
+        amountMinor: 1000,
+        currency: 'USD',
+        paymentMethodId: 'pm_card_visa',
+      });
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(KinetikError);
+    expect(thrown).toMatchObject({
+      code: 'PAYMENT_CONFIGURATION_ERROR',
+      message: expect.stringMatching(/not eligible for the requested card features/i),
+    });
+    expect(mapErrorToHttp(thrown).status).toBe(502);
+  });
+
+  it('provisions a Stripe customer via ensureCustomer with idempotency key', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({
+      client,
+      now: () => '2026-12-24T12:00:00Z',
+    });
+
+    const record = await adapter.ensureCustomer({
+      tenantId: 'tnt_metroride',
+      customerId: 'cust_42',
+      email: 'rider@example.com',
+      name: 'Ada Rider',
+      phone: '+15551234567',
+      idempotencyKey: 'idem_cus_42',
+      metadata: { tier: 'gold' },
+    });
+    const replayed = await adapter.ensureCustomer({
+      tenantId: 'tnt_metroride',
+      customerId: 'cust_42',
+      email: 'rider@example.com',
+      name: 'Ada Rider',
+      phone: '+15551234567',
+      idempotencyKey: 'idem_cus_42',
+      metadata: { tier: 'gold' },
+    });
+
+    expect(record).toEqual({
+      provider: 'stripe',
+      paymentCustomerId: 'cus_stripe_1',
+    });
+    expect(replayed).toEqual(record);
+    expect(client.customers?.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        email: 'rider@example.com',
+        name: 'Ada Rider',
+        phone: '+15551234567',
+        metadata: expect.objectContaining({
+          kinetik_tenant_id: 'tnt_metroride',
+          kinetik_customer_id: 'cust_42',
+          tier: 'gold',
+        }),
+      }),
+      { idempotencyKey: 'idem_cus_42' },
+    );
+  });
+
   it('supports pre-auth hold, auto incrementAuthorization, capture, partial/full refunds, and tenant isolation', async () => {
     const { client } = createMockStripeClient();
     const adapter = new StripePaymentAdapter({
       client,
+      autoIncrementAuthorization: true,
+      allowOvercapture: true,
       now: () => '2026-12-22T12:00:00Z',
     });
 
@@ -508,6 +643,7 @@ describe('StripePaymentAdapter', () => {
     const adapter = new StripePaymentAdapter({
       client,
       autoIncrementAuthorization: false,
+      onExceededHold: 'fail',
       now: () => '2026-12-22T12:00:00Z',
     });
 
@@ -576,7 +712,12 @@ describe('StripePaymentAdapter', () => {
         },
       },
     });
-    const adapter = new StripePaymentAdapter({ client, now: () => '2026-12-22T12:00:00Z' });
+    const adapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: true,
+      allowOvercapture: true,
+      now: () => '2026-12-22T12:00:00Z',
+    });
 
     const hold = await adapter.createHold({
       tenantId: 'tnt_1',
@@ -653,6 +794,7 @@ describe('StripePaymentAdapter', () => {
     // Mode 1: capture_authorized
     const fallbackAdapter = new StripePaymentAdapter({
       client,
+      autoIncrementAuthorization: true,
       onExceededHold: 'capture_authorized',
       now: () => '2026-12-22T12:00:00Z',
     });
@@ -678,6 +820,7 @@ describe('StripePaymentAdapter', () => {
     // Mode 2: fail (hold stays authorized & capturable at original amount)
     const strictAdapter = new StripePaymentAdapter({
       client,
+      autoIncrementAuthorization: true,
       onExceededHold: 'fail',
       now: () => '2026-12-22T12:00:00Z',
     });
@@ -724,6 +867,7 @@ describe('StripePaymentAdapter', () => {
     });
     const adapter = new StripePaymentAdapter({
       client,
+      autoIncrementAuthorization: true,
       onExceededHold: 'capture_authorized',
       now: () => '2026-12-22T12:00:00Z',
     });
@@ -762,6 +906,7 @@ describe('StripePaymentAdapter', () => {
 
     const adapter = new StripePaymentAdapter({
       client,
+      autoIncrementAuthorization: true,
       now: () => '2026-12-22T12:00:00Z',
     });
     const hold = await adapter.createHold({
@@ -878,7 +1023,10 @@ describe('StripePaymentAdapter', () => {
 
   it('integrates with @maetek/kinetik-server: hold -> metered increment & capture reaches FinalCaptureAndTip', async () => {
     const { client } = createMockStripeClient();
-    const { server, setRole } = await createMeteredServerFixture({ client }).setup();
+    const { server, setRole } = await createMeteredServerFixture({
+      client,
+      autoIncrementAuthorization: true,
+    }).setup();
 
     const quoteRes = await server.app.request('/v1/quotes', {
       method: 'POST',

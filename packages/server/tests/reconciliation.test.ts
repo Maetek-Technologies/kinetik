@@ -161,7 +161,7 @@ describe('reconciliation sweeper and hold-expiry monitor', () => {
                 event: 'CAPTURE',
                 target: 'Done',
                 allowedActors: ['operator'],
-                effects: [{ type: 'CAPTURE_PAYMENT' }],
+                effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
               },
             ],
           },

@@ -50,6 +50,18 @@ describe('server CORS support', () => {
     );
     expect(allowed.status).toBe(200);
     expect(allowed.headers.get('Access-Control-Allow-Origin')).toBe('https://studio.kinetik.build');
+    expect(allowed.headers.get('Access-Control-Expose-Headers')).toContain('ETag');
+    expect(allowed.headers.get('Access-Control-Expose-Headers')).toContain(
+      'X-Idempotency-Replayed',
+    );
+
+    const unallowedGet = await server.fetch(
+      new Request('http://localhost:4000/v1/health', {
+        headers: { Origin: 'https://evil.example' },
+      }),
+    );
+    expect(unallowedGet.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(unallowedGet.headers.get('Access-Control-Expose-Headers')).toBeNull();
 
     const denied = await server.fetch(
       new Request('http://localhost:4000/v1/admin/products', {

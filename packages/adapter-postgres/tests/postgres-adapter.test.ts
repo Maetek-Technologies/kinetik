@@ -34,6 +34,7 @@ const sampleProductA: Product = {
   tenantId: 'tnt_1',
   slug: 'ride-standard',
   name: 'Ride Standard',
+  version: 1,
   archetype: 'on_demand_service',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_1',
@@ -182,7 +183,8 @@ function runStorageContractSuite(
       const { adapter, cleanup } = await createAdapter();
       const named = (name: string, version = 1) => ({ ...sampleWorkflow, name, version });
       const publish = async (name: string, version?: number) =>
-        (await adapter.saveWorkflow('tnt_1', named(name, version))).version;
+        (await adapter.saveWorkflow('tnt_1', named(name, version), { allowAutoIncrement: true }))
+          .version;
       try {
         expect(await publish('one')).toBe(1);
         expect(await publish('one')).toBe(1);
@@ -197,6 +199,14 @@ function runStorageContractSuite(
         expect(await adapter.getWorkflowVersion('tnt_2', 'wf_1', 1)).toBeNull();
         expect(await adapter.getWorkflowById('tnt_1', 'wf_1')).toEqual(named('one', 6));
         expect(await adapter.listWorkflows('tnt_1')).toEqual([named('one', 6)]);
+        expect(await adapter.listWorkflowVersions('tnt_1', 'wf_1')).toEqual([
+          named('one', 6),
+          named('two', 5),
+          named('two', 2),
+          named('one', 1),
+        ]);
+        expect(await adapter.listWorkflowVersions('tnt_2', 'wf_1')).toEqual([]);
+        expect(await adapter.listWorkflowVersions('tnt_1', 'wf_missing')).toEqual([]);
 
         const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
         expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);
@@ -210,7 +220,8 @@ function runStorageContractSuite(
       const { adapter, cleanup } = await createAdapter();
       const named = (name: string, version = 1) => ({ ...sampleRuleSet, name, version });
       const publish = async (name: string, version?: number) =>
-        (await adapter.saveRuleSet('tnt_1', named(name, version))).version;
+        (await adapter.saveRuleSet('tnt_1', named(name, version), { allowAutoIncrement: true }))
+          .version;
       try {
         expect(await publish('one')).toBe(1);
         expect(await publish('one')).toBe(1);
@@ -225,10 +236,130 @@ function runStorageContractSuite(
         expect(await adapter.getRuleSetVersion('tnt_2', 'rs_1', 1)).toBeNull();
         expect(await adapter.getRuleSetById('tnt_1', 'rs_1')).toEqual(named('one', 6));
         expect(await adapter.listRuleSets('tnt_1')).toEqual([named('one', 6)]);
+        expect(await adapter.listRuleSetVersions('tnt_1', 'rs_1')).toEqual([
+          named('one', 6),
+          named('two', 5),
+          named('two', 2),
+          named('one', 1),
+        ]);
+        expect(await adapter.listRuleSetVersions('tnt_2', 'rs_1')).toEqual([]);
+        expect(await adapter.listRuleSetVersions('tnt_1', 'rs_missing')).toEqual([]);
 
         const raced = await Promise.all(['a', 'b', 'c', 'd'].map((name) => publish(name)));
         expect([...raced].sort((x, y) => x - y)).toEqual([7, 8, 9, 10]);
         expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.version).toBe(10);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('rejects stale concurrent saveRuleSet, saveWorkflow, and saveProduct with VERSION_CONFLICT', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        // Create-only with expectedVersion: null succeeds once, then rejects on duplicate
+        const createdRs = await adapter.saveRuleSet('tnt_1', sampleRuleSet, {
+          expectedVersion: null,
+        });
+        expect(createdRs.version).toBe(1);
+        await expect(
+          adapter.saveRuleSet('tnt_1', sampleRuleSet, { expectedVersion: null }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        const createdWf = await adapter.saveWorkflow('tnt_1', sampleWorkflow, {
+          expectedVersion: 0,
+        });
+        expect(createdWf.version).toBe(1);
+        await expect(
+          adapter.saveWorkflow('tnt_1', sampleWorkflow, { expectedVersion: 0 }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        const createdProd = await adapter.saveProduct('tnt_1', sampleProductA, {
+          expectedVersion: null,
+        });
+        expect(createdProd.version).toBe(1);
+        await expect(
+          adapter.saveProduct('tnt_1', sampleProductA, { expectedVersion: null }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        // Identical saves remain idempotent with unchanged version
+        expect((await adapter.saveRuleSet('tnt_1', sampleRuleSet)).version).toBe(1);
+        expect((await adapter.saveWorkflow('tnt_1', sampleWorkflow)).version).toBe(1);
+        expect((await adapter.saveProduct('tnt_1', sampleProductA)).version).toBe(1);
+
+        // Changed content at stale version without allowAutoIncrement or matching expectedVersion fails
+        await expect(
+          adapter.saveRuleSet('tnt_1', { ...sampleRuleSet, name: 'Stale RS' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+        await expect(
+          adapter.saveWorkflow('tnt_1', { ...sampleWorkflow, name: 'Stale WF' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+        await expect(
+          adapter.saveProduct('tnt_1', { ...sampleProductA, name: 'Stale Prod' }),
+        ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+
+        // Concurrent updates expecting version 1: exactly one wins with v2, the other gets VERSION_CONFLICT
+        const rsRace = await Promise.allSettled([
+          adapter.saveRuleSet(
+            'tnt_1',
+            { ...sampleRuleSet, name: 'Admin A RS' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveRuleSet(
+            'tnt_1',
+            { ...sampleRuleSet, name: 'Admin B RS' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const rsFulfilled = rsRace.filter((r) => r.status === 'fulfilled');
+        const rsRejected = rsRace.filter((r) => r.status === 'rejected');
+        expect(rsFulfilled).toHaveLength(1);
+        expect(rsRejected).toHaveLength(1);
+        expect(rsFulfilled[0]?.status === 'fulfilled' && rsFulfilled[0].value.version).toBe(2);
+        expect(rsRejected[0]?.status === 'rejected' && rsRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
+
+        const wfRace = await Promise.allSettled([
+          adapter.saveWorkflow(
+            'tnt_1',
+            { ...sampleWorkflow, name: 'Admin A WF' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveWorkflow(
+            'tnt_1',
+            { ...sampleWorkflow, name: 'Admin B WF' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const wfFulfilled = wfRace.filter((r) => r.status === 'fulfilled');
+        const wfRejected = wfRace.filter((r) => r.status === 'rejected');
+        expect(wfFulfilled).toHaveLength(1);
+        expect(wfRejected).toHaveLength(1);
+        expect(wfFulfilled[0]?.status === 'fulfilled' && wfFulfilled[0].value.version).toBe(2);
+        expect(wfRejected[0]?.status === 'rejected' && wfRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
+
+        const prodRace = await Promise.allSettled([
+          adapter.saveProduct(
+            'tnt_1',
+            { ...sampleProductA, name: 'Admin A Prod' },
+            { expectedVersion: 1 },
+          ),
+          adapter.saveProduct(
+            'tnt_1',
+            { ...sampleProductA, name: 'Admin B Prod' },
+            { expectedVersion: 1 },
+          ),
+        ]);
+        const prodFulfilled = prodRace.filter((r) => r.status === 'fulfilled');
+        const prodRejected = prodRace.filter((r) => r.status === 'rejected');
+        expect(prodFulfilled).toHaveLength(1);
+        expect(prodRejected).toHaveLength(1);
+        expect(prodFulfilled[0]?.status === 'fulfilled' && prodFulfilled[0].value.version).toBe(2);
+        expect(prodRejected[0]?.status === 'rejected' && prodRejected[0].reason).toMatchObject({
+          code: 'VERSION_CONFLICT',
+        });
       } finally {
         await cleanup?.();
       }
@@ -264,7 +395,12 @@ function runStorageContractSuite(
         ).rejects.toThrow(KinetikError);
 
         // Renaming slug frees old slug
-        await adapter.saveProduct('tnt_1', { ...sampleProductA, slug: 'ride-plus' });
+        const renamed = await adapter.saveProduct(
+          'tnt_1',
+          { ...sampleProductA, slug: 'ride-plus' },
+          { expectedVersion: 1 },
+        );
+        expect(renamed.version).toBe(2);
         expect(await adapter.getProductBySlug('tnt_1', 'ride-standard')).toBeNull();
         expect((await adapter.getProductBySlug('tnt_1', 'ride-plus'))?.id).toBe('prod_a');
 
@@ -353,6 +489,16 @@ function runStorageContractSuite(
           context: { quotedTotalMinor: 1800, operatorId: 'drv_1' },
           updatedAt: '2026-12-22T12:10:00Z',
         });
+        await adapter.saveSession('tnt_1', {
+          ...session,
+          id: 'sess_q3',
+          customerId: 'cust_c',
+          operatorId: 'drv_2',
+          currentState: 'DispatchMatch',
+          status: 'active',
+          context: { quotedTotalMinor: 1900 },
+          updatedAt: '2026-12-22T12:08:00Z',
+        });
         await adapter.saveSession('tnt_2', {
           ...session,
           id: 'sess_other_tenant',
@@ -368,6 +514,9 @@ function runStorageContractSuite(
         expect(
           (await adapter.listSessions('tnt_1', { operatorId: 'drv_1' })).map((s) => s.id),
         ).toEqual(['sess_q2']);
+        expect(
+          (await adapter.listSessions('tnt_1', { operatorId: 'drv_2' })).map((s) => s.id),
+        ).toEqual(['sess_q3']);
         expect(
           (await adapter.listSessions('tnt_1', { customerId: 'cust_a' })).map((s) => s.id),
         ).toEqual(['sess_q1']);
@@ -519,6 +668,432 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('filters sessions by dueTimeoutBefore and clears stateTimeoutAt on CAS updates', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const base: CheckoutSession = {
+          id: 'sess_t1',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'PreAuthHold',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-24T10:00:00.000Z',
+          updatedAt: '2026-12-24T10:00:00.000Z',
+        };
+
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_overdue_early',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:02:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_overdue_late',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:05:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_future',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:20:00.000Z',
+        });
+        await adapter.saveSession('tnt_1', {
+          ...base,
+          id: 'sess_no_timeout',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: null,
+        });
+        await adapter.saveSession('tnt_2', {
+          ...base,
+          id: 'sess_other_tenant_overdue',
+          tenantId: 'tnt_2',
+          stateEnteredAt: '2026-12-24T10:00:00.000Z',
+          stateTimeoutAt: '2026-12-24T10:01:00.000Z',
+        });
+
+        const due = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+        });
+        expect(due.map((s) => s.id)).toEqual(['sess_overdue_early', 'sess_overdue_late']);
+
+        // Clearing stateTimeoutAt via compareAndSaveSession removes it from dueTimeoutBefore queries
+        const cleared = await adapter.compareAndSaveSession(
+          'tnt_1',
+          {
+            ...base,
+            id: 'sess_overdue_early',
+            currentState: 'Done',
+            status: 'completed',
+            revision: 1,
+            stateEnteredAt: '2026-12-24T10:05:00.000Z',
+            stateTimeoutAt: null,
+            updatedAt: '2026-12-24T10:05:00.000Z',
+          },
+          0,
+        );
+        expect(cleared).toBe(true);
+
+        const dueAfterClear = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+        });
+        expect(dueAfterClear.map((s) => s.id)).toEqual(['sess_overdue_late']);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('paginates 125 sessions without skipping or duplicating rows including tied updatedAt timestamps', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const base: CheckoutSession = {
+          id: 'sess_base',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Quote',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-24T00:00:00.000Z',
+          updatedAt: '2026-12-24T00:00:00.000Z',
+        };
+
+        // 25 distinct timestamps x 5 tied sessions each = 125 sessions
+        const seededIds: string[] = [];
+        for (let i = 0; i < 125; i += 1) {
+          const bucket = Math.floor(i / 5);
+          const minute = String(bucket).padStart(2, '0');
+          // Mix 'Z' and '.000Z' forms for the exact same instant to verify SQL/memory parity
+          const updatedAt =
+            i % 2 === 0 ? `2026-12-24T12:${minute}:00.000Z` : `2026-12-24T12:${minute}:00Z`;
+          const id = `sess_${String(i).padStart(3, '0')}`;
+          seededIds.push(id);
+          const session: CheckoutSession = {
+            ...base,
+            id,
+            status: i % 10 === 0 ? 'completed' : 'active',
+            revision: 1,
+            updatedAt,
+          };
+          if (i % 3 === 0) {
+            await adapter.compareAndSaveSession('tnt_1', session, null);
+          } else {
+            await adapter.saveSession('tnt_1', session);
+          }
+        }
+
+        // Distractor in another tenant must never appear
+        await adapter.saveSession('tnt_2', {
+          ...base,
+          id: 'sess_999',
+          tenantId: 'tnt_2',
+          updatedAt: '2026-12-24T12:24:00.000Z',
+        });
+
+        // Page size 17 forces page boundaries right through the middle of 5-way tied timestamps
+        const collected: CheckoutSession[] = [];
+        let cursor: string | undefined;
+        let pageCount = 0;
+        do {
+          pageCount += 1;
+          expect(pageCount).toBeLessThanOrEqual(10);
+          const page = await adapter.listSessionsPage('tnt_1', { limit: 17, cursor });
+          collected.push(...page.sessions);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+
+        expect(collected).toHaveLength(125);
+        expect(new Set(collected.map((s) => s.id)).size).toBe(125);
+
+        for (let i = 1; i < collected.length; i += 1) {
+          const prev = collected[i - 1];
+          const curr = collected[i];
+          if (!prev || !curr) {
+            throw new Error('Expected collected sessions');
+          }
+          const prevMs = Date.parse(prev.updatedAt);
+          const currMs = Date.parse(curr.updatedAt);
+          expect(prevMs).toBeGreaterThanOrEqual(currMs);
+          if (prevMs === currMs) {
+            expect(prev.id > curr.id).toBe(true);
+          }
+        }
+
+        // Filtered pagination (active only: 125 - 13 = 112 sessions)
+        const activeCollected: string[] = [];
+        let activeCursor: string | undefined;
+        do {
+          const page = await adapter.listSessionsPage('tnt_1', {
+            status: 'active',
+            limit: 25,
+            cursor: activeCursor,
+          });
+          activeCollected.push(...page.sessions.map((s) => s.id));
+          activeCursor = page.nextCursor ?? undefined;
+        } while (activeCursor !== undefined);
+        expect(activeCollected).toHaveLength(112);
+        expect(new Set(activeCollected).size).toBe(112);
+
+        // Malformed cursor throws INVALID_CURSOR
+        await expect(
+          adapter.listSessionsPage('tnt_1', { cursor: '%%%malformed%%%' }),
+        ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('paginates over 100 customers via cursor without skipping or duplicating', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        for (let i = 0; i < 125; i += 1) {
+          const bucketMinute = Math.floor(i / 5);
+          const paddedMin = String(bucketMinute).padStart(2, '0');
+          const paddedIdx = String(i).padStart(3, '0');
+          const updatedAt =
+            i % 2 === 0
+              ? `2026-12-24T14:${paddedMin}:00.000Z`
+              : `2026-12-24T14:${paddedMin}:00+00:00`;
+          await adapter.saveCustomer('tnt_1', {
+            id: `cust_page_${paddedIdx}`,
+            tenantId: 'tnt_1',
+            status: i % 10 === 0 ? 'suspended' : 'active',
+            profile: {
+              displayName: `Rider ${paddedIdx}`,
+              email: `rider${paddedIdx}@example.com`,
+            },
+            identities: [],
+            attributes: {},
+            paymentCustomers: {},
+            savedAddresses: [],
+            createdAt: `2026-12-24T13:${paddedMin}:00.000Z`,
+            updatedAt,
+          });
+        }
+
+        // Another tenant's customer must never appear
+        await adapter.saveCustomer('tnt_2', {
+          id: 'cust_other_tenant',
+          tenantId: 'tnt_2',
+          status: 'active',
+          profile: { displayName: 'Other Tenant' },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: '2026-12-24T15:00:00.000Z',
+          updatedAt: '2026-12-24T15:00:00.000Z',
+        });
+
+        // Page size 17 cuts across 5-way tied timestamps
+        const collected: string[] = [];
+        const collectedCustomers = [];
+        let cursor: string | undefined;
+        let pageCount = 0;
+        do {
+          pageCount += 1;
+          expect(pageCount).toBeLessThanOrEqual(10);
+          const page = await adapter.listCustomersPage('tnt_1', { limit: 17, cursor });
+          collected.push(...page.customers.map((c) => c.id));
+          collectedCustomers.push(...page.customers);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+
+        expect(collected).toHaveLength(125);
+        expect(new Set(collected).size).toBe(125);
+
+        for (let i = 1; i < collectedCustomers.length; i += 1) {
+          const prev = collectedCustomers[i - 1];
+          const curr = collectedCustomers[i];
+          if (!prev || !curr) {
+            throw new Error('Expected collected customers');
+          }
+          const prevMs = Date.parse(prev.updatedAt);
+          const currMs = Date.parse(curr.updatedAt);
+          expect(prevMs).toBeGreaterThanOrEqual(currMs);
+          if (prevMs === currMs) {
+            expect(prev.id > curr.id).toBe(true);
+          }
+        }
+
+        await expect(
+          adapter.listCustomersPage('tnt_1', { cursor: '%%%bad-cursor%%%' }),
+        ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('searches customers case-insensitively by displayName, email, phone, id, and linked identity email', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-24T16:00:00.000Z';
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_alpha_01',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Alex Rivera',
+            email: 'alex.primary@example.com',
+            phone: '+1-415-555-0142',
+          },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_vip_98765',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Jordan Chen',
+          },
+          identities: [
+            {
+              provider: 'google',
+              subject: 'google|jordan',
+              email: 'Jordan.SSO@Enterprise.io',
+              emailVerified: true,
+              linkedAt: ts,
+            },
+          ],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_1', {
+          id: 'cust_unmatched',
+          tenantId: 'tnt_1',
+          status: 'active',
+          profile: {
+            displayName: 'Taylor Swiftly',
+            email: 'taylor@other.org',
+            phone: '+1-212-555-0100',
+          },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await adapter.saveCustomer('tnt_2', {
+          id: 'cust_other_rivera',
+          tenantId: 'tnt_2',
+          status: 'active',
+          profile: { displayName: 'Alex Rivera Other Tenant' },
+          identities: [],
+          attributes: {},
+          paymentCustomers: {},
+          savedAddresses: [],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'rivera' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'ALEX.PRIMARY' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: '555-0142' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_alpha_01']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'VIP_987' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_vip_98765']);
+
+        expect(
+          (
+            await adapter.listCustomersPage('tnt_1', { query: 'jordan.sso@enterprise' })
+          ).customers.map((c) => c.id),
+        ).toEqual(['cust_vip_98765']);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('escapes %, _, and \\ wildcards literally in customer query search', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-24T17:00:00.000Z';
+        const seed = async (id: string, displayName: string, identityEmail?: string) => {
+          await adapter.saveCustomer('tnt_1', {
+            id,
+            tenantId: 'tnt_1',
+            status: 'active',
+            profile: { displayName },
+            identities: identityEmail
+              ? [
+                  {
+                    provider: 'oidc',
+                    subject: `sub_${id}`,
+                    email: identityEmail,
+                    linkedAt: ts,
+                  },
+                ]
+              : [],
+            attributes: {},
+            paymentCustomers: {},
+            savedAddresses: [],
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        };
+
+        await seed('cust_pct_literal', 'Coupon 100% Off');
+        await seed('cust_pct_decoy', 'Coupon 1000 Off');
+        await seed('cust_under_literal', 'Tag foo_bar user');
+        await seed('cust_under_decoy', 'Tag fooxbar user');
+        await seed('cust_slash_literal', 'Path a\\b corp');
+        await seed('cust_slash_decoy', 'Path ab corp');
+        await seed('cust_ident_pct', 'Identity User', 'promo+100%@example.com');
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: '100%' })).customers
+            .map((c) => c.id)
+            .sort(),
+        ).toEqual(['cust_ident_pct', 'cust_pct_literal']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'foo_bar' })).customers.map(
+            (c) => c.id,
+          ),
+        ).toEqual(['cust_under_literal']);
+
+        expect(
+          (await adapter.listCustomersPage('tnt_1', { query: 'a\\b' })).customers.map((c) => c.id),
+        ).toEqual(['cust_slash_literal']);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -554,10 +1129,39 @@ describe('bootstrapKinetikSchema', () => {
       await bootstrapKinetikSchema(db);
 
       const adapter = new PostgresStorageAdapter({ db });
-      expect((await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' })).version).toBe(4);
+      expect(
+        (await adapter.saveWorkflow('tnt_1', { ...old, name: 'New' }, { expectedVersion: 3 }))
+          .version,
+      ).toBe(4);
       expect(await adapter.getWorkflowVersion('tnt_1', old.id, 3)).toEqual(old);
-      expect((await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' })).version).toBe(6);
+      expect(
+        (await adapter.saveRuleSet('tnt_1', { ...oldRules, name: 'New' }, { expectedVersion: 5 }))
+          .version,
+      ).toBe(6);
       expect(await adapter.getRuleSetVersion('tnt_1', oldRules.id, 5)).toEqual(oldRules);
+
+      // Legacy product JSONB missing `version` is treated as version 1
+      const { version: _v, ...legacyProductDef } = sampleProductA;
+      await db.insert(kinetikSchema.kinetikProducts).values({
+        tenantId: 'tnt_1',
+        id: sampleProductA.id,
+        slug: sampleProductA.slug,
+        active: true,
+        definition: legacyProductDef as Product,
+      });
+      await expect(
+        adapter.saveProduct(
+          'tnt_1',
+          { ...sampleProductA, name: 'Bad Expect' },
+          { expectedVersion: 2 },
+        ),
+      ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+      const upgraded = await adapter.saveProduct(
+        'tnt_1',
+        { ...sampleProductA, name: 'Upgraded' },
+        { expectedVersion: 1 },
+      );
+      expect(upgraded.version).toBe(2);
     } finally {
       await client.close();
     }
@@ -778,6 +1382,7 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         tenantId: 'tnt_1',
         slug: 'room-1',
         name: 'Room 1',
+        version: 1,
         archetype: 'time_slot_resource',
         baseCurrency: 'USD',
         defaultRuleSetId: 'rs_1',
@@ -854,6 +1459,137 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         }),
       ]);
       expect([s1.status, s2.status].sort()).toEqual([201, 409]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('filters sessions by dueTimeoutBefore using state_timeout_at index', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const base: CheckoutSession = {
+        id: 'sess_idx_1',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        currentState: 'PreAuthHold',
+        status: 'active',
+        context: {},
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-24T10:00:00.000Z',
+        updatedAt: '2026-12-24T10:00:00.000Z',
+      };
+
+      await storage.saveSession('tnt_1', {
+        ...base,
+        id: 'sess_idx_due',
+        stateEnteredAt: '2026-12-24T10:00:00.000Z',
+        stateTimeoutAt: '2026-12-24T10:03:00.000Z',
+      });
+      await storage.saveSession('tnt_1', {
+        ...base,
+        id: 'sess_idx_future',
+        stateEnteredAt: '2026-12-24T10:00:00.000Z',
+        stateTimeoutAt: '2026-12-24T10:30:00.000Z',
+      });
+
+      const idxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_sessions' AND indexname = 'kinetik_sessions_timeout_idx'`,
+      );
+      expect(idxRes.rows).toHaveLength(1);
+      expect(idxRes.rows[0]?.indexdef).toContain('state_timeout_at IS NOT NULL');
+
+      const keysetIdxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_sessions' AND indexname = 'kinetik_sessions_tenant_updated_id_idx'`,
+      );
+      expect(keysetIdxRes.rows).toHaveLength(1);
+      expect(keysetIdxRes.rows[0]?.indexdef).toContain('(tenant_id, updated_at DESC, id DESC)');
+
+      const custKeysetIdxRes = await db.execute<{ indexname: string; indexdef: string }>(
+        sql`SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'kinetik_customers' AND indexname = 'kinetik_customers_tenant_updated_id_idx'`,
+      );
+      expect(custKeysetIdxRes.rows).toHaveLength(1);
+      expect(custKeysetIdxRes.rows[0]?.indexdef).toContain('(tenant_id, updated_at DESC, id DESC)');
+
+      const due = await storage.listSessions('tnt_1', {
+        dueTimeoutBefore: '2026-12-24T10:05:00.000Z',
+      });
+      expect(due.map((s) => s.id)).toEqual(['sess_idx_due']);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('handles JSON null identities safely during customer query search without scalar crash', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    await bootstrapKinetikSchema(db);
+
+    try {
+      const storage = new PostgresStorageAdapter({ db });
+      const ts = '2026-12-25T00:00:00.000Z';
+
+      // Insert a legacy/malformed customer row whose JSONB payload has `"identities": null`
+      await db.execute(
+        sql`INSERT INTO kinetik_customers (tenant_id, id, status, email, payload, created_at, updated_at)
+            VALUES (
+              'tnt_1',
+              'cust_null_identities',
+              'active',
+              'nullid@example.com',
+              ${JSON.stringify({
+                id: 'cust_null_identities',
+                tenantId: 'tnt_1',
+                status: 'active',
+                profile: { displayName: 'Null Identities User', email: 'nullid@example.com' },
+                identities: null,
+                attributes: {},
+                paymentCustomers: {},
+                savedAddresses: [],
+                createdAt: ts,
+                updatedAt: ts,
+              })}::jsonb,
+              ${ts}::timestamptz,
+              ${ts}::timestamptz
+            )`,
+      );
+
+      await storage.saveCustomer('tnt_1', {
+        id: 'cust_valid_identities',
+        tenantId: 'tnt_1',
+        status: 'active',
+        profile: { displayName: 'Casey Valid' },
+        identities: [
+          {
+            provider: 'oidc',
+            subject: 'sub_casey',
+            email: 'casey.sso@example.com',
+            emailVerified: true,
+            linkedAt: ts,
+          },
+        ],
+        attributes: {},
+        paymentCustomers: {},
+        savedAddresses: [],
+        createdAt: ts,
+        updatedAt: ts,
+      });
+
+      const unmatchedPage = await storage.listCustomersPage('tnt_1', {
+        query: 'casey.sso@example.com',
+      });
+      expect(unmatchedPage.customers.map((c) => c.id)).toEqual(['cust_valid_identities']);
+
+      const matchedNullRow = await storage.listCustomers('tnt_1', {
+        query: 'Null Identities',
+      });
+      expect(matchedNullRow.map((c) => c.id)).toEqual(['cust_null_identities']);
     } finally {
       await client.close();
     }

@@ -39,11 +39,11 @@ describe('@maetek/kinetik-customer-app', () => {
     // Start Checkout -> enters Quote (payment_authorization)
     fireEvent.click(screen.getByRole('button', { name: 'Start Checkout' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Authorize payment' })).toBeTruthy();
     });
 
     // Authorize payment -> advances to custom radar view (PreAuthHold)
-    fireEvent.click(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize payment' }));
     await waitFor(() => {
       expect(screen.getByTestId('radar-view').textContent).toContain('PreAuthHold');
     });
@@ -128,7 +128,7 @@ describe('@maetek/kinetik-customer-app', () => {
     // Start checkout, return to booking, and reopen from Trip History
     fireEvent.click(screen.getByRole('button', { name: 'Start Checkout' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Authorize payment' })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Book Another Ride' }));
@@ -143,7 +143,7 @@ describe('@maetek/kinetik-customer-app', () => {
       }),
     );
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'AUTHORIZE_PAYMENT' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Authorize payment' })).toBeTruthy();
     });
   });
 });

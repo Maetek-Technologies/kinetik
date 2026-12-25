@@ -13,7 +13,7 @@ export const CustomerIdentitySchema = z
     email: z.string().email().optional(),
     emailVerified: z.boolean().optional(),
     linkedAt: z.string().datetime({ offset: true }),
-    metadata: z.record(z.unknown()).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 export type CustomerIdentity = z.infer<typeof CustomerIdentitySchema>;
@@ -25,7 +25,7 @@ export const SavedAddressSchema = z
     formattedAddress: z.string().min(1).optional(),
     coordinates: GeoPointSchema.optional(),
     isDefault: z.boolean().optional(),
-    metadata: z.record(z.unknown()).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 export type SavedAddress = z.infer<typeof SavedAddressSchema>;
@@ -47,8 +47,8 @@ export const CustomerSchema = z
     status: CustomerStatusSchema.default('active'),
     profile: CustomerProfileSchema.default({}),
     identities: z.array(CustomerIdentitySchema).default([]),
-    attributes: z.record(z.unknown()).default({}),
-    paymentCustomers: z.record(z.string().min(1)).default({}),
+    attributes: z.record(z.string(), z.unknown()).default({}),
+    paymentCustomers: z.record(z.string(), z.string().min(1)).default({}),
     savedAddresses: z.array(SavedAddressSchema).default([]),
     createdAt: z.string().datetime({ offset: true }),
     updatedAt: z.string().datetime({ offset: true }),

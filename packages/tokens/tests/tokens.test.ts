@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   BRAND_PALETTE,
   BRAND_SUBMARKS,
+  KINETIK_TARGET_PRESETS,
   KINETIK_TOKENS,
   KINETIK_W3C_TOKENS,
+  computeContrastRatio,
   emitComposeTokens,
   emitCssVariables,
   emitSwiftUiTokens,
@@ -66,6 +68,14 @@ describe('@maetek/kinetik-tokens', () => {
     expect(css).toContain('--kinetik-control-min-height: 48px;');
 
     const rootOnly = emitCssVariables({ includeDarkTheme: false, includeTargets: false });
+    expect(rootOnly).toContain('--kinetik-color-brand-primary: #0052FF;');
+    expect(rootOnly).toContain('--kinetik-color-brand-foreground: #F8FAFC;');
+    expect(
+      computeContrastRatio(
+        KINETIK_TOKENS.color.brand.foreground,
+        KINETIK_TOKENS.color.brand.primary,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
     expect(rootOnly).not.toContain('[data-kinetik-theme="dark"]');
     expect(rootOnly).not.toContain('[data-kinetik-target="mobile"]');
   });
@@ -104,5 +114,33 @@ describe('@maetek/kinetik-tokens', () => {
     expect(ansi).toContain('38;2;123;44;191m■');
     expect(ansi).toContain('Kinetik CLI');
     expect(renderAnsiBadge('desktop', 'Build', { color: false })).toBe('[kinetik:desktop] Build');
+  });
+
+  it('guarantees WCAG AA >= 4.5:1 contrast ratio between accentHex and brandForegroundHex for web, desktop, and mobile', () => {
+    expect(computeContrastRatio('#000000', '#FFFFFF')).toBeCloseTo(21, 2);
+    expect(computeContrastRatio('#000', '#fff')).toBeCloseTo(21, 2);
+    expect(computeContrastRatio('#FFFFFF', '#FFFFFF')).toBeCloseTo(1, 5);
+    expect(() => computeContrastRatio('not-a-hex', '#FFFFFF')).toThrow(/Invalid hex color/);
+
+    expect(KINETIK_TARGET_PRESETS.web.brandForegroundHex).toBe('#0F172A');
+    expect(KINETIK_TARGET_PRESETS.desktop.brandForegroundHex).toBe('#F8FAFC');
+    expect(KINETIK_TARGET_PRESETS.mobile.brandForegroundHex).toBe('#0F172A');
+
+    for (const target of ['web', 'desktop', 'mobile'] as const) {
+      const preset = KINETIK_TARGET_PRESETS[target];
+      const ratio = computeContrastRatio(preset.brandForegroundHex, preset.accentHex);
+      expect(ratio).toBeGreaterThanOrEqual(4.5);
+    }
+
+    expect(
+      computeContrastRatio(
+        KINETIK_TOKENS.color.status.errorForeground,
+        KINETIK_TOKENS.color.status.error,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const css = emitCssVariables();
+    expect(css).toContain('--kinetik-color-brand-foreground: #0F172A;');
+    expect(css).toContain('--kinetik-color-brand-foreground: #F8FAFC;');
   });
 });

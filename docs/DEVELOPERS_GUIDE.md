@@ -170,6 +170,7 @@ await admin.admin.upsertProduct({
   tenantId: 'tnt_demo',
   slug: 'day-pass',
   name: 'Coworking Day Pass',
+  version: 1,
   archetype: 'digital',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_pass',
@@ -363,21 +364,27 @@ export interface KinetikServerConfig {
       request: Request,
     ) => Promise<KinetikAuthContext | null> | KinetikAuthContext | null;
   };
+  cors?: boolean | { origins?: '*' | readonly string[] };
+  publicEstimates?: boolean | { defaultTenantId?: string }; // Default: true (POST /v1/quotes/estimate)
   now?: () => string;                     // Injectable ISO clock for tests
   generateId?: (prefix: string) => string; // Injectable ID generator
   defaultQuoteTtlSeconds?: number;        // Default: 900 (15 minutes)
   customEffectHandlers?: Record<string, CustomEffectHandler>;
   resolvePricingContext?: PricingContextResolver; // Computes metrics, environment & customer facts
   allowClientPricingContext?: boolean;    // Simulators and tests only. Default: false
-  authorizeSession?: (request) => boolean | Promise<boolean>; // Narrows session access further
+  operatorSessionAccess?: 'assigned_only' | 'tenant_wide'; // Default: 'assigned_only'
+  authorizeSession?: (
+    request: SessionAuthorizationRequest,
+  ) => boolean | Promise<boolean>;         // Narrows session access further
   transitionLeaseSeconds?: number;        // Default: 120
   inventoryReservationTtlSeconds?: number; // Default: 900
+  sseKeepAliveMs?: number;                // Default: 15_000 (0 disables)
 }
 ```
 
 ### Trust Model
 
-- **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. Operators can access every session in the tenant unless `authorizeSession` narrows that, for example to the assigned driver.
+- **Customers own their sessions.** A customer can only use sessions and quotes created for them; others return `404`. By default (`operatorSessionAccess: 'assigned_only'`), operators can only access sessions assigned to their `userId` (`session.operatorId`) or unassigned sessions in a state offering an `operator`-permitted `ASSIGN_OPERATOR` transition (live telemetry additionally requires assignment); set `operatorSessionAccess: 'tenant_wide'` to opt into tenant-wide operator access, and use `authorizeSession` to narrow session access further.
 - **Customers cannot set prices.** They are limited to the product's default ruleset and workflow, and cannot extend the quote TTL. `metrics`, `environment` and `customer` facts come from `resolvePricingContext`. Without a resolver, sending them returns `403 UNTRUSTED_PRICING_INPUT`. Product `inputs` and `metadata` are still customer-controlled, so do not base a discount on them alone.
 - **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@maetek/kinetik-core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
 
@@ -398,11 +405,11 @@ const kinetik = createKinetikServer({
 
 A checkout finishes on the workflow version it started with (`session.workflowVersion`). `RECALCULATE_FINAL_QUOTE` uses the ruleset version the customer was quoted under (`quote.ruleSetVersion`). Publishing a change only affects new checkouts and new quotes.
 
-- **Changed content always gets a new version**, even if you publish it with the same `version` number. The response contains the final number. A higher number of your own is kept.
-- **Publishing the same content again changes nothing**, so you can seed workflows and rulesets every time your server starts.
-- **To undo a change,** publish the old definition again. It becomes the newest version.
-- **A fix does not reach checkouts that have already started.** They follow the old version until they end.
-- **Products are not versioned.** If your pricing rules have conditions on `product` fields, changing the product can still change a final price. Conditions on the time use the time of the recalculation.
+- **Changed content gets a new version**, and admin definition saves (`POST /v1/admin/products`, `POST /v1/admin/rulesets`, `POST /v1/admin/workflows`) return `ETag: "<version>"` and enforce optimistic concurrency via `If-Match: "<expectedVersion>"` (or `"0"` for create-only) / `expectedVersion` (returning `409 VERSION_CONFLICT` on stale updates unless `allowAutoIncrement: true`).
+- **Publishing the same content again changes nothing**, so you can seed products, workflows, and rulesets every time your server starts.
+- **Historical versions remain inspectable** via `GET /v1/admin/rulesets/:ruleSetId/versions[/:version]` and `GET /v1/admin/workflows/:workflowId/versions[/:version]`. To undo a change, publish the old definition again so it becomes the newest version.
+- **A fix does not reach checkouts that have already started.** They follow their pinned `workflowVersion` and `ruleSetVersion` until they end.
+- **Product versions use optimistic concurrency without session pinning.** `Product.version` protects concurrent admin edits, while pricing conditions on `product` fields read the latest product record (and conditions on time use the time of recalculation).
 
 ### Resuming Interrupted Payments Safely
 
@@ -411,7 +418,7 @@ Before running effects, the server claims the session with a compare-and-swap wr
 - **Certain failure** (for example a declined card) with nothing else done: the session returns to its previous state and accepts any event.
 - **Unknown outcome** (timeout, provider error, crash) or a failure after an earlier payment effect succeeded: the session only accepts a retry of the same event, which continues from the unfinished effect. Other events return `409 TRANSITION_PENDING`. After a crash, the retry is possible once `transitionLeaseSeconds` has passed.
 
-To recover stuck transitions across a tenant without waiting for a client retry, run `kinetik.reconcile(tenantId, { dryRun: false })`, hit `POST /v1/admin/reconciliation/run` (or `GET /v1/admin/reconciliation` for a dry-run report), or schedule `kinetik reconcile --url <api> --token <admin>`. Payment webhooks also resume unfinished transitions. Because provider idempotency keys expire (Stripe keeps them for at least 24 hours), the reconciler only auto-resumes pending transitions younger than `maxAutoResumeAgeHours` (default `20` hours) and flags older ones as `requires_manual_reconciliation`. It also reports active payment holds approaching expiry (`holdWarningHours`, default `120` hours) and captured sessions with a positive `paymentShortfallMinor`.
+To recover stuck transitions and fire due declarative state timeouts (`system:timeout`) across a tenant, run `kinetik.sweep(tenantId)` / `POST /v1/admin/sweep` (or configure periodic `sweeper` with `kinetik.startSweeper()`), or run reconciliation alone via `kinetik.reconcile(tenantId, { dryRun: false })`, `POST /v1/admin/reconciliation/run` (`GET /v1/admin/reconciliation` for a dry-run report), or `kinetik reconcile --url <api> --token <admin>`. Payment webhooks also resume unfinished transitions. Because provider idempotency keys expire (Stripe keeps them for at least 24 hours), the reconciler only auto-resumes pending transitions younger than `maxAutoResumeAgeHours` (default `20` hours) and flags older ones as `requires_manual_reconciliation`. It also reports active payment holds approaching expiry (`holdWarningHours`, default `120` hours) and captured sessions with a positive `paymentShortfallMinor`.
 
 Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetikError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 
@@ -470,7 +477,7 @@ Kinetik models customers independently from any single Identity Provider so acco
 - **Canonical records (`@maetek/kinetik-core`):** `CustomerSchema` (`profile`, `status`, `attributes`, `paymentCustomers`, `savedAddresses`, `identities`) backed by `kinetik_customers` and `kinetik_customer_identities` (`PRIMARY KEY (tenant_id, provider, subject)`).
 - **Web Crypto OIDC/JWKS (`@maetek/kinetik-server`):** `createOidcJwksVerifier()` verifies `RS256`/`ES256` JWTs via `globalThis.crypto.subtle` with zero external dependencies and JWKS caching + key-rotation refresh. Compose multiple providers with `createMultiIdpAuth({ storage, providers })` to JIT-provision and resolve `(provider, subject) → customerId`.
 - **Automatic hydration & PSP forwarding:** Stored `customer.attributes` hydrate `customer.*` facts inside `POST /v1/quotes` without trusting client inputs, and `paymentCustomers.stripe` is forwarded as `paymentCustomerId` to `PaymentAdapter.createHold()` / `capture()`.
-- **HTTP & SDK APIs:** Self-service `GET/PATCH /v1/customers/me` (`profile` & `savedAddresses` only; blocks `attributes`, `status`, `paymentCustomers`, `identities` with `403 FORBIDDEN_FIELD`), admin `GET/POST/PATCH /v1/admin/customers` and `POST/DELETE /v1/admin/customers/:id/identities`, `client.getMe()` / `client.updateMe()`, and React `useCustomer()`.
+- **HTTP & SDK APIs:** Self-service `GET/PATCH /v1/customers/me` (`profile` & `savedAddresses` only; blocks `attributes`, `status`, `paymentCustomers`, `identities` with `403 FORBIDDEN_FIELD`) and `POST /v1/customers/me/payment-customer` (`client.ensurePaymentCustomer()`), admin `GET/POST/PATCH /v1/admin/customers` (`?status=&email=&provider=&query=&limit=&cursor=`), `POST/DELETE /v1/admin/customers/:id/identities`, and `POST /v1/admin/customers/:customerId/payment-customer` (`client.admin.ensurePaymentCustomer(customerId)`), `client.getMe()` / `client.updateMe()`, and React `useCustomer()`.
 
 ```ts
 import {
@@ -538,36 +545,46 @@ Then reserve before paying in the workflow. For most shops this is enough:
 
 ### REST & SSE Endpoint Reference
 
-All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` require authentication. If `X-Kinetik-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
+All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `publicEstimates` is enabled, the default), and `POST /v1/webhooks/payments` require authentication. If `X-Kinetik-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
 
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/v1/health` | Public | Health check returning `{ status: 'ok', timestamp }` |
-| `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` |
+| `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` (supports `If-Match` / `expectedVersion`, returns `ETag`) |
 | `GET` | `/v1/admin/products?activeOnly=true` | `admin` | List tenant products |
-| `POST` | `/v1/admin/rulesets` | `admin` | Publish a `RuleSet`; changed content gets a new version |
+| `POST` | `/v1/admin/rulesets` | `admin` | Publish a `RuleSet` (supports `If-Match` / `expectedVersion`, returns `ETag`) |
 | `GET` | `/v1/admin/rulesets` | `admin` | List the latest version of each ruleset |
-| `POST` | `/v1/admin/workflows` | `admin` | Publish a `CheckoutWorkflow`; changed content gets a new version |
+| `GET` | `/v1/admin/rulesets/:ruleSetId/versions` | `admin` | List immutable version history of a ruleset (newest first) |
+| `GET` | `/v1/admin/rulesets/:ruleSetId/versions/:version` | `admin` | Fetch a specific historical ruleset version (returns `ETag`) |
+| `POST` | `/v1/admin/workflows` | `admin` | Publish a `CheckoutWorkflow` (supports `If-Match` / `expectedVersion`, returns `ETag`) |
 | `GET` | `/v1/admin/workflows` | `admin` | List the latest version of each workflow |
+| `GET` | `/v1/admin/workflows/:workflowId/versions` | `admin` | List immutable version history of a workflow (newest first) |
+| `GET` | `/v1/admin/workflows/:workflowId/versions/:version` | `admin` | Fetch a specific historical workflow version (returns `ETag`) |
 | `GET` | `/v1/admin/inventory` | `admin` | List stock levels |
 | `GET` | `/v1/admin/inventory/:sku` | `admin` | Get one stock level |
 | `PUT` | `/v1/admin/inventory/:sku` | `admin` | Set on-hand stock (`{ onHand }`) |
 | `POST` | `/v1/admin/inventory/:sku/adjust` | `admin` | Add or remove stock (`{ delta }`; not idempotent) |
 | `GET` | `/v1/admin/reconciliation` | `admin` | Dry-run reconciliation report (stuck pending transitions, expiring holds, shortfalls) |
 | `POST` | `/v1/admin/reconciliation/run` | `admin` | Safely resume eligible stuck transitions inside `maxAutoResumeAgeHours` and return report |
+| `POST` | `/v1/admin/sweep` | `admin` | Unified tenant sweep: fire due declarative state timeouts (`system:timeout`) and run interrupted-payment reconciliation |
 | `POST` | `/v1/admin/sessions/:sessionId/replay` | `admin` | Deterministically replay a session's pinned quote/metered pricing and optionally diff against a candidate ruleset |
+| `GET` | `/v1/admin/events/stream` | `admin`/`system` | Tenant-wide SSE stream across all sessions (`?types=session.transitioned,payment.updated,...`) |
 | `GET` | `/v1/customers/me` | Any auth | Get authenticated customer profile (JIT-creates record for `customer` role if missing) |
 | `PATCH` | `/v1/customers/me` | Any auth | Update `profile` and `savedAddresses` (`403 FORBIDDEN_FIELD` for server-managed fields) |
-| `GET` | `/v1/admin/customers` | `admin` | List tenant customers (`?status=&email=&provider=&limit=`) |
+| `POST` | `/v1/customers/me/payment-customer` | Any auth | Ensure and persist a PSP customer record (`paymentCustomers.<provider>`) for the current customer |
+| `GET` | `/v1/admin/customers` | `admin` | List/search tenant customers (`?status=&email=&provider=&query=&limit=&cursor=`) returning `{ customers, nextCursor }` |
 | `POST` | `/v1/admin/customers` | `admin` | Create or replace a canonical `Customer` record |
 | `GET` | `/v1/admin/customers/:customerId` | `admin` | Get a `Customer` by ID |
 | `PATCH` | `/v1/admin/customers/:customerId` | `admin` | Update `status`, `profile`, `attributes`, `paymentCustomers`, or `savedAddresses` |
 | `POST` | `/v1/admin/customers/:customerId/identities` | `admin` | Link an external `(provider, subject)` identity (`409 IDENTITY_CONFLICT` if taken) |
 | `DELETE` | `/v1/admin/customers/:customerId/identities/:provider/:subject` | `admin` | Unlink an external identity from a customer |
-| `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow |
+| `POST` | `/v1/admin/customers/:customerId/payment-customer` | `admin` | Ensure and persist a PSP customer record for a specific customer |
+| `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow (`?slotStart=<iso>` for time-slot availability) |
+| `POST` | `/v1/quotes/estimate` | Public (opt-out) | Stateless anonymous pricing estimate without persisting a quote (`X-Kinetik-Tenant` or `body.tenantId`) |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
+| `GET` | `/v1/quotes/:quoteId` | Any auth | Retrieve a stored quote (owning customer, authorized session operator, or `admin`/`system`) |
 | `POST` | `/v1/checkout/sessions` | Any auth | Create session from `quoteId` or `productId` (supports `Idempotency-Key`, checks `QUOTE_EXPIRED`) |
-| `GET` | `/v1/checkout/sessions` | Any auth | List tenant-scoped sessions (`?state=&status=&customerId=&operatorId=&limit=`; customers pinned to own `userId`) |
+| `GET` | `/v1/checkout/sessions` | Any auth | List tenant-scoped sessions (`?state=&status=&customerId=&operatorId=&limit=&cursor=`; returns `{ sessions, nextCursor }`, customers pinned to own `userId`) |
 | `GET` | `/v1/checkout/sessions/:sessionId` | Any auth | Get current session, `currentStep`, `availableTransitions`, and `pendingPayment` |
 | `GET` | `/v1/checkout/sessions/:sessionId/audit` | Any auth | Export canonical quote-vs-charge audit record with SHA-256 digest and optional HMAC-SHA256 signature |
 | `POST` | `/v1/checkout/sessions/:sessionId/payment/confirm` | Any auth | Finish a payment after the customer authenticated it |
@@ -580,12 +597,12 @@ All `/v1/*` routes except `GET /v1/health` and `POST /v1/webhooks/payments` requ
 
 - **Success:** `{ ok: true, data: T }`
 - **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
-  - `400` invalid JSON / missing required field / `INVALID_QUERY`
+  - `400` invalid JSON / missing required field / `INVALID_QUERY` / `INVALID_CURSOR` / `INVALID_HEADER`
   - `401` `UNAUTHORIZED`
   - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED` / `PAYMENT_INCREMENT_UNAVAILABLE` / `PAYMENT_INCREMENT_DECLINED`
   - `403` `ADMIN_REQUIRED` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED` / `CUSTOMER_SUSPENDED` / `FORBIDDEN_FIELD`
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
-  - `409` `DUPLICATE_SLUG` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT`
+  - `409` `DUPLICATE_SLUG` / `VERSION_CONFLICT` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT` / `OPERATOR_ALREADY_ASSIGNED`
   - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event)
 
@@ -727,9 +744,9 @@ await subscription.done;
 
 `createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
 
-Use `client.listSessions({ state: 'PreAuthHold', status: 'active' })` for operator dispatch queues or `client.listSessions()` for customer trip history, and `useCheckoutSessions({ state, status, pollIntervalMs })` from `@maetek/kinetik-react` inside React apps.
+Use `client.listSessions({ state: 'PreAuthHold', status: 'active', cursor })` for operator dispatch queues or `client.listSessions()` for customer trip history, `client.estimateQuote(...)` (or `useQuote(..., { estimateOnly: true })`) for anonymous price previews, `client.subscribeTenantEvents({ onEvent, types })` for admin live monitoring, and `useCheckoutSessions({ state, status, pollIntervalMs })` from `@maetek/kinetik-react` inside React apps.
 
-For customer profiles and saved addresses, use `client.getMe()` / `client.updateMe({ profile, savedAddresses })`, admin identity linking via `client.admin.linkCustomerIdentity(customerId, { provider, subject })`, and `useCustomer()` from `@maetek/kinetik-react`.
+For customer profiles, PSP customer provisioning, and saved addresses, use `client.getMe()` / `client.updateMe({ profile, savedAddresses })` / `client.ensurePaymentCustomer()`, admin search & identity linking via `client.admin.listCustomers({ query, cursor })` and `client.admin.linkCustomerIdentity(customerId, { provider, subject })`, and `useCustomer()` from `@maetek/kinetik-react`.
 
 ### B. `@maetek/kinetik-react` & `@maetek/kinetik-ui`
 
@@ -1009,17 +1026,28 @@ Reference the handler inside your workflow's `CANCEL` transition with `effects: 
 Handle cards that require strong customer authentication (SCA / 3-D Secure) without losing session state or duplicating charges.
 
 1. Configure `webhookSecret` on `StripePaymentAdapter` so Stripe can notify `/v1/webhooks/payments` once the customer finishes authenticating.
-2. When `dispatchEvent('AUTHORIZE_PAYMENT', ...)` returns HTTP `402` with `code: 'PAYMENT_ACTION_REQUIRED'`, read `pendingPayment.clientSecret` from `GET /v1/checkout/sessions/:id` (only the owning customer ever receives `clientSecret`; it is never persisted or logged).
-3. Complete the challenge client-side with Stripe.js, or abandon it to let the customer try another card:
+2. When `client.dispatchEvent(sessionId, { event: 'AUTHORIZE_PAYMENT', payload: { paymentMethodId } })` rejects with HTTP `402` (`code: 'PAYMENT_ACTION_REQUIRED'`), read `pendingPayment.clientSecret` from `GET /v1/checkout/sessions/:id` (only the owning customer ever receives `clientSecret`; it is never persisted or logged).
+3. Complete the challenge client-side with Stripe.js and finalize via `client.confirmPayment(sessionId)` (even when authentication fails, so the failed hold is cleared). To abandon an untouched challenge and try another card or cancel, simply dispatch the next event (`{ event: 'AUTHORIZE_PAYMENT', payload: { paymentMethodId: otherCardId } }` or `{ event: 'CANCEL' }`) — the server cancels the waiting `PaymentIntent` automatically before applying the new transition:
 
 ```ts
+import { KinetikClientError, type KinetikClient } from '@maetek/kinetik-client';
 import { loadStripe } from '@stripe/stripe-js';
 
-async function authorizeWith3ds(client: KinetikClient, sessionId: string, paymentMethodId: string) {
+async function authorizeWith3ds(
+  client: KinetikClient,
+  sessionId: string,
+  paymentMethodId: string,
+) {
   try {
-    return await client.dispatchEvent(sessionId, 'AUTHORIZE_PAYMENT', { paymentMethodId });
+    const dispatched = await client.dispatchEvent(sessionId, {
+      event: 'AUTHORIZE_PAYMENT',
+      payload: { paymentMethodId },
+    });
+    return dispatched.session;
   } catch (err) {
-    if (err.code !== 'PAYMENT_ACTION_REQUIRED') throw err;
+    if (!(err instanceof KinetikClientError) || err.code !== 'PAYMENT_ACTION_REQUIRED') {
+      throw err;
+    }
 
     const { pendingPayment } = await client.getSession(sessionId);
     if (!pendingPayment?.clientSecret) throw err;
@@ -1028,13 +1056,14 @@ async function authorizeWith3ds(client: KinetikClient, sessionId: string, paymen
     const result = await stripe!.handleNextAction({ clientSecret: pendingPayment.clientSecret });
 
     if (result.error) {
-      // Cancels the unauthenticated PaymentIntent and clears the pending journal
-      await client.abandonPendingPayment(sessionId);
-      throw result.error;
+      // Confirming after a failed challenge clears the failed hold so the customer can retry.
+      // (To abandon without running handleNextAction, dispatch CANCEL or another AUTHORIZE_PAYMENT.)
+      await client.confirmPayment(sessionId).catch(() => undefined);
+      throw new Error(result.error.message);
     }
 
-    // Re-read or wait for the /v1/webhooks/payments webhook to resume the transition
-    return client.getSession(sessionId);
+    const confirmed = await client.confirmPayment(sessionId);
+    return confirmed.session;
   }
 }
 ```
@@ -1051,6 +1080,7 @@ const sneakerProduct: PhysicalGood = {
   tenantId: 'tnt_demo',
   slug: 'aero-run-001',
   name: 'Aero Run Sneaker',
+  version: 1,
   archetype: 'physical',
   baseCurrency: 'USD',
   defaultRuleSetId: 'rs_retail',
@@ -1138,7 +1168,7 @@ export default function CheckoutPage() {
 }
 
 function QuoteSummary() {
-  const { quote } = useQuote({ productSlug: 'day-pass', quantity: 1 });
+  const { quote } = useQuote('day-pass', {}, { quantity: 1 });
   return <pre>{JSON.stringify(quote, null, 2)}</pre>;
 }
 ```
@@ -1203,22 +1233,22 @@ For self-hosting Docker images, environment variables, Traefik routing, and oper
 kinetik init --json
 kinetik tokens build --out generated/tokens --json
 kinetik generate screen trip-history --targets web,desktop,mobile --json
-kinetik validate --json
+kinetik validate --strict --json
 kinetik simulate --input sim.json --json
 kinetik simulate --input chaos.json --chaos --json
 kinetik simulate --input scenarios.json --invariants --json
 kinetik simulate --input scenarios.json --candidate rules-v2.json --max-delta-minor 500 --json
 kinetik replay --input replay.json --candidate rules-v2.json --json
 kinetik reconcile --url https://api.example.com --token <admin-token> --dry-run --json
-kinetik mcp   # Stdio JSON-RPC 2.0 MCP server
+kinetik mcp [--api-url https://api.example.com --token <token> --tenant <id>]   # Stdio JSON-RPC 2.0 MCP server
 ```
 
 #### Connecting an MCP Client
 
-Add Kinetik directly to Claude Code:
+Add Kinetik directly to Claude Code (optionally passing `--api-url` / `--token` or setting `KINETIK_API_URL` / `KINETIK_API_TOKEN` / `KINETIK_TENANT_ID` to enable the 4 read-only live session tools):
 
 ```bash
-claude mcp add kinetik -- npx @maetek/kinetik-cli mcp
+claude mcp add kinetik -- npx @maetek/kinetik-cli mcp --api-url http://localhost:4000
 ```
 
 Or configure `.mcp.json` / Cursor / Antigravity / any stdio MCP client:
@@ -1228,27 +1258,36 @@ Or configure `.mcp.json` / Cursor / Antigravity / any stdio MCP client:
   "mcpServers": {
     "kinetik": {
       "command": "npx",
-      "args": ["@maetek/kinetik-cli", "mcp"]
+      "args": ["@maetek/kinetik-cli", "mcp"],
+      "env": {
+        "KINETIK_API_URL": "http://localhost:4000"
+      }
     }
   }
 }
 ```
 
-#### MCP Tools (9)
+> **Security note:** `apiUrl` is configured exclusively on the `kinetik mcp` server process (`--api-url` or `KINETIK_API_URL`) and is never accepted as a per-call tool argument, preventing untrusted prompts from redirecting bearer tokens to arbitrary hosts.
 
-All tool arguments are validated with Zod before execution. Invalid arguments return a tool result with `isError: true` and a clear error listing offending fields so agents can self-correct.
+#### MCP Tools (13)
+
+All tool arguments are validated with Zod before execution. Invalid arguments return a tool result with `isError: true` and a clear error listing offending fields so agents can self-correct. Design-time validation, simulation, replay, and invariant tools accept `*Path` file paths on disk alongside inline JSON objects, and `includeTraces` defaults to `false` on passing workflow/invariant runs to keep token usage compact.
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
 | `kinetik_list_tokens` | `prefix?` | Lists W3C design tokens, CSS custom properties, brand palette, and target presets. |
 | `kinetik_list_components` | `category?` (`provider` \| `adaptive_primitive` \| `commerce_component`) | Returns verified `@maetek/kinetik-ui` component names and real prop keys (compile-time checked against exported component `Props`). |
 | `kinetik_get_archetype_rules` | `target?` (`web` \| `desktop` \| `mobile`) | Returns layout archetype constraints and reference screens. |
-| `kinetik_validate_screen` | `screen` (object) | Validates a screen definition against `@maetek/kinetik-ui/archetypes`. |
-| `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` | Validates any Kinetik JSON document and returns structured error paths. |
-| `kinetik_simulate_pricing` | `product`, `ruleSet`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
-| `kinetik_simulate_workflow` | `product`, `ruleSet`, `cart`, `workflow`, `environment?`, `session?`, `events?` | Runs pricing plus checkout workflow state machine transitions (`workflow` is required). |
-| `kinetik_replay_pricing` | `session`, `quote`, `product`, `pinnedRuleSet`, `candidateRuleSet?` | Re-evaluates a session's stored quote (and metered final quote) against its pinned ruleset to prove zero drift, and optionally diffs against a candidate ruleset. |
-| `kinetik_check_rule_invariants` | `product`, `ruleSet`, `scenarios`, `options?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix. |
+| `kinetik_validate_screen` | `screen` \| `screenPath` | Validates a screen definition inline or from a JSON file against `@maetek/kinetik-ui/archetypes`. |
+| `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` \| `documentPath`, `registeredCustomEffects?` | Validates any Kinetik JSON document (including registered `CUSTOM` workflow effects) and returns structured error paths. |
+| `kinetik_simulate_pricing` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
+| `kinetik_simulate_workflow` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `workflow` \| `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?` | Runs pricing plus checkout workflow state machine transitions (`includeTraces` defaults to `false` on passing runs). |
+| `kinetik_replay_pricing` | `session` \| `sessionPath`, `quote` \| `quotePath`, `product` \| `productPath`, `pinnedRuleSet` \| `pinnedRuleSetPath`, `candidateRuleSet?` \| `candidateRuleSetPath?` | Re-evaluates a session's stored quote (and metered final quote) against its pinned ruleset to prove zero drift, and optionally diffs against a candidate ruleset. |
+| `kinetik_check_rule_invariants` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `scenarios` \| `scenariosPath`, `options?`, `includeTraces?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix (`includeTraces` defaults to `false` on passing scenarios). |
+| `kinetik_live_list_sessions` | `status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `tenantId?` | Lists live checkout sessions from the configured Kinetik API server (strictly read-only). |
+| `kinetik_live_get_session` | `sessionId`, `tenantId?` | Fetches a live checkout session, `currentStep`, `availableTransitions`, `pendingPayment`, quote summary, and payment ledger (strictly read-only). |
+| `kinetik_live_get_session_audit` | `sessionId`, `tenantId?` | Fetches `/v1/checkout/sessions/:id/audit` cryptographic quote-vs-charge audit record (strictly read-only). |
+| `kinetik_live_reconcile_preview` | `maxAutoResumeAgeHours?`, `holdWarningHours?`, `limit?`, `tenantId?` | Previews stuck transitions, expiring holds, and payment shortfalls on the live server with `dryRun: true` enforced (never mutates live state). |
 
 **Simulation input shape example:**
 

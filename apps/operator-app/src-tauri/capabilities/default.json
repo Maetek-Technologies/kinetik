@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Base permissions for the main Kinetik Operator window.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "kinetik:default"]
 }

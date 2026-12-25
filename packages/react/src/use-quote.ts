@@ -6,10 +6,11 @@ import type {
   StoredQuote,
 } from '@maetek/kinetik-core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useKinetikClient } from './context';
+import { useKinetikContext } from './context';
 
 export interface UseQuoteOptions {
   enabled?: boolean;
+  estimateOnly?: boolean;
   debounceMs?: number;
   quantity?: number;
   ruleSetId?: string;
@@ -55,6 +56,7 @@ export function useQuote(
 ): UseQuoteResult {
   const {
     enabled = true,
+    estimateOnly = false,
     debounceMs = 250,
     quantity,
     ruleSetId,
@@ -64,8 +66,9 @@ export function useQuote(
     ttlSeconds,
   } = options;
 
-  const client = useKinetikClient();
+  const { client, tenantId } = useKinetikContext();
   const [quote, setQuote] = useState<StoredQuote | null>(null);
+  const [estimateBreakdown, setEstimateBreakdown] = useState<QuoteResult | null>(null);
   const [rejections, setRejections] = useState<EligibilityRejection[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<Error | null>(null);
@@ -74,6 +77,8 @@ export function useQuote(
   const requestKey = useMemo(
     () =>
       JSON.stringify({
+        estimateOnly,
+        tenantId,
         productSlug,
         ruleSetId,
         quantity,
@@ -83,7 +88,18 @@ export function useQuote(
         environment,
         ttlSeconds,
       }),
-    [productSlug, ruleSetId, quantity, inputs, metrics, promoCodes, environment, ttlSeconds],
+    [
+      estimateOnly,
+      tenantId,
+      productSlug,
+      ruleSetId,
+      quantity,
+      inputs,
+      metrics,
+      promoCodes,
+      environment,
+      ttlSeconds,
+    ],
   );
 
   const activeControllerRef = useRef<AbortController | null>(null);
@@ -94,6 +110,7 @@ export function useQuote(
 
       if (!productSlug || !enabled) {
         setQuote(null);
+        setEstimateBreakdown(null);
         setRejections([]);
         setError(null);
         setIsLoading(false);
@@ -107,6 +124,8 @@ export function useQuote(
 
       try {
         const parsed = JSON.parse(serialized) as {
+          estimateOnly: boolean;
+          tenantId?: string;
           productSlug: string;
           ruleSetId?: string;
           quantity?: number;
@@ -117,15 +136,32 @@ export function useQuote(
           ttlSeconds?: number;
         };
 
-        const response = await client.createQuote(parsed, { signal: controller.signal });
-        if (!controller.signal.aborted) {
-          setQuote(response.quote);
-          setRejections([]);
+        const { estimateOnly: isEstimateOnly, tenantId: ctxTenantId, ...quotePayload } = parsed;
+
+        if (isEstimateOnly) {
+          const { ttlSeconds: _ttlSeconds, ...estimateInput } = quotePayload;
+          const response = await client.estimateQuote(estimateInput, {
+            signal: controller.signal,
+            ...(ctxTenantId ? { headers: { 'X-Kinetik-Tenant': ctxTenantId } } : {}),
+          });
+          if (!controller.signal.aborted) {
+            setQuote(null);
+            setEstimateBreakdown(response.estimate);
+            setRejections([]);
+          }
+        } else {
+          const response = await client.createQuote(quotePayload, { signal: controller.signal });
+          if (!controller.signal.aborted) {
+            setQuote(response.quote);
+            setEstimateBreakdown(null);
+            setRejections([]);
+          }
         }
       } catch (err) {
         if (!controller.signal.aborted && !isAbortError(err)) {
           const parsedRejections = extractRejections(err);
           setQuote(null);
+          setEstimateBreakdown(null);
           setRejections(parsedRejections);
           setError(err instanceof Error ? err : new Error(String(err)));
         }
@@ -141,6 +177,7 @@ export function useQuote(
   useEffect(() => {
     if (!productSlug || !enabled) {
       setQuote(null);
+      setEstimateBreakdown(null);
       setRejections([]);
       setError(null);
       setIsLoading(false);
@@ -162,8 +199,8 @@ export function useQuote(
   }, [runFetch, requestKey]);
 
   return {
-    quote,
-    breakdown: quote?.result ?? null,
+    quote: estimateOnly ? null : quote,
+    breakdown: estimateOnly ? estimateBreakdown : (quote?.result ?? null),
     rejections,
     isLoading,
     error,

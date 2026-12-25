@@ -18,11 +18,26 @@ export const ConditionOperatorSchema = z.enum([
 
 export type ConditionOperator = z.infer<typeof ConditionOperatorSchema>;
 
-export const RuleConditionSchema = z.object({
-  fact: z.string().min(1, 'Condition fact path must be non-empty'),
-  operator: ConditionOperatorSchema,
-  value: z.unknown().optional(),
-});
+export const RuleConditionSchema = z
+  .object({
+    fact: z.string().min(1, 'Condition fact path must be non-empty'),
+    operator: ConditionOperatorSchema,
+    value: z.unknown().optional(),
+    valueFromFact: z.string().min(1, 'Condition valueFromFact path must be non-empty').optional(),
+  })
+  .superRefine((condition, ctx) => {
+    if (
+      condition.operator !== 'exists' &&
+      condition.value === undefined &&
+      condition.valueFromFact === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['value'],
+        message: `Condition for operator "${condition.operator}" must provide either "value" or "valueFromFact"`,
+      });
+    }
+  });
 
 export type RuleCondition = z.infer<typeof RuleConditionSchema>;
 
@@ -122,7 +137,7 @@ export const CommerceRuleSchema = z
 
       if (rule.phase === 'eligibility' && action.type !== 'reject') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'type'],
           message: `Eligibility phase rules may only use "reject" actions, received "${action.type}"`,
         });
@@ -130,7 +145,7 @@ export const CommerceRuleSchema = z
 
       if (rule.phase !== 'eligibility' && action.type === 'reject') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'type'],
           message: `"reject" actions are only allowed in the "eligibility" phase, not "${rule.phase}"`,
         });
@@ -143,7 +158,7 @@ export const CommerceRuleSchema = z
         action.minUnits > action.maxUnits
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['actions', i, 'minUnits'],
           message: `minUnits (${action.minUnits}) cannot be greater than maxUnits (${action.maxUnits})`,
         });
@@ -173,7 +188,7 @@ export const RuleSetSchema = z
       }
       if (seenIds.has(rule.id)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['rules', i, 'id'],
           message: `Duplicate rule id "${rule.id}" in ruleset "${ruleSet.id}"`,
         });

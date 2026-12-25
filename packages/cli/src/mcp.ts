@@ -1,4 +1,8 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { type FetchLike, KinetikClientError, createKinetikClient } from '@maetek/kinetik-client';
+import type { QuoteResult } from '@maetek/kinetik-core';
 import {
   BRAND_PALETTE,
   KINETIK_TARGET_PRESETS,
@@ -43,6 +47,14 @@ export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+}
+
+export interface McpRuntimeConfig {
+  apiUrl?: string;
+  token?: string;
+  tenantId?: string;
+  fetchImpl?: FetchLike;
+  cwd?: string;
 }
 
 const CART_INPUT_SCHEMA = {
@@ -155,37 +167,54 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'kinetik_validate_screen',
-    description: 'Validates a screen definition against @maetek/kinetik-ui/archetypes.',
+    description:
+      'Validates a screen definition (inline `screen` or `screenPath` JSON file) against @maetek/kinetik-ui/archetypes.',
     inputSchema: {
       type: 'object',
-      required: ['screen'],
       properties: {
         screen: { type: 'object', description: 'ScreenArchetypeDefinition payload.' },
+        screenPath: {
+          type: 'string',
+          description: 'Path to a ScreenArchetypeDefinition JSON file on disk.',
+        },
       },
     },
   },
   {
     name: 'kinetik_validate_domain',
-    description: 'Validates a config, product, ruleset, workflow, or screen JSON document.',
+    description:
+      'Validates a config, product, ruleset, workflow, or screen JSON document (inline `document` or `documentPath` file).',
     inputSchema: {
       type: 'object',
-      required: ['kind', 'document'],
+      required: ['kind'],
       properties: {
         kind: { type: 'string', enum: ['config', 'product', 'ruleset', 'workflow', 'screen'] },
         document: { description: 'Raw JSON value to validate.' },
+        documentPath: {
+          type: 'string',
+          description: 'Path to a JSON file on disk to validate.',
+        },
+        registeredCustomEffects: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional registered CUSTOM effect handler names to check workflow definitions against.',
+        },
       },
     },
   },
   {
     name: 'kinetik_simulate_pricing',
     description:
-      'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core. Example cart: { inputs: { vehicleTier: "standard" }, metrics: { distanceMiles: 4 }, quantity: 1 }. Example environment: { timestamp: "2026-12-24T18:00:00Z", hourOfDay: 18, geofences: { downtown: [{ lat: 37.7, lng: -122.5 }] } }.',
+      'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core. Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`). Example cart: { inputs: { vehicleTier: "standard" }, metrics: { distanceMiles: 4 }, quantity: 1 }. Example environment: { timestamp: "2026-12-24T18:00:00Z", hourOfDay: 18, geofences: { downtown: [{ lat: 37.7, lng: -122.5 }] } }.',
     inputSchema: {
       type: 'object',
-      required: ['product', 'ruleSet', 'cart'],
+      required: ['cart'],
       properties: {
         product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        productPath: { type: 'string', description: 'Path to a Product JSON file on disk.' },
         ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        ruleSetPath: { type: 'string', description: 'Path to a RuleSet JSON file on disk.' },
         cart: CART_INPUT_SCHEMA,
         environment: ENVIRONMENT_INPUT_SCHEMA,
       },
@@ -194,18 +223,29 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_simulate_workflow',
     description:
-      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core. Example events: [{ event: "AUTHORIZE_PAYMENT", actor: { id: "u1", role: "customer" }, payload: { paymentMethodId: "pm_card" } }].',
+      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core. Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`, `workflowPath`). Omits full pricing rule traces on passing runs unless `includeTraces: true`. Example events: [{ event: "AUTHORIZE_PAYMENT", actor: { id: "u1", role: "customer" }, payload: { paymentMethodId: "pm_card" } }].',
     inputSchema: {
       type: 'object',
-      required: ['product', 'ruleSet', 'cart', 'workflow'],
+      required: ['cart'],
       properties: {
         product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        productPath: { type: 'string', description: 'Path to a Product JSON file on disk.' },
         ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        ruleSetPath: { type: 'string', description: 'Path to a RuleSet JSON file on disk.' },
         cart: CART_INPUT_SCHEMA,
         environment: ENVIRONMENT_INPUT_SCHEMA,
         workflow: {
           type: 'object',
           description: 'CheckoutWorkflow definition matching CheckoutWorkflowSchema.',
+        },
+        workflowPath: {
+          type: 'string',
+          description: 'Path to a CheckoutWorkflow JSON file on disk.',
+        },
+        registeredCustomEffects: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of registered CUSTOM effect handler names.',
         },
         session: SIMULATION_SESSION_INPUT_SCHEMA,
         events: {
@@ -213,27 +253,46 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Ordered sequence of transition events to simulate.',
           items: SIMULATION_EVENT_INPUT_SCHEMA,
         },
+        includeTraces: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include full per-rule pricing trace on passing workflow simulations (default: false; always retained on failures).',
+        },
       },
     },
   },
   {
     name: 'kinetik_replay_pricing',
     description:
-      'Re-evaluates a checkout session quote (and optional metered final quote) against its pinned ruleset version to verify zero drift, and optionally diffs against a candidateRuleSet.',
+      'Re-evaluates a checkout session quote (and optional metered final quote) against its pinned ruleset version to verify zero drift, and optionally diffs against a candidateRuleSet. Supports `*Path` file inputs (`sessionPath`, `quotePath`, `productPath`, `pinnedRuleSetPath`, `candidateRuleSetPath`).',
     inputSchema: {
       type: 'object',
-      required: ['session', 'quote', 'product', 'pinnedRuleSet'],
       properties: {
         session: { type: 'object', description: 'CheckoutSession JSON object.' },
+        sessionPath: {
+          type: 'string',
+          description: 'Path to a CheckoutSession JSON file on disk.',
+        },
         quote: { type: 'object', description: 'StoredQuote JSON object.' },
+        quotePath: { type: 'string', description: 'Path to a StoredQuote JSON file on disk.' },
         product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        productPath: { type: 'string', description: 'Path to a Product JSON file on disk.' },
         pinnedRuleSet: {
           type: 'object',
           description: 'Original RuleSet version pinned when the quote was created.',
         },
+        pinnedRuleSetPath: {
+          type: 'string',
+          description: 'Path to the pinned RuleSet JSON file on disk.',
+        },
         candidateRuleSet: {
           type: 'object',
           description: 'Optional candidate RuleSet to diff line items and totals against.',
+        },
+        candidateRuleSetPath: {
+          type: 'string',
+          description: 'Optional path to a candidate RuleSet JSON file on disk.',
         },
       },
     },
@@ -241,28 +300,136 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_check_rule_invariants',
     description:
-      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios.',
+      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios. Supports `productPath`, `ruleSetPath`, and `scenariosPath`. Omits full traces on passing scenarios by default unless `includeTraces: true`.',
     inputSchema: {
       type: 'object',
-      required: ['product', 'ruleSet', 'scenarios'],
       properties: {
         product: { type: 'object', description: 'Product definition matching ProductSchema.' },
+        productPath: { type: 'string', description: 'Path to a Product JSON file on disk.' },
         ruleSet: { type: 'object', description: 'RuleSet definition matching RuleSetSchema.' },
+        ruleSetPath: { type: 'string', description: 'Path to a RuleSet JSON file on disk.' },
         scenarios: {
           type: 'array',
           description:
             'Array of { id, cart, environment?, expectEligible?, minTotalMinor?, maxTotalMinor? }.',
           items: { type: 'object' },
         },
+        scenariosPath: {
+          type: 'string',
+          description: 'Path to a JSON file containing the scenarios array.',
+        },
         options: {
           type: 'object',
           description:
             'Optional { requireNonNegativeTotals, requireLineItemSumMatch, monotonicity }.',
         },
+        includeTraces: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include full per-rule pricing traces on passing scenarios (default: false; failed scenarios always retain trace).',
+        },
+      },
+    },
+  },
+  {
+    name: 'kinetik_live_list_sessions',
+    description:
+      'Lists live checkout sessions from a running Kinetik API server (strictly read-only).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['active', 'completed'],
+          description: 'Optional session lifecycle status filter.',
+        },
+        state: { type: 'string', description: 'Optional workflow state filter.' },
+        customerId: { type: 'string', description: 'Optional customer ID filter.' },
+        operatorId: { type: 'string', description: 'Optional operator ID filter.' },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Maximum number of sessions to return.',
+        },
+        cursor: {
+          type: 'string',
+          description: 'Pagination cursor returned by a previous list call.',
+        },
+        tenantId: {
+          type: 'string',
+          description: 'Optional X-Kinetik-Tenant header override.',
+        },
+      },
+    },
+  },
+  {
+    name: 'kinetik_live_get_session',
+    description:
+      'Fetches a live checkout session with its current UI step, available transitions, pending payment, quote summary, and payment ledger (strictly read-only).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string', description: 'Checkout session ID to inspect.' },
+        tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
+      },
+    },
+  },
+  {
+    name: 'kinetik_live_get_session_audit',
+    description:
+      'Fetches `/v1/checkout/sessions/:id/audit` cryptographic pricing audit record from a live Kinetik server (strictly read-only).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Checkout session ID whose pricing audit record to inspect.',
+        },
+        tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
+      },
+    },
+  },
+  {
+    name: 'kinetik_live_reconcile_preview',
+    description:
+      'Previews stuck transitions, expiring holds, and payment shortfalls on a live Kinetik server with `dryRun: true` enforced (strictly read-only; never mutates live state).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        maxAutoResumeAgeHours: {
+          type: 'number',
+          exclusiveMinimum: 0,
+          description: 'Maximum age in hours considered eligible for auto-resume in the preview.',
+        },
+        holdWarningHours: {
+          type: 'number',
+          exclusiveMinimum: 0,
+          description: 'Threshold in hours before hold expiry to flag warning items.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Maximum number of pending sessions to scan.',
+        },
+        tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
       },
     },
   },
 ];
+
+const LIVE_TOOL_NAMES = new Set([
+  'kinetik_live_list_sessions',
+  'kinetik_live_get_session',
+  'kinetik_live_get_session_audit',
+  'kinetik_live_reconcile_preview',
+]);
 
 export const MCP_RESOURCES = [
   {
@@ -297,49 +464,102 @@ const GetArchetypeRulesArgsSchema = z
   })
   .strict();
 const ValidateScreenArgsSchema = z.object({
-  screen: z.record(z.unknown()),
+  screen: z.record(z.string(), z.unknown()).optional(),
+  screenPath: z.string().min(1).optional(),
 });
 const ValidateDomainArgsSchema = z.object({
   kind: z.enum(['config', 'product', 'ruleset', 'workflow', 'screen']),
-  document: z.unknown().refine((v) => v !== undefined, { message: 'document is required' }),
+  document: z.unknown().optional(),
+  documentPath: z.string().min(1).optional(),
+  registeredCustomEffects: z.array(z.string()).optional(),
 });
 const SimulatePricingArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  cart: z.record(z.unknown()),
-  environment: z.record(z.unknown()).optional(),
+  product: z.record(z.string(), z.unknown()).optional(),
+  productPath: z.string().min(1).optional(),
+  ruleSet: z.record(z.string(), z.unknown()).optional(),
+  ruleSetPath: z.string().min(1).optional(),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
 });
 const SimulateWorkflowArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  cart: z.record(z.unknown()),
-  environment: z.record(z.unknown()).optional(),
-  workflow: z.record(z.unknown()),
-  session: z.record(z.unknown()).optional(),
-  events: z.array(z.record(z.unknown())).optional(),
+  product: z.record(z.string(), z.unknown()).optional(),
+  productPath: z.string().min(1).optional(),
+  ruleSet: z.record(z.string(), z.unknown()).optional(),
+  ruleSetPath: z.string().min(1).optional(),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
+  workflow: z.record(z.string(), z.unknown()).optional(),
+  workflowPath: z.string().min(1).optional(),
+  registeredCustomEffects: z.array(z.string()).optional(),
+  session: z.record(z.string(), z.unknown()).optional(),
+  events: z.array(z.record(z.string(), z.unknown())).optional(),
+  includeTraces: z.boolean().optional(),
 });
 const ReplayPricingArgsSchema = z.object({
-  session: z.record(z.unknown()),
-  quote: z.record(z.unknown()),
-  product: z.record(z.unknown()),
-  pinnedRuleSet: z.record(z.unknown()),
-  candidateRuleSet: z.record(z.unknown()).optional(),
+  session: z.record(z.string(), z.unknown()).optional(),
+  sessionPath: z.string().min(1).optional(),
+  quote: z.record(z.string(), z.unknown()).optional(),
+  quotePath: z.string().min(1).optional(),
+  product: z.record(z.string(), z.unknown()).optional(),
+  productPath: z.string().min(1).optional(),
+  pinnedRuleSet: z.record(z.string(), z.unknown()).optional(),
+  pinnedRuleSetPath: z.string().min(1).optional(),
+  candidateRuleSet: z.record(z.string(), z.unknown()).optional(),
+  candidateRuleSetPath: z.string().min(1).optional(),
 });
 const CheckRuleInvariantsArgsSchema = z.object({
-  product: z.record(z.unknown()),
-  ruleSet: z.record(z.unknown()),
-  scenarios: z.array(z.record(z.unknown())),
-  options: z.record(z.unknown()).optional(),
+  product: z.record(z.string(), z.unknown()).optional(),
+  productPath: z.string().min(1).optional(),
+  ruleSet: z.record(z.string(), z.unknown()).optional(),
+  ruleSetPath: z.string().min(1).optional(),
+  scenarios: z.array(z.record(z.string(), z.unknown())).optional(),
+  scenariosPath: z.string().min(1).optional(),
+  options: z.record(z.string(), z.unknown()).optional(),
+  includeTraces: z.boolean().optional(),
 });
 
-function toolTextResult(payload: unknown, isError = false) {
+const LiveListSessionsArgsSchema = z
+  .object({
+    status: z.enum(['active', 'completed']).optional(),
+    state: z.string().min(1).optional(),
+    customerId: z.string().min(1).optional(),
+    operatorId: z.string().min(1).optional(),
+    limit: z.number().int().positive().optional(),
+    cursor: z.string().min(1).optional(),
+    tenantId: z.string().min(1).optional(),
+  })
+  .strict();
+
+const LiveSessionIdArgsSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    tenantId: z.string().min(1).optional(),
+  })
+  .strict();
+
+const LiveReconcilePreviewArgsSchema = z
+  .object({
+    maxAutoResumeAgeHours: z.number().positive().optional(),
+    holdWarningHours: z.number().positive().optional(),
+    limit: z.number().int().positive().optional(),
+    dryRun: z.boolean().optional(),
+    tenantId: z.string().min(1).optional(),
+  })
+  .strict();
+
+interface ToolCallResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+function toolTextResult(payload: unknown, isError = false): ToolCallResult {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     ...(isError ? { isError: true } : {}),
   };
 }
 
-function invalidArgsResult(toolName: string, error: z.ZodError) {
+function invalidArgsResult(toolName: string, error: z.ZodError): ToolCallResult {
   const issues = error.issues.map((issue) => ({
     path: issue.path.join('.') || 'arguments',
     message: issue.message,
@@ -359,154 +579,488 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function callTool(name: string, args: Record<string, unknown>) {
-  switch (name) {
-    case 'kinetik_list_tokens': {
-      const parsed = ListTokensArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
-      }
-      const { prefix } = parsed.data;
-      const tokens = flattenTokens(KINETIK_W3C_TOKENS).filter((token) =>
-        prefix ? token.path.startsWith(prefix) : true,
-      );
-      return toolTextResult({
-        brandPalette: BRAND_PALETTE,
-        targetPresets: KINETIK_TARGET_PRESETS,
-        tokens,
-      });
+/**
+ * Resolves either an inline JSON argument or a `*Path` JSON file on disk.
+ */
+export function loadJsonOrPath(
+  value: unknown,
+  filePath: string | undefined,
+  label: string,
+  cwd?: string,
+): unknown {
+  if (value !== undefined) {
+    return value;
+  }
+  if (typeof filePath === 'string' && filePath.trim().length > 0) {
+    const resolvedPath = path.resolve(cwd ?? process.cwd(), filePath);
+    let rawText: string;
+    try {
+      rawText = readFileSync(resolvedPath, 'utf8');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to read ${label} file "${filePath}": ${msg}`);
     }
-    case 'kinetik_list_components': {
-      const parsed = ListComponentsArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
-      }
-      const { category } = parsed.data;
-      const components = KINETIK_UI_TAXONOMY.filter((entry) =>
-        category ? entry.category === category : true,
-      );
-      return toolTextResult({ components });
+    try {
+      return JSON.parse(rawText) as unknown;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Invalid JSON in ${label} file "${filePath}": ${msg}`);
     }
-    case 'kinetik_get_archetype_rules': {
-      const parsed = GetArchetypeRulesArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+  }
+  throw new Error(`Missing required "${label}" (provide "${label}" or "${label}Path")`);
+}
+
+function loadOptionalJsonOrPath(
+  value: unknown,
+  filePath: string | undefined,
+  label: string,
+  cwd?: string,
+): unknown {
+  if (value === undefined && (filePath === undefined || filePath.trim().length === 0)) {
+    return undefined;
+  }
+  return loadJsonOrPath(value, filePath, label, cwd);
+}
+
+function requireObjectRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new Error(`Expected "${label}" to be a JSON object`);
+  }
+  return value;
+}
+
+function requireScenarioArray(value: unknown): Record<string, unknown>[] {
+  const candidate =
+    isPlainRecord(value) && Array.isArray(value.scenarios) ? value.scenarios : value;
+  if (!Array.isArray(candidate) || !candidate.every((item) => isPlainRecord(item))) {
+    throw new Error('Expected "scenarios" to be an array of scenario objects');
+  }
+  return candidate;
+}
+
+function omitQuoteTrace(quote: QuoteResult): Omit<QuoteResult, 'trace'> {
+  const { trace: _trace, ...compact } = quote;
+  return compact;
+}
+
+function missingLiveApiUrlResult(toolName: string): ToolCallResult {
+  return toolTextResult(
+    {
+      ok: false,
+      code: 'MCP_LIVE_API_UNCONFIGURED',
+      error: `Live MCP tool "${toolName}" requires a Kinetik API URL. Configure it via "kinetik mcp --api-url <url> [--token <token>]" or set KINETIK_API_URL (and optional KINETIK_API_TOKEN).`,
+    },
+    true,
+  );
+}
+
+function resolveLiveApiUrl(runtimeConfig?: McpRuntimeConfig): string | undefined {
+  const configUrl = typeof runtimeConfig?.apiUrl === 'string' ? runtimeConfig.apiUrl.trim() : '';
+  return configUrl.length > 0 ? configUrl : undefined;
+}
+
+function callDesignTimeTool(
+  name: string,
+  args: Record<string, unknown>,
+  runtimeConfig?: McpRuntimeConfig,
+): ToolCallResult | null {
+  const cwd = runtimeConfig?.cwd;
+
+  try {
+    switch (name) {
+      case 'kinetik_list_tokens': {
+        const parsed = ListTokensArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const { prefix } = parsed.data;
+        const tokens = flattenTokens(KINETIK_W3C_TOKENS).filter((token) =>
+          prefix ? token.path.startsWith(prefix) : true,
+        );
+        return toolTextResult({
+          brandPalette: BRAND_PALETTE,
+          targetPresets: KINETIK_TARGET_PRESETS,
+          tokens,
+        });
       }
-      const { target } = parsed.data;
-      return toolTextResult({
-        rules: target ? { [target]: LAYOUT_ARCHETYPE_RULES[target] } : LAYOUT_ARCHETYPE_RULES,
-        references: target
-          ? Object.values(REFERENCE_SCREEN_ARCHETYPES).filter((item) => item.target === target)
-          : REFERENCE_SCREEN_ARCHETYPES,
-      });
-    }
-    case 'kinetik_validate_screen': {
-      const parsed = ValidateScreenArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_list_components': {
+        const parsed = ListComponentsArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const { category } = parsed.data;
+        const components = KINETIK_UI_TAXONOMY.filter((entry) =>
+          category ? entry.category === category : true,
+        );
+        return toolTextResult({ components });
       }
-      const result = safeValidateScreenArchetype(parsed.data.screen);
-      return toolTextResult(result, !result.valid);
-    }
-    case 'kinetik_validate_domain': {
-      const parsed = ValidateDomainArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_get_archetype_rules': {
+        const parsed = GetArchetypeRulesArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const { target } = parsed.data;
+        return toolTextResult({
+          rules: target ? { [target]: LAYOUT_ARCHETYPE_RULES[target] } : LAYOUT_ARCHETYPE_RULES,
+          references: target
+            ? Object.values(REFERENCE_SCREEN_ARCHETYPES).filter((item) => item.target === target)
+            : REFERENCE_SCREEN_ARCHETYPES,
+        });
       }
-      const result = validateDomainDocument(
-        parsed.data.kind as ValidationKind,
-        parsed.data.document,
-      );
-      return toolTextResult(result, !result.valid);
-    }
-    case 'kinetik_simulate_pricing': {
-      const parsed = SimulatePricingArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_validate_screen': {
+        const parsed = ValidateScreenArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const screen = requireObjectRecord(
+          loadJsonOrPath(parsed.data.screen, parsed.data.screenPath, 'screen', cwd),
+          'screen',
+        );
+        const result = safeValidateScreenArchetype(screen);
+        return toolTextResult(result, !result.valid);
       }
-      const result = runSimulateInProcess({
-        product: parsed.data.product,
-        ruleSet: parsed.data.ruleSet,
-        cart: parsed.data.cart,
-        environment: parsed.data.environment,
-      });
-      return toolTextResult(result, !result.ok);
-    }
-    case 'kinetik_simulate_workflow': {
-      const parsed = SimulateWorkflowArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_validate_domain': {
+        const parsed = ValidateDomainArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const document = loadJsonOrPath(
+          parsed.data.document,
+          parsed.data.documentPath,
+          'document',
+          cwd,
+        );
+        const result = validateDomainDocument(
+          parsed.data.kind as ValidationKind,
+          document,
+          parsed.data.registeredCustomEffects !== undefined
+            ? { registeredCustomEffects: parsed.data.registeredCustomEffects }
+            : undefined,
+        );
+        return toolTextResult(result, !result.valid);
       }
-      const result = runSimulateInProcess({
-        product: parsed.data.product,
-        ruleSet: parsed.data.ruleSet,
-        cart: parsed.data.cart,
-        environment: parsed.data.environment,
-        workflow: parsed.data.workflow,
-        session: parsed.data.session,
-        events: parsed.data.events,
-      });
-      return toolTextResult(result, !result.ok);
-    }
-    case 'kinetik_replay_pricing': {
-      const parsed = ReplayPricingArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_simulate_pricing': {
+        const parsed = SimulatePricingArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const product = requireObjectRecord(
+          loadJsonOrPath(parsed.data.product, parsed.data.productPath, 'product', cwd),
+          'product',
+        );
+        const ruleSet = requireObjectRecord(
+          loadJsonOrPath(parsed.data.ruleSet, parsed.data.ruleSetPath, 'ruleSet', cwd),
+          'ruleSet',
+        );
+        const result = runSimulateInProcess({
+          product,
+          ruleSet,
+          cart: parsed.data.cart,
+          environment: parsed.data.environment,
+        });
+        return toolTextResult(result, !result.ok);
       }
-      const result = runReplayInProcess({
-        session: parsed.data.session,
-        quote: parsed.data.quote,
-        product: parsed.data.product,
-        pinnedRuleSet: parsed.data.pinnedRuleSet,
-        candidateRuleSet: parsed.data.candidateRuleSet,
-      });
-      return toolTextResult(result, !result.ok);
-    }
-    case 'kinetik_check_rule_invariants': {
-      const parsed = CheckRuleInvariantsArgsSchema.safeParse(args);
-      if (!parsed.success) {
-        return invalidArgsResult(name, parsed.error);
+      case 'kinetik_simulate_workflow': {
+        const parsed = SimulateWorkflowArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const product = requireObjectRecord(
+          loadJsonOrPath(parsed.data.product, parsed.data.productPath, 'product', cwd),
+          'product',
+        );
+        const ruleSet = requireObjectRecord(
+          loadJsonOrPath(parsed.data.ruleSet, parsed.data.ruleSetPath, 'ruleSet', cwd),
+          'ruleSet',
+        );
+        const workflow = requireObjectRecord(
+          loadJsonOrPath(parsed.data.workflow, parsed.data.workflowPath, 'workflow', cwd),
+          'workflow',
+        );
+        const includeTraces = parsed.data.includeTraces === true;
+        const result = runSimulateInProcess({
+          product,
+          ruleSet,
+          cart: parsed.data.cart,
+          environment: parsed.data.environment,
+          workflow,
+          registeredCustomEffects: parsed.data.registeredCustomEffects,
+          session: parsed.data.session,
+          events: parsed.data.events,
+        });
+        const payload =
+          !includeTraces && result.ok && result.quote
+            ? {
+                ...result,
+                quote: omitQuoteTrace(result.quote),
+              }
+            : result;
+        return toolTextResult(payload, !result.ok);
       }
-      const result = runInvariantsInProcess({
-        product: parsed.data.product,
-        ruleSet: parsed.data.ruleSet,
-        scenarios: parsed.data.scenarios,
-        options: parsed.data.options,
-      });
-      return toolTextResult(result, !result.ok);
+      case 'kinetik_replay_pricing': {
+        const parsed = ReplayPricingArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const session = requireObjectRecord(
+          loadJsonOrPath(parsed.data.session, parsed.data.sessionPath, 'session', cwd),
+          'session',
+        );
+        const quote = requireObjectRecord(
+          loadJsonOrPath(parsed.data.quote, parsed.data.quotePath, 'quote', cwd),
+          'quote',
+        );
+        const product = requireObjectRecord(
+          loadJsonOrPath(parsed.data.product, parsed.data.productPath, 'product', cwd),
+          'product',
+        );
+        const pinnedRuleSet = requireObjectRecord(
+          loadJsonOrPath(
+            parsed.data.pinnedRuleSet,
+            parsed.data.pinnedRuleSetPath,
+            'pinnedRuleSet',
+            cwd,
+          ),
+          'pinnedRuleSet',
+        );
+        const candidateLoaded = loadOptionalJsonOrPath(
+          parsed.data.candidateRuleSet,
+          parsed.data.candidateRuleSetPath,
+          'candidateRuleSet',
+          cwd,
+        );
+        const candidateRuleSet =
+          candidateLoaded !== undefined
+            ? requireObjectRecord(candidateLoaded, 'candidateRuleSet')
+            : undefined;
+        const result = runReplayInProcess({
+          session,
+          quote,
+          product,
+          pinnedRuleSet,
+          candidateRuleSet,
+        });
+        return toolTextResult(result, !result.ok);
+      }
+      case 'kinetik_check_rule_invariants': {
+        const parsed = CheckRuleInvariantsArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const product = requireObjectRecord(
+          loadJsonOrPath(parsed.data.product, parsed.data.productPath, 'product', cwd),
+          'product',
+        );
+        const ruleSet = requireObjectRecord(
+          loadJsonOrPath(parsed.data.ruleSet, parsed.data.ruleSetPath, 'ruleSet', cwd),
+          'ruleSet',
+        );
+        const scenarios = requireScenarioArray(
+          loadJsonOrPath(parsed.data.scenarios, parsed.data.scenariosPath, 'scenarios', cwd),
+        );
+        const includeTraces = parsed.data.includeTraces === true;
+        const result = runInvariantsInProcess({
+          product,
+          ruleSet,
+          scenarios,
+          options: parsed.data.options,
+        });
+        if (!includeTraces && result.invariants) {
+          const failedIds = new Set<string>();
+          for (const violation of result.invariants.violations) {
+            failedIds.add(violation.scenarioId);
+            const lowerId = violation.details?.lowerScenarioId;
+            const higherId = violation.details?.higherScenarioId;
+            if (typeof lowerId === 'string') {
+              failedIds.add(lowerId);
+            }
+            if (typeof higherId === 'string') {
+              failedIds.add(higherId);
+            }
+          }
+          const compactResults = result.invariants.results.map((entry) =>
+            failedIds.has(entry.scenarioId)
+              ? entry
+              : {
+                  ...entry,
+                  result: omitQuoteTrace(entry.result),
+                },
+          );
+          return toolTextResult(
+            {
+              ...result,
+              invariants: {
+                ...result.invariants,
+                results: compactResults,
+              },
+            },
+            !result.ok,
+          );
+        }
+        return toolTextResult(result, !result.ok);
+      }
+      default:
+        return null;
     }
-    default:
-      return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return toolTextResult(
+      {
+        ok: false,
+        error: `Invalid arguments for "${name}": ${message}`,
+      },
+      true,
+    );
   }
 }
 
-/** Pure JSON-RPC 2.0 request handler for the built-in Kinetik MCP server. */
-export function handleMcpRequest(raw: unknown): JsonRpcResponse | null {
+async function callLiveTool(
+  name: string,
+  args: Record<string, unknown>,
+  runtimeConfig?: McpRuntimeConfig,
+): Promise<ToolCallResult | null> {
+  if (!LIVE_TOOL_NAMES.has(name)) {
+    return null;
+  }
+
+  const baseUrl = resolveLiveApiUrl(runtimeConfig);
+  if (!baseUrl) {
+    return missingLiveApiUrlResult(name);
+  }
+
+  const tenantId =
+    (typeof args.tenantId === 'string' && args.tenantId.trim().length > 0
+      ? args.tenantId.trim()
+      : undefined) ?? runtimeConfig?.tenantId;
+  const token = runtimeConfig?.token;
+
+  const client = createKinetikClient({
+    baseUrl,
+    ...(tenantId ? { tenantId } : {}),
+    ...(token ? { getAuthToken: () => token } : {}),
+    ...(runtimeConfig?.fetchImpl ? { fetch: runtimeConfig.fetchImpl } : {}),
+  });
+
+  try {
+    switch (name) {
+      case 'kinetik_live_list_sessions': {
+        const parsed = LiveListSessionsArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const response = await client.listSessions({
+          status: parsed.data.status,
+          state: parsed.data.state,
+          customerId: parsed.data.customerId,
+          operatorId: parsed.data.operatorId,
+          limit: parsed.data.limit,
+          cursor: parsed.data.cursor,
+        });
+        return toolTextResult({ ok: true, ...response });
+      }
+      case 'kinetik_live_get_session': {
+        const parsed = LiveSessionIdArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const response = await client.getSession(parsed.data.sessionId);
+        return toolTextResult({ ok: true, ...response });
+      }
+      case 'kinetik_live_get_session_audit': {
+        const parsed = LiveSessionIdArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        const audit = await client.getSessionAudit(parsed.data.sessionId);
+        return toolTextResult({ ok: true, audit });
+      }
+      case 'kinetik_live_reconcile_preview': {
+        const parsed = LiveReconcilePreviewArgsSchema.safeParse(args);
+        if (!parsed.success) {
+          return invalidArgsResult(name, parsed.error);
+        }
+        // Strictly read-only: always force dryRun: true regardless of caller arguments.
+        const report = await client.admin.runReconciliation({
+          maxAutoResumeAgeHours: parsed.data.maxAutoResumeAgeHours,
+          holdWarningHours: parsed.data.holdWarningHours,
+          limit: parsed.data.limit,
+          dryRun: true,
+        });
+        return toolTextResult({ ok: true, dryRun: true, report });
+      }
+      default:
+        return null;
+    }
+  } catch (error) {
+    if (error instanceof KinetikClientError) {
+      return toolTextResult(
+        {
+          ok: false,
+          status: error.status,
+          code: error.code,
+          error: error.message,
+          ...(error.details ? { details: error.details } : {}),
+          ...(error.issues ? { issues: error.issues } : {}),
+        },
+        true,
+      );
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return toolTextResult({ ok: false, error: message }, true);
+  }
+}
+
+interface ParsedEnvelope {
+  kind: 'valid';
+  id: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+function parseJsonRpcEnvelope(
+  raw: unknown,
+): ParsedEnvelope | { kind: 'notification' } | { kind: 'invalid'; response: JsonRpcResponse } {
   if (!isPlainRecord(raw) || raw.jsonrpc !== '2.0' || typeof raw.method !== 'string') {
     return {
-      jsonrpc: '2.0',
-      id: null,
-      error: { code: -32600, message: 'Invalid Request' },
+      kind: 'invalid',
+      response: {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      },
     };
   }
 
   // Per JSON-RPC 2.0, any message without an `id` member is a notification and gets no reply.
   if (!Object.hasOwn(raw, 'id') || raw.id === undefined) {
-    return null;
+    return { kind: 'notification' };
   }
 
   const rawId = raw.id;
   if (rawId !== null && typeof rawId !== 'string' && typeof rawId !== 'number') {
     return {
-      jsonrpc: '2.0',
-      id: null,
-      error: { code: -32600, message: 'Invalid Request' },
+      kind: 'invalid',
+      response: {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      },
     };
   }
 
-  const id = rawId;
-  const method = raw.method;
-  const params = isPlainRecord(raw.params) ? raw.params : undefined;
+  return {
+    kind: 'valid',
+    id: rawId,
+    method: raw.method,
+    params: isPlainRecord(raw.params) ? raw.params : undefined,
+  };
+}
+
+function dispatchNonLiveMcpMethod(
+  envelope: ParsedEnvelope,
+  runtimeConfig?: McpRuntimeConfig,
+): JsonRpcResponse {
+  const { id, method, params } = envelope;
 
   switch (method) {
     case 'initialize':
@@ -539,7 +1093,25 @@ export function handleMcpRequest(raw: unknown): JsonRpcResponse | null {
           error: { code: -32602, message: 'Invalid params: arguments must be an object' },
         };
       }
-      const result = callTool(name, rawArgs ?? {});
+      const args = rawArgs ?? {};
+      if (LIVE_TOOL_NAMES.has(name)) {
+        const baseUrl = resolveLiveApiUrl(runtimeConfig);
+        if (!baseUrl) {
+          return { jsonrpc: '2.0', id, result: missingLiveApiUrlResult(name) };
+        }
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: toolTextResult(
+            {
+              ok: false,
+              error: `Live MCP tool "${name}" requires async dispatch; call handleMcpRequestAsync() or startMcpStdioServer().`,
+            },
+            true,
+          ),
+        };
+      }
+      const result = callDesignTimeTool(name, args, runtimeConfig);
       if (!result) {
         return {
           jsonrpc: '2.0',
@@ -590,15 +1162,77 @@ export function handleMcpRequest(raw: unknown): JsonRpcResponse | null {
   }
 }
 
-export interface McpStdioOptions {
+/** Synchronous JSON-RPC 2.0 request handler for design-time Kinetik MCP requests. */
+export function handleMcpRequest(
+  raw: unknown,
+  runtimeConfig?: McpRuntimeConfig,
+): JsonRpcResponse | null {
+  const envelope = parseJsonRpcEnvelope(raw);
+  if (envelope.kind === 'notification') {
+    return null;
+  }
+  if (envelope.kind === 'invalid') {
+    return envelope.response;
+  }
+  return dispatchNonLiveMcpMethod(envelope, runtimeConfig);
+}
+
+/** Async JSON-RPC 2.0 request handler supporting all 13 design-time and read-only live MCP tools. */
+export async function handleMcpRequestAsync(
+  raw: unknown,
+  runtimeConfig?: McpRuntimeConfig,
+): Promise<JsonRpcResponse | null> {
+  const envelope = parseJsonRpcEnvelope(raw);
+  if (envelope.kind === 'notification') {
+    return null;
+  }
+  if (envelope.kind === 'invalid') {
+    return envelope.response;
+  }
+
+  if (envelope.method === 'tools/call') {
+    const name = typeof envelope.params?.name === 'string' ? envelope.params.name : '';
+    const rawArgs = envelope.params?.arguments;
+    if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
+      return {
+        jsonrpc: '2.0',
+        id: envelope.id,
+        error: { code: -32602, message: 'Invalid params: arguments must be an object' },
+      };
+    }
+    if (LIVE_TOOL_NAMES.has(name)) {
+      const result = await callLiveTool(name, rawArgs ?? {}, runtimeConfig);
+      if (!result) {
+        return {
+          jsonrpc: '2.0',
+          id: envelope.id,
+          error: { code: -32602, message: `Unknown tool: ${name}` },
+        };
+      }
+      return { jsonrpc: '2.0', id: envelope.id, result };
+    }
+  }
+
+  return dispatchNonLiveMcpMethod(envelope, runtimeConfig);
+}
+
+export interface McpStdioOptions extends McpRuntimeConfig {
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
+  runtimeConfig?: McpRuntimeConfig;
 }
 
 /** Starts a newline-delimited JSON-RPC 2.0 MCP server over stdio streams. */
 export async function startMcpStdioServer(options: McpStdioOptions = {}): Promise<void> {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
+  const runtimeConfig: McpRuntimeConfig = {
+    apiUrl: options.runtimeConfig?.apiUrl ?? options.apiUrl,
+    token: options.runtimeConfig?.token ?? options.token,
+    tenantId: options.runtimeConfig?.tenantId ?? options.tenantId,
+    fetchImpl: options.runtimeConfig?.fetchImpl ?? options.fetchImpl,
+    cwd: options.runtimeConfig?.cwd ?? options.cwd,
+  };
   const rl = readline.createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY });
 
   for await (const line of rl) {
@@ -622,12 +1256,17 @@ export async function startMcpStdioServer(options: McpStdioOptions = {}): Promis
 
     let response: JsonRpcResponse | null;
     try {
-      response = handleMcpRequest(parsed);
+      response = await handleMcpRequestAsync(parsed, runtimeConfig);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Internal error';
+      const reqId =
+        isPlainRecord(parsed) &&
+        (parsed.id === null || typeof parsed.id === 'string' || typeof parsed.id === 'number')
+          ? parsed.id
+          : null;
       response = {
         jsonrpc: '2.0',
-        id: null,
+        id: reqId,
         error: { code: -32603, message },
       };
     }

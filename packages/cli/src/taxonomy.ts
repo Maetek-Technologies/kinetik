@@ -105,12 +105,13 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
     name: 'Kinetik.Sheet',
     importPath: '@maetek/kinetik-ui',
     category: 'adaptive_primitive',
-    description: 'Target-adaptive overlay panel rendered with semantic `<dialog open>`.',
+    description: 'Target-adaptive overlay and inspector container across web, desktop, and mobile.',
     keyProps: ['open', 'onClose', 'title', 'target', 'children'],
     adaptations: {
-      web: 'Centered modal dialog.',
-      desktop: 'Docked inspector panel.',
-      mobile: 'Bottom-sheet drawer with >= 48px close button.',
+      web: 'Centered modal `<dialog open aria-modal="true">` with backdrop.',
+      desktop: 'Non-modal docked inspector panel (`<aside role="region">`).',
+      mobile:
+        'Fixed bottom-sheet drawer (`<dialog open aria-modal="true">`) with safe-area padding and >= 48px close button.',
     },
   }),
   defineTaxonomyEntry<KinetikStatusBannerProps>({

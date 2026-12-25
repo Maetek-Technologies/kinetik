@@ -3,7 +3,7 @@ import {
   MemoryPaymentAdapter,
   MemoryStorageAdapter,
 } from '@maetek/kinetik-adapter-memory';
-import type { PaymentAdapter, StorageAdapter } from '@maetek/kinetik-core';
+import type { PaymentAdapter, PaymentIntentRecord, StorageAdapter } from '@maetek/kinetik-core';
 import {
   type IdentityProviderVerifier,
   type Kinetik,
@@ -14,6 +14,7 @@ import {
   createStaticTokenVerifier,
 } from '@maetek/kinetik-server';
 import {
+  DEMO_DRIVER_ID,
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
   metrorideDemoCustomer,
@@ -46,6 +47,8 @@ export interface MetroRideAppOptions {
   seedDemoData?: boolean;
   /** Optional browser origin allowlist for CORS responses and preflight handling. */
   corsOrigins?: readonly string[];
+  /** Interval in ms used when `kinetik.startSweeper()` is invoked by the HTTP server. Default: `30_000`. */
+  sweeperIntervalMs?: number;
 }
 
 export interface MetroRideApp {
@@ -76,7 +79,7 @@ function buildTokenDirectory(tokens?: MetroRideTokenSet): Record<string, Kinetik
   }
   if (effective.driver) {
     directory[effective.driver] = {
-      userId: 'usr_driver_42',
+      userId: DEMO_DRIVER_ID,
       role: 'operator',
       tenantId: METRORIDE_TENANT_ID,
     };
@@ -144,6 +147,10 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
         : undefined,
     now: options.now,
     generateId: options.generateId,
+    sweeper: {
+      intervalMs: options.sweeperIntervalMs ?? 30_000,
+      tenantIds: [METRORIDE_TENANT_ID],
+    },
     resolvePricingContext: resolveMetroRidePricing,
     customEffectHandlers: {
       metroride_cancel_with_policy: async ({
@@ -162,6 +169,29 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
         if (!paymentIntentId) {
           return { feeApplied: false, feeMinor: 0, reason: 'no_payment_intent' };
         }
+
+        const syncLedgerEntry = (record: PaymentIntentRecord) => {
+          if (!Array.isArray(session.context.paymentIntents)) {
+            return;
+          }
+          session.context.paymentIntents = session.context.paymentIntents.map((entry) => {
+            if (
+              typeof entry === 'object' &&
+              entry !== null &&
+              (entry as { paymentIntentId?: unknown }).paymentIntentId === record.id
+            ) {
+              return {
+                ...(entry as Record<string, unknown>),
+                status: record.status,
+                authorizedAmountMinor: record.authorizedAmountMinor,
+                capturedAmountMinor: record.capturedAmountMinor,
+                refundedAmountMinor: record.refundedAmountMinor,
+                updatedAt: record.updatedAt,
+              };
+            }
+            return entry;
+          });
+        };
 
         const product = await activeStorage.getProductById(tenantId, session.productId);
         const policy =
@@ -196,6 +226,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
             currency,
             idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_fee` : undefined,
           });
+          syncLedgerEntry(captured);
           session.context.cancellationFeeMinor = policy.feeMinor;
           session.context.capturedAmountMinor = captured.capturedAmountMinor;
           session.context.paymentStatus = captured.status;
@@ -212,6 +243,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
           paymentIntentId,
           idempotencyKey: idempotencyKey ? `${idempotencyKey}:cancel_release` : undefined,
         });
+        syncLedgerEntry(released);
         session.context.cancellationFeeMinor = 0;
         session.context.paymentStatus = released.status;
         return {

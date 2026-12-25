@@ -47,7 +47,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
     schema.minimum > schema.maximum
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['minimum'],
       message: `minimum (${schema.minimum}) cannot be greater than maximum (${schema.maximum})`,
     });
@@ -59,7 +59,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
     schema.exclusiveMinimum >= schema.exclusiveMaximum
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['exclusiveMinimum'],
       message: `exclusiveMinimum (${schema.exclusiveMinimum}) must be less than exclusiveMaximum (${schema.exclusiveMaximum})`,
     });
@@ -71,7 +71,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
     schema.minLength > schema.maxLength
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['minLength'],
       message: `minLength (${schema.minLength}) cannot be greater than maxLength (${schema.maxLength})`,
     });
@@ -83,7 +83,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
     schema.minItems > schema.maxItems
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['minItems'],
       message: `minItems (${schema.minItems}) cannot be greater than maxItems (${schema.maxItems})`,
     });
@@ -94,7 +94,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
       new RegExp(schema.pattern);
     } catch {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['pattern'],
         message: `Invalid regular expression pattern: "${schema.pattern}"`,
       });
@@ -105,7 +105,7 @@ function refineJsonSchemaProperty(schema: JsonSchemaProperty, ctx: z.RefinementC
     for (const key of schema.required) {
       if (!(key in schema.properties)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['required'],
           message: `Required property "${key}" is not declared in properties when additionalProperties is false`,
         });

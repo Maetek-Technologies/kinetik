@@ -7,6 +7,7 @@ const sampleProduct: Product = {
   tenantId: 'tnt_a',
   slug: 'city-ride',
   name: 'City Ride',
+  version: 1,
   archetype: 'digital',
   baseCurrency: 'USD',
   active: true,
@@ -37,7 +38,12 @@ describe('MemoryStorageAdapter', () => {
       KinetikError,
     );
 
-    await storage.saveProduct('tnt_a', { ...sampleProduct, slug: 'metro-ride' });
+    const renamed = await storage.saveProduct(
+      'tnt_a',
+      { ...sampleProduct, slug: 'metro-ride' },
+      { expectedVersion: 1 },
+    );
+    expect(renamed.version).toBe(2);
     expect(await storage.getProductBySlug('tnt_a', 'city-ride')).toBeNull();
     expect((await storage.getProductBySlug('tnt_a', 'metro-ride'))?.id).toBe('prod_1');
   });
@@ -47,6 +53,7 @@ describe('MemoryPaymentAdapter', () => {
   it('supports pre-auth hold, adjusted capture, partial/full refund, and idempotency', async () => {
     let clock = 0;
     const payments = new MemoryPaymentAdapter({
+      autoIncrementAuthorization: true,
       now: () => `2026-12-22T12:00:0${clock++}Z`,
     });
 
@@ -147,6 +154,79 @@ describe('MemoryPaymentAdapter', () => {
       }),
     ).rejects.toThrow('Card declined');
   });
+
+  it('caps capture at authorized hold and reports shortfallMinor by default', async () => {
+    const payments = new MemoryPaymentAdapter({
+      now: () => '2026-12-24T12:00:00Z',
+    });
+
+    const hold = await payments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_shortfall_default',
+      amountMinor: 1000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+    });
+
+    const captured = await payments.capture({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_shortfall_default',
+      paymentIntentId: hold.id,
+      amountMinor: 1500,
+      currency: 'USD',
+    });
+
+    expect(captured.status).toBe('captured');
+    expect(captured.capturedAmountMinor).toBe(1000);
+    expect(captured.shortfallMinor).toBe(500);
+
+    const strictPayments = new MemoryPaymentAdapter({
+      onExceededHold: 'fail',
+      now: () => '2026-12-24T12:00:00Z',
+    });
+    const holdStrict = await strictPayments.createHold({
+      tenantId: 'tnt_a',
+      sessionId: 'sess_strict_default',
+      amountMinor: 1000,
+      currency: 'USD',
+      paymentMethodId: 'pm_card',
+    });
+    await expect(
+      strictPayments.capture({
+        tenantId: 'tnt_a',
+        sessionId: 'sess_strict_default',
+        paymentIntentId: holdStrict.id,
+        amountMinor: 1500,
+        currency: 'USD',
+      }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INCREMENT_UNAVAILABLE' });
+  });
+
+  it('provisions deterministic payment customer id via ensureCustomer', async () => {
+    const payments = new MemoryPaymentAdapter();
+    const first = await payments.ensureCustomer({
+      tenantId: 'tnt_a',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+      name: 'Demo Rider',
+      idempotencyKey: 'idem_cus_1',
+    });
+    const second = await payments.ensureCustomer({
+      tenantId: 'tnt_a',
+      customerId: 'cust_1',
+      email: 'rider@example.com',
+    });
+    const otherTenant = await payments.ensureCustomer({
+      tenantId: 'tnt_b',
+      customerId: 'cust_1',
+    });
+
+    expect(first.provider).toBe('memory');
+    expect(first.paymentCustomerId).toMatch(/^cus_mem_/);
+    expect(second).toEqual(first);
+    expect(otherTenant.paymentCustomerId).toMatch(/^cus_mem_/);
+    expect(otherTenant.paymentCustomerId).not.toBe(first.paymentCustomerId);
+  });
 });
 
 describe('MemoryEventBusAdapter', () => {
@@ -188,5 +268,70 @@ describe('MemoryEventBusAdapter', () => {
     expect(received).toEqual(['evt_1']);
     expect(bus.getPublishedEvents('tnt_a', 'sess_1')).toHaveLength(2);
     expect(bus.getPublishedEvents('tnt_b', 'sess_1')).toHaveLength(0);
+  });
+
+  it('delivers all tenant session events to subscribeTenant without leaking cross-tenant events', async () => {
+    const bus = new MemoryEventBusAdapter();
+    const tenantAReceived: string[] = [];
+    const tenantBReceived: string[] = [];
+    const sess1Received: string[] = [];
+
+    bus.subscribeTenant('tnt_a', () => {
+      throw new Error('tenant listener boom');
+    });
+    bus.subscribeTenant('tnt_a', (event) => {
+      event.data.mutated = true;
+    });
+    const unsubTenantA = bus.subscribeTenant('tnt_a', (event) => {
+      expect(event.data.mutated).toBeUndefined();
+      tenantAReceived.push(`${event.sessionId}:${event.id}`);
+    });
+    bus.subscribeTenant('tnt_b', (event) => {
+      tenantBReceived.push(`${event.sessionId}:${event.id}`);
+    });
+    bus.subscribe('tnt_a', 'sess_1', (event) => {
+      sess1Received.push(event.id);
+    });
+
+    await bus.publish({
+      id: 'evt_a1',
+      type: 'session.created',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:00Z',
+      data: { state: 'Quote' },
+    });
+    await bus.publish({
+      id: 'evt_a2',
+      type: 'dispatch.requested',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_2',
+      timestamp: '2026-12-24T12:00:01Z',
+      data: { channel: 'drivers' },
+    });
+    await bus.publish({
+      id: 'evt_b1',
+      type: 'session.created',
+      tenantId: 'tnt_b',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:02Z',
+      data: { state: 'Quote' },
+    });
+
+    unsubTenantA();
+    unsubTenantA(); // idempotent
+
+    await bus.publish({
+      id: 'evt_a3',
+      type: 'session.telemetry',
+      tenantId: 'tnt_a',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T12:00:03Z',
+      data: { speedKmh: 35 },
+    });
+
+    expect(tenantAReceived).toEqual(['sess_1:evt_a1', 'sess_2:evt_a2']);
+    expect(tenantBReceived).toEqual(['sess_1:evt_b1']);
+    expect(sess1Received).toEqual(['evt_a1', 'evt_a3']);
   });
 });

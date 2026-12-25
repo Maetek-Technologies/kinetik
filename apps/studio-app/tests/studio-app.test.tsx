@@ -200,6 +200,14 @@ describe('@maetek/kinetik-studio-app', () => {
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('Published');
     });
+
+    // Editing a rule and re-publishing auto-increments to v2 cleanly under optimistic concurrency
+    fireEvent.click(screen.getByRole('button', { name: 'Rule Sandbox' }));
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('publish-status').textContent).toContain('(v2)');
+    });
   });
 
   it('simulates full ride-share lifecycle end to end by switching Act as Customer -> Driver', async () => {

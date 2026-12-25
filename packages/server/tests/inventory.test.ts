@@ -114,66 +114,70 @@ describe('inventory reservations', () => {
 
   it('keeps an authorized order in stock until it is captured, released, or refunded', async () => {
     const t = await setupShop(2);
-    await t.storage.saveWorkflow(TENANT, {
-      ...workflow('checkout', []),
-      states: {
-        Cancelled: {
-          id: 'Cancelled',
-          label: 'Cancelled',
-          terminal: true,
-          uiStepSchema: { stepType: 'cancelled' },
-          transitions: [],
-        },
-        Cart: {
-          id: 'Cart',
-          label: 'Cart',
-          terminal: false,
-          uiStepSchema: { stepType: 'payment_authorization' },
-          transitions: [
-            {
-              event: 'PAY',
-              target: 'Held',
-              allowedActors: ['customer'],
-              effects: [{ type: 'RESERVE_INVENTORY' }, { type: 'CREATE_PAYMENT_HOLD' }],
-            },
-          ],
-        },
-        Held: {
-          id: 'Held',
-          label: 'Held',
-          terminal: false,
-          uiStepSchema: { stepType: 'awaiting_assignment' },
-          transitions: [
-            {
-              event: 'SHIP',
-              target: 'Shipped',
-              allowedActors: ['operator'],
-              effects: [{ type: 'CAPTURE_PAYMENT' }],
-            },
-            {
-              event: 'CANCEL',
-              target: 'Cancelled',
-              allowedActors: ['customer'],
-              effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
-            },
-          ],
-        },
-        Shipped: {
-          id: 'Shipped',
-          label: 'Shipped',
-          terminal: false,
-          uiStepSchema: { stepType: 'receipt' },
-          transitions: [
-            {
-              event: 'RETURN',
-              target: 'Cancelled',
-              allowedActors: ['operator'],
-              effects: [{ type: 'REFUND_PAYMENT' }, { type: 'RELEASE_INVENTORY' }],
-            },
-          ],
+    await t.storage.saveWorkflow(
+      TENANT,
+      {
+        ...workflow('checkout', []),
+        states: {
+          Cancelled: {
+            id: 'Cancelled',
+            label: 'Cancelled',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+            transitions: [],
+          },
+          Cart: {
+            id: 'Cart',
+            label: 'Cart',
+            terminal: false,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'PAY',
+                target: 'Held',
+                allowedActors: ['customer'],
+                effects: [{ type: 'RESERVE_INVENTORY' }, { type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          Held: {
+            id: 'Held',
+            label: 'Held',
+            terminal: false,
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'SHIP',
+                target: 'Shipped',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }, { type: 'CAPTURE_PAYMENT' }],
+              },
+              {
+                event: 'CANCEL',
+                target: 'Cancelled',
+                allowedActors: ['customer'],
+                effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          Shipped: {
+            id: 'Shipped',
+            label: 'Shipped',
+            terminal: false,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [
+              {
+                event: 'RETURN',
+                target: 'Cancelled',
+                allowedActors: ['operator'],
+                effects: [{ type: 'REFUND_PAYMENT' }, { type: 'RELEASE_INVENTORY' }],
+              },
+            ],
+          },
         },
       },
-    });
+      { allowAutoIncrement: true },
+    );
     const shipped = await t.shoe();
     const cancelled = await t.shoe();
     await t.send(shipped, 'PAY', CARD);
@@ -252,7 +256,14 @@ describe('inventory reservations', () => {
   });
 
   it('reclaims overdue stock on the first try from a non-rollbackable 3-D Secure session creation', async () => {
-    const t = await setupShop(1, { initialEffects: RESERVE_AND_PAY, effects: [] });
+    const t = await setupShop(1, {
+      initialEffects: RESERVE_AND_PAY,
+      effects: [],
+      initialContextSchema: {
+        type: 'object',
+        properties: { paymentMethodId: { type: 'string' } },
+      },
+    });
     const q1 = (await t.quote({ productId: 'shoe' }, 'alice')).body.data.quote.id;
     const waiting = await t.create(
       { quoteId: q1, initialContext: { paymentMethodId: 'pm_3ds' } },
