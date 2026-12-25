@@ -358,12 +358,15 @@ export const WorkflowActorSchema = z.object({
 
 export type WorkflowActor = z.infer<typeof WorkflowActorSchema>;
 
+export const ClientTimestampSchema = z.string().datetime({ offset: true });
+
 export const TransitionHistoryEntrySchema = z.object({
   event: z.string().min(1),
   fromState: z.string().min(1),
   toState: z.string().min(1),
   actor: WorkflowActorSchema,
   timestamp: z.string().min(1),
+  clientTimestamp: ClientTimestampSchema.optional(),
   idempotencyKey: z.string().min(1).optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
   effectsEmitted: z.array(WorkflowEffectSchema),
@@ -434,6 +437,7 @@ export type SessionPaymentEntry = z.infer<typeof SessionPaymentEntrySchema>;
 
 export const SessionTelemetrySnapshotSchema = z.object({
   timestamp: z.string().min(1),
+  clientTimestamp: ClientTimestampSchema.optional(),
   data: z.record(z.string(), z.unknown()),
 });
 

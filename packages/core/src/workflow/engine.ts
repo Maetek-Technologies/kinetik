@@ -5,6 +5,7 @@ import {
   type CheckoutSession,
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
+  ClientTimestampSchema,
   RESERVED_CONTEXT_KEYS,
   type TransitionHistoryEntry,
   type WorkflowActor,
@@ -35,6 +36,7 @@ export interface TransitionRequest {
   payload?: Record<string, unknown>;
   idempotencyKey?: string;
   timestamp: string;
+  clientTimestamp?: string;
 }
 
 export interface TransitionResult {
@@ -365,6 +367,20 @@ export function transitionSession(
   session: CheckoutSession,
   request: TransitionRequest,
 ): TransitionResult {
+  if (request.clientTimestamp !== undefined) {
+    const parsedClientTs = ClientTimestampSchema.safeParse(request.clientTimestamp);
+    if (!parsedClientTs.success) {
+      throw new KinetikValidationError(
+        'Invalid clientTimestamp: expected ISO-8601 date-time string with timezone offset',
+        parsedClientTs.error.issues.map((issue) => ({
+          path: 'clientTimestamp',
+          message: issue.message,
+          code: issue.code,
+        })),
+      );
+    }
+  }
+
   // Idempotent replay: if this key was already processed, return the current session without re-emitting effects.
   if (request.idempotencyKey && session.processedIdempotencyKeys.includes(request.idempotencyKey)) {
     const previousEntry = session.history.find(
@@ -438,6 +454,7 @@ export function transitionSession(
     toState: transition.target,
     actor: request.actor,
     timestamp: request.timestamp,
+    ...(request.clientTimestamp !== undefined ? { clientTimestamp: request.clientTimestamp } : {}),
     idempotencyKey: request.idempotencyKey,
     payload: Object.keys(payload).length > 0 ? payload : undefined,
     effectsEmitted: effectsToExecute,

@@ -178,13 +178,20 @@ export async function flushOfflineQueue(
         }
         await client.dispatchEvent(
           command.sessionId,
-          { event: command.event, payload: command.payload },
+          {
+            event: command.event,
+            payload: command.payload,
+            clientTimestamp: command.createdAt,
+          },
           { idempotencyKey: command.idempotencyKey },
         );
       } else {
         await client.publishTelemetry(
           command.sessionId,
-          command.payload as unknown as PublishTelemetryRequest,
+          {
+            ...(command.payload as unknown as PublishTelemetryRequest),
+            clientTimestamp: command.createdAt,
+          },
           { idempotencyKey: command.idempotencyKey },
         );
       }

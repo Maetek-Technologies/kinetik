@@ -589,4 +589,24 @@ describe('APPLY_CANCELLATION_POLICY built-in effect', () => {
     expect(cancelRes.status).toBeGreaterThanOrEqual(400);
     expect(cancelRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
   });
+
+  it('uses authoritative server receipt timestamp rather than clientTimestamp for cancellation grace windows', async () => {
+    const t = await setupRideCancellation({ freeWindowSeconds: 120, feeMinor: 500 });
+    const sessionId = await t.createAuthorizedRide();
+
+    // Advance server clock past the 120s grace window, while sending a clientTimestamp inside it.
+    t.advance(180);
+    const cancelRes = await t.call('alice', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'CANCEL',
+      payload: {},
+      clientTimestamp: '2026-12-24T12:00:30.000Z',
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.data.session.context.cancellationFeeMinor).toBe(500);
+    const cancelEntry = cancelRes.body.data.session.history.find(
+      (entry) => entry.event === 'CANCEL',
+    );
+    expect(cancelEntry?.clientTimestamp).toBe('2026-12-24T12:00:30.000Z');
+    expect(cancelEntry?.timestamp).not.toBe('2026-12-24T12:00:30.000Z');
+  });
 });

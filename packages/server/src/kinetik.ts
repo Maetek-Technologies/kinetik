@@ -3,6 +3,7 @@ import {
   CartContextSchema,
   type CheckoutSession,
   type CheckoutWorkflow,
+  ClientTimestampSchema,
   type Customer,
   CustomerIdentitySchema,
   CustomerProfileSchema,
@@ -85,6 +86,28 @@ function defaultGenerateId(prefix: string): string {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseOptionalClientTimestamp(raw: unknown): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = ClientTimestampSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'clientTimestamp must be a valid ISO-8601 date-time string with timezone offset',
+      {
+        issues: parsed.error.issues.map((issue) => ({
+          path: 'clientTimestamp',
+          message: issue.message,
+          code: issue.code,
+        })),
+      },
+    );
+  }
+  return parsed.data;
 }
 
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
@@ -1574,6 +1597,7 @@ export class Kinetik {
     workflow: CheckoutWorkflow;
     eventName: string;
     payload: Record<string, unknown>;
+    clientTimestamp?: string;
     scopedEventKey?: string;
     requestHash: string;
   }): Promise<{
@@ -1583,7 +1607,8 @@ export class Kinetik {
     replayed: boolean;
     timestamp: string;
   }> {
-    const { auth, workflow, eventName, payload, scopedEventKey, requestHash } = params;
+    const { auth, workflow, eventName, payload, clientTimestamp, scopedEventKey, requestHash } =
+      params;
     let session = params.session;
     const nowIso = this.now();
     const actor: WorkflowActor = { id: auth.userId, role: auth.role };
@@ -1607,6 +1632,7 @@ export class Kinetik {
           event: eventName,
           actor,
           payload,
+          ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
           timestamp: nowIso,
         });
         session = await this.runner.abandon(
@@ -1632,6 +1658,7 @@ export class Kinetik {
         event: eventName,
         actor,
         payload,
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
         idempotencyKey: scopedEventKey,
         timestamp: nowIso,
       });
@@ -3133,6 +3160,7 @@ export class Kinetik {
 
       const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
+      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
       const requestHash = await hashRequest(auth.userId, body);
 
       if (idempotencyKey) {
@@ -3180,6 +3208,7 @@ export class Kinetik {
         workflow,
         eventName,
         payload,
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
         scopedEventKey,
         requestHash,
       });
@@ -3229,6 +3258,7 @@ export class Kinetik {
       const session = await this.loadSession(auth, sessionId, 'telemetry');
 
       const body = await readJsonBody(c);
+      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
       const coordinatesParsed = GeoPointSchema.safeParse(body.coordinates);
       if (!coordinatesParsed.success) {
         throw new KinetikValidationError(
@@ -3267,6 +3297,7 @@ export class Kinetik {
               revision: expectedRevision + 1,
               latestTelemetry: {
                 timestamp,
+                ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
                 data: telemetryData,
               },
             },

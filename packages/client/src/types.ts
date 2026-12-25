@@ -233,6 +233,7 @@ export interface PendingPayment {
 export interface DispatchEventRequest {
   event: string;
   payload?: Record<string, unknown>;
+  clientTimestamp?: string;
 }
 
 export interface DispatchEventResponse {
@@ -251,6 +252,7 @@ export interface PublishTelemetryRequest {
   heading?: number;
   speedKmh?: number;
   etaSeconds?: number;
+  clientTimestamp?: string;
 }
 
 export interface PublishTelemetryResponse {

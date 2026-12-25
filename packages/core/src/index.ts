@@ -152,6 +152,7 @@ export {
   CheckoutSessionSchema,
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
+  ClientTimestampSchema,
   findReservedContextKeys,
   type PendingTransition,
   PendingTransitionSchema,

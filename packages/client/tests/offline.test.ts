@@ -838,4 +838,85 @@ describe('offline command queue sync', () => {
     const updatedRide = await operator.getSession(ride.id);
     expect(updatedRide.session.currentState).toBe('InProgress');
   });
+
+  it('forwards distinct queued createdAt timestamps as clientTimestamp when flushed together while server receipt timestamp stays authoritative', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T09:50:00Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_2',
+      sessionId: ride.id,
+      kind: 'telemetry',
+      payload: { coordinates: DROPOFF, speedKmh: 42 },
+      createdAt: '2026-12-24T09:52:30Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_offline_ts_3',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: {},
+      createdAt: '2026-12-24T09:55:00Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result).toEqual({
+      flushed: 3,
+      remaining: 0,
+      dropped: [],
+    });
+
+    const { session } = await operator.getSession(ride.id);
+    expect(session.currentState).toBe('Completed');
+
+    const startedEntry = session.history.find((entry) => entry.event === 'TRIP_STARTED');
+    const completedEntry = session.history.find((entry) => entry.event === 'TRIP_COMPLETED');
+    expect(startedEntry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(startedEntry?.clientTimestamp).toBe('2026-12-24T09:50:00Z');
+    expect(completedEntry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(completedEntry?.clientTimestamp).toBe('2026-12-24T09:55:00Z');
+
+    expect(session.latestTelemetry?.timestamp).toBe('2026-12-24T10:00:00Z');
+    expect(session.latestTelemetry?.clientTimestamp).toBe('2026-12-24T09:52:30Z');
+  });
+
+  it('rejects malformed clientTimestamp with HTTP 400 VALIDATION_ERROR', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    await expect(
+      operator.dispatchEvent(ride.id, {
+        event: 'TRIP_STARTED',
+        clientTimestamp: 'not-an-iso-timestamp',
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+
+    await expect(
+      operator.publishTelemetry(ride.id, {
+        coordinates: PICKUP,
+        clientTimestamp: '2026-12-24T09:50:00',
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+  });
 });

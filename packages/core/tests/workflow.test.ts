@@ -4,12 +4,15 @@ import {
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
   type EnsurePaymentCustomerInput,
+  KinetikValidationError,
   KinetikWorkflowError,
   type PaymentAdapter,
   type PaymentCustomerRecord,
   PendingTransitionSchema,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
+  SessionTelemetrySnapshotSchema,
+  TransitionHistoryEntrySchema,
   WorkflowEffectTypeSchema,
   canTransition,
   createCheckoutSession,
@@ -1360,5 +1363,66 @@ describe('checkout workflow state machine', () => {
       },
     });
     expect(validAssignTimeout.success).toBe(true);
+  });
+
+  it('preserves optional ISO-8601 clientTimestamp on history entries without replacing authoritative server timestamp', () => {
+    const init = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_client_ts_1',
+      productId: sneakerProduct.id,
+      timestamp: '2026-12-24T10:00:00.000Z',
+    });
+
+    const step1 = transitionSession(linearRetailWorkflow, init.session, {
+      event: 'PROCEED_TO_PAY',
+      actor: customer,
+      timestamp: '2026-12-24T10:05:00.000Z',
+      clientTimestamp: '2026-12-24T09:58:12.500Z',
+    });
+
+    expect(step1.session.history).toHaveLength(1);
+    expect(step1.session.history[0]?.timestamp).toBe('2026-12-24T10:05:00.000Z');
+    expect(step1.session.history[0]?.clientTimestamp).toBe('2026-12-24T09:58:12.500Z');
+    expect(step1.session.stateEnteredAt).toBe('2026-12-24T10:05:00.000Z');
+    expect(step1.session.updatedAt).toBe('2026-12-24T10:05:00.000Z');
+    expect(CheckoutSessionSchema.safeParse(step1.session).success).toBe(true);
+
+    // Rejects malformed clientTimestamp in transitionSession and schemas
+    expect(() =>
+      transitionSession(linearRetailWorkflow, step1.session, {
+        event: 'SUBMIT_PAYMENT',
+        actor: customer,
+        payload: { paymentMethodId: 'pm_card_visa' },
+        timestamp: '2026-12-24T10:06:00.000Z',
+        clientTimestamp: '2026-12-24T09:59:00',
+      }),
+    ).toThrow(KinetikValidationError);
+
+    expect(
+      TransitionHistoryEntrySchema.safeParse({
+        event: 'PROCEED_TO_PAY',
+        fromState: 'Cart',
+        toState: 'Pay',
+        actor: customer,
+        timestamp: '2026-12-24T10:05:00.000Z',
+        clientTimestamp: 'not-a-timestamp',
+        effectsEmitted: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SessionTelemetrySnapshotSchema.safeParse({
+        timestamp: '2026-12-24T10:05:00.000Z',
+        clientTimestamp: '2026-12-24T09:58:00+02:00',
+        data: { coordinates: { lat: 37.7, lng: -122.4 } },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SessionTelemetrySnapshotSchema.safeParse({
+        timestamp: '2026-12-24T10:05:00.000Z',
+        clientTimestamp: '2026-12-24',
+        data: { coordinates: { lat: 37.7, lng: -122.4 } },
+      }).success,
+    ).toBe(false);
   });
 });
