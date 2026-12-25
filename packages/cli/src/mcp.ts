@@ -357,10 +357,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Pagination cursor returned by a previous list call.',
         },
-        apiUrl: {
-          type: 'string',
-          description: 'Optional Kinetik API base URL override.',
-        },
         tenantId: {
           type: 'string',
           description: 'Optional X-Kinetik-Tenant header override.',
@@ -378,7 +374,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string', description: 'Checkout session ID to inspect.' },
-        apiUrl: { type: 'string', description: 'Optional Kinetik API base URL override.' },
         tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
       },
     },
@@ -396,7 +391,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Checkout session ID whose pricing audit record to inspect.',
         },
-        apiUrl: { type: 'string', description: 'Optional Kinetik API base URL override.' },
         tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
       },
     },
@@ -407,6 +401,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       'Previews stuck transitions, expiring holds, and payment shortfalls on a live Kinetik server with `dryRun: true` enforced (strictly read-only; never mutates live state).',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         maxAutoResumeAgeHours: {
           type: 'number',
@@ -423,7 +418,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           minimum: 1,
           description: 'Maximum number of pending sessions to scan.',
         },
-        apiUrl: { type: 'string', description: 'Optional Kinetik API base URL override.' },
         tenantId: { type: 'string', description: 'Optional X-Kinetik-Tenant header override.' },
       },
     },
@@ -532,7 +526,6 @@ const LiveListSessionsArgsSchema = z
     operatorId: z.string().min(1).optional(),
     limit: z.number().int().positive().optional(),
     cursor: z.string().min(1).optional(),
-    apiUrl: z.string().min(1).optional(),
     tenantId: z.string().min(1).optional(),
   })
   .strict();
@@ -540,19 +533,19 @@ const LiveListSessionsArgsSchema = z
 const LiveSessionIdArgsSchema = z
   .object({
     sessionId: z.string().min(1),
-    apiUrl: z.string().min(1).optional(),
     tenantId: z.string().min(1).optional(),
   })
   .strict();
 
-const LiveReconcilePreviewArgsSchema = z.object({
-  maxAutoResumeAgeHours: z.number().positive().optional(),
-  holdWarningHours: z.number().positive().optional(),
-  limit: z.number().int().positive().optional(),
-  dryRun: z.boolean().optional(),
-  apiUrl: z.string().min(1).optional(),
-  tenantId: z.string().min(1).optional(),
-});
+const LiveReconcilePreviewArgsSchema = z
+  .object({
+    maxAutoResumeAgeHours: z.number().positive().optional(),
+    holdWarningHours: z.number().positive().optional(),
+    limit: z.number().int().positive().optional(),
+    dryRun: z.boolean().optional(),
+    tenantId: z.string().min(1).optional(),
+  })
+  .strict();
 
 interface ToolCallResult {
   content: Array<{ type: 'text'; text: string }>;
@@ -655,20 +648,13 @@ function missingLiveApiUrlResult(toolName: string): ToolCallResult {
     {
       ok: false,
       code: 'MCP_LIVE_API_UNCONFIGURED',
-      error: `Live MCP tool "${toolName}" requires a Kinetik API URL. Configure it via "kinetik mcp --api-url <url> [--token <token>]", set KINETIK_API_URL (and optional KINETIK_API_TOKEN), or pass "apiUrl" in tool arguments.`,
+      error: `Live MCP tool "${toolName}" requires a Kinetik API URL. Configure it via "kinetik mcp --api-url <url> [--token <token>]" or set KINETIK_API_URL (and optional KINETIK_API_TOKEN).`,
     },
     true,
   );
 }
 
-function resolveLiveApiUrl(
-  args: Record<string, unknown>,
-  runtimeConfig?: McpRuntimeConfig,
-): string | undefined {
-  const argUrl = typeof args.apiUrl === 'string' ? args.apiUrl.trim() : '';
-  if (argUrl.length > 0) {
-    return argUrl;
-  }
+function resolveLiveApiUrl(runtimeConfig?: McpRuntimeConfig): string | undefined {
   const configUrl = typeof runtimeConfig?.apiUrl === 'string' ? runtimeConfig.apiUrl.trim() : '';
   return configUrl.length > 0 ? configUrl : undefined;
 }
@@ -937,7 +923,7 @@ async function callLiveTool(
     return null;
   }
 
-  const baseUrl = resolveLiveApiUrl(args, runtimeConfig);
+  const baseUrl = resolveLiveApiUrl(runtimeConfig);
   if (!baseUrl) {
     return missingLiveApiUrlResult(name);
   }
@@ -1109,7 +1095,7 @@ function dispatchNonLiveMcpMethod(
       }
       const args = rawArgs ?? {};
       if (LIVE_TOOL_NAMES.has(name)) {
-        const baseUrl = resolveLiveApiUrl(args, runtimeConfig);
+        const baseUrl = resolveLiveApiUrl(runtimeConfig);
         if (!baseUrl) {
           return { jsonrpc: '2.0', id, result: missingLiveApiUrlResult(name) };
         }
