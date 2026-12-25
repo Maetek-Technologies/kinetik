@@ -694,6 +694,16 @@ export class Kinetik {
   private sweeperInFlight = false;
 
   constructor(config: KinetikServerConfig) {
+    if (
+      config.maxActiveSessionsPerOperator !== undefined &&
+      (!Number.isInteger(config.maxActiveSessionsPerOperator) ||
+        config.maxActiveSessionsPerOperator < 1)
+    ) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'maxActiveSessionsPerOperator must be a positive integer',
+      );
+    }
     this.config = config;
     this.now = config.now ?? (() => new Date().toISOString());
     this.generateId = config.generateId ?? defaultGenerateId;
@@ -1898,7 +1908,10 @@ export class Kinetik {
       if (err.code === 'PAYMENT_CONFIGURATION_ERROR' || err.code === 'PAYMENT_INDETERMINATE') {
         return true;
       }
-      if (err.code.startsWith('PAYMENT_') && err.cause !== undefined) {
+      if (
+        (err.code.startsWith('PAYMENT_') || err.code === 'WEBHOOK_SIGNATURE_INVALID') &&
+        err.cause !== undefined
+      ) {
         return true;
       }
     }

@@ -353,4 +353,32 @@ describe('auditor role', () => {
     const res = await req('tok-auditor', 'GET', `/v1/checkout/sessions/${sessionId}`);
     expect(res.status).toBe(404);
   });
+
+  it('never resolves or auto-provisions a Customer row for an auditor identity even with customerId', async () => {
+    const storage = new MemoryStorageAdapter();
+    const auth = createMultiIdpAuth({
+      storage,
+      autoProvisionCustomers: true,
+      providers: [
+        createStaticTokenVerifier({
+          provider: 'static',
+          tokens: {
+            'tok-misconfig-auditor': {
+              tenantId: TENANT,
+              role: 'auditor',
+              subject: 'aud_misconfig',
+              customerId: 'cust_should_not_exist',
+            },
+          },
+        }),
+      ],
+    });
+    const ctx = await auth.verifyRequest(
+      new Request('http://api.local/v1/admin/reconciliation', {
+        headers: { Authorization: 'Bearer tok-misconfig-auditor' },
+      }),
+    );
+    expect(ctx?.role).toBe('auditor');
+    expect(await storage.getCustomerById(TENANT, 'cust_should_not_exist')).toBeNull();
+  });
 });

@@ -171,5 +171,54 @@ describe('MetroRide production hardening', () => {
     // Rider trip history shows all 3 sessions
     const riderHistory = await rider.listSessions();
     expect(riderHistory.sessions).toHaveLength(3);
+
+    // Demo auditor token can read sessions and reconciliation, but gets 403 on mutations
+    const auditorHeaders = {
+      Authorization: `Bearer ${DEMO_TOKENS.auditor}`,
+      'X-Kinetik-Tenant': METRORIDE_TENANT_ID,
+    };
+    const auditorList = await fetch(
+      new Request('http://api.local/v1/checkout/sessions', { headers: auditorHeaders }),
+    );
+    expect(auditorList.status).toBe(200);
+    const auditorReconcile = await fetch(
+      new Request('http://api.local/v1/admin/reconciliation', { headers: auditorHeaders }),
+    );
+    expect(auditorReconcile.status).toBe(200);
+    const auditorWrite = await fetch(
+      new Request('http://api.local/v1/admin/sweep', {
+        method: 'POST',
+        headers: { ...auditorHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: true }),
+      }),
+    );
+    expect(auditorWrite.status).toBe(403);
+  });
+
+  it('supports explicit auditor token while locking out demo auditor token', async () => {
+    const customAuditor = 'prod_auditor_token_1234567890';
+    const { fetch } = await createMetroRideApp({
+      tokens: { admin: 'prod_admin_token_1234567890', auditor: customAuditor },
+    });
+
+    const demoAuditorAttempt = await fetch(
+      new Request('http://api.local/v1/admin/reconciliation', {
+        headers: {
+          Authorization: `Bearer ${DEMO_TOKENS.auditor}`,
+          'X-Kinetik-Tenant': METRORIDE_TENANT_ID,
+        },
+      }),
+    );
+    expect(demoAuditorAttempt.status).toBe(401);
+
+    const customAuditorRead = await fetch(
+      new Request('http://api.local/v1/admin/reconciliation', {
+        headers: {
+          Authorization: `Bearer ${customAuditor}`,
+          'X-Kinetik-Tenant': METRORIDE_TENANT_ID,
+        },
+      }),
+    );
+    expect(customAuditorRead.status).toBe(200);
   });
 });

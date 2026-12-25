@@ -12,6 +12,7 @@ export const DEMO_DRIVER_ID = 'drv_42';
 
 export const DEMO_TOKENS = {
   admin: 'metroride_admin',
+  auditor: 'metroride_auditor',
   rider: 'metroride_rider',
   driver: 'metroride_driver',
 } as const;

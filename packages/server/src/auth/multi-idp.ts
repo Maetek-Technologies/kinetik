@@ -89,6 +89,7 @@ export function createMultiIdpAuth(config: MultiIdpAuthConfig): KinetikAuthConfi
 
       const shouldResolveCustomer =
         config.storage !== undefined &&
+        identity.role !== 'auditor' &&
         (identity.role === 'customer' || identity.customerId !== undefined);
 
       if (!shouldResolveCustomer || !config.storage) {

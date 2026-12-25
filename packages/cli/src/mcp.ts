@@ -1030,7 +1030,7 @@ function sanitizeBaseUrl(rawUrl: string): { sanitized: string; secrets: string[]
       collectParamValues(rawHash, secrets);
     }
     return {
-      sanitized: rawUrl.replace(/(https?:\/\/)[^/@\s]+@/gi, '$1').replace(/[?#].*$/, ''),
+      sanitized: rawUrl.replace(/(https?:\/\/)[^/?#\s]+@/gi, '$1').replace(/[?#].*$/, ''),
       secrets,
     };
   }

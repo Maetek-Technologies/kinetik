@@ -269,4 +269,31 @@ describe('500 error sanitization', () => {
       }
     }
   });
+
+  it('forwards WEBHOOK_SIGNATURE_INVALID with upstream cause to onError while keeping HTTP 400 sanitized', async () => {
+    const rawWebhookErr = new Error('No signatures found matching header t=123,v1=deadbeef');
+    const webhookErr = new KinetikError('WEBHOOK_SIGNATURE_INVALID', 'Invalid webhook signature.');
+    Object.defineProperty(webhookErr, 'cause', { value: rawWebhookErr, enumerable: false });
+    const onError = vi.fn();
+
+    const t = await setup({ config: { onError } });
+    (t.payments as { parseWebhook?: () => never }).parseWebhook = () => {
+      throw webhookErr;
+    };
+
+    const res = await t.call('alice', 'POST', '/v1/webhooks/payments', { fake: true });
+    const body = res.body as unknown as {
+      ok: boolean;
+      error: { code: string; message: string };
+    };
+    const serialized = JSON.stringify(body);
+    expect(res.status).toBe(400);
+    expect(body.error.code).toBe('WEBHOOK_SIGNATURE_INVALID');
+    expect(body.error.message).toBe('Invalid webhook signature.');
+    expect(serialized).not.toContain('deadbeef');
+    expect(serialized).not.toContain('cause');
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toBe(webhookErr);
+    expect((onError.mock.calls[0]?.[0] as Error).cause).toBe(rawWebhookErr);
+  });
 });

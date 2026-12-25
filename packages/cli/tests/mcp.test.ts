@@ -1196,6 +1196,36 @@ describe('kinetik mcp server', () => {
     expect(serialized).not.toContain('xyz');
   });
 
+  it('strips userinfo containing an unencoded @ on malformed URLs', async () => {
+    const failingFetch: typeof globalThis.fetch = async () => {
+      throw new TypeError('fetch failed', {
+        cause: new Error('connect failed to http://user:p@ss@host:badport/path'),
+      });
+    };
+    const res = await handleMcpRequestAsync(
+      {
+        jsonrpc: '2.0',
+        id: 87,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_live_get_session',
+          arguments: { sessionId: 'sess_1' },
+        },
+      },
+      {
+        apiUrl: 'http://user:p@ss@host:badport',
+        token: 'tok_malformed_test',
+        fetchImpl: failingFetch,
+      },
+    );
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res);
+    expect(payload.code).toBe('MCP_LIVE_API_UNREACHABLE');
+    expect(payload.baseUrl).toBe('http://host:badport');
+    expect(JSON.stringify(payload)).not.toContain('p@ss');
+    expect(JSON.stringify(payload)).not.toContain('ss@');
+  });
+
   it('includes all 0.5.0 props across KINETIK_UI_TAXONOMY entries', () => {
     const byName = new Map(KINETIK_UI_TAXONOMY.map((entry) => [entry.name, entry.keyProps]));
     expect(byName.get('Kinetik.Page')).toEqual(expect.arrayContaining(['className', 'children']));

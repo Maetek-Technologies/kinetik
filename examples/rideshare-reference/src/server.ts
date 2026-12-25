@@ -24,6 +24,7 @@ function parseCorsOrigins(raw: string | undefined): string[] | undefined {
 
 function resolveTokens(isProduction: boolean): MetroRideTokenSet | undefined {
   const admin = process.env.KINETIK_ADMIN_TOKEN?.trim() || undefined;
+  const auditor = process.env.KINETIK_AUDITOR_TOKEN?.trim() || undefined;
   const driver = process.env.KINETIK_OPERATOR_TOKEN?.trim() || undefined;
   const rider = process.env.KINETIK_CUSTOMER_TOKEN?.trim() || undefined;
 
@@ -33,11 +34,11 @@ function resolveTokens(isProduction: boolean): MetroRideTokenSet | undefined {
         'Production startup blocked: KINETIK_ADMIN_TOKEN must be set to at least 16 characters.',
       );
     }
-    return { admin, driver, rider };
+    return { admin, auditor, driver, rider };
   }
 
-  if (admin || driver || rider) {
-    return { admin, driver, rider };
+  if (admin || auditor || driver || rider) {
+    return { admin, auditor, driver, rider };
   }
 
   return undefined;
@@ -116,7 +117,7 @@ async function main() {
     );
     if (!isProduction && !tokens) {
       console.log(
-        `Local demo tokens -> admin: ${DEMO_TOKENS.admin}, rider: ${DEMO_TOKENS.rider}, driver: ${DEMO_TOKENS.driver}`,
+        `Local demo tokens -> admin: ${DEMO_TOKENS.admin}, auditor: ${DEMO_TOKENS.auditor}, rider: ${DEMO_TOKENS.rider}, driver: ${DEMO_TOKENS.driver}`,
       );
     }
   });
