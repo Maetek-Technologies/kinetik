@@ -15,6 +15,7 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SaveSessionTelemetryOptions,
   type SessionCurrencyTotals,
   type SessionPage,
   type SessionSummaryBucket,
@@ -462,19 +463,25 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
+    options?: SaveSessionTelemetryOptions,
   ): Promise<void> {
     const session = this.sessions.get(tenantId)?.get(sessionId);
     if (!session) {
       return;
     }
     if (telemetry.data?.actorRole === 'operator') {
-      const currentOperatorId = session.operatorId ?? session.context.operatorId;
-      if (
-        typeof telemetry.data.actorId !== 'string' ||
-        typeof currentOperatorId !== 'string' ||
-        currentOperatorId.length === 0 ||
-        currentOperatorId !== telemetry.data.actorId
-      ) {
+      const requireAssignedOperator = options?.requireAssignedOperator ?? true;
+      const rawOperatorId = session.operatorId ?? session.context.operatorId;
+      const currentOperatorId =
+        typeof rawOperatorId === 'string' && rawOperatorId.length > 0 ? rawOperatorId : undefined;
+      if (typeof telemetry.data.actorId !== 'string' || telemetry.data.actorId.length === 0) {
+        return;
+      }
+      if (requireAssignedOperator) {
+        if (currentOperatorId !== telemetry.data.actorId) {
+          return;
+        }
+      } else if (currentOperatorId !== undefined && currentOperatorId !== telemetry.data.actorId) {
         return;
       }
     }

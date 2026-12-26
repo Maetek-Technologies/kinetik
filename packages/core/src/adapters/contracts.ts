@@ -157,6 +157,16 @@ export interface CompareAndSaveSessionOptions {
   };
 }
 
+export interface SaveSessionTelemetryOptions {
+  /**
+   * When `true` (default), operator telemetry is only persisted if the session is currently
+   * assigned to `telemetry.data.actorId`. When `false` (used in `tenant_wide` mode), unassigned
+   * sessions also accept operator telemetry while sessions assigned to a different operator are
+   * still rejected.
+   */
+  requireAssignedOperator?: boolean;
+}
+
 export interface StorageAdapter {
   saveProduct(
     tenantId: string,
@@ -229,12 +239,15 @@ export interface StorageAdapter {
    * Optional out-of-band persistence for the session's latest telemetry snapshot without bumping
    * `session.revision` or interfering with `pendingTransition` leases. Must be a no-op if the
    * session does not exist in `tenantId`, or if `telemetry.data.actorRole === 'operator'` and
-   * `telemetry.data.actorId` does not match the session's currently assigned operator.
+   * `telemetry.data.actorId` does not match the session's currently assigned operator (unless
+   * `options.requireAssignedOperator === false`, in which case unassigned sessions are also
+   * permitted).
    */
   saveSessionTelemetry?(
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
+    options?: SaveSessionTelemetryOptions,
   ): Promise<void>;
   /**
    * Optional out-of-band removal of the session's latest telemetry snapshot (e.g. when an

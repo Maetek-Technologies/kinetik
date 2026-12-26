@@ -254,6 +254,7 @@ export type {
   PaymentWebhookRequest,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
+  SaveSessionTelemetryOptions,
   SessionCurrencyTotals,
   SessionPage,
   SessionSortBy,
@@ -264,7 +265,11 @@ export type {
   StoredQuote,
   SummarizeSessionsOptions,
 } from './adapters/contracts';
-export { mergeLatestTelemetry, sanitizeSessionTelemetry } from './adapters/helpers';
+export {
+  type SanitizeSessionTelemetryOptions,
+  mergeLatestTelemetry,
+  sanitizeSessionTelemetry,
+} from './adapters/helpers';
 export {
   type InventoryReservation,
   type ReservationStatus,

@@ -601,18 +601,20 @@ function getAssignedOperatorId(session: CheckoutSession): string | undefined {
 function isStaleOperatorTelemetryEvent(
   event: KinetikStreamEvent,
   session: CheckoutSession,
+  allowUnassignedOperator = false,
 ): boolean {
   if (event.type !== 'session.telemetry' || event.data.actorRole !== 'operator') {
     return false;
   }
   const actorId = event.data.actorId;
   const currentOperatorId = getAssignedOperatorId(session);
-  return (
-    typeof actorId !== 'string' ||
-    actorId.length === 0 ||
-    !currentOperatorId ||
-    actorId !== currentOperatorId
-  );
+  if (typeof actorId !== 'string' || actorId.length === 0) {
+    return true;
+  }
+  if (allowUnassignedOperator) {
+    return currentOperatorId !== undefined && actorId !== currentOperatorId;
+  }
+  return !currentOperatorId || actorId !== currentOperatorId;
 }
 
 function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
@@ -679,8 +681,13 @@ function stripClientSecret(value: unknown): unknown {
   return sanitized;
 }
 
-function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, unknown> {
-  const session = sanitizeSessionTelemetry(withoutPending(rawSession));
+function toCompactSessionSummary(
+  rawSession: CheckoutSession,
+  allowUnassignedOperator = false,
+): Record<string, unknown> {
+  const session = sanitizeSessionTelemetry(withoutPending(rawSession), {
+    allowUnassignedOperator,
+  });
   const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
   if (isPlainRecord(compactContext.finalQuote)) {
     const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
@@ -1053,6 +1060,10 @@ export class Kinetik {
     }
   }
 
+  private get allowUnassignedOperatorTelemetry(): boolean {
+    return this.config.operatorSessionAccess === 'tenant_wide';
+  }
+
   private canOperatorAccessSession(
     workflow: CheckoutWorkflow | null,
     session: CheckoutSession,
@@ -1150,7 +1161,9 @@ export class Kinetik {
     if (isClosed()) {
       return null;
     }
-    const compactSessions = hydratedSessions.map((session) => toCompactSessionSummary(session));
+    const compactSessions = hydratedSessions.map((session) =>
+      toCompactSessionSummary(session, this.allowUnassignedOperatorTelemetry),
+    );
     return {
       id: this.generateId('evt'),
       type: 'tenant.snapshot',
@@ -1263,7 +1276,7 @@ export class Kinetik {
     }
     const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
     if (allowed) {
-      if (isStaleOperatorTelemetryEvent(event, session)) {
+      if (isStaleOperatorTelemetryEvent(event, session, this.allowUnassignedOperatorTelemetry)) {
         return null;
       }
       return {
@@ -1498,7 +1511,9 @@ export class Kinetik {
     if (!rawSession || !(await this.canAccessSession(auth, rawSession, action))) {
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
-    return sanitizeSessionTelemetry(rawSession);
+    return sanitizeSessionTelemetry(rawSession, {
+      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+    });
   }
 
   private async loadWorkflow(tenantId: string, workflowId: string): Promise<CheckoutWorkflow> {
@@ -1880,7 +1895,9 @@ export class Kinetik {
   }
 
   private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
-    const session = sanitizeSessionTelemetry(withoutPending(stored));
+    const session = sanitizeSessionTelemetry(withoutPending(stored), {
+      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+    });
     const [workflow, pendingPayment, quoteSummary] = await Promise.all([
       this.loadSessionWorkflow(session),
       this.describePendingPayment(auth, stored),
@@ -2920,7 +2937,9 @@ export class Kinetik {
               started.pendingTransition?.kind === 'create'
                 ? await this.runner.resume(tenantId, started, started.pendingTransition)
                 : {
-                    session: sanitizeSessionTelemetry(withoutPending(started)),
+                    session: sanitizeSessionTelemetry(withoutPending(started), {
+                      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                    }),
                     effectsExecuted: [],
                   };
             return c.json(
@@ -3203,7 +3222,11 @@ export class Kinetik {
         });
         const sessions = await this.hydrateSessionQuoteSummaries(
           auth.tenantId,
-          page.sessions.map((session) => sanitizeSessionTelemetry(withoutPending(session))),
+          page.sessions.map((session) =>
+            sanitizeSessionTelemetry(withoutPending(session), {
+              allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+            }),
+          ),
         );
         return c.json(
           success({
@@ -3232,7 +3255,11 @@ export class Kinetik {
         for (const session of page.sessions) {
           if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
             if (visible.length < limit) {
-              visible.push(sanitizeSessionTelemetry(withoutPending(session)));
+              visible.push(
+                sanitizeSessionTelemetry(withoutPending(session), {
+                  allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                }),
+              );
             } else {
               foundExtraVisible = true;
               break;
@@ -3613,7 +3640,9 @@ export class Kinetik {
       if (!rawSession) {
         throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
       }
-      const session = sanitizeSessionTelemetry(rawSession);
+      const session = sanitizeSessionTelemetry(rawSession, {
+        allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+      });
       if (!session.quoteId) {
         throw new HttpError(
           404,
@@ -3886,7 +3915,9 @@ export class Kinetik {
       };
       if (this.config.storage.saveSessionTelemetry) {
         await this.config.storage
-          .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot)
+          .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot, {
+            requireAssignedOperator: !this.allowUnassignedOperatorTelemetry,
+          })
           .catch(() => {});
       } else if (!session.pendingTransition) {
         const expectedRevision = session.revision ?? 0;
@@ -3968,7 +3999,14 @@ export class Kinetik {
                   if (closed) {
                     return;
                   }
-                  if (!latest || isStaleOperatorTelemetryEvent(next, latest)) {
+                  if (
+                    !latest ||
+                    isStaleOperatorTelemetryEvent(
+                      next,
+                      latest,
+                      this.allowUnassignedOperatorTelemetry,
+                    )
+                  ) {
                     continue;
                   }
                 }
@@ -4076,7 +4114,10 @@ export class Kinetik {
                 await closeRevoked(next, latest);
                 return;
               }
-              if (latest && isStaleOperatorTelemetryEvent(next, latest)) {
+              if (
+                latest &&
+                isStaleOperatorTelemetryEvent(next, latest, this.allowUnassignedOperatorTelemetry)
+              ) {
                 continue;
               }
               writer.sendEvent(sanitizeEvent(next));

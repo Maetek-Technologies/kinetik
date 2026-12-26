@@ -15,6 +15,7 @@ import {
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SaveSessionTelemetryOptions,
   type SessionCurrencyTotals,
   type SessionPage,
   type SessionSummaryBucket,
@@ -840,6 +841,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
+    options?: SaveSessionTelemetryOptions,
   ): Promise<void> {
     const parsedMs = Date.parse(telemetry.timestamp);
     const updatedAt = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
@@ -847,13 +849,17 @@ export class PostgresStorageAdapter implements StorageAdapter {
       if (typeof telemetry.data.actorId !== 'string' || telemetry.data.actorId.length === 0) {
         return;
       }
+      const requireAssignedOperator = options?.requireAssignedOperator ?? true;
+      const operatorCondition = requireAssignedOperator
+        ? sql`coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId}`
+        : sql`(coalesce(payload->>'operatorId', payload->'context'->>'operatorId') IS NULL OR coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId})`;
       await this.db.execute(sql`
         INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
         SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
         FROM kinetik_sessions
         WHERE tenant_id = ${tenantId}
           AND id = ${sessionId}
-          AND coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId}
+          AND ${operatorCondition}
         FOR SHARE
         ON CONFLICT (tenant_id, session_id) DO UPDATE
           SET payload = EXCLUDED.payload,

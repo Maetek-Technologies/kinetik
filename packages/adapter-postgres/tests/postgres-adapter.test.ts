@@ -2338,6 +2338,39 @@ function runStorageContractSuite(
         expect((await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry).toEqual(
           adminTel,
         );
+
+        // requireAssignedOperator: false permits unassigned operator telemetry while still blocking rival operators on assigned sessions
+        const unassignedOpTel = {
+          timestamp: '2026-12-25T10:06:00.000Z',
+          data: {
+            coordinates: { lat: 37.765, lng: -122.425 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', unassignedOpTel, {
+          requireAssignedOperator: false,
+        });
+        expect((await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry).toEqual(
+          unassignedOpTel,
+        );
+
+        await adapter.saveSessionTelemetry?.(
+          'tnt_1',
+          'sess_ctx_op',
+          {
+            timestamp: '2026-12-25T10:07:00.000Z',
+            data: {
+              coordinates: { lat: 37.9, lng: -122.9 },
+              actorId: 'drv_rival',
+              actorRole: 'operator',
+            },
+          },
+          { requireAssignedOperator: false },
+        );
+        expect((await adapter.getSessionById('tnt_1', 'sess_ctx_op'))?.latestTelemetry).toEqual(
+          drvCtxTel,
+        );
       } finally {
         await cleanup?.();
       }
