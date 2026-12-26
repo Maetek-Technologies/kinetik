@@ -50,6 +50,8 @@ export interface MetroRideAppOptions {
   corsOrigins?: readonly string[];
   /** Interval in ms used when `kinetik.startSweeper()` is invoked by the HTTP server. Default: `30_000`. */
   sweeperIntervalMs?: number;
+  /** Maximum concurrent active sessions an operator may claim. Default: `1`. */
+  maxActiveSessionsPerOperator?: number;
 }
 
 export interface MetroRideApp {
@@ -155,6 +157,7 @@ export async function createMetroRideApp(options: MetroRideAppOptions = {}): Pro
         : undefined,
     now: options.now,
     generateId: options.generateId,
+    maxActiveSessionsPerOperator: options.maxActiveSessionsPerOperator ?? 1,
     sweeper: {
       intervalMs: options.sweeperIntervalMs ?? 30_000,
       tenantIds: [METRORIDE_TENANT_ID],

@@ -1,5 +1,5 @@
 import { type FetchLike, type KinetikClient, createKinetikClient } from '@maetek/kinetik-client';
-import type { CheckoutSession, GeoPoint } from '@maetek/kinetik-core';
+import type { CheckoutSession, GeoPoint, KinetikStreamEventType } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   DOWNTOWN_DROPOFF,
@@ -7,6 +7,7 @@ import {
   METRORIDE_TENANT_ID,
   createMetroRideApp,
 } from '@maetek/kinetik-example-rideshare';
+import { KinetikProvider, useOperatorEvents } from '@maetek/kinetik-react';
 import { KinetikTargetProvider, formatMinorUnits } from '@maetek/kinetik-ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -22,6 +23,32 @@ const OPERATOR_TOKEN_KEY = 'kinetik_operator_token';
 const DEFAULT_LIVE_SERVER_URL = 'https://api.kinetik.build';
 const LOCAL_SERVER_URL = 'http://localhost:4000';
 const OPERATOR_ID = 'drv_42';
+const OPERATOR_STREAM_EVENT_TYPES: readonly KinetikStreamEventType[] = [
+  'session.created',
+  'session.transitioned',
+  'session.unavailable',
+  'tenant.snapshot',
+];
+const QUEUE_REFRESH_EVENT_TYPES = new Set<KinetikStreamEventType>(OPERATOR_STREAM_EVENT_TYPES);
+
+function OperatorLiveStream({
+  enabled,
+  onRefresh,
+}: {
+  enabled: boolean;
+  onRefresh: () => void;
+}) {
+  useOperatorEvents({
+    enabled,
+    types: OPERATOR_STREAM_EVENT_TYPES,
+    onEvent: (event) => {
+      if (QUEUE_REFRESH_EVENT_TYPES.has(event.type)) {
+        onRefresh();
+      }
+    },
+  });
+  return null;
+}
 
 function readStoredOperatorToken(): string | null {
   try {
@@ -343,6 +370,14 @@ export function App({
 
   return (
     <KinetikTargetProvider target="mobile" theme="light">
+      {env ? (
+        <KinetikProvider client={env.driverClient} tenantId={METRORIDE_TENANT_ID}>
+          <OperatorLiveStream
+            enabled={mode === 'live' && online && env.mode === 'live'}
+            onRefresh={() => void refreshDispatchQueue(env.driverClient)}
+          />
+        </KinetikProvider>
+      ) : null}
       <main className="op-shell">
         <header className="op-header">
           <div className="op-brand">

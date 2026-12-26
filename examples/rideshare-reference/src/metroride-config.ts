@@ -498,6 +498,24 @@ export const metrorideWorkflow: CheckoutWorkflow = {
           },
         },
         {
+          event: 'OPERATOR_UNASSIGNED',
+          target: 'PreAuthHold',
+          allowedActors: ['operator', 'admin', 'system'],
+          guard: {
+            any: [
+              {
+                all: [
+                  { fact: 'actor.role', operator: 'eq', value: 'operator' },
+                  { fact: 'session.operatorId', operator: 'exists', value: true },
+                  { fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' },
+                ],
+              },
+              { fact: 'actor.role', operator: 'in', value: ['admin', 'system'] },
+            ],
+          },
+          effects: [{ type: 'UNASSIGN_OPERATOR' }],
+        },
+        {
           event: 'CANCEL',
           target: 'Cancelled',
           allowedActors: ['customer', 'operator', 'system'],
