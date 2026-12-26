@@ -134,7 +134,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'PAYMENT_INCREMENT_DECLINED'
     ) {
       status = 402;
-    } else if (err.code === 'MISSING_CUSTOM_EFFECT_HANDLER') {
+    } else if (err.code === 'MISSING_CUSTOM_EFFECT_HANDLER' || err.code === 'INVALID_CONFIG') {
       status = 500;
     } else if (err.code === 'PAYMENT_CONFIGURATION_ERROR') {
       status = 502;

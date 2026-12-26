@@ -10,6 +10,7 @@ import {
   CustomerStatusSchema,
   type EnvironmentContext,
   EnvironmentContextSchema,
+  FORBIDDEN_SESSION_METADATA_KEYS,
   GeoPointSchema,
   KinetikError,
   type KinetikStreamEvent,
@@ -26,6 +27,8 @@ import {
   SavedAddressSchema,
   type SessionMetadata,
   SessionMetadataSchema,
+  type SessionMetadataValue,
+  SessionMetadataValueSchema,
   SessionPaymentStatusSchema,
   type SessionQuoteSummary,
   type SessionSortBy,
@@ -35,6 +38,7 @@ import {
   type StoredQuote,
   type SweepOptions,
   type SweepReport,
+  type ValidationIssue,
   type WorkflowActor,
   type WorkflowActorRole,
   buildPricingAuditRecord,
@@ -310,6 +314,93 @@ function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undef
     );
   }
   return groupByRaw as SessionSummaryGroupBy | undefined;
+}
+
+function parseSessionMetadataPatch(body: Record<string, unknown>): {
+  mode: 'merge' | 'replace';
+  entries: Array<[string, SessionMetadataValue | null]>;
+} {
+  const rawMode = body.mode === undefined ? 'merge' : body.mode;
+  if (rawMode !== 'merge' && rawMode !== 'replace') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'mode must be "merge" or "replace"', {
+      issues: [
+        {
+          path: 'mode',
+          message: 'mode must be "merge" or "replace"',
+          code: 'custom',
+        },
+      ],
+    });
+  }
+
+  const rawMetadata = body.metadata;
+  const isPlainObj =
+    typeof rawMetadata === 'object' &&
+    rawMetadata !== null &&
+    !Array.isArray(rawMetadata) &&
+    (Object.getPrototypeOf(rawMetadata) === Object.prototype ||
+      Object.getPrototypeOf(rawMetadata) === null);
+  if (!isPlainObj) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', {
+      issues: [
+        {
+          path: 'metadata',
+          message: 'metadata must be a plain object',
+          code: 'custom',
+        },
+      ],
+    });
+  }
+
+  const record = rawMetadata as Record<string, unknown>;
+  const issues: ValidationIssue[] = [];
+  const entries: Array<[string, SessionMetadataValue | null]> = [];
+
+  for (const key of Object.keys(record)) {
+    if (!isValidSessionMetadataKey(key)) {
+      issues.push({
+        path: `metadata.${key}`,
+        message: FORBIDDEN_SESSION_METADATA_KEYS.has(key)
+          ? `Metadata key "${key}" is forbidden`
+          : `Metadata key "${key}" is invalid`,
+        code: 'custom',
+      });
+    }
+    const value = record[key];
+    if (value === null) {
+      if (rawMode === 'replace') {
+        issues.push({
+          path: `metadata.${key}`,
+          message: 'null values are not allowed when mode is "replace"',
+          code: 'custom',
+        });
+      } else {
+        entries.push([key, null]);
+      }
+      continue;
+    }
+    const parsedVal = SessionMetadataValueSchema.safeParse(value);
+    if (!parsedVal.success) {
+      for (const issue of parsedVal.error.issues) {
+        issues.push({
+          path:
+            issue.path.length > 0
+              ? `metadata.${key}.${issue.path.map(String).join('.')}`
+              : `metadata.${key}`,
+          message: issue.message,
+          code: issue.code,
+        });
+      }
+      continue;
+    }
+    entries.push([key, parsedVal.data]);
+  }
+
+  if (issues.length > 0) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', { issues });
+  }
+
+  return { mode: rawMode, entries };
 }
 
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
@@ -3098,7 +3189,7 @@ export class Kinetik {
         );
       }
 
-      let metadata: SessionMetadata | undefined;
+      let callerMetadata: SessionMetadata | undefined;
       if (Object.hasOwn(body, 'metadata') && body.metadata !== undefined) {
         if (!isBackOfficeRole(auth.role)) {
           throw new HttpError(
@@ -3118,7 +3209,7 @@ export class Kinetik {
             })),
           });
         }
-        metadata = parsedMetadata.data;
+        callerMetadata = parsedMetadata.data;
       }
 
       const nowIso = this.now();
@@ -3232,6 +3323,45 @@ export class Kinetik {
         initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
         initialContext.quotedTotalMinor = quote.result.totalMinor;
         initialContext.currency = quote.result.currency;
+      }
+
+      let metadata: SessionMetadata | undefined = callerMetadata;
+      if (this.config.resolveSessionMetadata) {
+        const rawResolved = await this.config.resolveSessionMetadata({
+          tenantId,
+          auth,
+          product,
+          ...(quote ? { quote } : {}),
+          workflow,
+          ...(Object.keys(initialContext).length > 0
+            ? { initialContext: { ...initialContext } }
+            : {}),
+          ...(callerMetadata !== undefined ? { requestedMetadata: { ...callerMetadata } } : {}),
+        });
+        if (rawResolved !== undefined) {
+          const parsedResolved = SessionMetadataSchema.safeParse(rawResolved);
+          if (!parsedResolved.success) {
+            throw new KinetikError(
+              'INVALID_CONFIG',
+              'resolveSessionMetadata returned invalid session metadata',
+              {
+                issues: parsedResolved.error.issues.map((issue) => ({
+                  path:
+                    issue.path.length > 0
+                      ? `metadata.${issue.path.map(String).join('.')}`
+                      : 'metadata',
+                  message: issue.message,
+                  code: issue.code,
+                })),
+              },
+            );
+          }
+          const merged: SessionMetadata = {
+            ...parsedResolved.data,
+            ...(callerMetadata ?? {}),
+          };
+          metadata = Object.keys(merged).length > 0 ? merged : callerMetadata;
+        }
       }
 
       if (idempotency && !sessionId) {
@@ -3854,6 +3984,67 @@ export class Kinetik {
         ...(candidateRuleSet ? { candidateRuleSet } : {}),
       });
       return c.json(success({ replay }));
+    });
+
+    // Admin session metadata merge/replace (CAS-safe, preserves pendingTransition & latestTelemetry)
+    this.app.patch('/v1/admin/sessions/:sessionId/metadata', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sessionId = c.req.param('sessionId');
+      const body = await readJsonBody(c);
+      const { mode, entries } = parseSessionMetadataPatch(body);
+
+      const maxCasRetries = 3;
+      for (let attempt = 0; attempt <= maxCasRetries; attempt += 1) {
+        const existing = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+        if (!existing) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Checkout session "${sessionId}" not found`,
+          );
+        }
+
+        const nextMetadata: SessionMetadata =
+          mode === 'replace' ? {} : { ...(existing.metadata ?? {}) };
+        for (const [key, value] of entries) {
+          if (value === null) {
+            delete nextMetadata[key];
+          } else {
+            nextMetadata[key] = value;
+          }
+        }
+
+        const { metadata: _previousMetadata, ...rest } = existing;
+        const expectedRevision = existing.revision ?? 0;
+        const updated: CheckoutSession = {
+          ...rest,
+          ...(Object.keys(nextMetadata).length > 0 ? { metadata: nextMetadata } : {}),
+          revision: expectedRevision + 1,
+          updatedAt: this.now(),
+        };
+
+        const saved = await this.config.storage.compareAndSaveSession(
+          auth.tenantId,
+          updated,
+          expectedRevision,
+        );
+        if (saved) {
+          return c.json(
+            success({
+              session: sanitizeSessionTelemetry(withoutPending(updated), {
+                allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+              }),
+            }),
+          );
+        }
+      }
+
+      throw new HttpError(
+        409,
+        'SESSION_CONFLICT',
+        'Session was modified concurrently; please retry',
+      );
     });
 
     // Finishes a transition after the customer has authenticated its payment

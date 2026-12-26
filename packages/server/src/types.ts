@@ -1,9 +1,11 @@
 import type {
   CheckoutSession,
+  CheckoutWorkflow,
   EventBusAdapter,
   PaymentAdapter,
   PaymentIntentStatus,
   Product,
+  SessionMetadata,
   SessionQuoteSummary,
   StorageAdapter,
   StoredQuote,
@@ -112,6 +114,21 @@ export type FinalMetricsResolver = (
   request: FinalMetricsRequest,
 ) => Promise<Record<string, unknown>> | Record<string, unknown>;
 
+export interface SessionMetadataResolverRequest {
+  tenantId: string;
+  auth: KinetikAuthContext;
+  product: Product;
+  quote?: StoredQuote;
+  workflow: CheckoutWorkflow;
+  initialContext?: Record<string, unknown>;
+  /** Back-office caller-supplied metadata (if any); caller metadata overrides hook defaults on conflict. */
+  requestedMetadata?: SessionMetadata;
+}
+
+export type SessionMetadataResolver = (
+  request: SessionMetadataResolverRequest,
+) => Promise<SessionMetadata | undefined> | SessionMetadata | undefined;
+
 export type SessionAction = 'read' | 'event' | 'telemetry' | 'stream';
 
 export interface SessionAuthorizationRequest {
@@ -174,6 +191,12 @@ export interface KinetikServerConfig {
    * `RECALCULATE_FINAL_QUOTE`. Returned metrics merge over baseline and operator-supplied metrics.
    */
   resolveFinalMetrics?: FinalMetricsResolver;
+  /**
+   * Computes default primitive session metadata tags during `POST /v1/checkout/sessions`.
+   * Runs server-side (so it may tag customer-created sessions); back-office caller-supplied
+   * metadata overrides hook defaults on key conflict.
+   */
+  resolveSessionMetadata?: SessionMetadataResolver;
   /**
    * Lets non-back-office callers supply metrics, environment and customer attributes, and so choose
    * their own price. For local simulators and tests only. Default: false.

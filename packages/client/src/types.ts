@@ -147,6 +147,11 @@ export interface CreateSessionRequest {
   metadata?: Record<string, SessionMetadataValue>;
 }
 
+export interface UpdateSessionMetadataRequest {
+  metadata: Record<string, SessionMetadataValue | null>;
+  mode?: 'merge' | 'replace';
+}
+
 export interface CreateSessionResponse {
   session: CheckoutSession;
   currentStep: UiStep | null;

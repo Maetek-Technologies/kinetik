@@ -327,6 +327,7 @@ describe('auditor role', () => {
       ['DELETE', '/v1/admin/customers/cust_alice/identities/static/alice'],
       ['POST', '/v1/admin/customers/cust_alice/payment-customer', {}],
       ['POST', `/v1/admin/sessions/${sessionId}/replay`, {}],
+      ['PATCH', `/v1/admin/sessions/${sessionId}/metadata`, { metadata: { test: true } }],
       ['POST', '/v1/quotes', { productId: 'prod_1', inputs: {} }],
       ['POST', '/v1/checkout/sessions', { quoteId }],
       ['POST', `/v1/checkout/sessions/${sessionId}/events`, { event: 'CANCEL', payload: {} }],

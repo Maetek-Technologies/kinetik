@@ -1184,4 +1184,41 @@ describe('@maetek/kinetik-client', () => {
     expect(opStateReport.groupBy).toBe('state');
     expect(opStateReport.groups?.Done?.count).toBe(1);
   });
+
+  it('updates session metadata via admin.updateSessionMetadata with merge, delete, and replace', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const { session } = await customer.createSession({ productId: product.id });
+
+    await expect(
+      customer.admin.updateSessionMetadata(session.id, { metadata: { synthetic: true } }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADMIN_REQUIRED' });
+    await expect(
+      operator.admin.updateSessionMetadata(session.id, { metadata: { synthetic: true } }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADMIN_REQUIRED' });
+
+    const merged = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { testAccount: true, batch: 4 },
+    });
+    expect(merged.metadata).toEqual({ testAccount: true, batch: 4 });
+
+    const deleted = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { batch: null, note: 'manual' },
+      mode: 'merge',
+    });
+    expect(deleted.metadata).toEqual({ testAccount: true, note: 'manual' });
+
+    const replaced = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { final: true },
+      mode: 'replace',
+    });
+    expect(replaced.metadata).toEqual({ final: true });
+  });
 });

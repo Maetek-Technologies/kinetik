@@ -1,4 +1,5 @@
 import type {
+  CheckoutSession,
   CheckoutWorkflow,
   Customer,
   ListCustomersOptions,
@@ -57,6 +58,7 @@ import type {
   StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
+  UpdateSessionMetadataRequest,
 } from './types';
 
 const CONFIRM_ATTEMPTS = 6;
@@ -231,6 +233,11 @@ export interface KinetikAdminClient {
     input?: ReplaySessionRequest,
     options?: RequestOptions,
   ): Promise<SessionReplayResult>;
+  updateSessionMetadata(
+    sessionId: string,
+    input: UpdateSessionMetadataRequest,
+    options?: RequestOptions,
+  ): Promise<CheckoutSession>;
 }
 
 export class KinetikClient {
@@ -480,6 +487,17 @@ export class KinetikClient {
           },
         );
         return res.replay;
+      },
+      updateSessionMetadata: async (sessionId, input, options) => {
+        const res = await this.request<{ session: CheckoutSession }>(
+          'PATCH',
+          `/v1/admin/sessions/${encodeURIComponent(sessionId)}/metadata`,
+          {
+            body: input,
+            options,
+          },
+        );
+        return res.session;
       },
     };
   }

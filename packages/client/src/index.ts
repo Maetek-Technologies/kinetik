@@ -93,4 +93,5 @@ export type {
   StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
+  UpdateSessionMetadataRequest,
 } from './types';
