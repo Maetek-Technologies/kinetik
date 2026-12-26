@@ -922,4 +922,46 @@ describe('validate & simulate commands', () => {
       ).toBe(true);
     }
   });
+
+  it('blocks workflow simulation on ineligible quotes while preserving pricing-only ok: true', () => {
+    const eligibilityRuleSet = {
+      ...SAMPLE_RULESET,
+      rules: [
+        {
+          id: 'min_qty',
+          name: 'Minimum Quantity',
+          phase: 'eligibility',
+          priority: 1,
+          enabled: true,
+          conditions: { all: [{ fact: 'inputs.quantity', operator: 'lt', value: 2 }] },
+          actions: [{ type: 'reject', code: 'MIN_QTY', message: 'Minimum quantity is 2' }],
+        },
+        ...SAMPLE_RULESET.rules,
+      ],
+    };
+
+    const pricingOnly = runSimulateInProcess({
+      product: SAMPLE_PRODUCT,
+      ruleSet: eligibilityRuleSet,
+      cart: { inputs: { quantity: 1 } },
+    });
+    expect(pricingOnly.ok).toBe(true);
+    expect(pricingOnly.quote?.eligible).toBe(false);
+    expect(pricingOnly.quote?.rejections.map((r) => r.code)).toEqual(['MIN_QTY']);
+
+    const withWorkflow = runSimulateInProcess({
+      product: SAMPLE_PRODUCT,
+      ruleSet: eligibilityRuleSet,
+      cart: { inputs: { quantity: 1 } },
+      workflow: SAMPLE_WORKFLOW,
+      events: [{ event: 'SUBMIT_PAYMENT', actor: { id: 'cust_1', role: 'customer' } }],
+    });
+    expect(withWorkflow.ok).toBe(false);
+    expect(withWorkflow.workflowRun).toBeUndefined();
+    expect(withWorkflow.error?.message).toContain('Cannot simulate workflow: quote is ineligible');
+    expect(withWorkflow.error?.message).toContain('MIN_QTY: Minimum quantity is 2');
+    expect(withWorkflow.quote?.eligible).toBe(false);
+    expect(Array.isArray(withWorkflow.quote?.trace)).toBe(true);
+    expect(withWorkflow.quote?.trace.length).toBeGreaterThan(0);
+  });
 });

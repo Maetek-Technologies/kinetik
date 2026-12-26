@@ -22,7 +22,7 @@ Always pass `--json` when invoking `kinetik` CLI commands programmatically so st
 
 ## MCP Tools (13) & Resources (3)
 
-Connect any MCP-capable agent to `kinetik mcp` for grounded introspection. File-backed `*Path` arguments (`productPath`, `ruleSetPath`, `workflowPath`, `screenPath`, `documentPath`, `scenariosPath`, `sessionPath`, `quotePath`, `pinnedRuleSetPath`, `candidateRuleSetPath`) are preferred over pasting large inline JSON blobs, and `includeTraces` defaults to `false` on passing workflow/invariant runs to keep token usage compact.
+Connect any MCP-capable agent to `kinetik mcp` for grounded introspection. File-backed `*Path` arguments (`productPath`, `ruleSetPath`, `workflowPath`, `screenPath`, `documentPath`, `scenariosPath`, `sessionPath`, `quotePath`, `pinnedRuleSetPath`, `candidateRuleSetPath`) are preferred over pasting large inline JSON blobs, and `includeTraces` defaults to `false` on eligible workflow quotes and passing invariant scenarios to keep token usage compact.
 
 ### Design-Time In-Process Tools (9)
 

@@ -206,7 +206,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_simulate_pricing',
     description:
-      'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core. Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`). Example cart: { inputs: { vehicleTier: "standard" }, metrics: { distanceMiles: 4 }, quantity: 1 }. Example environment: { timestamp: "2026-12-24T18:00:00Z", hourOfDay: 18, geofences: { downtown: [{ lat: 37.7, lng: -122.5 }] } }.',
+      'Runs deterministic in-process pricing evaluation via @maetek/kinetik-core (returns ok: true with quote.eligible: false when rejected by eligibility rules). Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`). Example cart: { inputs: { vehicleTier: "standard" }, metrics: { distanceMiles: 4 }, quantity: 1 }. Example environment: { timestamp: "2026-12-24T18:00:00Z", hourOfDay: 18, geofences: { downtown: [{ lat: 37.7, lng: -122.5 }] } }.',
     inputSchema: {
       type: 'object',
       required: ['cart'],
@@ -223,7 +223,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_simulate_workflow',
     description:
-      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core. Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`, `workflowPath`). Omits full pricing rule traces on passing runs unless `includeTraces: true`. Example events: [{ event: "AUTHORIZE_PAYMENT", actor: { id: "u1", role: "customer" }, payload: { paymentMethodId: "pm_card" } }].',
+      'Runs in-process pricing + checkout workflow state machine transitions via @maetek/kinetik-core. Blocks workflow simulation (returning ok: false with quote.trace) when pricing is ineligible. Accepts inline objects or `*Path` JSON files (`productPath`, `ruleSetPath`, `workflowPath`). Omits full pricing rule traces on eligible quotes (including workflow transition failures) unless `includeTraces: true`, and places `error` and `workflowRun` before `quote` on workflow failures. Example events: [{ event: "AUTHORIZE_PAYMENT", actor: { id: "u1", role: "customer" }, payload: { paymentMethodId: "pm_card" } }].',
     inputSchema: {
       type: 'object',
       required: ['cart'],
@@ -257,7 +257,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'boolean',
           default: false,
           description:
-            'Include full per-rule pricing trace on passing workflow simulations (default: false; always retained on failures).',
+            'Include full per-rule pricing trace on eligible quotes (default: false; always retained when quote.eligible is false).',
         },
       },
     },
@@ -795,13 +795,23 @@ function callDesignTimeTool(
           session: parsed.data.session,
           events: parsed.data.events,
         });
+        const quote =
+          !includeTraces && result.quote && result.quote.eligible
+            ? omitQuoteTrace(result.quote)
+            : result.quote;
         const payload =
-          !includeTraces && result.ok && result.quote
+          !result.ok && result.workflowRun?.error
             ? {
-                ...result,
-                quote: omitQuoteTrace(result.quote),
+                ok: result.ok,
+                command: result.command,
+                error: result.workflowRun.error,
+                workflowRun: result.workflowRun,
+                ...(quote ? { quote } : {}),
               }
-            : result;
+            : {
+                ...result,
+                ...(quote ? { quote } : {}),
+              };
         return toolTextResult(payload, !result.ok);
       }
       case 'kinetik_replay_pricing': {

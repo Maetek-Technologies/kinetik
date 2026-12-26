@@ -207,6 +207,21 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
       };
     }
 
+    if (!quote.eligible) {
+      const reasons =
+        quote.rejections.length > 0
+          ? quote.rejections.map((r) => `${r.code}: ${r.message}`).join('; ')
+          : 'unspecified reason';
+      return {
+        ok: false,
+        command: 'simulate',
+        error: {
+          message: `Cannot simulate workflow: quote is ineligible (${reasons})`,
+        },
+        quote,
+      };
+    }
+
     const workflow = validateWorkflow(spec.workflow);
     const customEffects = collectCustomEffectNames(workflow, spec.registeredCustomEffects);
     if (customEffects.issues.length > 0) {
