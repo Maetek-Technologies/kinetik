@@ -1649,6 +1649,23 @@ describe('checkout workflow state machine', () => {
       ]),
     );
     expect(safeValidateWorkflow(invalidWorkflow).success).toBe(false);
+    const safeInvalid = safeValidateWorkflow(invalidWorkflow);
+    expect(safeInvalid.success).toBe(false);
+    if (!safeInvalid.success) {
+      expect(safeInvalid.error.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'INVALID_EFFECT_PARAMS',
+            path: 'states.Open.onEnterEffects[0].params.mode',
+          }),
+          expect.objectContaining({
+            code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+            path: 'states.Open.transitions[0].effects[0].params.referenceState',
+          }),
+        ]),
+      );
+      expect(safeInvalid.error.issues.every((i) => i.code !== 'custom')).toBe(true);
+    }
 
     // Empty referenceState emits INVALID_EFFECT_PARAMS without duplicate UNKNOWN_EFFECT_REFERENCE_STATE
     const emptyRefIssues = validateWorkflowGraph(
@@ -2044,7 +2061,16 @@ describe('checkout workflow state machine', () => {
           message: `Transition "PARTIAL_REFUND" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
         },
       ]);
-      expect(safeValidateWorkflow(wf).success).toBe(false);
+      const safeResult = safeValidateWorkflow(wf);
+      expect(safeResult.success).toBe(false);
+      if (!safeResult.success) {
+        expect(safeResult.error.issues).toEqual([
+          expect.objectContaining({
+            path: `states.Paid.transitions[0].payloadSchema.properties.${badKey}`,
+            code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          }),
+        ]);
+      }
     }
 
     // Also catches REFUND_PAYMENT declared in target state's onEnterEffects

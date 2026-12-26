@@ -824,7 +824,7 @@ describe('validate & simulate commands', () => {
     expect(regRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
   });
 
-  it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', () => {
+  it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', async () => {
     const validWorkflow = {
       ...SAMPLE_WORKFLOW,
       states: {
@@ -858,41 +858,53 @@ describe('validate & simulate commands', () => {
     };
     expect(validateDomainDocument('workflow', validWorkflow).valid).toBe(true);
 
-    const invalidCases: Array<{ name: string; effect: unknown; expectedPath: string }> = [
+    const invalidCases: Array<{
+      name: string;
+      effect: unknown;
+      expectedPath: string;
+      expectedCode: string;
+    }> = [
       {
         name: 'misspelled mode',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { mode: 'noshow' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.mode',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'misspelled onFailure',
         effect: { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'recordshortfall' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.onFailure',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'unknown referenceState',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { referenceState: 'MissingState' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.referenceState',
+        expectedCode: 'UNKNOWN_EFFECT_REFERENCE_STATE',
       },
       {
         name: 'unknown param key freeWindow',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { freeWindow: 60 } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.freeWindow',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'typo enforceEligiblity',
         effect: { type: 'RECALCULATE_FINAL_QUOTE', params: { enforceEligiblity: true } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.enforceEligiblity',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'invalid onEarlyNoShow',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'invalid' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.onEarlyNoShow',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'stray key on UNASSIGN_OPERATOR',
         effect: { type: 'UNASSIGN_OPERATOR', params: { force: true } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.force',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
     ];
 
@@ -917,10 +929,61 @@ describe('validate & simulate commands', () => {
       const result = validateDomainDocument('workflow', wf);
       expect(result.valid, tc.name).toBe(false);
       expect(
-        result.issues.some((i) => i.path === tc.expectedPath),
-        `${tc.name}: expected path ${tc.expectedPath}, got ${JSON.stringify(result.issues)}`,
+        result.issues.some((i) => i.path === tc.expectedPath && i.code === tc.expectedCode),
+        `${tc.name}: expected code ${tc.expectedCode} at path ${tc.expectedPath}, got ${JSON.stringify(result.issues)}`,
       ).toBe(true);
     }
+
+    // Verify CLI `kinetik validate --file ... --kind workflow --json` preserves documented graph codes
+    const cliDir = makeTempDir();
+    const cliBadWfPath = path.join(cliDir, 'bad-wf.json');
+    writeFileSync(
+      cliBadWfPath,
+      JSON.stringify({
+        ...SAMPLE_WORKFLOW,
+        states: {
+          Pay: {
+            ...SAMPLE_WORKFLOW.states.Pay,
+            transitions: [
+              {
+                event: 'SUBMIT_PAYMENT',
+                target: 'Receipt',
+                allowedActors: ['admin'],
+                payloadSchema: { type: 'object', properties: { amountMinor: { type: 'number' } } },
+                effects: [
+                  {
+                    type: 'APPLY_CANCELLATION_POLICY',
+                    params: { mode: 'noshow', referenceState: 'GhostState' },
+                  },
+                  { type: 'REFUND_PAYMENT' },
+                ],
+              },
+            ],
+          },
+          Receipt: SAMPLE_WORKFLOW.states.Receipt,
+        },
+      }),
+    );
+    const cliOut: string[] = [];
+    const cliExit = await runCli(
+      ['validate', '--file', cliBadWfPath, '--kind', 'workflow', '--json'],
+      { cwd: cliDir, stdout: (chunk) => cliOut.push(chunk) },
+    );
+    expect(cliExit).toBe(1);
+    const cliJson = JSON.parse(cliOut.join('')) as {
+      ok: boolean;
+      results: Array<{ issues: Array<{ code: string; path: string }> }>;
+    };
+    expect(cliJson.ok).toBe(false);
+    const cliCodes = cliJson.results[0]?.issues.map((i) => i.code);
+    expect(cliCodes).toEqual(
+      expect.arrayContaining([
+        'INVALID_EFFECT_PARAMS',
+        'UNKNOWN_EFFECT_REFERENCE_STATE',
+        'REFUND_PAYLOAD_AMOUNT_KEY',
+      ]),
+    );
+    expect(cliCodes).not.toContain('custom');
   });
 
   it('blocks workflow simulation on ineligible quotes while preserving pricing-only ok: true', () => {
@@ -999,6 +1062,7 @@ describe('validate & simulate commands', () => {
     expect(
       badTransition.issues.some(
         (i) =>
+          i.code === 'REFUND_PAYLOAD_AMOUNT_KEY' &&
           i.path === 'states.Pay.transitions[0].payloadSchema.properties.amountMinor' &&
           i.message.includes('refundAmountMinor'),
       ),
@@ -1012,6 +1076,7 @@ describe('validate & simulate commands', () => {
     expect(
       badOnEnter.issues.some(
         (i) =>
+          i.code === 'REFUND_PAYLOAD_AMOUNT_KEY' &&
           i.path === 'states.Pay.transitions[0].payloadSchema.properties.refundAmount' &&
           i.message.includes('refundAmountMinor'),
       ),

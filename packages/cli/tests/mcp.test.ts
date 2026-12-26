@@ -1415,4 +1415,67 @@ describe('kinetik mcp server', () => {
     expect(traceKeys.indexOf('error')).toBeLessThan(traceKeys.indexOf('quote'));
     expect(traceKeys.indexOf('workflowRun')).toBeLessThan(traceKeys.indexOf('quote'));
   });
+
+  it('preserves documented workflow graph error codes through kinetik_validate_domain', () => {
+    const invalidWorkflow = {
+      ...sampleWorkflow,
+      states: {
+        Open: {
+          ...sampleWorkflow.states.Open,
+          transitions: [
+            {
+              event: 'FINISH',
+              target: 'Done',
+              allowedActors: ['admin'],
+              payloadSchema: { type: 'object', properties: { amountMinor: { type: 'number' } } },
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'noshow', referenceState: 'MissingState' },
+                },
+                { type: 'REFUND_PAYMENT' },
+              ],
+            },
+          ],
+        },
+        Done: sampleWorkflow.states.Done,
+      },
+    };
+
+    const res = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 94,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_validate_domain',
+        arguments: {
+          kind: 'workflow',
+          document: invalidWorkflow,
+        },
+      },
+    });
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res) as {
+      valid: boolean;
+      issues: Array<{ code: string; path: string }>;
+    };
+    expect(payload.valid).toBe(false);
+    expect(payload.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[0].params.mode',
+        }),
+        expect.objectContaining({
+          code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+          path: 'states.Open.transitions[0].effects[0].params.referenceState',
+        }),
+        expect.objectContaining({
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          path: 'states.Open.transitions[0].payloadSchema.properties.amountMinor',
+        }),
+      ]),
+    );
+    expect(payload.issues.every((i) => i.code !== 'custom')).toBe(true);
+  });
 });

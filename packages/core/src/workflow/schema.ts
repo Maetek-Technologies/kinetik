@@ -541,6 +541,7 @@ export const CheckoutWorkflowSchema = z
         code: 'custom',
         path: issue.path.split('.'),
         message: issue.message,
+        params: { kinetikCode: issue.code },
       });
     }
   });
