@@ -6,6 +6,8 @@ import type {
   ListSessionsOptions,
   PricingAuditRecord,
   Product,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   ReconciliationOptions,
   ReconciliationReport,
   RuleSet,
@@ -189,6 +191,10 @@ export interface KinetikAdminClient {
     version: number,
     options?: RequestOptions,
   ): Promise<CheckoutWorkflow>;
+  publishDefinitions(
+    input: PublishDefinitionsInput,
+    options?: RequestOptions,
+  ): Promise<PublishDefinitionsResult>;
   listStock(options?: RequestOptions): Promise<StockLevel[]>;
   getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
   /** Replaces the on-hand count, e.g. after a stocktake. Use adjustStock for deliveries. */
@@ -340,6 +346,12 @@ export class KinetikClient {
           { options },
         );
         return res.workflow;
+      },
+      publishDefinitions: async (input, options) => {
+        return this.request<PublishDefinitionsResult>('POST', '/v1/admin/definitions/publish', {
+          body: input,
+          options,
+        });
       },
       listStock: async (options) => {
         const res = await this.request<{ stock: StockLevel[] }>('GET', '/v1/admin/inventory', {

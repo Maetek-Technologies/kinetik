@@ -252,6 +252,8 @@ export type {
   PaymentIntentStatus,
   PaymentWebhookEvent,
   PaymentWebhookRequest,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
   SaveSessionTelemetryOptions,

@@ -97,8 +97,9 @@ async function createInProcessAdminClient() {
 }
 
 describe('Studio optimistic concurrency on publish', () => {
-  it('passes expectedVersion (and not allowAutoIncrement) on normal publish and increments expectedVersion across edits', async () => {
+  it('passes expectedVersion (and not allowAutoIncrement) on atomic publish and increments expectedVersion across edits', async () => {
     const adminClient = await createInProcessAdminClient();
+    const publishDefinitionsSpy = vi.spyOn(adminClient.admin, 'publishDefinitions');
     const upsertProductSpy = vi.spyOn(adminClient.admin, 'upsertProduct');
     const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
     const upsertWorkflowSpy = vi.spyOn(adminClient.admin, 'upsertWorkflow');
@@ -111,18 +112,27 @@ describe('Studio optimistic concurrency on publish', () => {
       expect(screen.getByTestId('publish-status').textContent).toContain('Published');
     });
 
-    expect(upsertProductSpy).toHaveBeenCalledWith(expect.objectContaining({ version: 1 }), {
-      expectedVersion: 1,
+    expect(publishDefinitionsSpy).toHaveBeenCalledTimes(1);
+    expect(publishDefinitionsSpy).toHaveBeenLastCalledWith({
+      products: [
+        { product: expect.objectContaining({ version: 1 }), options: { expectedVersion: 1 } },
+      ],
+      ruleSet: {
+        ruleSet: expect.objectContaining({ version: 1 }),
+        options: { expectedVersion: 1 },
+      },
+      workflow: {
+        workflow: expect.objectContaining({ version: 1 }),
+        options: { expectedVersion: 1 },
+      },
     });
-    expect(upsertRuleSetSpy).toHaveBeenCalledWith(expect.objectContaining({ version: 1 }), {
-      expectedVersion: 1,
-    });
-    expect(upsertWorkflowSpy).toHaveBeenCalledWith(expect.objectContaining({ version: 1 }), {
-      expectedVersion: 1,
-    });
-    expect(upsertProductSpy.mock.calls[0]?.[1]).not.toHaveProperty('allowAutoIncrement');
-    expect(upsertRuleSetSpy.mock.calls[0]?.[1]).not.toHaveProperty('allowAutoIncrement');
-    expect(upsertWorkflowSpy.mock.calls[0]?.[1]).not.toHaveProperty('allowAutoIncrement');
+    const firstCall = publishDefinitionsSpy.mock.calls[0]?.[0];
+    expect(firstCall?.products?.[0]?.options).not.toHaveProperty('allowAutoIncrement');
+    expect(firstCall?.ruleSet?.options).not.toHaveProperty('allowAutoIncrement');
+    expect(firstCall?.workflow?.options).not.toHaveProperty('allowAutoIncrement');
+    expect(upsertProductSpy).not.toHaveBeenCalled();
+    expect(upsertRuleSetSpy).not.toHaveBeenCalled();
+    expect(upsertWorkflowSpy).not.toHaveBeenCalled();
 
     // Edit ruleSet and publish -> server bumps ruleSet to v2
     fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
@@ -130,9 +140,14 @@ describe('Studio optimistic concurrency on publish', () => {
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v2)');
     });
-    expect(upsertRuleSetSpy).toHaveBeenLastCalledWith(expect.objectContaining({ version: 1 }), {
-      expectedVersion: 1,
-    });
+    expect(publishDefinitionsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ruleSet: {
+          ruleSet: expect.objectContaining({ version: 1 }),
+          options: { expectedVersion: 1 },
+        },
+      }),
+    );
 
     // Edit again and publish -> Studio now sends expectedVersion: 2 and reaches v3
     fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
@@ -140,9 +155,14 @@ describe('Studio optimistic concurrency on publish', () => {
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
     });
-    expect(upsertRuleSetSpy).toHaveBeenLastCalledWith(expect.objectContaining({ version: 2 }), {
-      expectedVersion: 2,
-    });
+    expect(publishDefinitionsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ruleSet: {
+          ruleSet: expect.objectContaining({ version: 2 }),
+          options: { expectedVersion: 2 },
+        },
+      }),
+    );
   });
 
   it('aborts pre-flight without discarding local edits and requires two-step confirmation for Discard Local & Reload Latest', async () => {
@@ -421,7 +441,7 @@ describe('Studio optimistic concurrency on publish', () => {
 
   it('requires explicit manual choice on overlapping RuleSet conflict before rebasing local edits onto server v2', async () => {
     const adminClient = await createInProcessAdminClient();
-    const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
+    const publishDefinitionsSpy = vi.spyOn(adminClient.admin, 'publishDefinitions');
 
     const [remoteRuleSet] = await adminClient.admin.listRuleSets();
     if (!remoteRuleSet) {
@@ -466,9 +486,14 @@ describe('Studio optimistic concurrency on publish', () => {
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
     });
-    expect(upsertRuleSetSpy).toHaveBeenLastCalledWith(expect.objectContaining({ version: 2 }), {
-      expectedVersion: 2,
-    });
+    expect(publishDefinitionsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ruleSet: {
+          ruleSet: expect.objectContaining({ version: 2 }),
+          options: { expectedVersion: 2 },
+        },
+      }),
+    );
     const [serverRuleSet] = await adminClient.admin.listRuleSets();
     expect(serverRuleSet?.version).toBe(3);
     expect(serverRuleSet?.rules.some((r) => r.id.startsWith('rule_custom_'))).toBe(true);
@@ -552,6 +577,7 @@ describe('Studio optimistic concurrency on publish', () => {
       { expectedVersion: remoteRuleSet.version },
     );
 
+    const publishDefinitionsSpy = vi.spyOn(adminClient.admin, 'publishDefinitions');
     const upsertProductSpy = vi.spyOn(adminClient.admin, 'upsertProduct');
     const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
     const upsertWorkflowSpy = vi.spyOn(adminClient.admin, 'upsertWorkflow');
@@ -568,6 +594,7 @@ describe('Studio optimistic concurrency on publish', () => {
     // First click opens confirmation prompt and does NOT overwrite server
     fireEvent.click(screen.getByRole('button', { name: 'Force Publish Overwrite' }));
     expect(screen.getByTestId('conflict-confirm-prompt')).toBeTruthy();
+    expect(publishDefinitionsSpy).not.toHaveBeenCalled();
     expect(upsertProductSpy).not.toHaveBeenCalled();
     expect(upsertRuleSetSpy).not.toHaveBeenCalled();
     expect(upsertWorkflowSpy).not.toHaveBeenCalled();
@@ -580,14 +607,10 @@ describe('Studio optimistic concurrency on publish', () => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
     });
 
-    expect(upsertProductSpy).toHaveBeenLastCalledWith(expect.anything(), {
-      allowAutoIncrement: true,
-    });
-    expect(upsertRuleSetSpy).toHaveBeenLastCalledWith(expect.anything(), {
-      allowAutoIncrement: true,
-    });
-    expect(upsertWorkflowSpy).toHaveBeenLastCalledWith(expect.anything(), {
-      allowAutoIncrement: true,
+    expect(publishDefinitionsSpy).toHaveBeenLastCalledWith({
+      products: [{ product: expect.anything(), options: { allowAutoIncrement: true } }],
+      ruleSet: { ruleSet: expect.anything(), options: { allowAutoIncrement: true } },
+      workflow: { workflow: expect.anything(), options: { allowAutoIncrement: true } },
     });
 
     const [serverRuleSet] = await adminClient.admin.listRuleSets();
@@ -596,21 +619,21 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(serverRuleSet?.rules.some((r) => r.id.startsWith('rule_custom_'))).toBe(true);
   });
 
-  it('populates the structured diff UI on a residual TOCTOU 409 VERSION_CONFLICT during upsert', async () => {
+  it('populates the structured diff UI on a residual TOCTOU 409 VERSION_CONFLICT during atomic publish and leaves server product unchanged', async () => {
     const adminClient = await createInProcessAdminClient();
-    const originalUpsertRuleSet = adminClient.admin.upsertRuleSet.bind(adminClient.admin);
+    const originalPublishDefinitions = adminClient.admin.publishDefinitions.bind(adminClient.admin);
     let injectedRace = false;
 
-    vi.spyOn(adminClient.admin, 'upsertRuleSet').mockImplementation(async (ruleSet, opts) => {
-      if (!injectedRace) {
+    vi.spyOn(adminClient.admin, 'publishDefinitions').mockImplementation(async (input, opts) => {
+      if (!injectedRace && input.ruleSet) {
         injectedRace = true;
-        // Simulate another admin racing in between pre-flight list and upsertRuleSet
-        await originalUpsertRuleSet(
-          { ...ruleSet, name: 'TOCTOU Remote v2' },
-          { expectedVersion: ruleSet.version },
+        // Simulate another admin racing in between pre-flight list and publishDefinitions
+        await adminClient.admin.upsertRuleSet(
+          { ...input.ruleSet.ruleSet, name: 'TOCTOU Remote v2' },
+          { expectedVersion: input.ruleSet.ruleSet.version },
         );
       }
-      return originalUpsertRuleSet(ruleSet, opts);
+      return originalPublishDefinitions(input, opts);
     });
 
     render(<App initialTab="rules" publishClient={adminClient} />);
@@ -625,12 +648,14 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(bannerText).toContain('RuleSet:');
     expect(bannerText).toContain('local v1 vs remote v2');
     expect(bannerText).toContain('TOCTOU Remote v2');
+    expect(bannerText).not.toContain('Already published:');
     expect(screen.getByTestId('rule-sandbox').textContent).toContain('rule_custom_');
+    expect((await adminClient.admin.listProducts())[0]?.version).toBe(1);
   });
 
   it('shows standard error alert without conflict actions for non-conflict publish errors', async () => {
     const adminClient = await createInProcessAdminClient();
-    vi.spyOn(adminClient.admin, 'upsertProduct').mockRejectedValue(
+    vi.spyOn(adminClient.admin, 'publishDefinitions').mockRejectedValue(
       new KinetikClientError({
         status: 500,
         code: 'INTERNAL_ERROR',
@@ -654,11 +679,90 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(screen.queryByRole('button', { name: 'Force Publish Overwrite' })).toBeNull();
   });
 
-  it('automatically retries with expectedVersion: null when publishing brand-new definitions (currentVersion: null)', async () => {
+  it('falls back to sequential saves on 404 from publishDefinitions and reports already-published items on mid-publish conflict', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const originalUpsertRuleSet = adminClient.admin.upsertRuleSet.bind(adminClient.admin);
+      let injectedRace = false;
+
+      vi.spyOn(adminClient.admin, 'publishDefinitions').mockRejectedValue(
+        new KinetikClientError({
+          status: 404,
+          code: 'NOT_FOUND',
+          message: 'Route POST /v1/admin/definitions/publish not found',
+        }),
+      );
+      vi.spyOn(adminClient.admin, 'upsertRuleSet').mockImplementation(async (ruleSet, opts) => {
+        if (!injectedRace) {
+          injectedRace = true;
+          await originalUpsertRuleSet(
+            { ...ruleSet, name: 'Mid-Publish Remote v2' },
+            { expectedVersion: ruleSet.version },
+          );
+        }
+        return originalUpsertRuleSet(ruleSet, opts);
+      });
+
+      render(<App initialTab="product" publishClient={adminClient} />);
+      fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Edited Before Race' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+
+      const bannerText = screen.getByTestId('publish-conflict-banner').textContent ?? '';
+      expect(bannerText).toContain('Already published: Product (metroride-standard v2).');
+      expect(bannerText).toContain('Mid-Publish Remote v2');
+      // baseWorkspace advances for the product that actually saved sequentially
+      const persisted = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        baseWorkspace: {
+          products: Array<{ name: string; version: number }>;
+          ruleSet: { version: number };
+        };
+      };
+      expect(persisted.baseWorkspace.products[0]).toMatchObject({
+        name: 'Edited Before Race',
+        version: 2,
+      });
+      expect(persisted.baseWorkspace.ruleSet.version).toBe(1);
+    } finally {
+      restoreStorage();
+    }
+  });
+
+  it('falls back to sequential saves when a mock client omits publishDefinitions and reports already-published items on error', async () => {
     const adminClient = await createInProcessAdminClient();
-    const upsertProductSpy = vi.spyOn(adminClient.admin, 'upsertProduct');
-    const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
-    const upsertWorkflowSpy = vi.spyOn(adminClient.admin, 'upsertWorkflow');
+    const { publishDefinitions: _omitted, ...legacyAdmin } = adminClient.admin;
+    const legacyClient = {
+      ...adminClient,
+      admin: {
+        ...legacyAdmin,
+        upsertRuleSet: vi.fn().mockRejectedValue(
+          new KinetikClientError({
+            status: 500,
+            code: 'INTERNAL_ERROR',
+            message: 'RuleSet storage failed',
+          }),
+        ),
+      },
+    } as unknown as typeof adminClient;
+
+    render(<App initialTab="product" publishClient={legacyClient} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('RuleSet storage failed');
+    });
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Already published: Product (metroride-standard v1).',
+    );
+  });
+
+  it('sends expectedVersion: null atomically when publishing brand-new definitions not present on the server', async () => {
+    const adminClient = await createInProcessAdminClient();
+    const publishDefinitionsSpy = vi.spyOn(adminClient.admin, 'publishDefinitions');
 
     render(<App initialTab="product" publishClient={adminClient} />);
 
@@ -673,36 +777,23 @@ describe('Studio optimistic concurrency on publish', () => {
     });
     expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
 
-    expect(upsertProductSpy).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ id: 'prod_deskflow_pass', version: 1 }),
-      { expectedVersion: 1 },
-    );
-    expect(upsertProductSpy).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ id: 'prod_deskflow_pass', version: 1 }),
-      { expectedVersion: null },
-    );
-    expect(upsertRuleSetSpy).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ id: 'rs_deskflow_pricing', version: 1 }),
-      { expectedVersion: 1 },
-    );
-    expect(upsertRuleSetSpy).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ id: 'rs_deskflow_pricing', version: 1 }),
-      { expectedVersion: null },
-    );
-    expect(upsertWorkflowSpy).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
-      { expectedVersion: 1 },
-    );
-    expect(upsertWorkflowSpy).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
-      { expectedVersion: null },
-    );
+    expect(publishDefinitionsSpy).toHaveBeenCalledTimes(1);
+    expect(publishDefinitionsSpy).toHaveBeenCalledWith({
+      products: [
+        {
+          product: expect.objectContaining({ id: 'prod_deskflow_pass', version: 1 }),
+          options: { expectedVersion: null },
+        },
+      ],
+      ruleSet: {
+        ruleSet: expect.objectContaining({ id: 'rs_deskflow_pricing', version: 1 }),
+        options: { expectedVersion: null },
+      },
+      workflow: {
+        workflow: expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
+        options: { expectedVersion: null },
+      },
+    });
   });
 });
 

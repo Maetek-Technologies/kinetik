@@ -457,7 +457,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     let savedRuleSetSnapshot = ruleSet;
     const nextBaseSnapshot = baseWorkspace ? cloneBaseSnapshot(baseWorkspace) : null;
     let savedAny = false;
+    const publishedLabels: string[] = [];
     try {
+      let remoteProductIds: Set<string> | null = null;
+      let remoteRuleSetIds: Set<string> | null = null;
+      let remoteWorkflowIds: Set<string> | null = null;
       if (!force) {
         const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
           client.admin.listProducts(),
@@ -481,6 +485,62 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           );
           return;
         }
+        remoteProductIds = new Set(remoteProducts.map((item) => item.id));
+        remoteRuleSetIds = new Set(remoteRuleSets.map((item) => item.id));
+        remoteWorkflowIds = new Set(remoteWorkflows.map((item) => item.id));
+      }
+
+      const atomicOptions = (
+        existsRemotely: boolean,
+        version: number,
+      ): SaveDefinitionRequestOptions =>
+        force ? { allowAutoIncrement: true } : { expectedVersion: existsRemotely ? version : null };
+
+      if (typeof client.admin.publishDefinitions === 'function') {
+        let shouldFallback = false;
+        try {
+          const published = await client.admin.publishDefinitions({
+            products: products.map((product) => ({
+              product,
+              options: atomicOptions(remoteProductIds?.has(product.id) ?? true, product.version),
+            })),
+            ruleSet: {
+              ruleSet,
+              options: atomicOptions(remoteRuleSetIds?.has(ruleSet.id) ?? true, ruleSet.version),
+            },
+            workflow: {
+              workflow,
+              options: atomicOptions(remoteWorkflowIds?.has(workflow.id) ?? true, workflow.version),
+            },
+          });
+          const nextProducts = published.products;
+          const savedRuleSet = published.ruleSet ?? ruleSet;
+          const savedWorkflow = published.workflow ?? workflow;
+          setProducts(nextProducts);
+          setRuleSet(savedRuleSet);
+          setWorkflow(savedWorkflow);
+          setBaseWorkspace(
+            cloneBaseSnapshot({
+              products: nextProducts,
+              ruleSet: savedRuleSet,
+              workflow: savedWorkflow,
+            }),
+          );
+          const productSummary = nextProducts.map((item) => item.slug).join(', ');
+          setPublishStatus(
+            `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
+          );
+          return;
+        } catch (err) {
+          if (err instanceof KinetikClientError && err.status === 404) {
+            shouldFallback = true;
+          } else {
+            throw err;
+          }
+        }
+        if (!shouldFallback) {
+          return;
+        }
       }
 
       const nextProducts = [...products];
@@ -497,6 +557,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           nextProducts[i] = savedProduct;
           savedProductsSnapshot = nextProducts;
           savedAny = true;
+          publishedLabels.push(`Product (${savedProduct.slug} v${savedProduct.version})`);
           if (nextBaseSnapshot) {
             const baseIdx = nextBaseSnapshot.products.findIndex(
               (item) => item.id === savedProduct.id,
@@ -524,6 +585,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       );
       savedRuleSetSnapshot = savedRuleSet;
       savedAny = true;
+      publishedLabels.push(`RuleSet (${savedRuleSet.id} v${savedRuleSet.version})`);
       if (nextBaseSnapshot) {
         nextBaseSnapshot.ruleSet = cloneArtifact(savedRuleSet);
       }
@@ -535,6 +597,8 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         (opts) => client.admin.upsertWorkflow(workflow, opts),
         force,
       );
+      savedAny = true;
+      publishedLabels.push(`Workflow (${savedWorkflow.id} v${savedWorkflow.version})`);
       setWorkflow(savedWorkflow);
       setBaseWorkspace(
         cloneBaseSnapshot({
@@ -549,13 +613,15 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
+      const alreadyPublishedNote =
+        publishedLabels.length > 0 ? ` Already published: ${publishedLabels.join(', ')}.` : '';
+      if (savedAny && nextBaseSnapshot) {
+        setBaseWorkspace(nextBaseSnapshot);
+      }
       const isConflict =
         err instanceof PublishConflictError ||
         (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT');
       if (isConflict) {
-        if (savedAny && nextBaseSnapshot) {
-          setBaseWorkspace(nextBaseSnapshot);
-        }
         setConfirmAction(null);
         setManualChoices({});
         try {
@@ -576,9 +642,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         } catch {
           setPublishConflicts([]);
         }
-        setPublishConflict(err.message);
+        setPublishConflict(`${err.message}${alreadyPublishedNote}`);
       } else {
-        setPublishError(err instanceof Error ? err.message : String(err));
+        setPublishError(
+          `${err instanceof Error ? err.message : String(err)}${alreadyPublishedNote}`,
+        );
       }
     } finally {
       setPublishing(false);

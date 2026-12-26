@@ -11,6 +11,8 @@ import type {
   PaymentIntentStatus,
   PricingAuditRecord,
   Product,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   QuoteResult,
   ReconciliationReport,
   RuleSet,
@@ -45,6 +47,9 @@ export interface RequestOptions {
 }
 
 export interface SaveDefinitionRequestOptions extends RequestOptions, SaveDefinitionOptions {}
+
+export type PublishDefinitionsRequest = PublishDefinitionsInput;
+export type PublishDefinitionsResponse = PublishDefinitionsResult;
 
 export interface ExecutedEffectSummary {
   type: WorkflowEffectType;

@@ -175,9 +175,31 @@ export interface StorageHealthResult {
   message?: string;
 }
 
+export interface PublishDefinitionsInput {
+  products?: Array<{ product: Product; options?: SaveDefinitionOptions }>;
+  ruleSet?: { ruleSet: RuleSet; options?: SaveDefinitionOptions };
+  workflow?: { workflow: CheckoutWorkflow; options?: SaveDefinitionOptions };
+}
+
+export interface PublishDefinitionsResult {
+  products: Product[];
+  ruleSet?: RuleSet;
+  workflow?: CheckoutWorkflow;
+}
+
 export interface StorageAdapter {
   /** Verifies storage connectivity and required schema objects when supported by the adapter. */
   checkHealth?(): Promise<StorageHealthResult>;
+
+  /**
+   * Atomically saves any combination of products, a ruleset, and a workflow for a tenant.
+   * If any artifact fails validation, slug uniqueness, or optimistic concurrency checks, no
+   * partial writes may remain.
+   */
+  publishDefinitions?(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult>;
 
   saveProduct(
     tenantId: string,

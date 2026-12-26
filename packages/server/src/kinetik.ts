@@ -20,9 +20,13 @@ import {
   MAX_SESSION_METADATA_FILTER_ENTRIES,
   type PaymentIntentStatus,
   type PendingTransition,
+  type Product,
+  type PublishDefinitionsInput,
+  type PublishDefinitionsResult,
   RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
+  type RuleSet,
   type SaveDefinitionOptions,
   SavedAddressSchema,
   type SessionMetadata,
@@ -492,6 +496,37 @@ function parseIfMatchHeader(raw: string | undefined): number | undefined {
   return parsed;
 }
 
+function parseExpectedVersionValue(rawExpectedVersion: unknown): number | null | undefined {
+  if (rawExpectedVersion === undefined) {
+    return undefined;
+  }
+  if (rawExpectedVersion === null) {
+    return null;
+  }
+  if (
+    typeof rawExpectedVersion === 'number' &&
+    Number.isSafeInteger(rawExpectedVersion) &&
+    rawExpectedVersion >= 0
+  ) {
+    return rawExpectedVersion;
+  }
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    'expectedVersion must be null or a non-negative integer',
+  );
+}
+
+function parseAllowAutoIncrementValue(rawAllowAutoIncrement: unknown): boolean | undefined {
+  if (rawAllowAutoIncrement === undefined) {
+    return undefined;
+  }
+  if (typeof rawAllowAutoIncrement !== 'boolean') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
+  }
+  return rawAllowAutoIncrement;
+}
+
 function parseSaveDefinitionRequest(
   rawIfMatch: string | undefined,
   body: Record<string, unknown>,
@@ -507,24 +542,7 @@ function parseSaveDefinitionRequest(
     ...rest
   } = body;
 
-  let bodyExpectedVersion: number | null | undefined;
-  if (rawExpectedVersion !== undefined) {
-    if (rawExpectedVersion === null) {
-      bodyExpectedVersion = null;
-    } else if (
-      typeof rawExpectedVersion === 'number' &&
-      Number.isSafeInteger(rawExpectedVersion) &&
-      rawExpectedVersion >= 0
-    ) {
-      bodyExpectedVersion = rawExpectedVersion;
-    } else {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        'expectedVersion must be null or a non-negative integer',
-      );
-    }
-  }
+  const bodyExpectedVersion = parseExpectedVersionValue(rawExpectedVersion);
 
   if (headerExpectedVersion !== undefined && bodyExpectedVersion !== undefined) {
     const normalizedBody = bodyExpectedVersion === null ? 0 : bodyExpectedVersion;
@@ -538,13 +556,7 @@ function parseSaveDefinitionRequest(
     }
   }
 
-  let allowAutoIncrement: boolean | undefined;
-  if (rawAllowAutoIncrement !== undefined) {
-    if (typeof rawAllowAutoIncrement !== 'boolean') {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
-    }
-    allowAutoIncrement = rawAllowAutoIncrement;
-  }
+  const allowAutoIncrement = parseAllowAutoIncrementValue(rawAllowAutoIncrement);
 
   const expectedVersion =
     bodyExpectedVersion !== undefined ? bodyExpectedVersion : headerExpectedVersion;
@@ -557,6 +569,58 @@ function parseSaveDefinitionRequest(
       : undefined;
 
   return { definitionBody: rest, options };
+}
+
+function parseDefinitionOptionsObject(
+  rawOptions: unknown,
+  fieldPath: string,
+): SaveDefinitionOptions | undefined {
+  if (rawOptions === undefined) {
+    return undefined;
+  }
+  if (!isPlainRecord(rawOptions)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${fieldPath} must be a JSON object`);
+  }
+  const expectedVersion = parseExpectedVersionValue(rawOptions.expectedVersion);
+  const allowAutoIncrement = parseAllowAutoIncrementValue(rawOptions.allowAutoIncrement);
+  if (expectedVersion === undefined && allowAutoIncrement === undefined) {
+    return undefined;
+  }
+  return {
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
+  };
+}
+
+function stripClientAuditMetadata(body: Record<string, unknown>): Record<string, unknown> {
+  const {
+    createdAt: _clientCreatedAt,
+    createdBy: _clientCreatedBy,
+    updatedAt: _clientUpdatedAt,
+    updatedBy: _clientUpdatedBy,
+    ...rest
+  } = body;
+  return rest;
+}
+
+function wrapPublishArtifactError(
+  error: unknown,
+  artifactKind: 'product' | 'ruleSet' | 'workflow',
+  artifactId: string,
+  label: string,
+  alreadyPublished: string[],
+): never {
+  if (error instanceof KinetikError) {
+    const suffix =
+      alreadyPublished.length > 0 ? ` Already published: ${alreadyPublished.join(', ')}.` : '';
+    throw new KinetikError(error.code, `${label} "${artifactId}": ${error.message}${suffix}`, {
+      ...(error.details ?? {}),
+      artifactKind,
+      artifactId,
+      ...(alreadyPublished.length > 0 ? { alreadyPublished } : {}),
+    });
+  }
+  throw error;
 }
 
 function requireAdmin(auth: KinetikAuthContext): void {
@@ -2053,6 +2117,72 @@ export class Kinetik {
     return responseBody;
   }
 
+  private async publishDefinitionsSequentially(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult> {
+    const alreadyPublished: string[] = [];
+    const savedProducts: Product[] = [];
+    for (const entry of input.products ?? []) {
+      try {
+        const savedProduct = await this.config.storage.saveProduct(
+          tenantId,
+          entry.product,
+          entry.options,
+        );
+        savedProducts.push(savedProduct);
+        alreadyPublished.push(`Product (${savedProduct.slug} v${savedProduct.version})`);
+      } catch (error) {
+        wrapPublishArtifactError(error, 'product', entry.product.id, 'Product', alreadyPublished);
+      }
+    }
+
+    let savedRuleSet: RuleSet | undefined;
+    if (input.ruleSet) {
+      try {
+        savedRuleSet = await this.config.storage.saveRuleSet(
+          tenantId,
+          input.ruleSet.ruleSet,
+          input.ruleSet.options,
+        );
+        alreadyPublished.push(`RuleSet (${savedRuleSet.id} v${savedRuleSet.version})`);
+      } catch (error) {
+        wrapPublishArtifactError(
+          error,
+          'ruleSet',
+          input.ruleSet.ruleSet.id,
+          'RuleSet',
+          alreadyPublished,
+        );
+      }
+    }
+
+    let savedWorkflow: CheckoutWorkflow | undefined;
+    if (input.workflow) {
+      try {
+        savedWorkflow = await this.config.storage.saveWorkflow(
+          tenantId,
+          input.workflow.workflow,
+          input.workflow.options,
+        );
+      } catch (error) {
+        wrapPublishArtifactError(
+          error,
+          'workflow',
+          input.workflow.workflow.id,
+          'Workflow',
+          alreadyPublished,
+        );
+      }
+    }
+
+    return {
+      products: savedProducts,
+      ...(savedRuleSet !== undefined ? { ruleSet: savedRuleSet } : {}),
+      ...(savedWorkflow !== undefined ? { workflow: savedWorkflow } : {}),
+    };
+  }
+
   private async publishTransition(
     session: CheckoutSession,
     event: string | undefined,
@@ -2769,6 +2899,93 @@ export class Kinetik {
       }
       c.header('ETag', `"${workflow.version}"`);
       return c.json(success({ workflow }));
+    });
+
+    this.app.post('/v1/admin/definitions/publish', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const nowIso = this.now();
+
+      const publishProducts: Array<{ product: Product; options?: SaveDefinitionOptions }> = [];
+      if (body.products !== undefined) {
+        if (!Array.isArray(body.products)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'products must be an array');
+        }
+        for (let i = 0; i < body.products.length; i += 1) {
+          const entry = body.products[i];
+          if (!isPlainRecord(entry) || !isPlainRecord(entry.product)) {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              `products[${i}] must be an object with a product object`,
+            );
+          }
+          const options = parseDefinitionOptionsObject(entry.options, `products[${i}].options`);
+          const validated = validateProduct({
+            ...stripClientAuditMetadata(entry.product),
+            tenantId: auth.tenantId,
+          });
+          publishProducts.push({
+            product: { ...validated, updatedAt: nowIso, updatedBy: auth.userId },
+            ...(options ? { options } : {}),
+          });
+        }
+      }
+
+      let publishRuleSet: { ruleSet: RuleSet; options?: SaveDefinitionOptions } | undefined;
+      if (body.ruleSet !== undefined) {
+        if (!isPlainRecord(body.ruleSet) || !isPlainRecord(body.ruleSet.ruleSet)) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'ruleSet must be an object with a ruleSet object',
+          );
+        }
+        const options = parseDefinitionOptionsObject(body.ruleSet.options, 'ruleSet.options');
+        const validated = validateRuleSet({
+          ...stripClientAuditMetadata(body.ruleSet.ruleSet),
+          tenantId: auth.tenantId,
+        });
+        publishRuleSet = {
+          ruleSet: { ...validated, createdAt: nowIso, createdBy: auth.userId },
+          ...(options ? { options } : {}),
+        };
+      }
+
+      let publishWorkflow:
+        | { workflow: CheckoutWorkflow; options?: SaveDefinitionOptions }
+        | undefined;
+      if (body.workflow !== undefined) {
+        if (!isPlainRecord(body.workflow) || !isPlainRecord(body.workflow.workflow)) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'workflow must be an object with a workflow object',
+          );
+        }
+        const options = parseDefinitionOptionsObject(body.workflow.options, 'workflow.options');
+        const validated = validateWorkflow({
+          ...stripClientAuditMetadata(body.workflow.workflow),
+          tenantId: auth.tenantId,
+        });
+        publishWorkflow = {
+          workflow: { ...validated, createdAt: nowIso, createdBy: auth.userId },
+          ...(options ? { options } : {}),
+        };
+      }
+
+      const publishInput: PublishDefinitionsInput = {
+        products: publishProducts,
+        ...(publishRuleSet ? { ruleSet: publishRuleSet } : {}),
+        ...(publishWorkflow ? { workflow: publishWorkflow } : {}),
+      };
+
+      const result: PublishDefinitionsResult = this.config.storage.publishDefinitions
+        ? await this.config.storage.publishDefinitions(auth.tenantId, publishInput)
+        : await this.publishDefinitionsSequentially(auth.tenantId, publishInput);
+
+      return c.json(success(result), 200);
     });
 
     // Inventory

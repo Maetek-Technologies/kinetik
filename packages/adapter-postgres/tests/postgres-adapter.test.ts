@@ -387,6 +387,152 @@ function runStorageContractSuite(
       }
     });
 
+    it('publishes product, ruleSet, and workflow atomically and rolls back all writes on conflict', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(typeof adapter.publishDefinitions).toBe('function');
+
+        // Seed v1 of all three artifacts
+        const seedResult = await adapter.publishDefinitions?.('tnt_1', {
+          products: [{ product: sampleProductA, options: { expectedVersion: null } }],
+          ruleSet: { ruleSet: sampleRuleSet, options: { expectedVersion: null } },
+          workflow: { workflow: sampleWorkflow, options: { expectedVersion: null } },
+        });
+        expect(seedResult?.products).toHaveLength(1);
+        expect(seedResult?.products[0]?.version).toBe(1);
+        expect(seedResult?.ruleSet?.version).toBe(1);
+        expect(seedResult?.workflow?.version).toBe(1);
+
+        // Advance ruleSet to v2 independently
+        const rsV2 = await adapter.saveRuleSet(
+          'tnt_1',
+          { ...sampleRuleSet, name: 'Standard Pricing v2' },
+          { expectedVersion: 1 },
+        );
+        expect(rsV2.version).toBe(2);
+
+        // Valid Product + stale RuleSet -> VERSION_CONFLICT naming RuleSet AND Product stays untouched
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: {
+                  ...sampleProductA,
+                  slug: 'ride-standard-renamed',
+                  name: 'Should Not Save',
+                },
+                options: { expectedVersion: 1 },
+              },
+            ],
+            ruleSet: {
+              ruleSet: { ...sampleRuleSet, name: 'Stale RS' },
+              options: { expectedVersion: 1 },
+            },
+            workflow: {
+              workflow: { ...sampleWorkflow, name: 'Should Not Save WF' },
+              options: { expectedVersion: 1 },
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'VERSION_CONFLICT',
+          details: expect.objectContaining({ artifactKind: 'ruleSet', artifactId: 'rs_1' }),
+        });
+
+        const prodAfterRsConflict = await adapter.getProductById('tnt_1', 'prod_a');
+        expect(prodAfterRsConflict?.version).toBe(1);
+        expect(prodAfterRsConflict?.name).toBe('Ride Standard');
+        expect(prodAfterRsConflict?.slug).toBe('ride-standard');
+        expect(await adapter.getProductBySlug('tnt_1', 'ride-standard-renamed')).toBeNull();
+        expect((await adapter.getWorkflowById('tnt_1', 'wf_1'))?.version).toBe(1);
+        expect((await adapter.getWorkflowById('tnt_1', 'wf_1'))?.name).toBe('Simple Flow');
+
+        // Valid Product + valid RuleSet + stale Workflow -> VERSION_CONFLICT naming Workflow AND neither Product nor RuleSet changes
+        const wfV2 = await adapter.saveWorkflow(
+          'tnt_1',
+          { ...sampleWorkflow, name: 'Simple Flow v2' },
+          { expectedVersion: 1 },
+        );
+        expect(wfV2.version).toBe(2);
+
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: { ...sampleProductA, name: 'Should Rollback Prod' },
+                options: { expectedVersion: 1 },
+              },
+            ],
+            ruleSet: {
+              ruleSet: { ...sampleRuleSet, name: 'Should Rollback RS' },
+              options: { expectedVersion: 2 },
+            },
+            workflow: {
+              workflow: { ...sampleWorkflow, name: 'Stale WF' },
+              options: { expectedVersion: 1 },
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'VERSION_CONFLICT',
+          details: expect.objectContaining({ artifactKind: 'workflow', artifactId: 'wf_1' }),
+        });
+
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.version).toBe(1);
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.name).toBe('Ride Standard');
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.version).toBe(2);
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.name).toBe('Standard Pricing v2');
+
+        // Valid Product A + duplicate-slug Product B -> DUPLICATE_SLUG AND Product A stays unchanged
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: { ...sampleProductA, name: 'Product A Renamed' },
+                options: { expectedVersion: 1 },
+              },
+              {
+                product: {
+                  ...sampleProductA,
+                  id: 'prod_b',
+                  slug: 'ride-standard',
+                  name: 'Dup Slug',
+                },
+                options: { expectedVersion: null },
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({
+          code: 'DUPLICATE_SLUG',
+          details: expect.objectContaining({ artifactKind: 'product', artifactId: 'prod_b' }),
+        });
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.version).toBe(1);
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.name).toBe('Ride Standard');
+        expect(await adapter.getProductById('tnt_1', 'prod_b')).toBeNull();
+
+        // Matching versions publish all three atomically
+        const okResult = await adapter.publishDefinitions?.('tnt_1', {
+          products: [
+            {
+              product: { ...sampleProductA, name: 'Ride Standard v2' },
+              options: { expectedVersion: 1 },
+            },
+          ],
+          ruleSet: {
+            ruleSet: { ...sampleRuleSet, name: 'Standard Pricing v3' },
+            options: { expectedVersion: 2 },
+          },
+          workflow: {
+            workflow: { ...sampleWorkflow, name: 'Simple Flow v3' },
+            options: { expectedVersion: 2 },
+          },
+        });
+        expect(okResult?.products[0]?.version).toBe(2);
+        expect(okResult?.ruleSet?.version).toBe(3);
+        expect(okResult?.workflow?.version).toBe(3);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports tenant-scoped CRUD, activeOnly, slug rename, and DUPLICATE_SLUG conflicts', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {

@@ -1242,4 +1242,40 @@ describe('@maetek/kinetik-client', () => {
     });
     expect(replaced.metadata).toEqual({ final: true });
   });
+
+  it('publishes definitions atomically via admin.publishDefinitions and surfaces conflict details', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const created = await admin.admin.publishDefinitions({
+      products: [{ product, options: { expectedVersion: null } }],
+      ruleSet: { ruleSet, options: { expectedVersion: null } },
+      workflow: { workflow, options: { expectedVersion: null } },
+    });
+    expect(created.products[0]?.version).toBe(1);
+    expect(created.ruleSet?.version).toBe(1);
+    expect(created.workflow?.version).toBe(1);
+
+    await admin.admin.upsertRuleSet(
+      { ...ruleSet, name: 'City Ride Pricing v2' },
+      { expectedVersion: 1 },
+    );
+
+    await expect(
+      admin.admin.publishDefinitions({
+        products: [
+          { product: { ...product, name: 'Should Rollback' }, options: { expectedVersion: 1 } },
+        ],
+        ruleSet: { ruleSet: { ...ruleSet, name: 'Stale RS' }, options: { expectedVersion: 1 } },
+        workflow: { workflow, options: { expectedVersion: 1 } },
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 409,
+      code: 'VERSION_CONFLICT',
+      details: expect.objectContaining({ artifactKind: 'ruleSet', artifactId: ruleSet.id }),
+    });
+
+    expect((await admin.admin.listProducts())[0]?.name).toBe('City Ride');
+  });
 });

@@ -317,6 +317,7 @@ describe('auditor role', () => {
       ['POST', '/v1/admin/products', { id: 'p2' }],
       ['POST', '/v1/admin/rulesets', { id: 'rs2' }],
       ['POST', '/v1/admin/workflows', { id: 'wf2' }],
+      ['POST', '/v1/admin/definitions/publish', {}],
       ['PUT', '/v1/admin/inventory/RIDE-1', { onHand: 99 }],
       ['POST', '/v1/admin/inventory/RIDE-1/adjust', { delta: -1 }],
       ['POST', '/v1/admin/reconciliation/run', { dryRun: true }],

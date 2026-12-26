@@ -13,6 +13,8 @@ import {
   type ListSessionsOptions,
   MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
+  type PublishDefinitionsInput,
+  type PublishDefinitionsResult,
   type RuleSet,
   type SaveDefinitionOptions,
   type SaveSessionTelemetryOptions,
@@ -221,6 +223,79 @@ export class PostgresStorageAdapter implements StorageAdapter {
     this.db = options.db;
   }
 
+  private async saveProductInTx(
+    tx: KinetikPostgresDb,
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product> {
+    try {
+      const rows = await tx
+        .select({ definition: kinetikProducts.definition })
+        .from(kinetikProducts)
+        .where(and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.id, product.id)))
+        .for('update');
+      const existing = rows[0]?.definition ?? null;
+      const existingVersion = existing ? ((existing as { version?: number }).version ?? 1) : null;
+      const saved = planProductVersion(existing, product, options);
+
+      if (existing === null) {
+        const inserted = await tx
+          .insert(kinetikProducts)
+          .values({
+            tenantId,
+            id: saved.id,
+            slug: saved.slug,
+            active: saved.active,
+            definition: saved,
+            updatedAt: new Date(),
+          })
+          .onConflictDoNothing({
+            target: [kinetikProducts.tenantId, kinetikProducts.id],
+          })
+          .returning({ id: kinetikProducts.id });
+        if (inserted.length === 0) {
+          throw RETRY_VERSION_WRITE;
+        }
+        return saved;
+      }
+
+      if (saved.version === existingVersion) {
+        return saved;
+      }
+
+      const updated = await tx
+        .update(kinetikProducts)
+        .set({
+          slug: saved.slug,
+          active: saved.active,
+          definition: saved,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(kinetikProducts.tenantId, tenantId),
+            eq(kinetikProducts.id, saved.id),
+            sql`coalesce((${kinetikProducts.definition}->>'version')::bigint, 1) = ${existingVersion}`,
+          ),
+        )
+        .returning({ id: kinetikProducts.id });
+      if (updated.length === 0) {
+        throw RETRY_VERSION_WRITE;
+      }
+      return saved;
+    } catch (error) {
+      if (getPgErrorCode(error) === '23505') {
+        throw new KinetikError(
+          'DUPLICATE_SLUG',
+          `Product slug "${product.slug}" is already used by another product in tenant "${tenantId}"`,
+          { tenantId, slug: product.slug },
+        );
+      }
+      throw error;
+    }
+  }
+
   async saveProduct(
     tenantId: string,
     product: Product,
@@ -229,78 +304,12 @@ export class PostgresStorageAdapter implements StorageAdapter {
     for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
       try {
         return await this.db.transaction(
-          async (tx) => {
-            const rows = await tx
-              .select({ definition: kinetikProducts.definition })
-              .from(kinetikProducts)
-              .where(
-                and(eq(kinetikProducts.tenantId, tenantId), eq(kinetikProducts.id, product.id)),
-              )
-              .for('update');
-            const existing = rows[0]?.definition ?? null;
-            const existingVersion = existing
-              ? ((existing as { version?: number }).version ?? 1)
-              : null;
-            const saved = planProductVersion(existing, product, options);
-
-            if (existing === null) {
-              const inserted = await tx
-                .insert(kinetikProducts)
-                .values({
-                  tenantId,
-                  id: saved.id,
-                  slug: saved.slug,
-                  active: saved.active,
-                  definition: saved,
-                  updatedAt: new Date(),
-                })
-                .onConflictDoNothing({
-                  target: [kinetikProducts.tenantId, kinetikProducts.id],
-                })
-                .returning({ id: kinetikProducts.id });
-              if (inserted.length === 0) {
-                throw RETRY_VERSION_WRITE;
-              }
-              return saved;
-            }
-
-            if (saved.version === existingVersion) {
-              return saved;
-            }
-
-            const updated = await tx
-              .update(kinetikProducts)
-              .set({
-                slug: saved.slug,
-                active: saved.active,
-                definition: saved,
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(kinetikProducts.tenantId, tenantId),
-                  eq(kinetikProducts.id, saved.id),
-                  sql`coalesce((${kinetikProducts.definition}->>'version')::bigint, 1) = ${existingVersion}`,
-                ),
-              )
-              .returning({ id: kinetikProducts.id });
-            if (updated.length === 0) {
-              throw RETRY_VERSION_WRITE;
-            }
-            return saved;
-          },
+          async (tx) => this.saveProductInTx(tx, tenantId, product, options),
           { isolationLevel: 'read committed' },
         );
       } catch (error) {
         if (error === RETRY_VERSION_WRITE) {
           continue;
-        }
-        if (getPgErrorCode(error) === '23505') {
-          throw new KinetikError(
-            'DUPLICATE_SLUG',
-            `Product slug "${product.slug}" is already used by another product in tenant "${tenantId}"`,
-            { tenantId, slug: product.slug },
-          );
         }
         throw error;
       }
@@ -341,6 +350,73 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows.map((row) => row.definition);
   }
 
+  private async saveRuleSetInTx(
+    tx: KinetikPostgresDb,
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet> {
+    const currentRows = await tx
+      .select({ definition: kinetikRuleSets.definition })
+      .from(kinetikRuleSets)
+      .where(and(eq(kinetikRuleSets.tenantId, tenantId), eq(kinetikRuleSets.id, ruleSet.id)))
+      .for('update');
+    const versionRows = await tx
+      .select({ definition: kinetikRuleSetVersions.definition })
+      .from(kinetikRuleSetVersions)
+      .where(
+        and(
+          eq(kinetikRuleSetVersions.tenantId, tenantId),
+          eq(kinetikRuleSetVersions.id, ruleSet.id),
+        ),
+      )
+      .orderBy(desc(kinetikRuleSetVersions.version))
+      .limit(1);
+    const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
+
+    const saved = planRuleSetVersion(latest, ruleSet, options);
+    if (saved !== latest) {
+      if (latest === null) {
+        const claimed = await tx
+          .insert(kinetikRuleSets)
+          .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
+          .onConflictDoNothing({
+            target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
+          })
+          .returning({ id: kinetikRuleSets.id });
+        if (claimed.length === 0) {
+          throw RETRY_VERSION_WRITE;
+        }
+      }
+      const inserted = await tx
+        .insert(kinetikRuleSetVersions)
+        .values({
+          tenantId,
+          id: saved.id,
+          version: saved.version,
+          definition: saved,
+        })
+        .onConflictDoNothing()
+        .returning({ version: kinetikRuleSetVersions.version });
+      if (inserted.length === 0) {
+        throw RETRY_VERSION_WRITE;
+      }
+    }
+
+    // Also when nothing changed, in case an earlier save was interrupted before this step.
+    const values = { definition: saved, updatedAt: new Date() };
+    await tx
+      .insert(kinetikRuleSets)
+      .values({ tenantId, id: saved.id, ...values })
+      .onConflictDoUpdate({
+        target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
+        set: values,
+        // A concurrent save may already have published a later version.
+        setWhere: sql`(${kinetikRuleSets.definition}->>'version')::bigint < ${saved.version}`,
+      });
+    return saved;
+  }
+
   async saveRuleSet(
     tenantId: string,
     ruleSet: RuleSet,
@@ -349,69 +425,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
       try {
         return await this.db.transaction(
-          async (tx) => {
-            const currentRows = await tx
-              .select({ definition: kinetikRuleSets.definition })
-              .from(kinetikRuleSets)
-              .where(
-                and(eq(kinetikRuleSets.tenantId, tenantId), eq(kinetikRuleSets.id, ruleSet.id)),
-              )
-              .for('update');
-            const versionRows = await tx
-              .select({ definition: kinetikRuleSetVersions.definition })
-              .from(kinetikRuleSetVersions)
-              .where(
-                and(
-                  eq(kinetikRuleSetVersions.tenantId, tenantId),
-                  eq(kinetikRuleSetVersions.id, ruleSet.id),
-                ),
-              )
-              .orderBy(desc(kinetikRuleSetVersions.version))
-              .limit(1);
-            const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
-
-            const saved = planRuleSetVersion(latest, ruleSet, options);
-            if (saved !== latest) {
-              if (latest === null) {
-                const claimed = await tx
-                  .insert(kinetikRuleSets)
-                  .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
-                  .onConflictDoNothing({
-                    target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
-                  })
-                  .returning({ id: kinetikRuleSets.id });
-                if (claimed.length === 0) {
-                  throw RETRY_VERSION_WRITE;
-                }
-              }
-              const inserted = await tx
-                .insert(kinetikRuleSetVersions)
-                .values({
-                  tenantId,
-                  id: saved.id,
-                  version: saved.version,
-                  definition: saved,
-                })
-                .onConflictDoNothing()
-                .returning({ version: kinetikRuleSetVersions.version });
-              if (inserted.length === 0) {
-                throw RETRY_VERSION_WRITE;
-              }
-            }
-
-            // Also when nothing changed, in case an earlier save was interrupted before this step.
-            const values = { definition: saved, updatedAt: new Date() };
-            await tx
-              .insert(kinetikRuleSets)
-              .values({ tenantId, id: saved.id, ...values })
-              .onConflictDoUpdate({
-                target: [kinetikRuleSets.tenantId, kinetikRuleSets.id],
-                set: values,
-                // A concurrent save may already have published a later version.
-                setWhere: sql`(${kinetikRuleSets.definition}->>'version')::bigint < ${saved.version}`,
-              });
-            return saved;
-          },
+          async (tx) => this.saveRuleSetInTx(tx, tenantId, ruleSet, options),
           { isolationLevel: 'read committed' },
         );
       } catch (error) {
@@ -483,6 +497,73 @@ export class PostgresStorageAdapter implements StorageAdapter {
     return rows.map((row) => row.definition);
   }
 
+  private async saveWorkflowInTx(
+    tx: KinetikPostgresDb,
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow> {
+    const currentRows = await tx
+      .select({ definition: kinetikWorkflows.definition })
+      .from(kinetikWorkflows)
+      .where(and(eq(kinetikWorkflows.tenantId, tenantId), eq(kinetikWorkflows.id, workflow.id)))
+      .for('update');
+    const versionRows = await tx
+      .select({ definition: kinetikWorkflowVersions.definition })
+      .from(kinetikWorkflowVersions)
+      .where(
+        and(
+          eq(kinetikWorkflowVersions.tenantId, tenantId),
+          eq(kinetikWorkflowVersions.id, workflow.id),
+        ),
+      )
+      .orderBy(desc(kinetikWorkflowVersions.version))
+      .limit(1);
+    const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
+
+    const saved = planWorkflowVersion(latest, workflow, options);
+    if (saved !== latest) {
+      if (latest === null) {
+        const claimed = await tx
+          .insert(kinetikWorkflows)
+          .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
+          .onConflictDoNothing({
+            target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
+          })
+          .returning({ id: kinetikWorkflows.id });
+        if (claimed.length === 0) {
+          throw RETRY_VERSION_WRITE;
+        }
+      }
+      const inserted = await tx
+        .insert(kinetikWorkflowVersions)
+        .values({
+          tenantId,
+          id: saved.id,
+          version: saved.version,
+          definition: saved,
+        })
+        .onConflictDoNothing()
+        .returning({ version: kinetikWorkflowVersions.version });
+      if (inserted.length === 0) {
+        throw RETRY_VERSION_WRITE;
+      }
+    }
+
+    // Also when nothing changed, in case an earlier save was interrupted before this step.
+    const values = { definition: saved, updatedAt: new Date() };
+    await tx
+      .insert(kinetikWorkflows)
+      .values({ tenantId, id: saved.id, ...values })
+      .onConflictDoUpdate({
+        target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
+        set: values,
+        // A concurrent save may already have published a later version.
+        setWhere: sql`(${kinetikWorkflows.definition}->>'version')::bigint < ${saved.version}`,
+      });
+    return saved;
+  }
+
   async saveWorkflow(
     tenantId: string,
     workflow: CheckoutWorkflow,
@@ -491,69 +572,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
       try {
         return await this.db.transaction(
-          async (tx) => {
-            const currentRows = await tx
-              .select({ definition: kinetikWorkflows.definition })
-              .from(kinetikWorkflows)
-              .where(
-                and(eq(kinetikWorkflows.tenantId, tenantId), eq(kinetikWorkflows.id, workflow.id)),
-              )
-              .for('update');
-            const versionRows = await tx
-              .select({ definition: kinetikWorkflowVersions.definition })
-              .from(kinetikWorkflowVersions)
-              .where(
-                and(
-                  eq(kinetikWorkflowVersions.tenantId, tenantId),
-                  eq(kinetikWorkflowVersions.id, workflow.id),
-                ),
-              )
-              .orderBy(desc(kinetikWorkflowVersions.version))
-              .limit(1);
-            const latest = versionRows[0]?.definition ?? currentRows[0]?.definition ?? null;
-
-            const saved = planWorkflowVersion(latest, workflow, options);
-            if (saved !== latest) {
-              if (latest === null) {
-                const claimed = await tx
-                  .insert(kinetikWorkflows)
-                  .values({ tenantId, id: saved.id, definition: saved, updatedAt: new Date() })
-                  .onConflictDoNothing({
-                    target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
-                  })
-                  .returning({ id: kinetikWorkflows.id });
-                if (claimed.length === 0) {
-                  throw RETRY_VERSION_WRITE;
-                }
-              }
-              const inserted = await tx
-                .insert(kinetikWorkflowVersions)
-                .values({
-                  tenantId,
-                  id: saved.id,
-                  version: saved.version,
-                  definition: saved,
-                })
-                .onConflictDoNothing()
-                .returning({ version: kinetikWorkflowVersions.version });
-              if (inserted.length === 0) {
-                throw RETRY_VERSION_WRITE;
-              }
-            }
-
-            // Also when nothing changed, in case an earlier save was interrupted before this step.
-            const values = { definition: saved, updatedAt: new Date() };
-            await tx
-              .insert(kinetikWorkflows)
-              .values({ tenantId, id: saved.id, ...values })
-              .onConflictDoUpdate({
-                target: [kinetikWorkflows.tenantId, kinetikWorkflows.id],
-                set: values,
-                // A concurrent save may already have published a later version.
-                setWhere: sql`(${kinetikWorkflows.definition}->>'version')::bigint < ${saved.version}`,
-              });
-            return saved;
-          },
+          async (tx) => this.saveWorkflowInTx(tx, tenantId, workflow, options),
           { isolationLevel: 'read committed' },
         );
       } catch (error) {
@@ -566,6 +585,109 @@ export class PostgresStorageAdapter implements StorageAdapter {
     throw new KinetikError(
       'CONFLICT',
       `Workflow "${workflow.id}" is being changed by other requests; try again`,
+    );
+  }
+
+  async publishDefinitions(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult> {
+    const wrapArtifactError = (
+      error: unknown,
+      artifactKind: 'product' | 'ruleSet' | 'workflow',
+      artifactId: string,
+      label: string,
+    ): never => {
+      if (error instanceof KinetikError) {
+        throw new KinetikError(error.code, `${label} "${artifactId}": ${error.message}`, {
+          ...(error.details ?? {}),
+          artifactKind,
+          artifactId,
+        });
+      }
+      throw error;
+    };
+
+    const indexedProducts = (input.products ?? []).map((entry, index) => ({ entry, index }));
+    indexedProducts.sort((a, b) => {
+      if (a.entry.product.id < b.entry.product.id) return -1;
+      if (a.entry.product.id > b.entry.product.id) return 1;
+      return a.index - b.index;
+    });
+
+    for (let attempt = 0; attempt < MAX_VERSION_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.db.transaction(
+          async (tx) => {
+            const savedProducts: Product[] = new Array(indexedProducts.length);
+            for (const { entry, index } of indexedProducts) {
+              try {
+                savedProducts[index] = await this.saveProductInTx(
+                  tx,
+                  tenantId,
+                  entry.product,
+                  entry.options,
+                );
+              } catch (error) {
+                if (error === RETRY_VERSION_WRITE) {
+                  throw error;
+                }
+                wrapArtifactError(error, 'product', entry.product.id, 'Product');
+              }
+            }
+
+            let savedRuleSet: RuleSet | undefined;
+            if (input.ruleSet) {
+              try {
+                savedRuleSet = await this.saveRuleSetInTx(
+                  tx,
+                  tenantId,
+                  input.ruleSet.ruleSet,
+                  input.ruleSet.options,
+                );
+              } catch (error) {
+                if (error === RETRY_VERSION_WRITE) {
+                  throw error;
+                }
+                wrapArtifactError(error, 'ruleSet', input.ruleSet.ruleSet.id, 'RuleSet');
+              }
+            }
+
+            let savedWorkflow: CheckoutWorkflow | undefined;
+            if (input.workflow) {
+              try {
+                savedWorkflow = await this.saveWorkflowInTx(
+                  tx,
+                  tenantId,
+                  input.workflow.workflow,
+                  input.workflow.options,
+                );
+              } catch (error) {
+                if (error === RETRY_VERSION_WRITE) {
+                  throw error;
+                }
+                wrapArtifactError(error, 'workflow', input.workflow.workflow.id, 'Workflow');
+              }
+            }
+
+            return {
+              products: savedProducts,
+              ...(savedRuleSet !== undefined ? { ruleSet: savedRuleSet } : {}),
+              ...(savedWorkflow !== undefined ? { workflow: savedWorkflow } : {}),
+            };
+          },
+          { isolationLevel: 'read committed' },
+        );
+      } catch (error) {
+        if (error === RETRY_VERSION_WRITE) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new KinetikError(
+      'VERSION_CONFLICT',
+      'Definitions bundle is being changed by other requests; try again',
     );
   }
 
