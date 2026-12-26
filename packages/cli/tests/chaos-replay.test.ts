@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  type CheckoutSession,
+  type PaymentIntentRecord,
   type StoredQuote,
   createCheckoutSession,
   evaluatePricing,
@@ -10,7 +12,8 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MCP_TOOLS, handleMcpRequest, runCli } from '../src';
+import { MCP_TOOLS, handleMcpRequest, runChaosSimulation, runCli } from '../src';
+import { evaluateChaosPaymentInvariant } from '../src/commands/chaos';
 
 const tempDirs: string[] = [];
 
@@ -304,5 +307,274 @@ describe('CLI chaos simulation, invariants, replay, and new MCP tools', () => {
     });
     const invText = (mcpInv?.result as { content: Array<{ text: string }> }).content[0]?.text;
     expect(JSON.parse(invText ?? '{}').invariants.ok).toBe(true);
+  });
+
+  it('supports two-part hold + shortfall charge (2431 > 1838) with 3 injected faults in runChaosSimulation', async () => {
+    const shortfallRuleSet = validateRuleSet({
+      id: 'rs_shortfall',
+      tenantId: 'tnt_chaos',
+      name: 'Shortfall Rules',
+      version: 1,
+      currency: 'USD',
+      roundingMode: 'half_even',
+      rules: [
+        {
+          id: 'base',
+          name: 'Base',
+          phase: 'base_rate',
+          priority: 1,
+          enabled: true,
+          conditions: {},
+          actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1245 }],
+        },
+        {
+          id: 'dist',
+          name: 'Distance',
+          phase: 'base_rate',
+          priority: 2,
+          enabled: true,
+          conditions: {},
+          actions: [
+            {
+              type: 'add_per_unit',
+              code: 'DIST',
+              label: 'Distance',
+              fact: 'metrics.distanceMiles',
+              rateMinor: 593,
+            },
+          ],
+        },
+      ],
+    });
+
+    const shortfallWorkflow = validateWorkflow({
+      id: 'wf_shortfall',
+      tenantId: 'tnt_chaos',
+      name: 'Shortfall Flow',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          uiStepSchema: { stepType: 'payment_authorization' },
+          transitions: [
+            {
+              event: 'HOLD',
+              target: 'Held',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        Held: {
+          id: 'Held',
+          label: 'Held',
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'FINISH',
+              target: 'Done',
+              allowedActors: ['operator'],
+              effects: [
+                { type: 'ASSIGN_OPERATOR' },
+                { type: 'RECALCULATE_FINAL_QUOTE' },
+                { type: 'CAPTURE_PAYMENT' },
+                { type: 'COLLECT_PAYMENT_SHORTFALL' },
+              ],
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+        },
+      },
+    });
+
+    const res = await runChaosSimulation({
+      product: PRODUCT,
+      ruleSet: shortfallRuleSet,
+      cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 1 } },
+      workflow: shortfallWorkflow,
+      faults: [
+        { operation: 'createHold', mode: 'indeterminate_after', times: 1 },
+        { operation: 'capture', mode: 'capture_authorized_shortfall', times: 1 },
+        { operation: 'capture', mode: 'indeterminate_after', times: 1 },
+      ],
+      events: [
+        {
+          event: 'HOLD',
+          actor: { id: 'rider_1', role: 'customer' },
+          payload: { paymentMethodId: 'pm_card' },
+        },
+        {
+          event: 'FINISH',
+          actor: { id: 'driver_1', role: 'operator' },
+          payload: { actualDistanceMiles: 2 },
+        },
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.finalState).toBe('Done');
+    expect(res.retriesPerformed).toBe(2);
+    expect(res.invariants.singleChargePreserved).toBe(true);
+    const captured = res.paymentIntents.filter((intent) => intent.status === 'captured');
+    expect(captured).toHaveLength(2);
+    expect(captured.reduce((sum, intent) => sum + intent.capturedAmountMinor, 0)).toBe(2431);
+  });
+
+  it('rejects orphan duplicate intents, aggregate mismatch, and over-capture in evaluateChaosPaymentInvariant', () => {
+    const baseSession: CheckoutSession = {
+      id: 'sess_inv',
+      tenantId: 'tnt_chaos',
+      workflowId: 'wf_chaos',
+      workflowVersion: 1,
+      productId: 'prod_ride',
+      currentState: 'Done',
+      status: 'completed',
+      context: {
+        currency: 'USD',
+        quotedTotalMinor: 1838,
+        finalTotalMinor: 2431,
+        tipMinor: 300,
+        finalChargeMinor: 2731,
+        capturedAmountMinor: 2731,
+        paymentIntents: [
+          {
+            paymentIntentId: 'pi_1',
+            kind: 'hold',
+            status: 'captured',
+            currency: 'USD',
+            authorizedAmountMinor: 1838,
+            capturedAmountMinor: 1838,
+            refundedAmountMinor: 0,
+            createdAt: '2026-12-24T12:00:00.000Z',
+            updatedAt: '2026-12-24T12:01:00.000Z',
+          },
+          {
+            paymentIntentId: 'pi_2',
+            kind: 'shortfall',
+            status: 'captured',
+            currency: 'USD',
+            authorizedAmountMinor: 893,
+            capturedAmountMinor: 893,
+            refundedAmountMinor: 0,
+            createdAt: '2026-12-24T12:01:00.000Z',
+            updatedAt: '2026-12-24T12:01:00.000Z',
+          },
+        ],
+      },
+      history: [],
+      processedIdempotencyKeys: [],
+      createdAt: '2026-12-24T12:00:00.000Z',
+      updatedAt: '2026-12-24T12:01:00.000Z',
+    };
+
+    const intent = (id: string, capturedAmountMinor: number): PaymentIntentRecord => ({
+      id,
+      tenantId: 'tnt_chaos',
+      sessionId: 'sess_inv',
+      paymentMethodId: 'pm_card',
+      status: 'captured',
+      currency: 'USD',
+      authorizedAmountMinor: capturedAmountMinor,
+      capturedAmountMinor,
+      refundedAmountMinor: 0,
+      createdAt: '2026-12-24T12:00:00.000Z',
+      updatedAt: '2026-12-24T12:01:00.000Z',
+    });
+
+    // Valid multi-intent capture where finalChargeMinor already includes tipMinor (not double-counted)
+    expect(
+      evaluateChaosPaymentInvariant(baseSession, [intent('pi_1', 1838), intent('pi_2', 893)], [])
+        .singleChargePreserved,
+    ).toBe(true);
+
+    // Orphan duplicate intent not in session ledger
+    expect(
+      evaluateChaosPaymentInvariant(
+        baseSession,
+        [intent('pi_1', 1838), intent('pi_2', 893), intent('pi_orphan', 500)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(false);
+
+    // Aggregate capturedAmountMinor mismatch
+    expect(
+      evaluateChaosPaymentInvariant(
+        {
+          ...baseSession,
+          context: { ...baseSession.context, capturedAmountMinor: 2000 },
+        },
+        [intent('pi_1', 1838), intent('pi_2', 893)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(false);
+
+    // Exceeds finalChargeMinor (even though finalTotalMinor + tipMinor === 2731, no double-adding tip)
+    expect(
+      evaluateChaosPaymentInvariant(
+        {
+          ...baseSession,
+          context: {
+            ...baseSession.context,
+            capturedAmountMinor: 2732,
+            paymentIntents: [
+              { ...(baseSession.context.paymentIntents as Record<string, unknown>[])[0] },
+              {
+                ...(baseSession.context.paymentIntents as Record<string, unknown>[])[1],
+                capturedAmountMinor: 894,
+              },
+            ],
+          },
+        },
+        [intent('pi_1', 1838), intent('pi_2', 894)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(false);
+
+    // Fallback to finalTotalMinor + tipMinor when finalChargeMinor is absent
+    const { finalChargeMinor: _omittedFinalCharge, ...ctxWithoutFinalCharge } = baseSession.context;
+    expect(
+      evaluateChaosPaymentInvariant(
+        { ...baseSession, context: ctxWithoutFinalCharge },
+        [intent('pi_1', 1838), intent('pi_2', 893)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(true);
+
+    // Fallback to quotedTotalMinor + tipMinor when both finalChargeMinor and finalTotalMinor are absent
+    const { finalTotalMinor: _omittedFinalTotal, ...ctxQuotedOnly } = ctxWithoutFinalCharge;
+    expect(
+      evaluateChaosPaymentInvariant(
+        { ...baseSession, context: ctxQuotedOnly },
+        [intent('pi_1', 1838), intent('pi_2', 893)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(false);
+    expect(
+      evaluateChaosPaymentInvariant(
+        {
+          ...baseSession,
+          context: {
+            ...ctxQuotedOnly,
+            capturedAmountMinor: 2138,
+            paymentIntents: [
+              { ...(baseSession.context.paymentIntents as Record<string, unknown>[])[0] },
+              {
+                ...(baseSession.context.paymentIntents as Record<string, unknown>[])[1],
+                capturedAmountMinor: 300,
+              },
+            ],
+          },
+        },
+        [intent('pi_1', 1838), intent('pi_2', 300)],
+        [],
+      ).singleChargePreserved,
+    ).toBe(true);
   });
 });

@@ -1092,4 +1092,261 @@ describe('validate & simulate commands', () => {
       true,
     );
   });
+
+  it('enforces APPLY_CANCELLATION_POLICY early no-show wait window and exposes simulation note in runSimulateInProcess', () => {
+    const noShowProduct = {
+      id: 'prod_noshow',
+      tenantId: 'tnt_demo',
+      slug: 'noshow-ride',
+      name: 'No-Show Ride',
+      archetype: 'on_demand_service',
+      baseCurrency: 'USD',
+      active: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          origin: {
+            type: 'object',
+            properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            required: ['lat', 'lng'],
+          },
+          destination: {
+            type: 'object',
+            properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            required: ['lat', 'lng'],
+          },
+          vehicleTier: { type: 'string', enum: ['standard'] },
+        },
+        required: ['origin', 'destination', 'vehicleTier'],
+      },
+      fulfillmentConfig: {
+        requiresOperatorMatch: true,
+        requiresOriginDestination: true,
+        supportsLiveMetering: false,
+        cancellationPolicy: {
+          freeWindowSeconds: 120,
+          feeMinor: 500,
+          noShowWaitSeconds: 300,
+          noShowFeeMinor: 500,
+        },
+      },
+    };
+
+    const makeNoShowWorkflow = (params: Record<string, unknown>) => ({
+      id: 'wf_noshow',
+      tenantId: 'tnt_demo',
+      name: 'No-Show Workflow',
+      version: 1,
+      initialState: 'Requested',
+      states: {
+        Requested: {
+          id: 'Requested',
+          label: 'Requested',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment', title: 'Requested' },
+          transitions: [
+            {
+              event: 'ARRIVE',
+              target: 'Arrived',
+              allowedActors: ['operator'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+          ],
+        },
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment', title: 'Arrived' },
+          transitions: [
+            {
+              event: 'MARK_NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [{ type: 'APPLY_CANCELLATION_POLICY', params }],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt', title: 'No Show' },
+          transitions: [],
+        },
+      },
+    });
+
+    const baseInput = {
+      product: noShowProduct,
+      ruleSet: {
+        ...SAMPLE_RULESET,
+        rules: [
+          {
+            ...SAMPLE_RULESET.rules[0],
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1500 }],
+          },
+        ],
+      },
+      cart: {
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+        },
+      },
+      environment: { timestamp: '2026-12-23T15:00:00.000Z' },
+      session: { timestamp: '2026-12-23T15:00:00.000Z' },
+    };
+
+    // Explicit referenceState: 10s elapsed of 300s -> rejected with NO_SHOW_WAIT_NOT_ELAPSED
+    const earlyWithRef = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        referenceState: 'Arrived',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyWithRef.ok).toBe(false);
+    expect(earlyWithRef.workflowRun?.finalState).toBe('Arrived');
+    expect(earlyWithRef.workflowRun?.steps).toHaveLength(1);
+    expect(earlyWithRef.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(earlyWithRef.workflowRun?.error?.message).toContain('290s remaining');
+    expect(earlyWithRef.workflowRun?.note).toContain('kinetik simulate --chaos');
+
+    // Without referenceState (origin-state fallback): 10s elapsed -> rejected
+    const earlyOrigin = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyOrigin.ok).toBe(false);
+    expect(earlyOrigin.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+
+    // At 300s elapsed -> allowed
+    const afterWait = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        referenceState: 'Arrived',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:05:00.000Z',
+        },
+      ],
+    });
+    expect(afterWait.ok).toBe(true);
+    expect(afterWait.workflowRun?.finalState).toBe('NoShow');
+    expect(afterWait.workflowRun?.note).toContain('kinetik simulate --chaos');
+
+    // Effect param override of noShowWaitSeconds (60s overrides product 300s)
+    const paramOverride = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        onEarlyNoShow: 'reject',
+        noShowWaitSeconds: 60,
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:01:00.000Z',
+        },
+      ],
+    });
+    expect(paramOverride.ok).toBe(true);
+    expect(paramOverride.workflowRun?.finalState).toBe('NoShow');
+
+    // Initial state as origin (uses session.createdAt)
+    const initialOriginWorkflow = {
+      id: 'wf_noshow_init',
+      tenantId: 'tnt_demo',
+      name: 'No-Show Init',
+      version: 1,
+      initialState: 'Arrived',
+      states: {
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment', title: 'Arrived' },
+          transitions: [
+            {
+              event: 'MARK_NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'no_show', onEarlyNoShow: 'reject' },
+                },
+              ],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt', title: 'No Show' },
+          transitions: [],
+        },
+      },
+    };
+    const earlyInit = runSimulateInProcess({
+      ...baseInput,
+      workflow: initialOriginWorkflow,
+      events: [
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyInit.ok).toBe(false);
+    expect(earlyInit.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+  });
 });
