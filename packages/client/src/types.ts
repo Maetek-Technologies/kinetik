@@ -143,7 +143,7 @@ export interface CreateSessionRequest {
   /** Owner of the session. Ignored for customers, who always own the sessions they create. */
   customerId?: string;
   initialContext?: Record<string, unknown>;
-  /** Optional back-office-only primitive metadata tags. Rejected with 403 for customers and operators. */
+  /** Optional back-office-writable primitive metadata tags (visible on session reads/snapshots; rejected with 403 for customers and operators). Do not store secrets or sensitive internal notes. */
   metadata?: Record<string, SessionMetadataValue>;
 }
 
