@@ -1539,6 +1539,27 @@ function runStorageContractSuite(
         });
         expect(byProduct.count).toBe(2);
         expect(Object.keys(byProduct.groups ?? {}).sort()).toEqual(['prod_delivery', 'prod_ride']);
+
+        // Ungrouped summarizeSessions (matching rows + empty filter result)
+        const ungrouped = await adapter.summarizeSessions('tnt_1');
+        expect(ungrouped.count).toBe(4);
+        expect(ungrouped.byStatus).toEqual({ completed: 3, active: 1 });
+        expect(ungrouped.byState).toEqual({ Completed: 2, Cancelled: 1, Active: 1 });
+        expect(ungrouped.byPaymentStatus).toEqual({ captured: 2, refunded: 1, authorized: 1 });
+        expect(ungrouped.byCurrency).toEqual(summary.byCurrency);
+        expect(ungrouped.groupBy).toBeUndefined();
+        expect(ungrouped.groups).toBeUndefined();
+
+        const emptyUngrouped = await adapter.summarizeSessions('tnt_1', {
+          states: ['NonExistentState'],
+        });
+        expect(emptyUngrouped).toEqual({
+          count: 0,
+          byStatus: {},
+          byState: {},
+          byPaymentStatus: {},
+          byCurrency: {},
+        });
       } finally {
         await cleanup?.();
       }

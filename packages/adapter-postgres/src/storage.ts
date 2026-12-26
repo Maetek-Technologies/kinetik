@@ -906,31 +906,34 @@ export class PostgresStorageAdapter implements StorageAdapter {
         ? sql<string>`${kinetikSessions.productId}`
         : options.groupBy === 'operatorId'
           ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
-          : sql<string>`''`;
+          : undefined;
+
+    const baseSelect = {
+      status: kinetikSessions.status,
+      currentState: kinetikSessions.currentState,
+      paymentStatus: paymentStatusSql,
+      currency: currencySql,
+      sessionCount: sql<string>`count(*)::text`,
+      quotedTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'quotedTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'quotedTotalMinor')::numeric WHEN jsonb_typeof(${kinetikSessions.payload}->'quoteSummary'->'totalMinor') = 'number' THEN (${kinetikSessions.payload}->'quoteSummary'->>'totalMinor')::numeric ELSE 0 END), 0)::text`,
+      finalTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'finalTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'finalTotalMinor')::numeric ELSE 0 END), 0)::text`,
+      capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+      refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+      shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
+    };
+
+    const groupByExprs = [
+      ...(groupKeySql !== undefined ? [groupKeySql] : []),
+      kinetikSessions.status,
+      kinetikSessions.currentState,
+      paymentStatusSql,
+      currencySql,
+    ];
 
     const rows = await this.db
-      .select({
-        groupKey: groupKeySql,
-        status: kinetikSessions.status,
-        currentState: kinetikSessions.currentState,
-        paymentStatus: paymentStatusSql,
-        currency: currencySql,
-        sessionCount: sql<string>`count(*)::text`,
-        quotedTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'quotedTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'quotedTotalMinor')::numeric WHEN jsonb_typeof(${kinetikSessions.payload}->'quoteSummary'->'totalMinor') = 'number' THEN (${kinetikSessions.payload}->'quoteSummary'->>'totalMinor')::numeric ELSE 0 END), 0)::text`,
-        finalTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'finalTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'finalTotalMinor')::numeric ELSE 0 END), 0)::text`,
-        capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
-        refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
-        shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
-      })
+      .select(groupKeySql !== undefined ? { ...baseSelect, groupKey: groupKeySql } : baseSelect)
       .from(kinetikSessions)
       .where(and(...conditions))
-      .groupBy(
-        groupKeySql,
-        kinetikSessions.status,
-        kinetikSessions.currentState,
-        paymentStatusSql,
-        currencySql,
-      );
+      .groupBy(...groupByExprs);
 
     const overall = createEmptySummaryBucket();
     const groups: Record<string, SessionSummaryBucket> | undefined =
@@ -938,7 +941,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
     for (const row of rows) {
       addAggRowToBucket(overall, row);
-      if (groups !== undefined) {
+      if (groups !== undefined && 'groupKey' in row) {
         let groupBucket = groups[row.groupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();
