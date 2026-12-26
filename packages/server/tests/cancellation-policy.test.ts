@@ -643,4 +643,266 @@ describe('APPLY_CANCELLATION_POLICY built-in effect', () => {
     expect(cancelEntry?.clientTimestamp).toBe('2026-12-24T12:00:30.000Z');
     expect(cancelEntry?.timestamp).not.toBe('2026-12-24T12:00:30.000Z');
   });
+
+  it('rejects early no-show with 422 NO_SHOW_WAIT_NOT_ELAPSED when onEarlyNoShow is "reject", keeping hold intact, and charges after wait window', async () => {
+    const t = await setupRideCancellation({
+      baseFareMinor: 2500,
+      freeWindowSeconds: 120,
+      feeMinor: 500,
+      noShowFeeMinor: 800,
+      noShowWaitSeconds: 300,
+      noShowEffects: [
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { mode: 'no_show', onEarlyNoShow: 'reject' },
+        },
+      ],
+    });
+    const sessionId = await t.createAuthorizedRide();
+    const accepted = await t.send(sessionId, 'ACCEPT', {}, 'driver');
+    expect(accepted.status).toBe(200);
+    const paymentIntentId = accepted.body.data.session.context.paymentIntentId as string;
+    expect(paymentIntentId).toBeTruthy();
+
+    t.publishedEvents.length = 0;
+    t.advance(299);
+    const earlyRes = await t.send(sessionId, 'NO_SHOW', {}, 'driver');
+    expect(earlyRes.status).toBe(422);
+    expect(earlyRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(earlyRes.body.error.details).toMatchObject({
+      elapsedSeconds: 299,
+      noShowWaitSeconds: 300,
+      remainingSeconds: 1,
+    });
+
+    // Session remains in Arrived with no pending transition and payment hold intact
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored?.currentState).toBe('Arrived');
+    expect(stored?.pendingTransition).toBeUndefined();
+    expect(stored?.context.paymentStatus).toBe('authorized');
+    expect(stored?.context.cancellationFeeMinor).toBeUndefined();
+
+    const intent = await t.payments.getPaymentIntent(TENANT, paymentIntentId);
+    expect(intent?.status).toBe('authorized');
+    expect(intent?.capturedAmountMinor).toBe(0);
+    expect(t.publishedEvents.filter((evt) => evt.type === 'payment.updated')).toHaveLength(0);
+
+    // Once wait window elapses, NO_SHOW succeeds and charges noShowFeeMinor
+    t.advance(1);
+    const allowedRes = await t.send(sessionId, 'NO_SHOW', {}, 'driver');
+    expect(allowedRes.status).toBe(200);
+    expect(allowedRes.body.data.session.currentState).toBe('NoShow');
+    expect(allowedRes.body.data.session.context.cancellationFeeMinor).toBe(800);
+    expect(allowedRes.body.data.session.context.capturedAmountMinor).toBe(800);
+    expect(allowedRes.body.data.session.context.paymentStatus).toBe('captured');
+  });
+
+  it('rejects early no-show even when session has no paymentIntentId, and skips cleanly after wait window', async () => {
+    const t = await setupRideCancellation({
+      freeWindowSeconds: 120,
+      feeMinor: 500,
+      noShowFeeMinor: 800,
+      noShowWaitSeconds: 300,
+    });
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_noshow_no_hold',
+        tenantId: TENANT,
+        name: 'No-Show Without Hold',
+        version: 1,
+        initialState: 'Arrived',
+        states: {
+          Arrived: {
+            id: 'Arrived',
+            label: 'Arrived',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'NO_SHOW',
+                target: 'NoShow',
+                allowedActors: ['operator'],
+                effects: [
+                  {
+                    type: 'APPLY_CANCELLATION_POLICY',
+                    params: { mode: 'no_show', onEarlyNoShow: 'reject' },
+                  },
+                ],
+              },
+            ],
+          },
+          NoShow: {
+            id: 'NoShow',
+            label: 'No Show',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+          },
+        },
+      }),
+    );
+
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_noshow_no_hold',
+        tenantId: TENANT,
+        slug: 'noshow-no-hold',
+        name: 'No-Show No Hold',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_cancel_ride',
+        defaultWorkflowId: 'wf_noshow_no_hold',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+          cancellationPolicy: {
+            freeWindowSeconds: 120,
+            feeMinor: 500,
+            noShowFeeMinor: 800,
+            noShowWaitSeconds: 300,
+          },
+        },
+      }),
+    );
+
+    const quoteRes = await t.quote({ productId: 'prod_noshow_no_hold' });
+    const createRes = await t.create({ quoteId: quoteRes.body.data.quote.id });
+    expect(createRes.status).toBe(201);
+    const sessionId = createRes.body.data.session.id;
+
+    t.advance(100);
+    const earlyRes = await t.send(sessionId, 'NO_SHOW', {}, 'driver');
+    expect(earlyRes.status).toBe(422);
+    expect(earlyRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(earlyRes.body.error.details).toMatchObject({
+      elapsedSeconds: 100,
+      noShowWaitSeconds: 300,
+      remainingSeconds: 200,
+    });
+    expect((await t.storage.getSessionById(TENANT, sessionId))?.currentState).toBe('Arrived');
+
+    t.advance(200);
+    const afterWaitRes = await t.send(sessionId, 'NO_SHOW', {}, 'driver');
+    expect(afterWaitRes.status).toBe(200);
+    expect(afterWaitRes.body.data.session.currentState).toBe('NoShow');
+    expect(afterWaitRes.body.data.session.context.cancellationFeeMinor).toBe(0);
+  });
+
+  it('rejects invalid onEarlyNoShow params in executeEffects', async () => {
+    const t = await setupRideCancellation();
+    const sessionId = await t.createAuthorizedRide();
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    await expect(
+      executeEffects({
+        tenantId: TENANT,
+        session: stored,
+        effects: [
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { mode: 'no_show', onEarlyNoShow: 'ignore' },
+          },
+        ],
+        payload: {},
+        actor: { id: 'driver', role: 'operator' },
+        timestamp: '2026-12-24T12:01:00.000Z',
+        now: () => '2026-12-24T12:01:00.000Z',
+        inventoryTtlSeconds: 900,
+        storage: t.storage,
+        payments: t.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_1`,
+      }),
+    ).rejects.toMatchObject({
+      name: KinetikError.name,
+      code: 'INVALID_EFFECT_PARAMS',
+    });
+  });
+
+  it('evaluates time-fact guards when listing availableTransitions via GET session', async () => {
+    const t = await setupRideCancellation();
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_timed_avail',
+        tenantId: TENANT,
+        name: 'Timed Available Transitions',
+        version: 1,
+        initialState: 'Arrived',
+        states: {
+          Arrived: {
+            id: 'Arrived',
+            label: 'Arrived',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'NO_SHOW',
+                target: 'NoShow',
+                allowedActors: ['operator'],
+                guard: {
+                  all: [{ fact: 'timing.elapsedInStateSeconds', operator: 'gte', value: 300 }],
+                },
+              },
+            ],
+          },
+          NoShow: {
+            id: 'NoShow',
+            label: 'No Show',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+          },
+        },
+      }),
+    );
+
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_timed_avail',
+        tenantId: TENANT,
+        slug: 'timed-avail',
+        name: 'Timed Avail',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_cancel_ride',
+        defaultWorkflowId: 'wf_timed_avail',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+        },
+      }),
+    );
+
+    const quoteRes = await t.quote({ productId: 'prod_timed_avail' });
+    const createRes = await t.create({ quoteId: quoteRes.body.data.quote.id });
+    expect(createRes.status).toBe(201);
+    const sessionId = createRes.body.data.session.id;
+
+    t.advance(299);
+    const earlyGet = await t.call('driver', 'GET', `/v1/checkout/sessions/${sessionId}`);
+    expect(earlyGet.status).toBe(200);
+    expect(
+      (earlyGet.body.data as unknown as { availableTransitions: { event: string }[] })
+        .availableTransitions,
+    ).toEqual([]);
+
+    t.advance(1);
+    const readyGet = await t.call('driver', 'GET', `/v1/checkout/sessions/${sessionId}`);
+    expect(readyGet.status).toBe(200);
+    expect(
+      (
+        readyGet.body.data as unknown as { availableTransitions: { event: string }[] }
+      ).availableTransitions.map((tr) => tr.event),
+    ).toEqual(['NO_SHOW']);
+  });
 });

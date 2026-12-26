@@ -1642,4 +1642,255 @@ describe('checkout workflow state machine', () => {
       'states.Open.transitions[0].effects[2].params.amountMinor',
     ]);
   });
+
+  it('exposes pure elapsed time facts to workflow guards across transitionSession, canTransition, and getAvailableTransitions', () => {
+    const wfTimed: CheckoutWorkflow = {
+      id: 'wf_timed_guards',
+      tenantId: 'tnt',
+      name: 'Timed Guards',
+      version: 1,
+      initialState: 'Requested',
+      states: {
+        Requested: {
+          id: 'Requested',
+          label: 'Requested',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          timeout: { afterSeconds: 600, event: 'EXPIRE' },
+          transitions: [
+            {
+              event: 'ARRIVE',
+              target: 'Arrived',
+              allowedActors: ['operator'],
+            },
+            {
+              event: 'EXPIRE',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+            },
+          ],
+        },
+        Arrived: {
+          id: 'Arrived',
+          label: 'Driver Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          timeout: { afterSeconds: 900, event: 'CANCEL_LONG' },
+          transitions: [
+            {
+              event: 'NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              guard: {
+                all: [{ fact: 'session.elapsedInStateSeconds', operator: 'gte', value: 300 }],
+              },
+            },
+            {
+              event: 'TIMING_NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              guard: {
+                all: [
+                  { fact: 'timing.elapsedInStateSeconds', operator: 'gte', value: 300 },
+                  { fact: 'timing.elapsedSinceCreatedSeconds', operator: 'gte', value: 360 },
+                  { fact: 'timing.now', operator: 'exists', value: true },
+                  {
+                    fact: 'timing.stateEnteredAt',
+                    operator: 'eq',
+                    valueFromFact: 'session.stateEnteredAt',
+                  },
+                ],
+              },
+            },
+            {
+              event: 'CHECK_CREATED',
+              target: 'Cancelled',
+              allowedActors: ['admin'],
+              guard: {
+                all: [
+                  { fact: 'session.elapsedSinceCreatedSeconds', operator: 'gte', value: 360 },
+                  { fact: 'session.createdAt', operator: 'exists', value: true },
+                  { fact: 'session.stateTimeoutAt', operator: 'exists', value: true },
+                ],
+              },
+            },
+            {
+              event: 'CANCEL_LONG',
+              target: 'Cancelled',
+              allowedActors: ['system'],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+        Cancelled: {
+          id: 'Cancelled',
+          label: 'Cancelled',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    };
+
+    const init = createCheckoutSession(wfTimed, {
+      id: 'sess_timed_1',
+      productId: metrorideStandardProduct.id,
+      timestamp: '2026-12-22T10:00:00.000Z',
+    });
+    const arrived = transitionSession(wfTimed, init.session, {
+      event: 'ARRIVE',
+      actor: operator,
+      timestamp: '2026-12-22T10:01:00.000Z',
+    }).session;
+
+    // Early: 299s in Arrived (359s since created)
+    const earlyTs = '2026-12-22T10:05:59.000Z';
+    expect(
+      canTransition(wfTimed, arrived, { event: 'NO_SHOW', actor: operator, timestamp: earlyTs }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(
+      canTransition(wfTimed, arrived, {
+        event: 'TIMING_NO_SHOW',
+        actor: operator,
+        timestamp: earlyTs,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(() =>
+      transitionSession(wfTimed, arrived, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: earlyTs,
+      }),
+    ).toThrow(KinetikWorkflowError);
+    expect(
+      getAvailableTransitions(wfTimed, arrived, operator, undefined, earlyTs).map((t) => t.event),
+    ).toEqual([]);
+    expect(
+      getAvailableTransitions(wfTimed, arrived, admin, undefined, earlyTs).map((t) => t.event),
+    ).toEqual([]);
+
+    // Omitted or invalid timestamp omits timing/elapsed facts cleanly without NaN
+    expect(canTransition(wfTimed, arrived, { event: 'NO_SHOW', actor: operator })).toMatchObject({
+      allowed: false,
+      code: 'GUARD_FAILED',
+    });
+    expect(
+      canTransition(wfTimed, arrived, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: 'not-a-timestamp',
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(
+      getAvailableTransitions(wfTimed, arrived, operator, undefined, 'not-a-timestamp').map(
+        (t) => t.event,
+      ),
+    ).toEqual([]);
+
+    // Timestamp earlier than stateEnteredAt clamps elapsed seconds to 0
+    expect(
+      canTransition(wfTimed, arrived, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: '2026-12-22T09:59:00.000Z',
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+
+    // Exactly at 300s in Arrived (360s since created)
+    const readyTs = '2026-12-22T10:06:00.000Z';
+    expect(
+      canTransition(wfTimed, arrived, { event: 'NO_SHOW', actor: operator, timestamp: readyTs })
+        .allowed,
+    ).toBe(true);
+    expect(
+      canTransition(wfTimed, arrived, {
+        event: 'TIMING_NO_SHOW',
+        actor: operator,
+        timestamp: readyTs,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      getAvailableTransitions(wfTimed, arrived, operator, undefined, readyTs).map((t) => t.event),
+    ).toEqual(['NO_SHOW', 'TIMING_NO_SHOW']);
+    expect(
+      getAvailableTransitions(wfTimed, arrived, admin, undefined, readyTs).map((t) => t.event),
+    ).toEqual(['CHECK_CREATED']);
+    expect(
+      transitionSession(wfTimed, arrived, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: readyTs,
+      }).session.currentState,
+    ).toBe('NoShow');
+
+    // Legacy session lacking stateEnteredAt falls back to last history timestamp
+    const legacyWithHistory = { ...arrived, stateEnteredAt: undefined };
+    expect(
+      canTransition(wfTimed, legacyWithHistory, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: earlyTs,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(
+      canTransition(wfTimed, legacyWithHistory, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: readyTs,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      getAvailableTransitions(wfTimed, legacyWithHistory, operator, undefined, readyTs).map(
+        (t) => t.event,
+      ),
+    ).toEqual(['NO_SHOW', 'TIMING_NO_SHOW']);
+
+    // Legacy session lacking both stateEnteredAt and history falls back to createdAt
+    const legacyNoHistory = {
+      ...arrived,
+      stateEnteredAt: undefined,
+      history: [],
+    };
+    expect(
+      canTransition(wfTimed, legacyNoHistory, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: '2026-12-22T10:04:59.000Z',
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(
+      canTransition(wfTimed, legacyNoHistory, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: '2026-12-22T10:05:00.000Z',
+      }).allowed,
+    ).toBe(true);
+
+    // Non-finite stateEnteredAt and createdAt omit elapsed fields safely
+    const corruptTimestamps = {
+      ...arrived,
+      stateEnteredAt: 'bad-entered',
+      createdAt: 'bad-created',
+    };
+    expect(
+      canTransition(wfTimed, corruptTimestamps, {
+        event: 'NO_SHOW',
+        actor: operator,
+        timestamp: readyTs,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+    expect(
+      canTransition(wfTimed, corruptTimestamps, {
+        event: 'CHECK_CREATED',
+        actor: admin,
+        timestamp: readyTs,
+      }),
+    ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+  });
 });

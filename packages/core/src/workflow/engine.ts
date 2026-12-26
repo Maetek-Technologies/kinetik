@@ -146,8 +146,22 @@ function buildGuardContext(
   session: CheckoutSession,
   actor: WorkflowActor,
   payload: Record<string, unknown>,
+  timestamp?: string,
 ): Record<string, unknown> {
   const contextOperatorId = session.operatorId ?? session.context.operatorId;
+  const enteredAt =
+    session.stateEnteredAt ??
+    session.history[session.history.length - 1]?.timestamp ??
+    session.createdAt;
+  const nowMs = timestamp !== undefined ? Date.parse(timestamp) : Number.NaN;
+  const enteredMs = Date.parse(enteredAt);
+  const createdMs = Date.parse(session.createdAt);
+  const hasValidNow = Number.isFinite(nowMs);
+  const elapsedInStateSeconds =
+    hasValidNow && Number.isFinite(enteredMs) ? Math.max(0, (nowMs - enteredMs) / 1000) : undefined;
+  const elapsedSinceCreatedSeconds =
+    hasValidNow && Number.isFinite(createdMs) ? Math.max(0, (nowMs - createdMs) / 1000) : undefined;
+
   return {
     session: {
       id: session.id,
@@ -157,7 +171,22 @@ function buildGuardContext(
       quoteId: session.quoteId,
       customerId: session.customerId,
       operatorId: session.operatorId,
+      stateEnteredAt: enteredAt,
+      createdAt: session.createdAt,
+      stateTimeoutAt: session.stateTimeoutAt,
+      ...(elapsedInStateSeconds !== undefined ? { elapsedInStateSeconds } : {}),
+      ...(elapsedSinceCreatedSeconds !== undefined ? { elapsedSinceCreatedSeconds } : {}),
     },
+    ...(hasValidNow
+      ? {
+          timing: {
+            now: timestamp,
+            stateEnteredAt: enteredAt,
+            ...(elapsedInStateSeconds !== undefined ? { elapsedInStateSeconds } : {}),
+            ...(elapsedSinceCreatedSeconds !== undefined ? { elapsedSinceCreatedSeconds } : {}),
+          },
+        }
+      : {}),
     context:
       contextOperatorId !== undefined
         ? { ...session.context, operatorId: contextOperatorId }
@@ -207,7 +236,7 @@ function pickContextPayload(
 export function canTransition(
   workflow: CheckoutWorkflow,
   session: CheckoutSession,
-  request: Pick<TransitionRequest, 'event' | 'actor' | 'payload'>,
+  request: Pick<TransitionRequest, 'event' | 'actor' | 'payload'> & { timestamp?: string },
 ): CanTransitionResult {
   const currentNode = workflow.states[session.currentState];
   if (!currentNode) {
@@ -250,7 +279,7 @@ export function canTransition(
       reason: `Payload for event "${request.event}" contains server-managed fields: ${reservedKeys.join(', ')}`,
     };
   }
-  const guardContext = buildGuardContext(session, request.actor, payload);
+  const guardContext = buildGuardContext(session, request.actor, payload, request.timestamp);
 
   let firstFailure: { code: WorkflowErrorCode; reason: string } | null = null;
   let roleMatchedFailure: { code: WorkflowErrorCode; reason: string } | null = null;
@@ -326,6 +355,7 @@ export function getAvailableTransitions(
   session: CheckoutSession,
   actor: WorkflowActor,
   payload?: Record<string, unknown>,
+  timestamp?: string,
 ): WorkflowTransition[] {
   const currentNode = workflow.states[session.currentState];
   if (!currentNode || (currentNode.terminal && currentNode.transitions.length === 0)) {
@@ -340,7 +370,7 @@ export function getAvailableTransitions(
   }
 
   const hasOperatorIdInPayload = payload !== undefined && Object.hasOwn(payload, 'operatorId');
-  const guardContext = buildGuardContext(session, actor, payload ?? {});
+  const guardContext = buildGuardContext(session, actor, payload ?? {}, timestamp);
 
   return currentNode.transitions.filter((transition) => {
     if (!transition.allowedActors.includes(actor.role)) {

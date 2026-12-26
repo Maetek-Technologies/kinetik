@@ -1668,10 +1668,16 @@ export class Kinetik {
     const responseBody = success({
       session,
       currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-      availableTransitions: getAvailableTransitions(workflow, session, {
-        id: auth.userId,
-        role: auth.role,
-      }),
+      availableTransitions: getAvailableTransitions(
+        workflow,
+        session,
+        {
+          id: auth.userId,
+          role: auth.role,
+        },
+        undefined,
+        timestamp,
+      ),
       effectsExecuted,
       quoteSummary,
     });
@@ -1753,10 +1759,16 @@ export class Kinetik {
       availableTransitions:
         auth.role === 'auditor'
           ? []
-          : getAvailableTransitions(workflow, session, {
-              id: auth.userId,
-              role: auth.role,
-            }),
+          : getAvailableTransitions(
+              workflow,
+              session,
+              {
+                id: auth.userId,
+                role: auth.role,
+              },
+              undefined,
+              this.now(),
+            ),
       pendingPayment,
       quoteSummary,
     };
@@ -1810,7 +1822,13 @@ export class Kinetik {
           toState: result.session.currentState,
           event: pending.event,
           currentStep: workflow.states[result.session.currentState]?.uiStepSchema ?? null,
-          availableTransitions: getAvailableTransitions(workflow, result.session, actor),
+          availableTransitions: getAvailableTransitions(
+            workflow,
+            result.session,
+            actor,
+            undefined,
+            timestamp,
+          ),
           effectsExecuted: result.effectsExecuted,
           replayed: false,
         });
@@ -1864,6 +1882,7 @@ export class Kinetik {
       event: request.event,
       actor: { id: auth.userId, role: auth.role },
       payload,
+      timestamp: pending.startedAt,
     });
     if (!check.allowed) {
       throw new KinetikWorkflowError(check.code, check.reason, {
@@ -3572,7 +3591,13 @@ export class Kinetik {
         toState: finalSession.currentState,
         event: eventName,
         currentStep: workflow.states[finalSession.currentState]?.uiStepSchema ?? null,
-        availableTransitions: getAvailableTransitions(workflow, finalSession, actor),
+        availableTransitions: getAvailableTransitions(
+          workflow,
+          finalSession,
+          actor,
+          undefined,
+          nowIso,
+        ),
         effectsExecuted,
         replayed,
       });
