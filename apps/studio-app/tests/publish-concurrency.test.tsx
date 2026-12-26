@@ -1,13 +1,67 @@
 import { type FetchLike, KinetikClientError, createKinetikClient } from '@maetek/kinetik-client';
+import type { RuleSet } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
   createMetroRideApp,
+  metrorideRuleSet,
+  metrorideStandardProduct,
+  metrorideWorkflow,
 } from '@maetek/kinetik-example-rideshare';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../src/App';
-import { detectPublishConflicts } from '../src/utils/publish-diff';
+import { App, STUDIO_STORAGE_KEY } from '../src/App';
+import {
+  buildRebasePlan,
+  classifyRebaseArtifact,
+  detectPublishConflicts,
+  stripAuditAndVersion,
+} from '../src/utils/publish-diff';
+
+function withPeakSurgeFactor(ruleSet: RuleSet, factor: number): RuleSet {
+  return {
+    ...ruleSet,
+    rules: ruleSet.rules.map((rule) =>
+      rule.id === 'mod_peak_surge'
+        ? {
+            ...rule,
+            actions: rule.actions.map((action) =>
+              action.type === 'multiply_subtotal' ? { ...action, factor } : action,
+            ),
+          }
+        : rule,
+    ),
+  };
+}
+
+function getPeakSurgeFactor(ruleSet: RuleSet): number | undefined {
+  const rule = ruleSet.rules.find((item) => item.id === 'mod_peak_surge');
+  const action = rule?.actions.find((item) => item.type === 'multiply_subtotal');
+  return action?.type === 'multiply_subtotal' ? action.factor : undefined;
+}
+
+function ensureLocalStorage(): () => void {
+  if (typeof globalThis.localStorage !== 'undefined') {
+    return () => {};
+  }
+  const store = new Map<string, string>();
+  const memoryStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key) => store.get(key) ?? null,
+    key: (index) => [...store.keys()][index] ?? null,
+    removeItem: (key) => {
+      store.delete(key);
+    },
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+  };
+  vi.stubGlobal('localStorage', memoryStorage);
+  return () => vi.unstubAllGlobals();
+}
 
 beforeEach(() => {
   try {
@@ -365,7 +419,7 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(noDiffWhenReordered[0]?.diffLines).toEqual(['version: local v1 vs remote v2']);
   });
 
-  it('Rebase My Changes onto Latest Versions updates versions while preserving local edits and enables clean publish', async () => {
+  it('requires explicit manual choice on overlapping RuleSet conflict before rebasing local edits onto server v2', async () => {
     const adminClient = await createInProcessAdminClient();
     const upsertRuleSetSpy = vi.spyOn(adminClient.admin, 'upsertRuleSet');
 
@@ -386,16 +440,28 @@ describe('Studio optimistic concurrency on publish', () => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Rebase My Changes onto Latest Versions' }));
+    const rebaseBtn = screen.getByRole('button', {
+      name: 'Rebase My Changes onto Latest Versions',
+    }) as HTMLButtonElement;
+    // Both local and remote edited RuleSet -> Rebase stays disabled until explicit choice
+    expect(rebaseBtn.disabled).toBe(true);
+
+    // Choose "Keep My Version (overwrite server v2)"
+    fireEvent.click(screen.getByLabelText('Keep My Version (overwrite server v2)'));
+    expect(rebaseBtn.disabled).toBe(false);
+
+    fireEvent.click(rebaseBtn);
     await waitFor(() => {
       expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
-      expect(screen.getByTestId('publish-status').textContent).toContain('Rebased local changes');
+      const status = screen.getByTestId('publish-status').textContent ?? '';
+      expect(status).toContain('kept local');
+      expect(status).not.toContain('cleanly');
     });
 
     // Local added rule is preserved intact after rebase
     expect(screen.getByTestId('rule-sandbox').textContent).toContain('rule_custom_');
 
-    // Subsequent publish uses expectedVersion: 2 and advances to v3 cleanly
+    // Subsequent publish uses expectedVersion: 2 and advances to v3
     fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
@@ -637,5 +703,389 @@ describe('Studio optimistic concurrency on publish', () => {
       expect.objectContaining({ id: 'wf_deskflow_booking', version: 1 }),
       { expectedVersion: null },
     );
+  });
+});
+
+describe('Studio 3-way rebase classification and conflict resolution', () => {
+  it('stripAuditAndVersion removes version and audit fields without mutating the source artifact', () => {
+    const productWithAudit = {
+      ...metrorideStandardProduct,
+      version: 3,
+      createdAt: '2026-01-01T00:00:00Z',
+      createdBy: 'usr_a',
+      updatedAt: '2026-01-02T00:00:00Z',
+      updatedBy: 'usr_b',
+    };
+    const stripped = stripAuditAndVersion(productWithAudit) as Record<string, unknown>;
+    expect(stripped).not.toHaveProperty('version');
+    expect(stripped).not.toHaveProperty('createdAt');
+    expect(stripped).not.toHaveProperty('createdBy');
+    expect(stripped).not.toHaveProperty('updatedAt');
+    expect(stripped).not.toHaveProperty('updatedBy');
+    expect(stripped.id).toBe(metrorideStandardProduct.id);
+    // Original artifact untouched
+    expect(productWithAudit.version).toBe(3);
+    expect(productWithAudit.updatedBy).toBe('usr_b');
+  });
+
+  it('classifies auto_take_remote, auto_keep_local, and manual_required accurately (including missing base and audit-only diffs)', () => {
+    const baseProduct = { ...metrorideStandardProduct, version: 1, description: 'A' };
+    const baseRuleSet = withPeakSurgeFactor({ ...metrorideRuleSet, version: 1 }, 1.6);
+    const baseWorkflow = { ...metrorideWorkflow, version: 1 };
+
+    // Local edited only product description -> "B"; remote edited only RuleSet peak surge -> 1.5x
+    const localProduct = { ...baseProduct, description: 'B' };
+    const remoteRuleSet = {
+      ...withPeakSurgeFactor(baseRuleSet, 1.5),
+      version: 2,
+      createdAt: '2026-12-25T00:00:00Z',
+      createdBy: 'colleague',
+      updatedAt: '2026-12-25T00:00:00Z',
+      updatedBy: 'colleague',
+    };
+
+    expect(
+      classifyRebaseArtifact(
+        { ...baseRuleSet, updatedAt: '2026-12-20T00:00:00Z', updatedBy: 'me' },
+        remoteRuleSet,
+        baseRuleSet,
+      ),
+    ).toBe('auto_take_remote');
+    expect(classifyRebaseArtifact(localProduct, { ...baseProduct, version: 2 }, baseProduct)).toBe(
+      'auto_keep_local',
+    );
+    expect(
+      classifyRebaseArtifact({ ...baseRuleSet, name: 'Local edit' }, remoteRuleSet, baseRuleSet),
+    ).toBe('manual_required');
+    expect(classifyRebaseArtifact(baseRuleSet, remoteRuleSet, null)).toBe('manual_required');
+    expect(classifyRebaseArtifact(baseRuleSet, { ...baseRuleSet, version: 2 }, baseRuleSet)).toBe(
+      'manual_required',
+    );
+
+    const conflicts = detectPublishConflicts(
+      [localProduct],
+      baseRuleSet,
+      baseWorkflow,
+      [baseProduct],
+      [remoteRuleSet],
+      [baseWorkflow],
+    );
+    const plan = buildRebasePlan(
+      { products: [localProduct], ruleSet: baseRuleSet, workflow: baseWorkflow },
+      { products: [baseProduct], ruleSets: [remoteRuleSet], workflows: [baseWorkflow] },
+      { products: [baseProduct], ruleSet: baseRuleSet, workflow: baseWorkflow },
+      conflicts,
+    );
+    expect(plan).toHaveLength(1);
+    expect(plan[0]?.kind).toBe('ruleSet');
+    expect(plan[0]?.resolution).toBe('auto_take_remote');
+
+    const noBasePlan = buildRebasePlan(
+      { products: [localProduct], ruleSet: baseRuleSet, workflow: baseWorkflow },
+      { products: [baseProduct], ruleSets: [remoteRuleSet], workflows: [baseWorkflow] },
+      null,
+      conflicts,
+    );
+    expect(noBasePlan[0]?.resolution).toBe('manual_required');
+  });
+
+  it('MetroRide scenario: auto-adopts untouched server RuleSet v2 (1.5x) while keeping local product description ("B")', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const baseProduct = { ...metrorideStandardProduct, version: 1, description: 'A' };
+      const baseRuleSet = withPeakSurgeFactor({ ...metrorideRuleSet, version: 1 }, 1.6);
+      const baseWorkflow = { ...metrorideWorkflow, version: 1 };
+
+      // Sync initial server state to description "A" and peak 1.6x, then colleague publishes RuleSet v2 with 1.5x
+      await adminClient.admin.upsertProduct(baseProduct, { allowAutoIncrement: true });
+      await adminClient.admin.upsertRuleSet(baseRuleSet, { allowAutoIncrement: true });
+      const [serverProdV2] = await adminClient.admin.listProducts();
+      const [serverRsV2] = await adminClient.admin.listRuleSets();
+      const [serverWfV1] = await adminClient.admin.listWorkflows();
+      if (!serverProdV2 || !serverRsV2 || !serverWfV1) {
+        throw new Error('Expected seeded MetroRide artifacts');
+      }
+
+      const colleagueRs = await adminClient.admin.upsertRuleSet(
+        withPeakSurgeFactor(serverRsV2, 1.5),
+        { expectedVersion: serverRsV2.version },
+      );
+      expect(colleagueRs.version).toBe(serverRsV2.version + 1);
+      expect(getPeakSurgeFactor(colleagueRs)).toBe(1.5);
+
+      // Local workspace has baseWorkspace at (description "A", peak 1.6x) and local edit ONLY on product description -> "B"
+      const localEditedProduct = { ...serverProdV2, description: 'B' };
+      localStorage.setItem(
+        STUDIO_STORAGE_KEY,
+        JSON.stringify({
+          products: [localEditedProduct],
+          activeProductIndex: 0,
+          ruleSet: serverRsV2,
+          workflow: serverWfV1,
+          templateId: 'rideshare',
+          baseWorkspace: {
+            products: [serverProdV2],
+            ruleSet: serverRsV2,
+            workflow: serverWfV1,
+          },
+        }),
+      );
+
+      render(<App initialTab="product" publishClient={adminClient} />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+
+      const banner = screen.getByTestId('publish-conflict-banner');
+      expect(banner.textContent).toContain(
+        `Unchanged locally — will adopt server v${colleagueRs.version}`,
+      );
+      const rebaseBtn = screen.getByRole('button', {
+        name: 'Rebase My Changes onto Latest Versions',
+      }) as HTMLButtonElement;
+      expect(rebaseBtn.disabled).toBe(false);
+
+      fireEvent.click(rebaseBtn);
+      await waitFor(() => {
+        expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+        const status = screen.getByTestId('publish-status').textContent ?? '';
+        expect(status).toContain('adopted server');
+        expect(status).not.toContain('cleanly');
+      });
+
+      // Publish now succeeds with BOTH local description "B" AND colleague's peak surge 1.5x intact
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain('Published');
+      });
+
+      const [finalProduct] = await adminClient.admin.listProducts();
+      const [finalRuleSet] = await adminClient.admin.listRuleSets();
+      expect(finalProduct?.description).toBe('B');
+      expect(finalRuleSet ? getPeakSurgeFactor(finalRuleSet) : undefined).toBe(1.5);
+    } finally {
+      restoreStorage();
+    }
+  });
+
+  it('true conflict: Take Server Version adopts colleague edits and updates baseline so later remote edits auto-adopt', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const [remoteRuleSet] = await adminClient.admin.listRuleSets();
+      if (!remoteRuleSet) {
+        throw new Error('Expected remoteRuleSet');
+      }
+      await adminClient.admin.upsertRuleSet(
+        {
+          ...withPeakSurgeFactor(remoteRuleSet, 1.5),
+          name: 'Colleague RuleSet v2',
+        },
+        { expectedVersion: remoteRuleSet.version },
+      );
+
+      render(<App initialTab="rules" publishClient={adminClient} />);
+      fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+
+      const rebaseBtn = screen.getByRole('button', {
+        name: 'Rebase My Changes onto Latest Versions',
+      }) as HTMLButtonElement;
+      expect(rebaseBtn.disabled).toBe(true);
+
+      fireEvent.click(screen.getByLabelText('Take Server Version (v2)'));
+      expect(rebaseBtn.disabled).toBe(false);
+
+      fireEvent.click(rebaseBtn);
+      await waitFor(() => {
+        expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+        expect(screen.getByTestId('publish-status').textContent).toContain('adopted server');
+      });
+      expect(screen.getByTestId('rule-sandbox').textContent).not.toContain('rule_custom_');
+
+      // Colleague now publishes RuleSet v3 -> because baseWorkspace updated to v2 on rebase, it auto-adopts!
+      await adminClient.admin.upsertRuleSet(
+        {
+          ...withPeakSurgeFactor(remoteRuleSet, 1.4),
+          version: 2,
+          name: 'Colleague RuleSet v3',
+        },
+        { expectedVersion: 2 },
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+      expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+        'Unchanged locally — will adopt server v3',
+      );
+      expect(
+        (
+          screen.getByRole('button', {
+            name: 'Rebase My Changes onto Latest Versions',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false);
+    } finally {
+      restoreStorage();
+    }
+  });
+
+  it('requires explicit manual choice when baseWorkspace is missing (imported JSON and pre-fix localStorage)', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const [remoteRuleSet] = await adminClient.admin.listRuleSets();
+      if (!remoteRuleSet) {
+        throw new Error('Expected remoteRuleSet');
+      }
+      await adminClient.admin.upsertRuleSet(
+        { ...remoteRuleSet, name: 'Server RuleSet v2' },
+        { expectedVersion: remoteRuleSet.version },
+      );
+
+      // Case A: Pre-fix localStorage payload with NO baseWorkspace
+      localStorage.setItem(
+        STUDIO_STORAGE_KEY,
+        JSON.stringify({
+          products: [metrorideStandardProduct],
+          activeProductIndex: 0,
+          ruleSet: metrorideRuleSet,
+          workflow: metrorideWorkflow,
+          templateId: 'rideshare',
+        }),
+      );
+      const viewA = render(<App initialTab="rules" publishClient={adminClient} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+      expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+        'No local baseline available',
+      );
+      expect(
+        (
+          screen.getByRole('button', {
+            name: 'Rebase My Changes onto Latest Versions',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      expect(screen.getByLabelText('Keep My Version (overwrite server v2)')).toBeTruthy();
+      expect(screen.getByLabelText('Take Server Version (v2)')).toBeTruthy();
+      viewA.unmount();
+
+      // Case B: Imported JSON clears baseWorkspace -> even untouched-looking RuleSet requires explicit manual choice
+      localStorage.clear();
+      render(<App initialTab="product" publishClient={adminClient} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Import JSON' }));
+      fireEvent.change(screen.getByLabelText('Workspace JSON'), {
+        target: {
+          value: JSON.stringify({
+            product: metrorideStandardProduct,
+            ruleSet: metrorideRuleSet,
+            workflow: metrorideWorkflow,
+          }),
+        },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Load JSON' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain('Imported');
+      });
+      const persistedAfterImport = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        baseWorkspace?: unknown;
+      };
+      expect(persistedAfterImport.baseWorkspace).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+      expect(
+        (
+          screen.getByRole('button', {
+            name: 'Rebase My Changes onto Latest Versions',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      fireEvent.click(screen.getByLabelText('Take Server Version (v2)'));
+      expect(
+        (
+          screen.getByRole('button', {
+            name: 'Rebase My Changes onto Latest Versions',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false);
+    } finally {
+      restoreStorage();
+    }
+  });
+
+  it('keeps stored baseWorkspace isolated from subsequent local edits and updates it on reload and clean publish', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      render(<App initialTab="product" publishClient={adminClient} />);
+
+      // Initial load persists baseWorkspace
+      const initialSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        baseWorkspace: { products: Array<{ name: string }> } | null;
+      };
+      expect(initialSaved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+
+      // Local edit must NOT mutate baseWorkspace
+      fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Local Edited Name' } });
+      const afterEditSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        products: Array<{ name: string }>;
+        baseWorkspace: { products: Array<{ name: string }> } | null;
+      };
+      expect(afterEditSaved.products[0]?.name).toBe('Local Edited Name');
+      expect(afterEditSaved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+
+      // Clean publish updates baseWorkspace to match newly published v2
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain('Published');
+      });
+      const afterPublishSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        baseWorkspace: { products: Array<{ name: string; version: number }> } | null;
+      };
+      expect(afterPublishSaved.baseWorkspace?.products[0]?.name).toBe('Local Edited Name');
+      expect(afterPublishSaved.baseWorkspace?.products[0]?.version).toBe(2);
+
+      // Reload from server updates baseWorkspace to the reloaded server v3 snapshot
+      const [serverProduct] = await adminClient.admin.listProducts();
+      if (!serverProduct) {
+        throw new Error('Expected serverProduct to exist');
+      }
+      await adminClient.admin.upsertProduct(
+        { ...serverProduct, name: 'Reloaded Server v3' },
+        { expectedVersion: serverProduct.version },
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Discard Local & Reload Latest' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm Discard & Reload' }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+        expect(screen.getByTestId('publish-status').textContent).toContain('Reloaded');
+      });
+      const afterReloadSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+        baseWorkspace: { products: Array<{ name: string; version: number }> } | null;
+      };
+      expect(afterReloadSaved.baseWorkspace?.products[0]?.name).toBe('Reloaded Server v3');
+      expect(afterReloadSaved.baseWorkspace?.products[0]?.version).toBe(3);
+    } finally {
+      restoreStorage();
+    }
   });
 });

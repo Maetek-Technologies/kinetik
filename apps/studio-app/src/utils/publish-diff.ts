@@ -13,6 +13,114 @@ export interface PublishConflictItem {
   diffLines: string[];
 }
 
+export interface StudioBaseSnapshot {
+  products: Product[];
+  ruleSet: RuleSet;
+  workflow: CheckoutWorkflow;
+}
+
+export type RebaseArtifactResolution =
+  | 'auto_take_remote' // local unchanged vs base, remote changed -> silently adopt remote
+  | 'auto_keep_local' // local changed vs base, remote unchanged -> keep local (no conflict)
+  | 'manual_required'; // both changed vs base, OR base unavailable -> user must pick 'local' | 'remote'
+
+export interface RebaseArtifactPlan {
+  kind: PublishArtifactKind;
+  id: string;
+  label: string;
+  resolution: RebaseArtifactResolution;
+  local: Product | RuleSet | CheckoutWorkflow;
+  remote: Product | RuleSet | CheckoutWorkflow;
+  diffLines: string[];
+}
+
+export function stripAuditAndVersion<T extends Product | RuleSet | CheckoutWorkflow>(
+  artifact: T,
+): Omit<T, 'version' | 'createdAt' | 'createdBy' | 'updatedAt' | 'updatedBy'> {
+  const {
+    version: _version,
+    createdAt: _createdAt,
+    createdBy: _createdBy,
+    updatedAt: _updatedAt,
+    updatedBy: _updatedBy,
+    ...rest
+  } = artifact as T & {
+    createdAt?: unknown;
+    createdBy?: unknown;
+    updatedAt?: unknown;
+    updatedBy?: unknown;
+  };
+  return rest as Omit<T, 'version' | 'createdAt' | 'createdBy' | 'updatedAt' | 'updatedBy'>;
+}
+
+export function classifyRebaseArtifact(
+  local: Product | RuleSet | CheckoutWorkflow,
+  remote: Product | RuleSet | CheckoutWorkflow,
+  baseItem: Product | RuleSet | CheckoutWorkflow | undefined | null,
+): RebaseArtifactResolution {
+  if (!baseItem) {
+    return 'manual_required';
+  }
+  const baseCanonical = stableStringify(stripAuditAndVersion(baseItem));
+  const localChanged = stableStringify(stripAuditAndVersion(local)) !== baseCanonical;
+  const remoteChanged = stableStringify(stripAuditAndVersion(remote)) !== baseCanonical;
+
+  if (!localChanged && remoteChanged) {
+    return 'auto_take_remote';
+  }
+  if (localChanged && !remoteChanged) {
+    return 'auto_keep_local';
+  }
+  return 'manual_required';
+}
+
+export function buildRebasePlan(
+  localWorkspace: StudioBaseSnapshot,
+  remoteWorkspace: {
+    products: Product[];
+    ruleSets: RuleSet[];
+    workflows: CheckoutWorkflow[];
+  },
+  baseWorkspace: StudioBaseSnapshot | null,
+  conflicts: PublishConflictItem[],
+): RebaseArtifactPlan[] {
+  return conflicts.map((conflict) => {
+    let local: Product | RuleSet | CheckoutWorkflow = conflict.local;
+    let remote: Product | RuleSet | CheckoutWorkflow = conflict.remote;
+    let baseItem: Product | RuleSet | CheckoutWorkflow | undefined;
+
+    if (conflict.kind === 'product') {
+      local = localWorkspace.products.find((item) => item.id === conflict.id) ?? conflict.local;
+      remote = remoteWorkspace.products.find((item) => item.id === conflict.id) ?? conflict.remote;
+      baseItem = baseWorkspace?.products.find((item) => item.id === conflict.id);
+    } else if (conflict.kind === 'ruleSet') {
+      local = localWorkspace.ruleSet.id === conflict.id ? localWorkspace.ruleSet : conflict.local;
+      remote = remoteWorkspace.ruleSets.find((item) => item.id === conflict.id) ?? conflict.remote;
+      baseItem =
+        baseWorkspace && baseWorkspace.ruleSet.id === conflict.id
+          ? baseWorkspace.ruleSet
+          : undefined;
+    } else {
+      local = localWorkspace.workflow.id === conflict.id ? localWorkspace.workflow : conflict.local;
+      remote = remoteWorkspace.workflows.find((item) => item.id === conflict.id) ?? conflict.remote;
+      baseItem =
+        baseWorkspace && baseWorkspace.workflow.id === conflict.id
+          ? baseWorkspace.workflow
+          : undefined;
+    }
+
+    return {
+      kind: conflict.kind,
+      id: conflict.id,
+      label: conflict.label,
+      resolution: classifyRebaseArtifact(local, remote, baseItem),
+      local,
+      remote,
+      diffLines: conflict.diffLines,
+    };
+  });
+}
+
 function normalizeForStableJson(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
     return value;
