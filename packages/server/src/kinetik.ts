@@ -598,6 +598,23 @@ function getAssignedOperatorId(session: CheckoutSession): string | undefined {
     : undefined;
 }
 
+function isStaleOperatorTelemetryEvent(
+  event: KinetikStreamEvent,
+  session: CheckoutSession,
+): boolean {
+  if (event.type !== 'session.telemetry' || event.data.actorRole !== 'operator') {
+    return false;
+  }
+  const actorId = event.data.actorId;
+  const currentOperatorId = getAssignedOperatorId(session);
+  return (
+    typeof actorId !== 'string' ||
+    actorId.length === 0 ||
+    !currentOperatorId ||
+    actorId !== currentOperatorId
+  );
+}
+
 function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
   if (!workflow) {
     return false;
@@ -1246,6 +1263,9 @@ export class Kinetik {
     }
     const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
     if (allowed) {
+      if (isStaleOperatorTelemetryEvent(event, session)) {
+        return null;
+      }
       return {
         ...event,
         data: stripClientSecret(event.data) as Record<string, unknown>,
@@ -3922,9 +3942,61 @@ export class Kinetik {
 
       return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
         if (!needsLiveAuthCheck) {
+          let closed = false;
+          const pendingQueue: KinetikStreamEvent[] = [];
+          let checking = false;
+
+          const drainQueue = async () => {
+            if (checking || closed) {
+              return;
+            }
+            checking = true;
+            try {
+              while (!closed && pendingQueue.length > 0) {
+                const next = pendingQueue.shift();
+                if (!next) {
+                  continue;
+                }
+                if (next.type === 'session.telemetry' && next.data.actorRole === 'operator') {
+                  let latest: CheckoutSession | null = null;
+                  try {
+                    latest = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+                  } catch {
+                    // Fail closed so stale operator telemetry is never leaked on lookup failure.
+                    latest = null;
+                  }
+                  if (closed) {
+                    return;
+                  }
+                  if (!latest || isStaleOperatorTelemetryEvent(next, latest)) {
+                    continue;
+                  }
+                }
+                writer.sendEvent(sanitizeEvent(next));
+              }
+            } finally {
+              checking = false;
+              if (!closed && pendingQueue.length > 0) {
+                void drainQueue();
+              }
+            }
+          };
+
           // Subscribe before sending snapshot so no in-flight transition is missed.
           const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
-            writer.sendEvent(sanitizeEvent(event));
+            if (closed) {
+              return;
+            }
+            if (
+              !checking &&
+              pendingQueue.length === 0 &&
+              !(event.type === 'session.telemetry' && event.data.actorRole === 'operator')
+            ) {
+              writer.sendEvent(sanitizeEvent(event));
+              return;
+            }
+            pendingQueue.push(event);
+            void drainQueue();
           });
 
           writer.sendEvent({
@@ -3936,7 +4008,11 @@ export class Kinetik {
             data: snapshotData,
           });
 
-          return unsub;
+          return () => {
+            closed = true;
+            pendingQueue.length = 0;
+            unsub();
+          };
         }
 
         let closed = false;
@@ -3999,6 +4075,9 @@ export class Kinetik {
               if (!allowed) {
                 await closeRevoked(next, latest);
                 return;
+              }
+              if (latest && isStaleOperatorTelemetryEvent(next, latest)) {
+                continue;
               }
               writer.sendEvent(sanitizeEvent(next));
             }

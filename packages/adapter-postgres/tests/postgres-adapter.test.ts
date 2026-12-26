@@ -3355,6 +3355,61 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       await client.close();
     }
   });
+
+  it('uses FOR SHARE when guarding operator saveSessionTelemetry in PostgreSQL', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const capturedSql: string[] = [];
+      const origExecute = db.execute.bind(db);
+      const dialect = new PgDialect();
+      db.execute = ((query: Parameters<typeof origExecute>[0]) => {
+        if (query && typeof query === 'object' && 'getSQL' in query) {
+          capturedSql.push(dialect.sqlToQuery(query.getSQL()).sql);
+        }
+        return origExecute(query);
+      }) as typeof db.execute;
+
+      const storage = new PostgresStorageAdapter({ db });
+      await storage.saveSession('tnt_1', {
+        id: 'sess_lock',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: 'drv_1',
+        currentState: 'Active',
+        status: 'active',
+        context: { operatorId: 'drv_1' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+
+      const tel = {
+        timestamp: '2026-12-25T10:01:00.000Z',
+        data: {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          actorId: 'drv_1',
+          actorRole: 'operator',
+        },
+      };
+      await storage.saveSessionTelemetry('tnt_1', 'sess_lock', tel);
+      expect((await storage.getSessionById('tnt_1', 'sess_lock'))?.latestTelemetry).toEqual(tel);
+      expect(
+        capturedSql.some(
+          (stmt) =>
+            stmt.includes('kinetik_session_telemetry') &&
+            stmt.includes('FOR SHARE') &&
+            stmt.includes("coalesce(payload->>'operatorId', payload->'context'->>'operatorId')"),
+        ),
+      ).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
 });
 
 describe('PostGIS SQL helpers', () => {

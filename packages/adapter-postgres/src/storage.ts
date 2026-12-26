@@ -854,6 +854,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
         WHERE tenant_id = ${tenantId}
           AND id = ${sessionId}
           AND coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId}
+        FOR SHARE
         ON CONFLICT (tenant_id, session_id) DO UPDATE
           SET payload = EXCLUDED.payload,
               updated_at = EXCLUDED.updated_at
