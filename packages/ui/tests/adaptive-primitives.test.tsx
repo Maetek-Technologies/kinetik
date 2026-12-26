@@ -559,9 +559,13 @@ describe('Kinetik.Sheet', () => {
 
     const mobileSheet = screen.getByRole('dialog', { name: 'Mobile Drawer' });
     expect(mobileSheet.style.position).toBe('fixed');
+    expect(mobileSheet.style.top).toBe('auto');
     expect(mobileSheet.style.left).toBe('0px');
     expect(mobileSheet.style.right).toBe('0px');
     expect(mobileSheet.style.bottom).toBe('0px');
+    expect(mobileSheet.style.maxWidth).toBe('100%');
+    expect(mobileSheet.style.maxHeight).toBe('calc(100dvh - env(safe-area-inset-top, 0px))');
+    expect(mobileSheet.style.overflowY).toBe('auto');
     expect(mobileSheet.style.zIndex).toBe('50');
     expect(mobileSheet.style.paddingBottom).toBe('max(16px, env(safe-area-inset-bottom, 0px))');
     expect(mobileSheet.getAttribute('aria-modal')).toBe('true');
@@ -581,6 +585,8 @@ describe('Kinetik.Sheet', () => {
     expect(webSheet.style.top).toBe('50%');
     expect(webSheet.style.left).toBe('50%');
     expect(webSheet.style.transform).toBe('translate(-50%, -50%)');
+    expect(webSheet.style.maxHeight).toBe('calc(100dvh - 32px)');
+    expect(webSheet.style.overflowY).toBe('auto');
     expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).not.toBeNull();
 
     rerender(
@@ -629,6 +635,11 @@ describe('Kinetik.Sheet', () => {
       expect(document.querySelector('[data-kinetik-sheet-backdrop="true"]')).toBeNull();
       const dialog = screen.getByRole('dialog', { name: 'Trip Sheet' });
       expect(dialog.style.padding).toBe('0px');
+      expect(dialog.style.top).toBe('auto');
+      expect(dialog.style.bottom).toBe('0px');
+      expect(dialog.style.maxWidth).toBe('100%');
+      expect(dialog.style.maxHeight).toBe('calc(100dvh - env(safe-area-inset-top, 0px))');
+      expect(dialog.style.overflowY).toBe('auto');
       const sheetBody = dialog.querySelector('[data-kinetik-sheet-body="true"]') as HTMLElement;
       expect(sheetBody).not.toBeNull();
       expect(sheetBody.style.paddingBottom).toBe('max(16px, env(safe-area-inset-bottom, 0px))');
