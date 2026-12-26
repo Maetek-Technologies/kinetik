@@ -1425,4 +1425,221 @@ describe('checkout workflow state machine', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('validates strict built-in effect params and referenceState across onEnterEffects, onExitEffects, and transitions', () => {
+    const buildWorkflow = (overrides: {
+      onEnterEffects?: CheckoutWorkflow['states'][string]['onEnterEffects'];
+      onExitEffects?: CheckoutWorkflow['states'][string]['onExitEffects'];
+      transitionEffects?: CheckoutWorkflow['states'][string]['transitions'][number]['effects'];
+    }): CheckoutWorkflow => ({
+      id: 'wf_effect_params',
+      tenantId: 'tnt',
+      name: 'Effect Params Validation',
+      version: 1,
+      initialState: 'Open',
+      states: {
+        Open: {
+          id: 'Open',
+          label: 'Open',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment' },
+          onEnterEffects: overrides.onEnterEffects,
+          onExitEffects: overrides.onExitEffects,
+          transitions: [
+            {
+              event: 'FINISH',
+              target: 'Done',
+              allowedActors: ['customer', 'operator', 'admin', 'system'],
+              effects: overrides.transitionEffects,
+            },
+          ],
+        },
+        Done: {
+          id: 'Done',
+          label: 'Done',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [],
+        },
+      },
+    });
+
+    // Valid built-in effects (including undefined params, metadata, onEarlyNoShow, existing referenceState)
+    const validWorkflow = buildWorkflow({
+      onEnterEffects: [
+        {
+          type: 'CREATE_PAYMENT_HOLD',
+          params: { holdBufferPercent: 500, autoProvisionCustomer: true },
+        },
+        { type: 'RESERVE_INVENTORY', params: { ttlSeconds: 0, slotStart: '2026-12-26T10:00:00Z' } },
+        { type: 'UNASSIGN_OPERATOR' },
+        { type: 'RELEASE_INVENTORY' },
+        { type: 'COMMIT_INVENTORY', params: {} },
+      ],
+      onExitEffects: [
+        { type: 'ASSIGN_OPERATOR', params: { operatorId: 'drv_1', allowReassign: false } },
+        { type: 'RELEASE_PAYMENT_HOLD', params: { reason: 'timeout' } },
+      ],
+      transitionEffects: [
+        {
+          type: 'RECALCULATE_FINAL_QUOTE',
+          params: {
+            allowOperatorMetrics: true,
+            enforceEligibility: false,
+            metadata: { source: 'meter', nested: { ok: true } },
+          },
+        },
+        { type: 'CAPTURE_PAYMENT', params: { autoProvisionCustomer: false } },
+        {
+          type: 'COLLECT_PAYMENT_SHORTFALL',
+          params: {
+            onFailure: 'record_shortfall',
+            onRequiresAction: 'wait',
+            requiresActionTimeoutSeconds: 900,
+            autoProvisionCustomer: true,
+          },
+        },
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: {
+            mode: 'no_show',
+            chargeActors: ['customer', 'operator'],
+            referenceState: 'Open',
+            freeWindowSeconds: 0,
+            feeMinor: 500,
+            noShowFeeMinor: 1000,
+            noShowWaitSeconds: 300,
+            onEarlyNoShow: 'reject',
+            reason: 'rider_no_show',
+          },
+        },
+        { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'release' } },
+        { type: 'REFUND_PAYMENT', params: { amountMinor: 250, reason: 'goodwill' } },
+        // Open effects accept arbitrary params (and CUSTOM missing name stays a CLI check)
+        { type: 'EMIT_DISPATCH_EVENT', params: { channel: 'nearby', radiusKm: 5 } },
+        { type: 'SEND_NOTIFICATION', params: { template: 'driver_matched', locale: 'en' } },
+        { type: 'CUSTOM', params: { customFlag: true } },
+      ],
+    });
+    expect(validateWorkflowGraph(validWorkflow)).toEqual([]);
+    expect(safeValidateWorkflow(validWorkflow).success).toBe(true);
+
+    // Invalid params across onEnterEffects, onExitEffects, and transition.effects
+    const invalidWorkflow = buildWorkflow({
+      onEnterEffects: [
+        { type: 'APPLY_CANCELLATION_POLICY', params: { mode: 'noshow' } },
+        { type: 'UNASSIGN_OPERATOR', params: { force: true } },
+      ],
+      onExitEffects: [
+        { type: 'APPLY_CANCELLATION_POLICY', params: { freeWindow: 60 } },
+        { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'recordshortfall' } },
+      ],
+      transitionEffects: [
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { referenceState: 'GhostState', onEarlyNoShow: 'invalid' },
+        },
+        { type: 'RECALCULATE_FINAL_QUOTE', params: { enforceEligiblity: true } },
+        { type: 'CREATE_PAYMENT_HOLD', params: { holdBufferPercent: 501 } },
+        { type: 'CAPTURE_PAYMENT', params: { extraKey: true } },
+        { type: 'RELEASE_PAYMENT_HOLD', params: { reason: '' } },
+        { type: 'REFUND_PAYMENT', params: { amountMinor: 0 } },
+        { type: 'ASSIGN_OPERATOR', params: { operatorId: '' } },
+        { type: 'RESERVE_INVENTORY', params: { ttlSeconds: -1 } },
+        { type: 'RELEASE_INVENTORY', params: { sku: 'ABC' } },
+        { type: 'COMMIT_INVENTORY', params: { sku: 'ABC' } },
+      ],
+    });
+
+    const issues = validateWorkflowGraph(invalidWorkflow);
+    expect(issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.onEnterEffects[0].params.mode',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.onEnterEffects[1].params.force',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.onExitEffects[0].params.freeWindow',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.onExitEffects[1].params.onFailure',
+        }),
+        expect.objectContaining({
+          code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+          path: 'states.Open.transitions[0].effects[0].params.referenceState',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[0].params.onEarlyNoShow',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[1].params.enforceEligiblity',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[2].params.holdBufferPercent',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[3].params.extraKey',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[4].params.reason',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[5].params.amountMinor',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[6].params.operatorId',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[7].params.ttlSeconds',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[8].params.sku',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[9].params.sku',
+        }),
+      ]),
+    );
+    expect(safeValidateWorkflow(invalidWorkflow).success).toBe(false);
+
+    // Empty referenceState emits INVALID_EFFECT_PARAMS without duplicate UNKNOWN_EFFECT_REFERENCE_STATE
+    const emptyRefIssues = validateWorkflowGraph(
+      buildWorkflow({
+        transitionEffects: [{ type: 'APPLY_CANCELLATION_POLICY', params: { referenceState: '' } }],
+      }),
+    );
+    expect(emptyRefIssues.map((i) => i.code)).toEqual(['INVALID_EFFECT_PARAMS']);
+
+    // Non-finite holdBufferPercent and non-positive requiresActionTimeoutSeconds are rejected
+    const numericEdgeIssues = validateWorkflowGraph(
+      buildWorkflow({
+        transitionEffects: [
+          { type: 'CREATE_PAYMENT_HOLD', params: { holdBufferPercent: Number.NaN } },
+          { type: 'COLLECT_PAYMENT_SHORTFALL', params: { requiresActionTimeoutSeconds: 0 } },
+          { type: 'REFUND_PAYMENT', params: { amountMinor: 1.5 } },
+        ],
+      }),
+    );
+    expect(numericEdgeIssues.map((i) => i.path)).toEqual([
+      'states.Open.transitions[0].effects[0].params.holdBufferPercent',
+      'states.Open.transitions[0].effects[1].params.requiresActionTimeoutSeconds',
+      'states.Open.transitions[0].effects[2].params.amountMinor',
+    ]);
+  });
 });

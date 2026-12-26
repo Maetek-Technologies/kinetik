@@ -823,4 +823,103 @@ describe('validate & simulate commands', () => {
     expect(regRes.error?.message).toContain('INVALID_SERVICE_TIER');
     expect(regRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
   });
+
+  it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', () => {
+    const validWorkflow = {
+      ...SAMPLE_WORKFLOW,
+      states: {
+        Pay: {
+          ...SAMPLE_WORKFLOW.states.Pay,
+          onEnterEffects: [
+            { type: 'EMIT_DISPATCH_EVENT', params: { channel: 'nearby', radiusKm: 4 } },
+            { type: 'SEND_NOTIFICATION', params: { template: 'ready', locale: 'en-US' } },
+          ],
+          transitions: [
+            {
+              event: 'SUBMIT_PAYMENT',
+              target: 'Receipt',
+              allowedActors: ['customer'],
+              effects: [
+                {
+                  type: 'RECALCULATE_FINAL_QUOTE',
+                  params: { enforceEligibility: true, metadata: { source: 'gps' } },
+                },
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'no_show', referenceState: 'Pay', onEarlyNoShow: 'reject' },
+                },
+                { type: 'CUSTOM', params: { name: 'auditHook', arbitrary: 42 } },
+              ],
+            },
+          ],
+        },
+        Receipt: SAMPLE_WORKFLOW.states.Receipt,
+      },
+    };
+    expect(validateDomainDocument('workflow', validWorkflow).valid).toBe(true);
+
+    const invalidCases: Array<{ name: string; effect: unknown; expectedPath: string }> = [
+      {
+        name: 'misspelled mode',
+        effect: { type: 'APPLY_CANCELLATION_POLICY', params: { mode: 'noshow' } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.mode',
+      },
+      {
+        name: 'misspelled onFailure',
+        effect: { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'recordshortfall' } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.onFailure',
+      },
+      {
+        name: 'unknown referenceState',
+        effect: { type: 'APPLY_CANCELLATION_POLICY', params: { referenceState: 'MissingState' } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.referenceState',
+      },
+      {
+        name: 'unknown param key freeWindow',
+        effect: { type: 'APPLY_CANCELLATION_POLICY', params: { freeWindow: 60 } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.freeWindow',
+      },
+      {
+        name: 'typo enforceEligiblity',
+        effect: { type: 'RECALCULATE_FINAL_QUOTE', params: { enforceEligiblity: true } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.enforceEligiblity',
+      },
+      {
+        name: 'invalid onEarlyNoShow',
+        effect: { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'invalid' } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.onEarlyNoShow',
+      },
+      {
+        name: 'stray key on UNASSIGN_OPERATOR',
+        effect: { type: 'UNASSIGN_OPERATOR', params: { force: true } },
+        expectedPath: 'states.Pay.transitions[0].effects[0].params.force',
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const wf = {
+        ...SAMPLE_WORKFLOW,
+        states: {
+          Pay: {
+            ...SAMPLE_WORKFLOW.states.Pay,
+            transitions: [
+              {
+                event: 'SUBMIT_PAYMENT',
+                target: 'Receipt',
+                allowedActors: ['customer'],
+                effects: [tc.effect],
+              },
+            ],
+          },
+          Receipt: SAMPLE_WORKFLOW.states.Receipt,
+        },
+      };
+      const result = validateDomainDocument('workflow', wf);
+      expect(result.valid, tc.name).toBe(false);
+      expect(
+        result.issues.some((i) => i.path === tc.expectedPath),
+        `${tc.name}: expected path ${tc.expectedPath}, got ${JSON.stringify(result.issues)}`,
+      ).toBe(true);
+    }
+  });
 });

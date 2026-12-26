@@ -1,6 +1,8 @@
 import { MemoryEventBusAdapter } from '@maetek/kinetik-adapter-memory';
 import {
+  KinetikError,
   type KinetikStreamEvent,
+  KinetikValidationError,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   type WorkflowEffect,
@@ -9,6 +11,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
+import { executeEffects } from '../src/services/effect-executor';
 import { TENANT, setup } from './harness';
 
 const CARD = { paymentMethodId: 'pm_card_rider' };
@@ -575,19 +578,50 @@ describe('APPLY_CANCELLATION_POLICY built-in effect', () => {
     expect(t.publishedEvents.filter((evt) => evt.type === 'payment.updated')).toHaveLength(0);
   });
 
-  it('rejects invalid APPLY_CANCELLATION_POLICY params with INVALID_EFFECT_PARAMS', async () => {
-    const t = await setupRideCancellation({
-      cancelEffects: [
-        {
-          type: 'APPLY_CANCELLATION_POLICY',
-          params: { mode: 'invalid_mode' },
-        },
-      ],
-    });
+  it('rejects invalid APPLY_CANCELLATION_POLICY params in validateWorkflow and executeEffects', async () => {
+    await expect(
+      setupRideCancellation({
+        cancelEffects: [
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { mode: 'invalid_mode' },
+          },
+        ],
+      }),
+    ).rejects.toThrow(KinetikValidationError);
+
+    const t = await setupRideCancellation();
     const sessionId = await t.createAuthorizedRide();
-    const cancelRes = await t.send(sessionId, 'CANCEL', {}, 'alice');
-    expect(cancelRes.status).toBeGreaterThanOrEqual(400);
-    expect(cancelRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+    const stored = await t.storage.getSessionById(TENANT, sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    await expect(
+      executeEffects({
+        tenantId: TENANT,
+        session: stored,
+        effects: [
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { mode: 'invalid_mode' },
+          },
+        ],
+        payload: {},
+        actor: { id: 'alice', role: 'customer' },
+        timestamp: '2026-12-24T12:01:00.000Z',
+        now: () => '2026-12-24T12:01:00.000Z',
+        inventoryTtlSeconds: 900,
+        storage: t.storage,
+        payments: t.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_1`,
+      }),
+    ).rejects.toMatchObject({
+      name: KinetikError.name,
+      code: 'INVALID_EFFECT_PARAMS',
+    });
   });
 
   it('uses authoritative server receipt timestamp rather than clientTimestamp for cancellation grace windows', async () => {
