@@ -3443,6 +3443,70 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
       await client.close();
     }
   });
+
+  it('verifies all 14 required tables in checkHealth() using search_path-aware to_regclass', async () => {
+    const memoryStorage = new MemoryStorageAdapter();
+    expect(await memoryStorage.checkHealth()).toEqual({ ok: true });
+
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+
+      const schemaTables = Object.values(kinetikSchema).map((table) => getTableConfig(table).name);
+      expect(schemaTables).toHaveLength(14);
+
+      await db.execute(sql`DROP TABLE kinetik_session_telemetry`);
+      const missingResult = await storage.checkHealth();
+      expect(missingResult.ok).toBe(false);
+      expect(missingResult.missingTables).toEqual(['kinetik_session_telemetry']);
+      expect(missingResult.message).toContain('kinetik_session_telemetry');
+      expect(missingResult.message).toContain(
+        'Run Kinetik migrations before starting this release.',
+      );
+
+      // Unqualified to_regclass respects search_path for custom schemas.
+      await db.execute(sql`CREATE SCHEMA custom_kinetik`);
+      await db.execute(sql`SET search_path TO custom_kinetik`);
+      const emptyCustomResult = await storage.checkHealth();
+      expect(emptyCustomResult.ok).toBe(false);
+      expect(emptyCustomResult.missingTables).toHaveLength(14);
+      expect(emptyCustomResult.missingTables?.slice().sort()).toEqual(schemaTables.slice().sort());
+
+      await bootstrapKinetikSchema(db);
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('handles array-shaped db.execute results and query failures in checkHealth()', async () => {
+    const arrayDb = {
+      execute: async () => [{ name: 'kinetik_customers' }],
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const arrayStorage = new PostgresStorageAdapter({ db: arrayDb });
+    const missing = await arrayStorage.checkHealth();
+    expect(missing).toEqual({
+      ok: false,
+      missingTables: ['kinetik_customers'],
+      message:
+        'Missing required Kinetik database tables: kinetik_customers. Run Kinetik migrations before starting this release.',
+    });
+
+    const failingDb = {
+      execute: async () => {
+        throw new Error('database connection refused');
+      },
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const failingStorage = new PostgresStorageAdapter({ db: failingDb });
+    expect(await failingStorage.checkHealth()).toEqual({
+      ok: false,
+      message: 'database connection refused',
+    });
+  });
 });
 
 describe('PostGIS SQL helpers', () => {

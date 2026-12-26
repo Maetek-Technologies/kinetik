@@ -23,6 +23,7 @@ import {
   type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
+  type StorageHealthResult,
   type StoredQuote,
   type SummarizeSessionsOptions,
   decodeKeysetCursor,
@@ -92,6 +93,23 @@ function getPgErrorCode(error: unknown): string | undefined {
 
 const MAX_VERSION_ATTEMPTS = 50;
 const RETRY_VERSION_WRITE = Symbol('RETRY_VERSION_WRITE');
+
+const REQUIRED_KINETIK_TABLES = [
+  'kinetik_products',
+  'kinetik_rulesets',
+  'kinetik_ruleset_versions',
+  'kinetik_workflows',
+  'kinetik_workflow_versions',
+  'kinetik_quotes',
+  'kinetik_sessions',
+  'kinetik_session_telemetry',
+  'kinetik_idempotency_keys',
+  'kinetik_stock',
+  'kinetik_reservations',
+  'kinetik_geofences',
+  'kinetik_customers',
+  'kinetik_customer_identities',
+] as const;
 
 type ReservationRow = typeof kinetikReservations.$inferSelect;
 
@@ -1720,5 +1738,40 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
       return updated;
     });
+  }
+
+  async checkHealth(): Promise<StorageHealthResult> {
+    try {
+      const tableNames = sql.join(
+        REQUIRED_KINETIK_TABLES.map((name) => sql`${name}`),
+        sql`, `,
+      );
+      const result = await this.db.execute<{ name: string }>(sql`
+        SELECT t.name
+        FROM unnest(ARRAY[${tableNames}]::text[]) AS t(name)
+        WHERE to_regclass(t.name) IS NULL
+      `);
+      const rows = Array.isArray(result)
+        ? result
+        : Array.isArray((result as { rows?: unknown }).rows)
+          ? (result as { rows: Array<{ name?: unknown }> }).rows
+          : [];
+      const missingTables = rows
+        .map((row) => row.name)
+        .filter((name): name is string => typeof name === 'string');
+      if (missingTables.length > 0) {
+        return {
+          ok: false,
+          missingTables,
+          message: `Missing required Kinetik database tables: ${missingTables.join(', ')}. Run Kinetik migrations before starting this release.`,
+        };
+      }
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 }

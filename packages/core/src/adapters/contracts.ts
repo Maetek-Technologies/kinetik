@@ -167,7 +167,16 @@ export interface SaveSessionTelemetryOptions {
   requireAssignedOperator?: boolean;
 }
 
+export interface StorageHealthResult {
+  ok: boolean;
+  missingTables?: string[];
+  message?: string;
+}
+
 export interface StorageAdapter {
+  /** Verifies storage connectivity and required schema objects when supported by the adapter. */
+  checkHealth?(): Promise<StorageHealthResult>;
+
   saveProduct(
     tenantId: string,
     product: Product,

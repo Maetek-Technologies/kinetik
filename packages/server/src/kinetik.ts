@@ -31,6 +31,7 @@ import {
   type SessionSortBy,
   type SessionSummaryGroupBy,
   type StockLevel,
+  type StorageHealthResult,
   type StoredQuote,
   type SweepOptions,
   type SweepReport,
@@ -1053,6 +1054,24 @@ export class Kinetik {
     }, sweeperConfig.intervalMs);
     (timer as { unref?: () => void }).unref?.();
     this.sweeperTimer = timer;
+  }
+
+  /**
+   * Checks storage health when the configured adapter implements `checkHealth()`.
+   * Returns `{ ok: true }` if the adapter does not expose a health check hook.
+   */
+  async checkHealth(): Promise<StorageHealthResult> {
+    if (!this.config.storage.checkHealth) {
+      return { ok: true };
+    }
+    try {
+      return await this.config.storage.checkHealth();
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   /** Stops the periodic background sweeper if it is running. */
@@ -2418,7 +2437,26 @@ export class Kinetik {
     }
 
     // Public health endpoint
-    this.app.get('/v1/health', (c) => {
+    this.app.get('/v1/health', async (c) => {
+      const health = await this.checkHealth();
+      if (!health.ok) {
+        const message = health.message ?? 'Storage health check failed';
+        this.notifyOnError(new Error(message), {
+          method: c.req.method,
+          path: c.req.path,
+        });
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'STORAGE_UNHEALTHY',
+              message,
+              ...(health.missingTables ? { details: { missingTables: health.missingTables } } : {}),
+            },
+          },
+          503,
+        );
+      }
       return c.json(
         success({
           status: 'ok',

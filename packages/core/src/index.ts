@@ -262,6 +262,7 @@ export type {
   SessionSummaryGroupBy,
   SessionSummaryReport,
   StorageAdapter,
+  StorageHealthResult,
   StoredQuote,
   SummarizeSessionsOptions,
 } from './adapters/contracts';

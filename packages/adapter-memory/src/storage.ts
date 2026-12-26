@@ -24,6 +24,7 @@ import {
   type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
+  type StorageHealthResult,
   type StoredQuote,
   type SummarizeSessionsOptions,
   decodeKeysetCursor,
@@ -1083,6 +1084,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
     };
     bucket.set(customerId, updated);
     return deepClone(updated);
+  }
+
+  async checkHealth(): Promise<StorageHealthResult> {
+    return { ok: true };
   }
 
   clear(): void {
