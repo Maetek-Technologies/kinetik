@@ -208,8 +208,11 @@ export interface KinetikServerConfig {
    */
   operatorCapacityIncludeStates?: readonly string[];
   /**
-   * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
-   * that customers own the session, and cannot widen it.
+   * Further restricts session access, e.g. to the assigned operator. Runs after built-in customer
+   * ownership and `operatorSessionAccess` checks, and cannot widen them. Also re-checked on live
+   * session and operator SSE streams (failing closed on error, closing open session streams on
+   * revocation, and checked against a reconstructed pre-transition view before emitting
+   * `session.unavailable` notices).
    */
   authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
   /**

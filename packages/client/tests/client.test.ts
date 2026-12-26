@@ -917,4 +917,133 @@ describe('@maetek/kinetik-client', () => {
       code: 'ADMIN_REQUIRED',
     });
   });
+
+  it('stops reconnecting SSE on genuine Kinetik 403/404 envelopes while retrying proxy HTML 404 and transient errors', async () => {
+    const encoder = new TextEncoder();
+
+    // 1. Genuine Kinetik 404 SESSION_NOT_FOUND stops immediately without retrying
+    let notFoundAttempts = 0;
+    const notFoundErrors: unknown[] = [];
+    const notFoundStates: StreamConnectionState[] = [];
+    const notFoundSub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/checkout/sessions/sess_missing/stream',
+      fetchImpl: async () => {
+        notFoundAttempts += 1;
+        return Response.json(
+          { ok: false, error: { code: 'SESSION_NOT_FOUND', message: 'Not found' } },
+          { status: 404 },
+        );
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_op' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: () => {},
+        onError: (err) => notFoundErrors.push(err),
+        onStateChange: (state) => notFoundStates.push(state),
+      },
+    });
+    await notFoundSub.done;
+    expect(notFoundAttempts).toBe(1);
+    expect(notFoundErrors).toHaveLength(1);
+    expect(notFoundErrors[0]).toMatchObject({
+      name: 'KinetikClientError',
+      status: 404,
+      code: 'SESSION_NOT_FOUND',
+    });
+    expect(notFoundStates).not.toContain('reconnecting');
+    expect(notFoundStates.at(-1)).toBe('closed');
+
+    // 2. Genuine Kinetik 403 stops immediately without retrying
+    let forbiddenAttempts = 0;
+    const forbiddenStates: StreamConnectionState[] = [];
+    const forbiddenSub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/operator/events/stream',
+      fetchImpl: async () => {
+        forbiddenAttempts += 1;
+        return Response.json(
+          { ok: false, error: { code: 'OPERATOR_REQUIRED', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_cust' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: () => {},
+        onStateChange: (state) => forbiddenStates.push(state),
+      },
+    });
+    await forbiddenSub.done;
+    expect(forbiddenAttempts).toBe(1);
+    expect(forbiddenStates).not.toContain('reconnecting');
+    expect(forbiddenStates.at(-1)).toBe('closed');
+
+    // 3. Proxy HTML 404 (code: STREAM_ERROR) still retries and recovers
+    let proxyAttempts = 0;
+    const receivedIds: string[] = [];
+    const proxyStates: StreamConnectionState[] = [];
+    const proxySub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/checkout/sessions/sess_1/stream',
+      fetchImpl: async () => {
+        proxyAttempts += 1;
+        if (proxyAttempts === 1) {
+          return new Response('<html><body>404 Bad Gateway</body></html>', {
+            status: 404,
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }
+        if (proxyAttempts === 2) {
+          throw new KinetikClientError({
+            status: 404,
+            code: 'INVALID_RESPONSE',
+            message: 'proxy error',
+          });
+        }
+        if (proxyAttempts === 3) {
+          throw new KinetikClientError({
+            status: 404,
+            code: 'REQUEST_FAILED',
+            message: 'transient error',
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `id: evt_recovered\nevent: session.snapshot\ndata: ${JSON.stringify({
+                  id: 'evt_recovered',
+                  type: 'session.snapshot',
+                  tenantId: 'tnt',
+                  sessionId: 'sess_1',
+                  timestamp: '2026-12-22T08:00:00Z',
+                  data: {},
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_op' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: (event) => receivedIds.push(event.id),
+        onStateChange: (state) => proxyStates.push(state),
+      },
+    });
+    await proxySub.done;
+    expect(proxyAttempts).toBe(4);
+    expect(receivedIds).toEqual(['evt_recovered']);
+    expect(proxyStates).toContain('reconnecting');
+    expect(proxyStates.at(-1)).toBe('closed');
+  });
 });

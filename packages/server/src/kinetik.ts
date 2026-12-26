@@ -476,6 +476,7 @@ interface SseFramePayload {
 interface SseStreamWriter {
   sendEvent: (event: SseFramePayload) => void;
   sendComment: (comment: string) => void;
+  close: () => void;
 }
 
 function formatSseFrame(event: SseFramePayload): string {
@@ -536,6 +537,23 @@ function hasExecutedAssignOperator(data: Record<string, unknown>): boolean {
     (entry) =>
       isPlainRecord(entry) && entry.type === 'ASSIGN_OPERATOR' && entry.status === 'executed',
   );
+}
+
+function getPreviousOperatorId(data: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(data.effectsExecuted)) {
+    return undefined;
+  }
+  const firstOperatorEffect = data.effectsExecuted.find(
+    (entry) =>
+      isPlainRecord(entry) &&
+      (entry.type === 'ASSIGN_OPERATOR' || entry.type === 'UNASSIGN_OPERATOR') &&
+      entry.status === 'executed',
+  );
+  if (!isPlainRecord(firstOperatorEffect) || !isPlainRecord(firstOperatorEffect.details)) {
+    return undefined;
+  }
+  const previous = firstOperatorEffect.details.previousOperatorId;
+  return typeof previous === 'string' && previous.length > 0 ? previous : undefined;
 }
 
 function stripClientSecret(value: unknown): unknown {
@@ -630,6 +648,14 @@ function createSseResponse(
       const writer: SseStreamWriter = {
         sendEvent: (event) => enqueueRaw(formatSseFrame(event)),
         sendComment: (comment) => enqueueRaw(`: ${comment}\n\n`),
+        close: () => {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // stream already closed
+          }
+        },
       };
 
       unsubscribe = subscribe(writer);
@@ -1000,6 +1026,89 @@ export class Kinetik {
     };
   }
 
+  private async buildOperatorUnavailableEvent(
+    auth: KinetikAuthContext,
+    event: KinetikStreamEvent,
+    postTransitionSession: CheckoutSession,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+  ): Promise<KinetikStreamEvent | null> {
+    if (
+      auth.role !== 'operator' ||
+      event.type !== 'session.transitioned' ||
+      this.config.operatorSessionAccess === 'tenant_wide' ||
+      typeof event.data.fromState !== 'string' ||
+      typeof event.data.toState !== 'string'
+    ) {
+      return null;
+    }
+
+    const fromState = event.data.fromState;
+    const toState = event.data.toState;
+    const previousOperatorId = getPreviousOperatorId(event.data);
+    const wasAssignedToCaller = previousOperatorId === auth.userId;
+    const workflow =
+      !wasAssignedToCaller || this.config.authorizeSession
+        ? await this.resolveWorkflowCached(postTransitionSession, workflowCache)
+        : null;
+    const wasOpenOfferLost =
+      previousOperatorId === undefined &&
+      isStateClaimableByOperator(workflow, fromState) &&
+      (!isStateClaimableByOperator(workflow, toState) || hasExecutedAssignOperator(event.data));
+
+    if (!wasAssignedToCaller && !wasOpenOfferLost) {
+      return null;
+    }
+
+    if (this.config.authorizeSession) {
+      const base = withoutPending(postTransitionSession);
+      let preSession: CheckoutSession;
+      if (previousOperatorId !== undefined) {
+        preSession = {
+          ...base,
+          currentState: fromState,
+          status: workflow?.states[fromState]?.terminal ? 'completed' : 'active',
+          operatorId: previousOperatorId,
+          context: { ...base.context, operatorId: previousOperatorId },
+        };
+      } else {
+        const { operatorId: _removedContextOperatorId, ...nextContext } = base.context;
+        const { operatorId: _removedOperatorId, ...rest } = base;
+        preSession = {
+          ...rest,
+          currentState: fromState,
+          status: workflow?.states[fromState]?.terminal ? 'completed' : 'active',
+          context: nextContext,
+        };
+      }
+
+      try {
+        const preAuthorized = await this.config.authorizeSession({
+          auth,
+          session: preSession,
+          action: 'stream',
+        });
+        if (!preAuthorized) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    return {
+      id: event.id,
+      type: 'session.unavailable',
+      tenantId: event.tenantId,
+      sessionId: event.sessionId,
+      timestamp: event.timestamp,
+      data: {
+        sessionId: event.sessionId,
+        fromState,
+        toState,
+      },
+    };
+  }
+
   private async filterOperatorStreamEvent(
     auth: KinetikAuthContext,
     event: KinetikStreamEvent,
@@ -1020,33 +1129,7 @@ export class Kinetik {
       };
     }
 
-    if (
-      event.type === 'session.transitioned' &&
-      this.config.operatorSessionAccess !== 'tenant_wide' &&
-      !this.config.authorizeSession &&
-      typeof event.data.fromState === 'string' &&
-      typeof event.data.toState === 'string'
-    ) {
-      const workflow = await this.resolveWorkflowCached(session, workflowCache);
-      const fromClaimable = isStateClaimableByOperator(workflow, event.data.fromState);
-      const toClaimable = isStateClaimableByOperator(workflow, event.data.toState);
-      if (fromClaimable && (!toClaimable || hasExecutedAssignOperator(event.data))) {
-        return {
-          id: event.id,
-          type: 'session.unavailable',
-          tenantId: event.tenantId,
-          sessionId: event.sessionId,
-          timestamp: event.timestamp,
-          data: {
-            sessionId: event.sessionId,
-            fromState: event.data.fromState,
-            toState: event.data.toState,
-          },
-        };
-      }
-    }
-
-    return null;
+    return this.buildOperatorUnavailableEvent(auth, event, session, workflowCache);
   }
 
   private createTenantSseStream(
@@ -3581,11 +3664,118 @@ export class Kinetik {
       const sessionId = c.req.param('sessionId');
       const session = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
       const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+      const needsLiveAuthCheck =
+        Boolean(this.config.authorizeSession) ||
+        (auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide');
+      const sanitizeEvent = (event: KinetikStreamEvent): KinetikStreamEvent =>
+        auth.role === 'customer'
+          ? event
+          : {
+              ...event,
+              data: stripClientSecret(event.data) as Record<string, unknown>,
+            };
+      const snapshotData =
+        auth.role === 'customer'
+          ? { session }
+          : { session: stripClientSecret(session) as CheckoutSession };
 
       return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
+        if (!needsLiveAuthCheck) {
+          // Subscribe before sending snapshot so no in-flight transition is missed.
+          const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
+            writer.sendEvent(sanitizeEvent(event));
+          });
+
+          writer.sendEvent({
+            id: this.generateId('evt'),
+            type: 'session.snapshot',
+            tenantId: auth.tenantId,
+            sessionId: session.id,
+            timestamp: this.now(),
+            data: snapshotData,
+          });
+
+          return unsub;
+        }
+
+        let closed = false;
+        const workflowCache = new Map<string, CheckoutWorkflow | null>();
+        const eventQueue: KinetikStreamEvent[] = [];
+        let draining = false;
+
+        const closeRevoked = async (event: KinetikStreamEvent, latest: CheckoutSession | null) => {
+          if (closed) {
+            return;
+          }
+          let unavailable: KinetikStreamEvent | null = null;
+          if (latest) {
+            try {
+              unavailable = await this.buildOperatorUnavailableEvent(
+                auth,
+                event,
+                latest,
+                workflowCache,
+              );
+            } catch {
+              unavailable = null;
+            }
+          }
+          if (closed) {
+            return;
+          }
+          if (unavailable) {
+            writer.sendEvent(unavailable);
+          }
+          closed = true;
+          eventQueue.length = 0;
+          writer.close();
+        };
+
+        const processQueue = async () => {
+          if (draining || closed) {
+            return;
+          }
+          draining = true;
+          try {
+            while (!closed && eventQueue.length > 0) {
+              const next = eventQueue.shift();
+              if (!next) {
+                continue;
+              }
+              let latest: CheckoutSession | null = null;
+              let allowed = false;
+              try {
+                latest = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+                if (latest) {
+                  allowed = await this.canAccessSession(auth, latest, 'stream', workflowCache);
+                }
+              } catch {
+                allowed = false;
+              }
+              if (closed) {
+                return;
+              }
+              if (!allowed) {
+                await closeRevoked(next, latest);
+                return;
+              }
+              writer.sendEvent(sanitizeEvent(next));
+            }
+          } finally {
+            draining = false;
+            if (!closed && eventQueue.length > 0) {
+              void processQueue();
+            }
+          }
+        };
+
         // Subscribe before sending snapshot so no in-flight transition is missed.
         const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
-          writer.sendEvent(event);
+          if (closed) {
+            return;
+          }
+          eventQueue.push(event);
+          void processQueue();
         });
 
         writer.sendEvent({
@@ -3594,10 +3784,14 @@ export class Kinetik {
           tenantId: auth.tenantId,
           sessionId: session.id,
           timestamp: this.now(),
-          data: { session },
+          data: snapshotData,
         });
 
-        return unsub;
+        return () => {
+          closed = true;
+          eventQueue.length = 0;
+          unsub();
+        };
       });
     });
 
