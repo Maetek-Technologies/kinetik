@@ -17,6 +17,7 @@ import type {
   KinetikStreamEvent,
   OnDemandService,
   RuleSet,
+  SessionMetadataValue,
 } from '@maetek/kinetik-core';
 import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-server';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
@@ -25,6 +26,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   KinetikProvider,
   useCheckoutSession,
+  useCheckoutSessions,
   useOperatorEvents,
   useProduct,
   useQuote,
@@ -836,5 +838,104 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(subscribeSpy).toHaveBeenCalledTimes(3);
     unmount();
     expect(closeFns[2]).toHaveBeenCalledTimes(1);
+  });
+
+  it('useCheckoutSessions forwards metadata and excludeMetadata filters on initial load and loadMore', async () => {
+    const { customerClient, wrapper } = await createTestEnv();
+    const listSpy = vi
+      .spyOn(customerClient, 'listSessions')
+      .mockResolvedValueOnce({ sessions: [], nextCursor: 'cur_meta_2' })
+      .mockResolvedValueOnce({ sessions: [], nextCursor: null });
+
+    const { result } = renderHook(
+      () =>
+        useCheckoutSessions({
+          metadata: { source: 'promo' },
+          excludeMetadata: { synthetic: true },
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy.mock.calls[0]?.[0]).toMatchObject({
+      metadata: { source: 'promo' },
+      excludeMetadata: { synthetic: true },
+    });
+
+    await act(async () => {
+      await result.current.loadMore();
+    });
+
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(listSpy.mock.calls[1]?.[0]).toMatchObject({
+      cursor: 'cur_meta_2',
+      metadata: { source: 'promo' },
+      excludeMetadata: { synthetic: true },
+    });
+  });
+
+  it('useCheckoutSessions avoids duplicate fetches across equivalent metadata object literals and preserves undefined when omitted', async () => {
+    const { customerClient, wrapper } = await createTestEnv();
+    const listSpy = vi
+      .spyOn(customerClient, 'listSessions')
+      .mockResolvedValue({ sessions: [], nextCursor: null });
+
+    type MetadataFilterProps = {
+      metadata?: Record<string, SessionMetadataValue>;
+      excludeMetadata?: Record<string, SessionMetadataValue>;
+    };
+
+    const { result, rerender } = renderHook(
+      ({ metadata, excludeMetadata }: MetadataFilterProps) =>
+        useCheckoutSessions({ metadata, excludeMetadata }),
+      {
+        initialProps: {
+          metadata: { a: 1, b: 'x' },
+          excludeMetadata: { synthetic: true, env: 'test' },
+        } as MetadataFilterProps,
+        wrapper,
+      },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy.mock.calls[0]?.[0]).toMatchObject({
+      metadata: { a: 1, b: 'x' },
+      excludeMetadata: { env: 'test', synthetic: true },
+    });
+
+    // Re-render with fresh object literals having identical entries in a different key order
+    rerender({
+      metadata: { b: 'x', a: 1 },
+      excludeMetadata: { env: 'test', synthetic: true },
+    });
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // Re-render with empty objects -> fetches once, stable across fresh empty object literals
+    rerender({ metadata: {}, excludeMetadata: {} });
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+    });
+    rerender({ metadata: {}, excludeMetadata: {} });
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(listSpy).toHaveBeenCalledTimes(2);
+
+    // Re-render with omitted metadata / excludeMetadata -> preserves undefined
+    rerender({ metadata: undefined, excludeMetadata: undefined });
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(3);
+    });
+    expect(listSpy.mock.calls[2]?.[0]?.metadata).toBeUndefined();
+    expect(listSpy.mock.calls[2]?.[0]?.excludeMetadata).toBeUndefined();
   });
 });
