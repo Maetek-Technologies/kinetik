@@ -106,6 +106,28 @@ function BookingWorkspace({
   const [activeState, setActiveState] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [simBusy, setSimBusy] = useState(false);
+  const [defaultPaymentMethodId, setDefaultPaymentMethodId] = useState<string | undefined>(
+    undefined,
+  );
+
+  useEffect(() => {
+    let active = true;
+    bridge.payments
+      .selectPaymentMethod()
+      .then((result) => {
+        if (!active) return;
+        const trimmed = result.paymentMethodId.trim();
+        setDefaultPaymentMethodId(trimmed.length > 0 ? trimmed : undefined);
+      })
+      .catch(() => {
+        if (active) {
+          setDefaultPaymentMethodId(undefined);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridge]);
 
   useEffect(() => {
     setInputs((prev) => ({
@@ -360,6 +382,7 @@ function BookingWorkspace({
         <div className="card">
           <CheckoutOrchestrator
             sessionId={sessionId}
+            defaultPaymentMethodId={defaultPaymentMethodId}
             onEvent={handleStreamEvent}
             customStepComponents={{
               awaiting_assignment: ({ session, dispatchEvent, isTransitioning }) => (

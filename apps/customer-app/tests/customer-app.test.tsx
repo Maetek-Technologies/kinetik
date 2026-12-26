@@ -146,4 +146,28 @@ describe('@maetek/kinetik-customer-app', () => {
       expect(screen.getByRole('button', { name: 'Authorize payment' })).toBeTruthy();
     });
   });
+
+  it('disables payment authorization when PlatformBridge returns no payment method', async () => {
+    const bridge = createPlatformBridge({
+      runtime: 'web',
+      payments: {
+        selectPaymentMethod: async () => ({ paymentMethodId: '' }),
+      },
+    });
+    render(<App bridge={bridge} initialMode="demo" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('$23.68')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Checkout' }));
+    const authorizeBtn = (await screen.findByRole('button', {
+      name: 'Authorize payment',
+    })) as HTMLButtonElement;
+
+    expect(authorizeBtn.disabled).toBe(true);
+    const missingStatus = screen.getByRole('status');
+    expect(missingStatus.getAttribute('data-kinetik-payment-method-missing')).toBe('true');
+    expect(missingStatus.textContent).toBe('No payment method selected.');
+  });
 });
