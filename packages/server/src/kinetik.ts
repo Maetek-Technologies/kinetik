@@ -4039,12 +4039,19 @@ export class Kinetik {
         ...(clientTimestampSkewed ? { clientTimestampSkewed: true } : {}),
         data: telemetryData,
       };
+      const reportTelemetryPersistenceError = (err: unknown): void => {
+        this.notifyOnError(err, {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: auth.tenantId,
+        });
+      };
       if (this.config.storage.saveSessionTelemetry) {
         await this.config.storage
           .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot, {
             requireAssignedOperator: !this.allowUnassignedOperatorTelemetry,
           })
-          .catch(() => {});
+          .catch(reportTelemetryPersistenceError);
       } else if (!session.pendingTransition) {
         const expectedRevision = session.revision ?? 0;
         await this.config.storage
@@ -4057,7 +4064,10 @@ export class Kinetik {
             },
             expectedRevision,
           )
-          .catch(() => false);
+          .catch((err) => {
+            reportTelemetryPersistenceError(err);
+            return false;
+          });
       }
 
       const event = {

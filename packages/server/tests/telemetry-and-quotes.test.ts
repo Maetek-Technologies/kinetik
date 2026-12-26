@@ -11,7 +11,7 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
 
 const TENANT = 'tnt_rides';
@@ -2165,4 +2165,98 @@ describe('Telemetry snapshots & quote retrieval', () => {
       ),
     ).toBe(true);
   });
+
+  it.each([{ mode: 'saveSessionTelemetry' as const }, { mode: 'compareAndSaveSession' as const }])(
+    'invokes onError while still returning 202 and publishing event when $mode rejects',
+    async ({ mode }) => {
+      const persistenceError = new Error('disk full');
+      const onError = vi.fn();
+      let failNextCompareAndSave = false;
+      const { server, eventBus, advanceSeconds } = await createFixture(
+        { onError },
+        {
+          wrapStorage: (inner) =>
+            new Proxy(inner, {
+              has(target, prop) {
+                if (mode === 'compareAndSaveSession' && prop === 'saveSessionTelemetry') {
+                  return false;
+                }
+                return Reflect.has(target, prop);
+              },
+              get(target, prop, receiver) {
+                if (prop === 'saveSessionTelemetry') {
+                  if (mode === 'compareAndSaveSession') {
+                    return undefined;
+                  }
+                  return () => Promise.reject(persistenceError);
+                }
+                if (mode === 'compareAndSaveSession' && prop === 'compareAndSaveSession') {
+                  return (...args: Parameters<MemoryStorageAdapter['compareAndSaveSession']>) => {
+                    if (failNextCompareAndSave) {
+                      return Promise.reject(persistenceError);
+                    }
+                    return target.compareAndSaveSession(...args);
+                  };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
+            }),
+        },
+      );
+
+      const qRes = await server.app.request('/v1/quotes', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productSlug: 'ride',
+          inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+        }),
+      });
+      const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+      const sRes = await server.app.request('/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quoteId }),
+      });
+      const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+        .id;
+      await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+      });
+      await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+      });
+
+      const publishedEvents: KinetikStreamEvent[] = [];
+      const unsub = eventBus.subscribe(TENANT, sessionId, (evt) => {
+        if (evt.type === 'session.telemetry') {
+          publishedEvents.push(evt);
+        }
+      });
+
+      failNextCompareAndSave = true;
+      advanceSeconds(10);
+      const telPath = `/v1/checkout/sessions/${sessionId}/telemetry`;
+      const telRes = await server.app.request(telPath, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ coordinates: { lat: 37.776, lng: -122.418 }, speedKmh: 30 }),
+      });
+      unsub();
+
+      expect(telRes.status).toBe(202);
+      expect(publishedEvents).toHaveLength(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(persistenceError, {
+        method: 'POST',
+        path: telPath,
+        tenantId: TENANT,
+      });
+    },
+  );
 });
