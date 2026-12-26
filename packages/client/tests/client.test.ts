@@ -919,6 +919,66 @@ describe('@maetek/kinetik-client', () => {
     });
   });
 
+  it('supports client.getOperatorSessionReport with operator scoping and tipMinor totals', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customer.createSession({ quoteId: quote.id });
+    await customer.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operator.dispatchEvent(session.id, { event: 'CLAIM' });
+    await operator.dispatchEvent(session.id, {
+      event: 'COMPLETE',
+      payload: { actualDistanceMiles: 5, tipMinor: 250 },
+    });
+
+    const opReport = await operator.getOperatorSessionReport({ groupBy: 'productId' });
+    expect(opReport.count).toBe(1);
+    expect(opReport.byCurrency.USD).toMatchObject({
+      sessionCount: 1,
+      tipMinor: 250,
+      capturedMinor: 1650,
+      netCapturedMinor: 1650,
+    });
+    expect(opReport.groupBy).toBe('productId');
+    expect(opReport.groups?.[product.id]?.count).toBe(1);
+
+    await expect(
+      operator.getOperatorSessionReport({ operatorId: 'other_op' }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'FORBIDDEN',
+    });
+    await expect(operator.getOperatorSessionReport({ customerId: 'cust_1' })).rejects.toMatchObject(
+      {
+        status: 403,
+        code: 'FORBIDDEN',
+      },
+    );
+    await expect(customer.getOperatorSessionReport()).rejects.toMatchObject({
+      status: 403,
+      code: 'OPERATOR_REQUIRED',
+    });
+
+    const adminOpReport = await admin.getOperatorSessionReport({ operatorId: 'u_op' });
+    expect(adminOpReport.count).toBe(1);
+    expect(adminOpReport.byCurrency.USD?.tipMinor).toBe(250);
+  });
+
   it('stops reconnecting SSE on genuine Kinetik 403/404 envelopes while retrying proxy HTML 404 and transient errors', async () => {
     const encoder = new TextEncoder();
 

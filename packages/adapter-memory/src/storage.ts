@@ -59,6 +59,10 @@ function asFiniteNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+function asNonNegativeFiniteNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 function mergeLatestTelemetry(
   legacy: SessionTelemetrySnapshot | undefined,
   isolated: SessionTelemetrySnapshot | null | undefined,
@@ -102,6 +106,7 @@ function addSessionToBucket(
         capturedMinor: 0,
         refundedMinor: 0,
         shortfallMinor: 0,
+        tipMinor: 0,
         netCapturedMinor: 0,
       };
       bucket.byCurrency[currency] = totals;
@@ -112,6 +117,7 @@ function addSessionToBucket(
     totals.capturedMinor += amounts.capturedMinor;
     totals.refundedMinor += amounts.refundedMinor;
     totals.shortfallMinor += amounts.shortfallMinor;
+    totals.tipMinor += amounts.tipMinor;
     totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
   }
 }
@@ -578,6 +584,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
         capturedMinor: asFiniteNumber(session.context.capturedAmountMinor),
         refundedMinor: asFiniteNumber(session.context.refundedAmountMinor),
         shortfallMinor: asFiniteNumber(session.context.paymentShortfallMinor),
+        tipMinor: asNonNegativeFiniteNumber(session.context.tipMinor),
       };
 
       addSessionToBucket(

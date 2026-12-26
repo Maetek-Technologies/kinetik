@@ -249,6 +249,18 @@ function parseSessionFilterQuery(
   };
 }
 
+function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undefined {
+  const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
+  if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      'Query parameter "groupBy" must be "operatorId" or "productId"',
+    );
+  }
+  return groupByRaw;
+}
+
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
@@ -2573,17 +2585,47 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdminRead(auth);
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
-      const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
-      if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
-        throw new HttpError(
-          400,
-          'INVALID_QUERY',
-          'Query parameter "groupBy" must be "operatorId" or "productId"',
-        );
-      }
-      const groupBy: SessionSummaryGroupBy | undefined = groupByRaw;
+      const groupBy = parseSessionReportGroupBy(c);
       const report = await this.config.storage.summarizeSessions(auth.tenantId, {
         ...filters,
+        ...(groupBy !== undefined ? { groupBy } : {}),
+      });
+      return c.json(success({ report }));
+    });
+
+    // Operator self-report: per-currency session totals & breakdowns scoped to the caller
+    this.app.get('/v1/operator/reports/sessions', async (c) => {
+      const auth = c.get('auth');
+      if (auth.role !== 'operator' && !isBackOfficeRole(auth.role)) {
+        throw new HttpError(
+          403,
+          'OPERATOR_REQUIRED',
+          'This endpoint requires the operator, admin, or system role',
+        );
+      }
+      const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
+      const groupBy = parseSessionReportGroupBy(c);
+      let scopedOperatorId = filters.operatorId;
+      if (auth.role === 'operator') {
+        if (filters.operatorId !== undefined && filters.operatorId !== auth.userId) {
+          throw new HttpError(
+            403,
+            'FORBIDDEN',
+            'Operators cannot request reports for another operatorId',
+          );
+        }
+        if (filters.customerId !== undefined) {
+          throw new HttpError(
+            403,
+            'FORBIDDEN',
+            'Operators cannot filter session reports by customerId',
+          );
+        }
+        scopedOperatorId = auth.userId;
+      }
+      const report = await this.config.storage.summarizeSessions(auth.tenantId, {
+        ...filters,
+        ...(scopedOperatorId !== undefined ? { operatorId: scopedOperatorId } : {}),
         ...(groupBy !== undefined ? { groupBy } : {}),
       });
       return c.json(success({ report }));

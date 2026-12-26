@@ -527,6 +527,7 @@ describe('GET /v1/checkout/sessions', () => {
           finalTotalMinor: 2200,
           capturedAmountMinor: 2200,
           refundedAmountMinor: 200,
+          tipMinor: 350,
           paymentStatus: 'captured',
         },
       }),
@@ -626,7 +627,10 @@ describe('GET /v1/checkout/sessions', () => {
           byStatus: Record<string, number>;
           byState: Record<string, number>;
           byPaymentStatus: Record<string, number>;
-          byCurrency: Record<string, { capturedMinor: number; netCapturedMinor: number }>;
+          byCurrency: Record<
+            string,
+            { capturedMinor: number; tipMinor: number; netCapturedMinor: number }
+          >;
           groupBy?: string;
           groups?: Record<string, { count: number; byCurrency: Record<string, unknown> }>;
         };
@@ -638,8 +642,11 @@ describe('GET /v1/checkout/sessions', () => {
     expect(fullJson.data.report.byPaymentStatus).toEqual({ captured: 2, released: 1 });
     expect(Object.keys(fullJson.data.report.byCurrency).sort()).toEqual(['EUR', 'JPY', 'USD']);
     expect(fullJson.data.report.byCurrency.USD?.netCapturedMinor).toBe(2000);
+    expect(fullJson.data.report.byCurrency.USD?.tipMinor).toBe(350);
     expect(fullJson.data.report.byCurrency.EUR?.netCapturedMinor).toBe(1500);
+    expect(fullJson.data.report.byCurrency.EUR?.tipMinor).toBe(0);
     expect(fullJson.data.report.byCurrency.JPY?.netCapturedMinor).toBe(0);
+    expect(fullJson.data.report.byCurrency.JPY?.tipMinor).toBe(0);
     expect(fullJson.data.report.groupBy).toBe('operatorId');
     expect(fullJson.data.report.groups?.op_a?.count).toBe(1);
     expect(fullJson.data.report.groups?.unassigned?.count).toBe(1);
@@ -665,6 +672,171 @@ describe('GET /v1/checkout/sessions', () => {
     expect(filteredJson.data.report.count).toBe(2);
     expect(Object.keys(filteredJson.data.report.byCurrency).sort()).toEqual(['EUR', 'USD']);
     expect(filteredJson.data.report.groups?.prod_ride?.count).toBe(2);
+  });
+
+  it('serves GET /v1/operator/reports/sessions with strict operator scoping, back-office override, and role gating', async () => {
+    const storage = new MemoryStorageAdapter();
+    const tokens: Record<string, KinetikAuthContext> = {
+      ...authMap,
+      opA: { userId: 'op_a', role: 'operator', tenantId: TENANT },
+      opB: { userId: 'op_b', role: 'operator', tenantId: TENANT },
+      auditor: { userId: 'usr_auditor', role: 'auditor', tenantId: TENANT },
+      admin: { userId: 'usr_admin', role: 'admin', tenantId: TENANT },
+      system: { userId: 'usr_system', role: 'system', tenantId: TENANT },
+    };
+
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s1',
+        productId: 'prod_ride',
+        customerId: 'usr_cust_1',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 2000,
+          finalTotalMinor: 2300,
+          capturedAmountMinor: 2300,
+          refundedAmountMinor: 0,
+          tipMinor: 300,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s2',
+        productId: 'prod_delivery',
+        customerId: 'usr_cust_2',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 1000,
+          finalTotalMinor: 1000,
+          capturedAmountMinor: 1000,
+          refundedAmountMinor: 100,
+          tipMinor: -50,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s3_other',
+        productId: 'prod_ride',
+        customerId: 'usr_cust_1',
+        operatorId: 'op_b',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 5000,
+          finalTotalMinor: 5500,
+          capturedAmountMinor: 5500,
+          refundedAmountMinor: 0,
+          tipMinor: 500,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      auth: {
+        verifyRequest: (req) => {
+          const tok = req.headers.get('Authorization')?.replace('Bearer ', '');
+          return tok ? (tokens[tok] ?? null) : null;
+        },
+      },
+    });
+
+    const req = (tok: string, path: string) =>
+      server.fetch(
+        new Request(`http://local${path}`, {
+          headers: { Authorization: `Bearer ${tok}`, 'X-Kinetik-Tenant': TENANT },
+        }),
+      );
+
+    // Customer and auditor rejected with 403 OPERATOR_REQUIRED
+    for (const tok of ['cust1', 'auditor']) {
+      const denied = await req(tok, '/v1/operator/reports/sessions');
+      expect(denied.status).toBe(403);
+      expect(((await denied.json()) as { error: { code: string } }).error.code).toBe(
+        'OPERATOR_REQUIRED',
+      );
+    }
+
+    // Operator gets only their own sessions & tips (pinned to auth.userId)
+    const opARes = await req('opA', '/v1/operator/reports/sessions?groupBy=productId');
+    expect(opARes.status).toBe(200);
+    const opAJson = (await opARes.json()) as {
+      data: {
+        report: {
+          count: number;
+          byCurrency: Record<string, { tipMinor: number; netCapturedMinor: number }>;
+          groups?: Record<string, { count: number }>;
+        };
+      };
+    };
+    expect(opAJson.data.report.count).toBe(2);
+    expect(opAJson.data.report.byCurrency.USD).toMatchObject({
+      tipMinor: 300,
+      netCapturedMinor: 3200,
+    });
+    expect(opAJson.data.report.groups?.prod_ride?.count).toBe(1);
+    expect(opAJson.data.report.groups?.prod_delivery?.count).toBe(1);
+
+    // Operator passing matching operatorId succeeds
+    const opASelfParam = await req('opA', '/v1/operator/reports/sessions?operatorId=op_a');
+    expect(opASelfParam.status).toBe(200);
+
+    // Operator passing mismatched operatorId or any customerId gets 403 FORBIDDEN
+    const opAMismatch = await req('opA', '/v1/operator/reports/sessions?operatorId=op_b');
+    expect(opAMismatch.status).toBe(403);
+    expect(((await opAMismatch.json()) as { error: { code: string } }).error.code).toBe(
+      'FORBIDDEN',
+    );
+
+    const opACustomer = await req('opA', '/v1/operator/reports/sessions?customerId=usr_cust_1');
+    expect(opACustomer.status).toBe(403);
+    expect(((await opACustomer.json()) as { error: { code: string } }).error.code).toBe(
+      'FORBIDDEN',
+    );
+
+    // Invalid groupBy returns 400 INVALID_QUERY
+    const badGroup = await req('opA', '/v1/operator/reports/sessions?groupBy=currency');
+    expect(badGroup.status).toBe(400);
+    expect(((await badGroup.json()) as { error: { code: string } }).error.code).toBe(
+      'INVALID_QUERY',
+    );
+
+    // Admin and system are allowed and can inspect tenant-wide or filter by operatorId/customerId
+    const adminAll = await req('admin', '/v1/operator/reports/sessions');
+    expect(adminAll.status).toBe(200);
+    const adminAllJson = (await adminAll.json()) as {
+      data: { report: { count: number; byCurrency: Record<string, { tipMinor: number }> } };
+    };
+    expect(adminAllJson.data.report.count).toBe(3);
+    expect(adminAllJson.data.report.byCurrency.USD?.tipMinor).toBe(800);
+
+    const sysFiltered = await req(
+      'system',
+      '/v1/operator/reports/sessions?operatorId=op_b&customerId=usr_cust_1',
+    );
+    expect(sysFiltered.status).toBe(200);
+    const sysJson = (await sysFiltered.json()) as {
+      data: { report: { count: number; byCurrency: Record<string, { tipMinor: number }> } };
+    };
+    expect(sysJson.data.report.count).toBe(1);
+    expect(sysJson.data.report.byCurrency.USD?.tipMinor).toBe(500);
   });
 
   it('returns compact quoteSummary on GET /v1/checkout/sessions for both created and legacy batch-hydrated sessions', async () => {

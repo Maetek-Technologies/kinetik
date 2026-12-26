@@ -1738,6 +1738,7 @@ function runStorageContractSuite(
             capturedMinor: 2300,
             refundedMinor: 1300,
             shortfallMinor: 500,
+            tipMinor: 0,
             netCapturedMinor: 1000,
           },
           EUR: {
@@ -1747,6 +1748,7 @@ function runStorageContractSuite(
             capturedMinor: 1400,
             refundedMinor: 0,
             shortfallMinor: 0,
+            tipMinor: 0,
             netCapturedMinor: 1400,
           },
           JPY: {
@@ -1756,6 +1758,7 @@ function runStorageContractSuite(
             capturedMinor: 0,
             refundedMinor: 0,
             shortfallMinor: 0,
+            tipMinor: 0,
             netCapturedMinor: 0,
           },
         });
@@ -1792,6 +1795,59 @@ function runStorageContractSuite(
           byPaymentStatus: {},
           byCurrency: {},
         });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('aggregates non-negative finite context.tipMinor in summarizeSessions and ignores negative or non-numeric values', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const makeTipSession = (id: string, tipMinor: unknown): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_tip',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          operatorId: 'op_tip',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {
+            currency: 'USD',
+            quotedTotalMinor: 1000,
+            finalTotalMinor: 1000,
+            capturedAmountMinor: 1000,
+            refundedAmountMinor: 0,
+            paymentStatus: 'captured',
+            ...(tipMinor !== undefined ? { tipMinor } : {}),
+          },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        });
+
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_pos_1', 250));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_pos_2', 150));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_zero', 0));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_missing', undefined));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_neg', -300));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_str', '500'));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_null', null));
+
+        const summary = await adapter.summarizeSessions('tnt_tip', { groupBy: 'operatorId' });
+        expect(summary.count).toBe(7);
+        expect(summary.byCurrency.USD).toEqual({
+          sessionCount: 7,
+          quotedTotalMinor: 7000,
+          finalTotalMinor: 7000,
+          capturedMinor: 7000,
+          refundedMinor: 0,
+          shortfallMinor: 0,
+          tipMinor: 400,
+          netCapturedMinor: 7000,
+        });
+        expect(summary.groups?.op_tip?.byCurrency.USD?.tipMinor).toBe(400);
       } finally {
         await cleanup?.();
       }

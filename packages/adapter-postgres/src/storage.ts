@@ -177,6 +177,7 @@ function addAggRowToBucket(
     capturedMinor: string;
     refundedMinor: string;
     shortfallMinor: string;
+    tipMinor: string;
   },
 ): void {
   const count = Number(row.sessionCount);
@@ -195,6 +196,7 @@ function addAggRowToBucket(
         capturedMinor: 0,
         refundedMinor: 0,
         shortfallMinor: 0,
+        tipMinor: 0,
         netCapturedMinor: 0,
       };
       bucket.byCurrency[row.currency] = totals;
@@ -205,6 +207,7 @@ function addAggRowToBucket(
     totals.capturedMinor += Number(row.capturedMinor);
     totals.refundedMinor += Number(row.refundedMinor);
     totals.shortfallMinor += Number(row.shortfallMinor);
+    totals.tipMinor += Number(row.tipMinor);
     totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
   }
 }
@@ -1034,6 +1037,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
       refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
       shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
+      tipMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'tipMinor') = 'number' AND (${kinetikSessions.payload}->'context'->>'tipMinor')::numeric >= 0 THEN (${kinetikSessions.payload}->'context'->>'tipMinor')::numeric ELSE 0 END), 0)::text`,
     };
 
     const groupByExprs = [

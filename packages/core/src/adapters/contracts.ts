@@ -95,6 +95,8 @@ export interface SessionCurrencyTotals {
   refundedMinor: number;
   /** Sum of `context.paymentShortfallMinor`. */
   shortfallMinor: number;
+  /** Sum of non-negative `context.tipMinor`. */
+  tipMinor: number;
   /** `capturedMinor - refundedMinor`. */
   netCapturedMinor: number;
 }
