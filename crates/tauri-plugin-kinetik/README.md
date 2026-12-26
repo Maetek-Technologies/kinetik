@@ -15,6 +15,8 @@ Shared Tauri v2 Rust plugin providing an atomic JSON-persisted, idempotency-key 
 
 On startup, `OfflineQueue::open_or_recover` detects corrupt or unreadable queue files, renames them to `<stem>.corrupt.<unix_ms>.json` (appending a numeric suffix if that name exists), resets the active queue file to `[]` while keeping persistence enabled, and emits the `kinetik://offline-queue-recovered` event with the `QueueRecoveryNotice` payload.
 
+> **WebView Startup Timing:** `kinetik://offline-queue-recovered` is emitted during Tauri plugin `setup()` before WebView JS listeners exist. Rust-side listeners registered before plugin initialization can observe the event directly, whereas frontend apps **MUST** call `bridge.getQueueStatus()` (or `invoke('plugin:kinetik|get_queue_status')`) on mount and inspect `status.recoveryNotice` to handle recovery notices.
+
 ## Permissions & Client Bridge
 
 The `default` permission set enables `allow-get-queue-status` alongside the other command permissions (`allow-enqueue-command`, `allow-list-commands`, `allow-ack-command`, `allow-record-command-attempt`, `allow-clear-commands`).

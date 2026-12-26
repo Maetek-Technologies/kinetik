@@ -904,7 +904,9 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
   - `plugin:kinetik|clear_commands`
   - `plugin:kinetik|get_queue_status` (returns `QueueStatus` with `persistent` and `recoveryNotice` after corrupt-file recovery)
 
-  Use `createOfflineCommandQueue`, `createTauriOfflineQueueBridge(invoke)`, `isTauriRuntime()`, and `flushOfflineQueue(queue, client)` from `@maetek/kinetik-client` (delegated by `apps/operator-app/src/offline/queue.ts`) to replay queued transitions and telemetry strictly in FIFO order when connectivity returns — forwarding `clientTimestamp` from `command.createdAt`, treating non-Kinetik proxy errors as transient, and dropping only the offending session's remaining commands on permanent `transition` rejections without blocking other sessions.
+  Because `kinetik://offline-queue-recovered` emits during Tauri plugin `setup()` before WebView JS listeners exist (Rust-side listeners registered before plugin init can still observe the event), frontend apps **MUST** call `bridge.getQueueStatus()` (or `invoke('plugin:kinetik|get_queue_status')`) on mount and inspect `status.recoveryNotice`.
+
+  Use `createOfflineCommandQueue`, `createTauriOfflineQueueBridge(invoke)`, `isTauriRuntime()`, and `flushOfflineQueue(queue, client)` from `@maetek/kinetik-client` (delegated by `apps/operator-app/src/offline/queue.ts`) to replay queued transitions and telemetry strictly in FIFO order when connectivity returns — returning `flushedCommands` (cloned in FIFO order) alongside `flushed`, forwarding `clientTimestamp` from `command.createdAt`, treating non-Kinetik proxy errors as transient, and dropping only the offending session's remaining commands on permanent `transition` rejections without blocking other sessions.
 
 ---
 

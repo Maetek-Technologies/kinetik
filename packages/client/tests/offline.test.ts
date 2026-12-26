@@ -464,11 +464,15 @@ describe('offline command queue sync', () => {
 
     // Once transient failures clear, both commands flush in FIFO order
     const recovered = await flushOfflineQueue(queue, flakyOperator);
-    expect(recovered).toEqual({
+    expect(recovered).toMatchObject({
       flushed: 2,
       remaining: 0,
       dropped: [],
     });
+    expect(recovered.flushedCommands.map((c) => c.idempotencyKey)).toEqual([
+      'idem_transient_1',
+      'idem_transient_2',
+    ]);
     expect(await queue.list()).toEqual([]);
 
     const finalRide = await flakyOperator.getSession(ride.id);
@@ -643,11 +647,12 @@ describe('offline command queue sync', () => {
     expect(second.error).toContain('403');
 
     const recovered = await flushOfflineQueue(queue, proxiedOperator);
-    expect(recovered).toEqual({
+    expect(recovered).toMatchObject({
       flushed: 1,
       remaining: 0,
       dropped: [],
     });
+    expect(recovered.flushedCommands.map((c) => c.idempotencyKey)).toEqual(['idem_proxy_html_1']);
     const updated = await proxiedOperator.getSession(ride.id);
     expect(updated.session.currentState).toBe('InProgress');
   });
@@ -741,11 +746,12 @@ describe('offline command queue sync', () => {
     }
 
     const recovered = await flushOfflineQueue(queue, proxiedOperator);
-    expect(recovered).toEqual({
+    expect(recovered).toMatchObject({
       flushed: 1,
       remaining: 0,
       dropped: [],
     });
+    expect(recovered.flushedCommands.map((c) => c.idempotencyKey)).toEqual(['idem_proxy_json_1']);
     const updated = await proxiedOperator.getSession(ride.id);
     expect(updated.session.currentState).toBe('InProgress');
   });
@@ -877,11 +883,16 @@ describe('offline command queue sync', () => {
 
     const result = await flushOfflineQueue(queue, operator);
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       flushed: 3,
       remaining: 0,
       dropped: [],
     });
+    expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual([
+      'idem_offline_ts_1',
+      'idem_offline_ts_2',
+      'idem_offline_ts_3',
+    ]);
 
     const { session } = await operator.getSession(ride.id);
     expect(session.currentState).toBe('Completed');
@@ -1038,5 +1049,235 @@ describe('offline command queue sync', () => {
     // Passes into createOfflineCommandQueue cleanly
     const queue = createOfflineCommandQueue(bridge);
     expect(await queue.list()).toEqual([cmd]);
+  });
+
+  it('returns empty flushedCommands on an empty queue', async () => {
+    const { operator } = await createRideHarness();
+    const queue = createOfflineCommandQueue();
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result).toEqual({
+      flushed: 0,
+      flushedCommands: [],
+      remaining: 0,
+      dropped: [],
+    });
+  });
+
+  it('returns all flushed commands in exact FIFO order on a full flush', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+    const queue = createOfflineCommandQueue();
+
+    const cmd1: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_full_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: { odometer: 100 },
+      createdAt: '2026-12-24T10:20:00Z',
+      attempts: 0,
+    };
+    const cmd2: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_full_2',
+      sessionId: ride.id,
+      kind: 'telemetry',
+      payload: { coordinates: PICKUP, speedKmh: 35 },
+      createdAt: '2026-12-24T10:20:10Z',
+      attempts: 0,
+    };
+    const cmd3: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_full_3',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: { odometer: 112 },
+      createdAt: '2026-12-24T10:20:20Z',
+      attempts: 0,
+    };
+
+    await queue.enqueue(cmd1);
+    await queue.enqueue(cmd2);
+    await queue.enqueue(cmd3);
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(3);
+    expect(result.flushedCommands).toHaveLength(result.flushed);
+    expect(result.flushedCommands).toEqual([cmd1, cmd2, cmd3]);
+    expect(result.remaining).toBe(0);
+    expect(result.dropped).toEqual([]);
+    expect(result.error).toBeUndefined();
+  });
+
+  it('excludes permanently dropped commands from flushedCommands during mixed flush + permanent drop', async () => {
+    const { customer, operator, createMatchedRide } = await createRideHarness();
+    const rideA = await createMatchedRide();
+    const rideB = await createMatchedRide();
+
+    // Cancel Ride A so its queued commands hit permanent 422 ILLEGAL_TRANSITION
+    await customer.dispatchEvent(rideA.id, { event: 'CANCEL' });
+
+    const queue = createOfflineCommandQueue();
+    const rideBStart: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_mix_b_start',
+      sessionId: rideB.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:21:00Z',
+      attempts: 0,
+    };
+    const rideAStart: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_mix_a_start',
+      sessionId: rideA.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:21:05Z',
+      attempts: 0,
+    };
+    const rideBComplete: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_mix_b_complete',
+      sessionId: rideB.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: {},
+      createdAt: '2026-12-24T10:21:10Z',
+      attempts: 0,
+    };
+
+    await queue.enqueue(rideBStart);
+    await queue.enqueue(rideAStart);
+    await queue.enqueue(rideBComplete);
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(2);
+    expect(result.flushedCommands).toHaveLength(result.flushed);
+    expect(result.flushedCommands).toEqual([rideBStart, rideBComplete]);
+    expect(result.dropped.map((entry) => entry.command.idempotencyKey)).toEqual([
+      'idem_mix_a_start',
+    ]);
+    expect(result.remaining).toBe(0);
+    expect(result.error).toBeUndefined();
+  });
+
+  it('returns flushed commands prior to a transient error in exact FIFO order on partial flush', async () => {
+    const { makeClient, serverFetch, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    let callCount = 0;
+    const flakyOperator = makeClient('tok_op', async (input, init) => {
+      callCount += 1;
+      // Succeed on first 2 commands, fail transiently on 3rd
+      if (callCount === 3) {
+        return Response.json(
+          { ok: false, error: { code: 'SERVICE_UNAVAILABLE', message: 'Upstream busy' } },
+          { status: 503 },
+        );
+      }
+      return serverFetch(input, init);
+    });
+
+    const queue = createOfflineCommandQueue();
+    const cmd1: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_partial_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:22:00Z',
+      attempts: 0,
+    };
+    const cmd2: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_partial_2',
+      sessionId: ride.id,
+      kind: 'telemetry',
+      payload: { coordinates: PICKUP, speedKmh: 20 },
+      createdAt: '2026-12-24T10:22:05Z',
+      attempts: 0,
+    };
+    const cmd3: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_partial_3',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: {},
+      createdAt: '2026-12-24T10:22:10Z',
+      attempts: 0,
+    };
+
+    await queue.enqueue(cmd1);
+    await queue.enqueue(cmd2);
+    await queue.enqueue(cmd3);
+
+    const partial = await flushOfflineQueue(queue, flakyOperator);
+    expect(partial.flushed).toBe(2);
+    expect(partial.flushedCommands).toHaveLength(partial.flushed);
+    expect(partial.flushedCommands).toEqual([cmd1, cmd2]);
+    expect(partial.remaining).toBe(1);
+    expect(partial.dropped).toEqual([]);
+    expect(partial.error).toBe('Upstream busy');
+
+    // Subsequent flush finishes the remaining command
+    const remainder = await flushOfflineQueue(queue, flakyOperator);
+    expect(remainder.flushed).toBe(1);
+    expect(remainder.flushedCommands).toHaveLength(1);
+    expect(remainder.flushedCommands[0]?.idempotencyKey).toBe('idem_partial_3');
+    expect(remainder.flushedCommands[0]?.attempts).toBe(1);
+    expect(remainder.remaining).toBe(0);
+  });
+
+  it('clones commands into flushedCommands so caller mutations do not alias queue references', async () => {
+    const { operator, createMatchedRide } = await createRideHarness();
+    const ride = await createMatchedRide();
+
+    const storedCommand: QueuedOperatorCommand = {
+      idempotencyKey: 'idem_clone_1',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: { note: 'original' },
+      createdAt: '2026-12-24T10:23:00Z',
+      attempts: 0,
+    };
+
+    // Custom queue returning the live object reference directly without cloning in list()
+    const backingStore: QueuedOperatorCommand[] = [storedCommand];
+    const nonCloningQueue = createOfflineCommandQueue({
+      enqueue: async (c) => {
+        backingStore.push(c);
+        return c;
+      },
+      list: async () => backingStore,
+      ack: async (key) => {
+        const idx = backingStore.findIndex((c) => c.idempotencyKey === key);
+        if (idx >= 0) {
+          backingStore.splice(idx, 1);
+          return true;
+        }
+        return false;
+      },
+      recordAttempt: async () => null,
+      clear: async () => 0,
+    });
+
+    const result = await flushOfflineQueue(nonCloningQueue, operator);
+    expect(result.flushed).toBe(1);
+    expect(result.flushedCommands).toHaveLength(1);
+
+    // Mutate the returned flushed command and its payload
+    const returned = result.flushedCommands[0];
+    expect(returned).toBeDefined();
+    if (returned) {
+      returned.event = 'MUTATED_EVENT';
+      returned.payload.note = 'mutated';
+    }
+
+    // Original command reference must remain untouched
+    expect(storedCommand.event).toBe('TRIP_STARTED');
+    expect(storedCommand.payload.note).toBe('original');
   });
 });
