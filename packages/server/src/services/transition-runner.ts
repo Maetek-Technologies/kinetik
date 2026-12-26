@@ -60,6 +60,8 @@ export interface TransitionRunnerConfig
     | 'customEffectHandlers'
     | 'resolveFinalMetrics'
     | 'maxActiveSessionsPerOperator'
+    | 'operatorCapacityExcludeStates'
+    | 'operatorCapacityIncludeStates'
   > {
   now: () => string;
   generateId: (prefix: string) => string;
@@ -215,11 +217,26 @@ export class TransitionRunner {
     const intendedAssignee = hasAssignOperator
       ? resolveAssignOperatorTarget(transition)
       : undefined;
+    const nextState = transition.outcome.currentState;
+    const matchesCapacityStateFilter =
+      (this.config.operatorCapacityIncludeStates === undefined ||
+        this.config.operatorCapacityIncludeStates.includes(nextState)) &&
+      (this.config.operatorCapacityExcludeStates === undefined ||
+        !this.config.operatorCapacityExcludeStates.includes(nextState));
     const operatorClaim =
-      intendedAssignee !== undefined && this.config.maxActiveSessionsPerOperator !== undefined
+      intendedAssignee !== undefined &&
+      this.config.maxActiveSessionsPerOperator !== undefined &&
+      transition.outcome.status === 'active' &&
+      matchesCapacityStateFilter
         ? {
             operatorId: intendedAssignee,
             maxActiveSessions: this.config.maxActiveSessionsPerOperator,
+            ...(this.config.operatorCapacityExcludeStates !== undefined
+              ? { excludeStates: this.config.operatorCapacityExcludeStates }
+              : {}),
+            ...(this.config.operatorCapacityIncludeStates !== undefined
+              ? { includeStates: this.config.operatorCapacityIncludeStates }
+              : {}),
           }
         : undefined;
 

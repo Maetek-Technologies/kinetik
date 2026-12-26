@@ -799,4 +799,313 @@ describe('maxActiveSessionsPerOperator', () => {
       );
     }
   });
+
+  it('rejects invalid operatorCapacityExcludeStates / operatorCapacityIncludeStates config at startup', () => {
+    const base = {
+      storage: new MemoryStorageAdapter(),
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      auth: { verifyRequest: () => null },
+      maxActiveSessionsPerOperator: 1,
+    };
+
+    expect(() =>
+      createKinetikServer({
+        ...base,
+        operatorCapacityExcludeStates: ['AwaitingTip'],
+        operatorCapacityIncludeStates: ['EnRoute'],
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: 'INVALID_CONFIG',
+      }),
+    );
+
+    for (const badEntry of ['', '   ']) {
+      expect(() =>
+        createKinetikServer({
+          ...base,
+          operatorCapacityExcludeStates: ['AwaitingTip', badEntry],
+        }),
+      ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+
+      expect(() =>
+        createKinetikServer({
+          ...base,
+          operatorCapacityIncludeStates: [badEntry],
+        }),
+      ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+    }
+  });
+
+  it('filters operator capacity by excludeStates and includeStates including target-state skip and concurrent Searching claims', async () => {
+    const makeFilteredWorkflow = (): CheckoutWorkflow =>
+      validateWorkflow({
+        id: 'wf_filtered_cap',
+        tenantId: TENANT,
+        name: 'Filtered Capacity Ride',
+        version: 1,
+        initialState: 'Searching',
+        states: {
+          Searching: {
+            id: 'Searching',
+            label: 'Searching',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'ACCEPT',
+                target: 'EnRoute',
+                allowedActors: ['operator', 'admin'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+              {
+                event: 'ACCEPT_WITH_HOOK',
+                target: 'EnRoute',
+                allowedActors: ['operator', 'admin'],
+                effects: [
+                  { type: 'ASSIGN_OPERATOR' },
+                  { type: 'CUSTOM', params: { name: 'pauseClaim' } },
+                ],
+              },
+              {
+                event: 'ASSIGN_TIP',
+                target: 'AwaitingTip',
+                allowedActors: ['operator', 'admin'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          EnRoute: {
+            id: 'EnRoute',
+            label: 'EnRoute',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'START',
+                target: 'InProgress',
+                allowedActors: ['operator', 'admin'],
+              },
+              {
+                event: 'DROP_OFF',
+                target: 'AwaitingTip',
+                allowedActors: ['operator', 'admin'],
+              },
+            ],
+          },
+          InProgress: {
+            id: 'InProgress',
+            label: 'InProgress',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'DROP_OFF',
+                target: 'AwaitingTip',
+                allowedActors: ['operator', 'admin'],
+              },
+            ],
+          },
+          AwaitingTip: {
+            id: 'AwaitingTip',
+            label: 'AwaitingTip',
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [
+              {
+                event: 'CLOSE',
+                target: 'Done',
+                allowedActors: ['customer', 'operator', 'admin'],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      });
+
+    // (a) + (b) + (e) with excludeStates: ['AwaitingTip']
+    const hEx = await createHarness({
+      maxActiveSessionsPerOperator: 1,
+      operatorCapacityExcludeStates: ['AwaitingTip'],
+    });
+    await hEx.storage.saveWorkflow(TENANT, makeFilteredWorkflow());
+    await hEx.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_filtered',
+        tenantId: TENANT,
+        slug: 'filtered-ride',
+        name: 'Filtered Ride',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_ride',
+        defaultWorkflowId: 'wf_filtered_cap',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: { deliveryMethod: 'download' },
+      }),
+    );
+
+    const s1 = (
+      await hEx.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    const s2 = (
+      await hEx.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    const s3 = (
+      await hEx.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+
+    // Claim s1 -> EnRoute
+    expect(
+      (await hEx.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, { event: 'ACCEPT' }))
+        .status,
+    ).toBe(200);
+
+    // (b) With s1 in counted EnRoute, claiming s2 -> EnRoute fails with 409 OPERATOR_AT_CAPACITY
+    const blockedEnRoute = await hEx.req('drv_A', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'ACCEPT',
+    });
+    expect(blockedEnRoute.status).toBe(409);
+    expect(blockedEnRoute.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    // (e) Target state itself excluded (AwaitingTip) skips capacity check even while s1 is EnRoute
+    const targetExcluded = await hEx.req('drv_A', 'POST', `/v1/checkout/sessions/${s3}/events`, {
+      event: 'ASSIGN_TIP',
+    });
+    expect(targetExcluded.status).toBe(200);
+    expect(targetExcluded.body.data.session?.currentState).toBe('AwaitingTip');
+
+    // (a) Move s1 to excluded AwaitingTip; now drv_A can claim s2 -> EnRoute
+    expect(
+      (await hEx.req('drv_A', 'POST', `/v1/checkout/sessions/${s1}/events`, { event: 'DROP_OFF' }))
+        .status,
+    ).toBe(200);
+    const allowedAfterTip = await hEx.req('drv_A', 'POST', `/v1/checkout/sessions/${s2}/events`, {
+      event: 'ACCEPT',
+    });
+    expect(allowedAfterTip.status).toBe(200);
+    expect(allowedAfterTip.body.data.session?.currentState).toBe('EnRoute');
+
+    // (c) includeStates: ['EnRoute', 'InProgress'] serializes concurrent claims starting from Searching
+    let enteredFirst!: () => void;
+    const enteredFirstPromise = new Promise<void>((resolve) => {
+      enteredFirst = resolve;
+    });
+    let releaseFirst!: () => void;
+    const releaseFirstPromise = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let hookCalls = 0;
+
+    const hInc = await createHarness({
+      maxActiveSessionsPerOperator: 1,
+      operatorCapacityIncludeStates: ['EnRoute', 'InProgress'],
+      customEffectHandlers: {
+        pauseClaim: async ({ session }) => {
+          hookCalls += 1;
+          if (hookCalls === 1) {
+            enteredFirst();
+            await releaseFirstPromise;
+          }
+          return { sessionId: session.id };
+        },
+      },
+    });
+    await hInc.storage.saveWorkflow(TENANT, makeFilteredWorkflow());
+    await hInc.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_filtered',
+        tenantId: TENANT,
+        slug: 'filtered-ride',
+        name: 'Filtered Ride',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_ride',
+        defaultWorkflowId: 'wf_filtered_cap',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: { deliveryMethod: 'download' },
+      }),
+    );
+
+    const i1 = (
+      await hInc.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    const i2 = (
+      await hInc.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    const i3 = (
+      await hInc.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+
+    const firstClaimPromise = hInc.req('drv_A', 'POST', `/v1/checkout/sessions/${i1}/events`, {
+      event: 'ACCEPT_WITH_HOOK',
+    });
+    await enteredFirstPromise;
+
+    // Session i1 is still in Searching with uncommitted claimingOperatorId and outcome.currentState = EnRoute
+    const midFlight = await hInc.storage.getSessionById(TENANT, i1);
+    expect(midFlight?.currentState).toBe('Searching');
+    expect(midFlight?.operatorId).toBeUndefined();
+    expect(midFlight?.pendingTransition?.claimingOperatorId).toBe('drv_A');
+    expect(midFlight?.pendingTransition?.outcome.currentState).toBe('EnRoute');
+
+    const secondClaim = await hInc.req('drv_A', 'POST', `/v1/checkout/sessions/${i2}/events`, {
+      event: 'ACCEPT_WITH_HOOK',
+    });
+    expect(secondClaim.status).toBe(409);
+    expect(secondClaim.body.error?.code).toBe('OPERATOR_AT_CAPACITY');
+
+    // Target outside includeStates skips capacity check
+    const tipWhileInFlight = await hInc.req('drv_A', 'POST', `/v1/checkout/sessions/${i3}/events`, {
+      event: 'ASSIGN_TIP',
+    });
+    expect(tipWhileInFlight.status).toBe(200);
+
+    releaseFirst();
+    const firstClaim = await firstClaimPromise;
+    expect(firstClaim.status).toBe(200);
+    expect(firstClaim.body.data.session?.currentState).toBe('EnRoute');
+
+    // Empty includeStates matches no states (capacity check skipped)
+    const hEmpty = await createHarness({
+      maxActiveSessionsPerOperator: 1,
+      operatorCapacityIncludeStates: [],
+    });
+    await hEmpty.storage.saveWorkflow(TENANT, makeFilteredWorkflow());
+    await hEmpty.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_filtered',
+        tenantId: TENANT,
+        slug: 'filtered-ride',
+        name: 'Filtered Ride',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_ride',
+        defaultWorkflowId: 'wf_filtered_cap',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: { deliveryMethod: 'download' },
+      }),
+    );
+    const e1 = (
+      await hEmpty.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    const e2 = (
+      await hEmpty.req('alice', 'POST', '/v1/checkout/sessions', { productId: 'prod_filtered' })
+    ).body.data.session?.id as string;
+    expect(
+      (await hEmpty.req('drv_A', 'POST', `/v1/checkout/sessions/${e1}/events`, { event: 'ACCEPT' }))
+        .status,
+    ).toBe(200);
+    expect(
+      (await hEmpty.req('drv_A', 'POST', `/v1/checkout/sessions/${e2}/events`, { event: 'ACCEPT' }))
+        .status,
+    ).toBe(200);
+  });
 });

@@ -1265,6 +1265,238 @@ function runStorageContractSuite(
       }
     });
 
+    it('enforces includeStates and excludeStates on operatorClaim across committed and pending claimingOperatorId sessions', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-25T12:00:00.000Z';
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Searching',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: ts,
+          updatedAt: ts,
+          ...overrides,
+        });
+        const pendingClaim = (
+          id: string,
+          operatorId: string,
+          fromState: string,
+          outcomeState: string,
+        ): CheckoutSession =>
+          makeSession(id, {
+            currentState: fromState,
+            revision: 1,
+            pendingTransition: {
+              id: `${id}:1`,
+              kind: 'event',
+              event: 'ACCEPT',
+              payload: {},
+              actor: { id: operatorId, role: 'operator' },
+              claimingOperatorId: operatorId,
+              startedAt: ts,
+              leaseExpiresAt: '2026-12-25T12:02:00.000Z',
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+              nextEffectIndex: 0,
+              attempt: 1,
+              effectsExecuted: [],
+              outcome: {
+                currentState: outcomeState,
+                status: 'active',
+                operatorId,
+                context: { operatorId },
+                history: [],
+                processedIdempotencyKeys: [],
+                updatedAt: ts,
+              },
+            },
+          });
+
+        // Rejects mutually exclusive includeStates and excludeStates
+        await expect(
+          adapter.compareAndSaveSession('tnt_1', makeSession('sess_bad'), null, {
+            operatorClaim: {
+              operatorId: 'drv_bad',
+              maxActiveSessions: 1,
+              includeStates: ['EnRoute'],
+              excludeStates: ['AwaitingTip'],
+            },
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+        // Committed session in excluded AwaitingTip allows another claim under maxActiveSessions: 1
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_tip', { currentState: 'AwaitingTip', operatorId: 'drv_ex' }),
+        );
+        await adapter.saveSession('tnt_1', makeSession('sess_next'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_next', 'drv_ex', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                excludeStates: ['AwaitingTip'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Now drv_ex has an in-flight claim targeting EnRoute (currentState is still Searching) -> blocks next EnRoute claim
+        await adapter.saveSession('tnt_1', makeSession('sess_blocked'));
+        await expect(
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_blocked', 'drv_ex', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                excludeStates: ['AwaitingTip'],
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'OPERATOR_AT_CAPACITY' });
+
+        // Empty excludeStates excludes nothing, so AwaitingTip alone still counts
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_only_tip', { currentState: 'AwaitingTip', operatorId: 'drv_only_tip' }),
+        );
+        await expect(
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_blocked', 'drv_only_tip', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_only_tip',
+                maxActiveSessions: 1,
+                excludeStates: [],
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'OPERATOR_AT_CAPACITY' });
+
+        // Concurrent pending claims starting from Searching with includeStates: ['EnRoute', 'InProgress']
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_1'));
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_2'));
+        const incRaces = await Promise.allSettled([
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_1', 'drv_inc', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute', 'InProgress'],
+              },
+            },
+          ),
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_2', 'drv_inc', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute', 'InProgress'],
+              },
+            },
+          ),
+        ]);
+        expect(incRaces.filter((r) => r.status === 'fulfilled' && r.value)).toHaveLength(1);
+        const incRejected = incRaces.filter((r) => r.status === 'rejected');
+        expect(incRejected).toHaveLength(1);
+        expect(incRejected[0]?.status === 'rejected' && incRejected[0].reason).toMatchObject({
+          code: 'OPERATOR_AT_CAPACITY',
+        });
+
+        // Claiming operator is evaluated against outcome.currentState (EnRoute), not session.currentState (Searching)
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_check_search'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_check_search', 'drv_inc', 'Searching', 'Searching'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['Searching'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Legacy context.operatorId also respects includeStates / excludeStates
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_ctx_tip', {
+            currentState: 'AwaitingTip',
+            context: { operatorId: 'drv_ctx_f' },
+          }),
+        );
+        await adapter.saveSession('tnt_1', makeSession('sess_ctx_next'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_ctx_next', {
+              revision: 1,
+              currentState: 'EnRoute',
+              operatorId: 'drv_ctx_f',
+            }),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ctx_f',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Empty includeStates matches zero rows safely (no invalid SQL IN ())
+        await adapter.saveSession('tnt_1', makeSession('sess_empty_inc'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_empty_inc', {
+              revision: 1,
+              currentState: 'EnRoute',
+              operatorId: 'drv_ex',
+            }),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                includeStates: [],
+              },
+            },
+          ),
+        ).toBe(true);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports states, date bounds, productId, stable sortBy createdAt paging, getQuotesByIds, and multi-currency summarizeSessions', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {

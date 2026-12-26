@@ -704,6 +704,27 @@ export class Kinetik {
         'maxActiveSessionsPerOperator must be a positive integer',
       );
     }
+    if (
+      config.operatorCapacityExcludeStates !== undefined &&
+      config.operatorCapacityIncludeStates !== undefined
+    ) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'Cannot specify both operatorCapacityExcludeStates and operatorCapacityIncludeStates',
+      );
+    }
+    for (const [key, states] of [
+      ['operatorCapacityExcludeStates', config.operatorCapacityExcludeStates],
+      ['operatorCapacityIncludeStates', config.operatorCapacityIncludeStates],
+    ] as const) {
+      if (
+        states !== undefined &&
+        (!Array.isArray(states) ||
+          states.some((state) => typeof state !== 'string' || state.trim().length === 0))
+      ) {
+        throw new KinetikError('INVALID_CONFIG', `${key} must contain only non-empty strings`);
+      }
+    }
     this.config = config;
     this.now = config.now ?? (() => new Date().toISOString());
     this.generateId = config.generateId ?? defaultGenerateId;
@@ -715,6 +736,14 @@ export class Kinetik {
       customEffectHandlers: config.customEffectHandlers,
       resolveFinalMetrics: config.resolveFinalMetrics,
       maxActiveSessionsPerOperator: config.maxActiveSessionsPerOperator,
+      operatorCapacityExcludeStates:
+        config.operatorCapacityExcludeStates !== undefined
+          ? [...config.operatorCapacityExcludeStates]
+          : undefined,
+      operatorCapacityIncludeStates:
+        config.operatorCapacityIncludeStates !== undefined
+          ? [...config.operatorCapacityIncludeStates]
+          : undefined,
       now: this.now,
       generateId: this.generateId,
       leaseSeconds: config.transitionLeaseSeconds ?? 120,

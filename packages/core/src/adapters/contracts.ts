@@ -127,13 +127,22 @@ export interface CustomerPage {
 export interface CompareAndSaveSessionOptions {
   /**
    * When present, atomically verifies that the operator has fewer than `maxActiveSessions` other
-   * active sessions (counting committed `operatorId`, `context.operatorId`, and pending
-   * `pendingTransition.claimingOperatorId`, excluding `session.id`) before writing.
-   * Throws `KinetikError('OPERATOR_AT_CAPACITY')` without writing if the operator is at capacity.
+   * active sessions (counting committed `operatorId`/`context.operatorId` against
+   * `session.currentState` and pending `pendingTransition.claimingOperatorId` against
+   * `pendingTransition.outcome.currentState ?? session.currentState`, excluding `session.id`)
+   * before writing. Throws `KinetikError('OPERATOR_AT_CAPACITY')` without writing if the operator
+   * is at capacity.
+   *
+   * Optional state filters narrow which sessions count toward capacity:
+   * - `includeStates`: only sessions in one of these states count (an empty array matches none).
+   * - `excludeStates`: sessions in any of these states are excluded from the count.
+   * Cannot specify both `includeStates` and `excludeStates`.
    */
   operatorClaim?: {
     operatorId: string;
     maxActiveSessions: number;
+    excludeStates?: readonly string[];
+    includeStates?: readonly string[];
   };
 }
 

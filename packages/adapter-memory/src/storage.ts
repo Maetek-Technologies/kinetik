@@ -307,30 +307,52 @@ export class MemoryStorageAdapter implements StorageAdapter {
     }
     const operatorClaim = options?.operatorClaim;
     if (operatorClaim !== undefined) {
-      let activeCount = 0;
-      for (const candidate of bucket.values()) {
-        if (candidate.id === session.id || candidate.status !== 'active') {
-          continue;
-        }
-        const assignedOperatorId = candidate.operatorId ?? candidate.context.operatorId;
-        const claimingOperatorId = candidate.pendingTransition?.claimingOperatorId;
-        if (
-          assignedOperatorId === operatorClaim.operatorId ||
-          claimingOperatorId === operatorClaim.operatorId
-        ) {
-          activeCount += 1;
-        }
-      }
-      if (activeCount >= operatorClaim.maxActiveSessions) {
+      if (operatorClaim.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
         throw new KinetikError(
-          'OPERATOR_AT_CAPACITY',
-          `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
-          {
-            operatorId: operatorClaim.operatorId,
-            maxActiveSessions: operatorClaim.maxActiveSessions,
-            activeSessionCount: activeCount,
-          },
+          'INVALID_CONFIG',
+          'operatorClaim cannot specify both includeStates and excludeStates',
         );
+      }
+      const includeStates = operatorClaim.includeStates;
+      const excludeStates = operatorClaim.excludeStates;
+      const matchesState = (state: string): boolean => {
+        if (includeStates !== undefined) {
+          return includeStates.includes(state);
+        }
+        if (excludeStates !== undefined) {
+          return !excludeStates.includes(state);
+        }
+        return true;
+      };
+      if (includeStates === undefined || includeStates.length > 0) {
+        let activeCount = 0;
+        for (const candidate of bucket.values()) {
+          if (candidate.id === session.id || candidate.status !== 'active') {
+            continue;
+          }
+          const assignedOperatorId = candidate.operatorId ?? candidate.context.operatorId;
+          const committedMatches =
+            assignedOperatorId === operatorClaim.operatorId && matchesState(candidate.currentState);
+          const claimingOperatorId = candidate.pendingTransition?.claimingOperatorId;
+          const claimingState =
+            candidate.pendingTransition?.outcome?.currentState ?? candidate.currentState;
+          const claimingMatches =
+            claimingOperatorId === operatorClaim.operatorId && matchesState(claimingState);
+          if (committedMatches || claimingMatches) {
+            activeCount += 1;
+          }
+        }
+        if (activeCount >= operatorClaim.maxActiveSessions) {
+          throw new KinetikError(
+            'OPERATOR_AT_CAPACITY',
+            `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
+            {
+              operatorId: operatorClaim.operatorId,
+              maxActiveSessions: operatorClaim.maxActiveSessions,
+              activeSessionCount: activeCount,
+            },
+          );
+        }
       }
     }
     bucket.set(session.id, deepClone(session));

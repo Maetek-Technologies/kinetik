@@ -194,6 +194,20 @@ export interface KinetikServerConfig {
    */
   maxActiveSessionsPerOperator?: number;
   /**
+   * Optional workflow states excluded from `maxActiveSessionsPerOperator` capacity checks.
+   * Sessions in these states do not count toward capacity, and `ASSIGN_OPERATOR` transitions
+   * targeting one of these states skip the check. Cannot be combined with
+   * `operatorCapacityIncludeStates`.
+   */
+  operatorCapacityExcludeStates?: readonly string[];
+  /**
+   * Optional allowlist of workflow states counted toward `maxActiveSessionsPerOperator` capacity
+   * checks. Only sessions in these states count, and `ASSIGN_OPERATOR` transitions targeting a
+   * state outside this list skip the check. Cannot be combined with
+   * `operatorCapacityExcludeStates`.
+   */
+  operatorCapacityIncludeStates?: readonly string[];
+  /**
    * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
    * that customers own the session, and cannot widen it.
    */

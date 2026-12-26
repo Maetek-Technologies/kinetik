@@ -29,7 +29,21 @@ import {
   planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, desc, eq, gte, inArray, isNotNull, lte, ne, sql } from 'drizzle-orm';
+import {
+  type SQL,
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  lte,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
@@ -666,7 +680,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
     };
 
     const operatorClaim = options?.operatorClaim;
-    if (operatorClaim === undefined) {
+    if (operatorClaim?.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'operatorClaim cannot specify both includeStates and excludeStates',
+      );
+    }
+    const shouldCheckCapacity =
+      operatorClaim !== undefined &&
+      (operatorClaim.includeStates === undefined || operatorClaim.includeStates.length > 0);
+    if (!shouldCheckCapacity) {
       if (expectedRevision === null) {
         const inserted = await this.db
           .insert(kinetikSessions)
@@ -688,6 +711,30 @@ export class PostgresStorageAdapter implements StorageAdapter {
         )
         .returning({ id: kinetikSessions.id });
       return updated.length > 0;
+    }
+
+    const committedOperatorMatch = sql`coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}`;
+    const claimingOperatorMatch = sql`${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}`;
+    const claimingStateExpr = sql<string>`coalesce(${kinetikSessions.payload}->'pendingTransition'->'outcome'->>'currentState', ${kinetikSessions.currentState})`;
+    let committedMatch: SQL | undefined = committedOperatorMatch;
+    let claimingMatch: SQL | undefined = claimingOperatorMatch;
+    if (operatorClaim.includeStates !== undefined) {
+      const includeStates = [...operatorClaim.includeStates];
+      committedMatch = and(
+        committedOperatorMatch,
+        inArray(kinetikSessions.currentState, includeStates),
+      );
+      claimingMatch = and(claimingOperatorMatch, inArray(claimingStateExpr, includeStates));
+    } else if (
+      operatorClaim.excludeStates !== undefined &&
+      operatorClaim.excludeStates.length > 0
+    ) {
+      const excludeStates = [...operatorClaim.excludeStates];
+      committedMatch = and(
+        committedOperatorMatch,
+        notInArray(kinetikSessions.currentState, excludeStates),
+      );
+      claimingMatch = and(claimingOperatorMatch, notInArray(claimingStateExpr, excludeStates));
     }
 
     return this.db.transaction(
@@ -728,10 +775,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
               eq(kinetikSessions.tenantId, tenantId),
               eq(kinetikSessions.status, 'active'),
               ne(kinetikSessions.id, session.id),
-              sql`(
-                coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}
-                OR ${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}
-              )`,
+              or(committedMatch, claimingMatch),
             ),
           );
         const activeCount = countRows[0]?.count ?? 0;
