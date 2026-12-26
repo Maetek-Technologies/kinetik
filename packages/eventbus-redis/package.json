@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-eventbus-redis",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Redis Pub/Sub events for Kinetik, so live updates work across multiple server instances.",
   "type": "module",
   "license": "MIT",
