@@ -1821,6 +1821,7 @@ function runStorageContractSuite(
           revision: 3,
           context: {},
           history: [],
+          processedIdempotencyKeys: [],
           createdAt: '2026-12-25T10:00:00.000Z',
           updatedAt: '2026-12-25T10:00:00.000Z',
         };
@@ -2858,14 +2859,16 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
 
       for (let i = 1; i <= 20; i += 1) {
         telemetryTasks.push(
-          server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-role': 'operator', 'x-user': 'op_1' },
-            body: JSON.stringify({
-              coordinates: { lat: 37.77 + i * 0.001, lng: -122.41 },
-              speedKmh: i,
+          Promise.resolve(
+            server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-role': 'operator', 'x-user': 'op_1' },
+              body: JSON.stringify({
+                coordinates: { lat: 37.77 + i * 0.001, lng: -122.41 },
+                speedKmh: i,
+              }),
             }),
-          }),
+          ),
         );
       }
 
