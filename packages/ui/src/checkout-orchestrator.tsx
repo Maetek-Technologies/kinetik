@@ -12,7 +12,7 @@ import type {
   WorkflowTransition,
 } from '@maetek/kinetik-core';
 import { useCheckoutSession } from '@maetek/kinetik-react';
-import { type ComponentType, type ReactNode, useEffect, useState } from 'react';
+import { type ComponentType, type ReactNode, useEffect, useRef, useState } from 'react';
 import { formatMinorUnits } from './format-money';
 
 export interface CheckoutStepComponentProps {
@@ -177,8 +177,12 @@ function DefaultPaymentAuthorizationStep({
   renderPaymentMethod?: CheckoutOrchestratorProps['renderPaymentMethod'];
 }) {
   const [paymentMethodId, setPaymentMethodId] = useState(defaultPaymentMethodId ?? '');
+  const prevDefaultPaymentMethodIdRef = useRef(defaultPaymentMethodId);
   useEffect(() => {
-    setPaymentMethodId(defaultPaymentMethodId ?? '');
+    if (prevDefaultPaymentMethodIdRef.current !== defaultPaymentMethodId) {
+      prevDefaultPaymentMethodIdRef.current = defaultPaymentMethodId;
+      setPaymentMethodId(defaultPaymentMethodId ?? '');
+    }
   }, [defaultPaymentMethodId]);
   const trimmedPaymentMethodId = paymentMethodId.trim();
   const hasPaymentMethod = trimmedPaymentMethodId.length > 0;
