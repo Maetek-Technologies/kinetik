@@ -42,6 +42,7 @@ export interface UseCheckoutSessionResult {
   /** Finishes the pending payment once the payment provider's SDK has returned. */
   confirmPayment: (options?: RequestOptions) => Promise<GetSessionResponse>;
   refetch: () => Promise<void>;
+  reconnect: () => void;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -130,18 +131,23 @@ export function useCheckoutSession(
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(sessionId));
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
   const [error, setError] = useState<Error | null>(null);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
 
   const lastLoadedRef = useRef<{ state: string; revision: number | undefined } | null>(null);
   const currentStepRef = useRef<UiStep | null>(null);
   const streamErrorRef = useRef<boolean>(false);
   const actionErrorRef = useRef<boolean>(false);
+  const connectionStateRef = useRef<StreamConnectionState>('closed');
   const loadSeqRef = useRef(0);
   const inFlightLoadRef = useRef<number | null>(null);
   const pendingSnapshotRef = useRef<{ state: string; revision: number | undefined } | null>(null);
   const activeSessionIdRef = useRef<string | null | undefined>(sessionId);
 
   const loadSession = useCallback(
-    async (signal?: AbortSignal, loadOptions?: { preserveActionError?: boolean }) => {
+    async (
+      signal?: AbortSignal,
+      loadOptions?: { preserveActionError?: boolean },
+    ): Promise<boolean> => {
       const seq = ++loadSeqRef.current;
 
       if (!sessionId) {
@@ -160,7 +166,7 @@ export function useCheckoutSession(
         setStreamEvents([]);
         setError(null);
         setIsLoading(false);
-        return;
+        return false;
       }
 
       const preserveActionError = Boolean(loadOptions?.preserveActionError);
@@ -173,10 +179,12 @@ export function useCheckoutSession(
       }
 
       let shouldReloadForSnapshot = false;
+      let succeeded = false;
 
       try {
         const res = await client.getSession(sessionId, { signal });
         if (!signal?.aborted && seq === loadSeqRef.current) {
+          succeeded = true;
           const loaded = {
             state: res.session.currentState,
             revision: res.session.revision,
@@ -212,13 +220,26 @@ export function useCheckoutSession(
       }
 
       if (shouldReloadForSnapshot && !signal?.aborted) {
-        await loadSession(signal, loadOptions);
+        return loadSession(signal, loadOptions);
       }
+
+      return succeeded;
     },
     [client, sessionId],
   );
 
   useEffect(() => {
+    const controller = new AbortController();
+    void loadSession(controller.signal);
+
+    return () => {
+      controller.abort();
+    };
+  }, [loadSession]);
+
+  useEffect(() => {
+    void reconnectSeq;
+
     if (activeSessionIdRef.current !== sessionId) {
       activeSessionIdRef.current = sessionId;
       lastLoadedRef.current = null;
@@ -226,17 +247,16 @@ export function useCheckoutSession(
       pendingSnapshotRef.current = null;
       streamErrorRef.current = false;
       actionErrorRef.current = false;
+      connectionStateRef.current = 'closed';
+    }
+
+    if (!sessionId || !stream) {
+      connectionStateRef.current = 'closed';
+      setConnectionState('closed');
+      return;
     }
 
     const controller = new AbortController();
-    void loadSession(controller.signal);
-
-    if (!sessionId || !stream) {
-      setConnectionState('closed');
-      return () => {
-        controller.abort();
-      };
-    }
 
     const subscription = client.subscribeSession(sessionId, {
       signal: controller.signal,
@@ -244,6 +264,7 @@ export function useCheckoutSession(
         if (controller.signal.aborted) {
           return;
         }
+        connectionStateRef.current = state;
         setConnectionState(state);
         if (state === 'open' && streamErrorRef.current) {
           streamErrorRef.current = false;
@@ -300,7 +321,7 @@ export function useCheckoutSession(
       subscription.close();
       controller.abort();
     };
-  }, [client, sessionId, stream, loadSession]);
+  }, [client, sessionId, stream, loadSession, reconnectSeq]);
 
   const dispatchEvent = useCallback(
     async (
@@ -388,8 +409,15 @@ export function useCheckoutSession(
   );
 
   const refetch = useCallback(async () => {
-    await loadSession();
-  }, [loadSession]);
+    const ok = await loadSession();
+    if (ok && stream && sessionId && connectionStateRef.current === 'closed') {
+      setReconnectSeq((prev) => prev + 1);
+    }
+  }, [loadSession, sessionId, stream]);
+
+  const reconnect = useCallback(() => {
+    setReconnectSeq((prev) => prev + 1);
+  }, []);
 
   return {
     session,
@@ -406,5 +434,6 @@ export function useCheckoutSession(
     dispatchEvent,
     confirmPayment,
     refetch,
+    reconnect,
   };
 }

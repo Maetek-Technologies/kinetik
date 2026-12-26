@@ -938,4 +938,161 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(listSpy.mock.calls[2]?.[0]?.metadata).toBeUndefined();
     expect(listSpy.mock.calls[2]?.[0]?.excludeMetadata).toBeUndefined();
   });
+
+  it('auto-reopens a closed session stream after successful refetch() when driver regains access', async () => {
+    const { customerClient, operatorClient } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    await customerClient.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
+
+    const origSubscribe = operatorClient.subscribeSession.bind(operatorClient);
+    let firstHandlers: StreamSessionOptions | null = null;
+    const firstClose = vi.fn();
+    const subscribeSpy = vi
+      .spyOn(operatorClient, 'subscribeSession')
+      .mockImplementationOnce((_id, options) => {
+        firstHandlers = options;
+        return { close: firstClose, done: Promise.resolve() };
+      })
+      .mockImplementation((id, options) => origSubscribe(id, options));
+
+    const opWrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={operatorClient} tenantId={TENANT_ID}>
+        {children}
+      </KinetikProvider>
+    );
+
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper: opWrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      firstHandlers?.onStateChange?.('open');
+    });
+    expect(result.current.connectionState).toBe('open');
+
+    // Simulate 403/404 revocation closing the stream permanently
+    act(() => {
+      firstHandlers?.onError?.(
+        new KinetikClientError({ status: 403, code: 'FORBIDDEN', message: 'Access revoked' }),
+      );
+      firstHandlers?.onStateChange?.('closed');
+    });
+
+    expect(result.current.connectionState).toBe('closed');
+    expect(result.current.error?.message).toBe('Access revoked');
+
+    // Failed refetch() while still revoked must NOT reopen the closed stream
+    vi.spyOn(operatorClient, 'getSession').mockRejectedValueOnce(
+      new KinetikClientError({ status: 403, code: 'FORBIDDEN', message: 'Still revoked' }),
+    );
+    await act(async () => {
+      await result.current.refetch();
+    });
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.error?.message).toBe('Still revoked');
+
+    // Driver regains access and calls refetch() -> stream automatically reopens
+    await act(async () => {
+      await result.current.refetch();
+    });
+
+    await waitFor(() => {
+      expect(subscribeSpy).toHaveBeenCalledTimes(2);
+      expect(result.current.connectionState).toBe('open');
+    });
+    expect(result.current.error).toBeNull();
+
+    // Subsequent live events arrive on the reopened stream
+    await act(async () => {
+      await operatorClient.publishTelemetry(session.id, {
+        coordinates: DROPOFF,
+        etaSeconds: 45,
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.latestTelemetry?.data).toMatchObject({
+        coordinates: DROPOFF,
+        etaSeconds: 45,
+      });
+    });
+
+    // Calling refetch() while the stream is already open must not reopen it
+    await act(async () => {
+      await result.current.refetch();
+    });
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconnect() explicitly reopens the SSE stream cleanly without redundant getSession reload', async () => {
+    const { customerClient, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+
+    const closeFns: Array<ReturnType<typeof vi.fn>> = [];
+    const handlersList: StreamSessionOptions[] = [];
+    const subscribeSpy = vi
+      .spyOn(customerClient, 'subscribeSession')
+      .mockImplementation((_id, opts) => {
+        handlersList.push(opts);
+        const close = vi.fn();
+        closeFns.push(close);
+        return { close, done: Promise.resolve() };
+      });
+    const getSessionSpy = vi.spyOn(customerClient, 'getSession');
+
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      handlersList[0]?.onStateChange?.('open');
+    });
+    expect(result.current.connectionState).toBe('open');
+
+    // Explicit reconnect() closes old subscription and opens a new one without reloading session
+    act(() => {
+      result.current.reconnect();
+    });
+
+    expect(closeFns[0]).toHaveBeenCalledTimes(1);
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.isLoading).toBe(false);
+
+    act(() => {
+      handlersList[1]?.onStateChange?.('open');
+      handlersList[1]?.onEvent({
+        id: 'evt_after_reconnect',
+        type: 'session.telemetry',
+        tenantId: TENANT_ID,
+        sessionId: session.id,
+        timestamp: '2026-12-22T08:01:00Z',
+        data: { etaSeconds: 30 },
+      });
+    });
+
+    expect(result.current.connectionState).toBe('open');
+    expect(result.current.latestTelemetry?.id).toBe('evt_after_reconnect');
+  });
 });
