@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -57,7 +57,46 @@ describe('kinetik.config.json & init', () => {
     expect(KinetikConfigSchema.safeParse(loaded.config).success).toBe(true);
 
     const disk = JSON.parse(readFileSync(loaded.configPath, 'utf8')) as { namespace: string };
-    expect(disk.namespace).toBe('@maetek/kinetik');
+    expect(disk.namespace).toBe('@other-name');
+  });
+
+  it('infers namespace from package.json scope/name and falls back to @<name> without package.json', () => {
+    const scopedDir = makeTempDir();
+    writeFileSync(
+      path.join(scopedDir, 'package.json'),
+      JSON.stringify({ name: '@metroride/monorepo', private: true }),
+    );
+    const scopedInit = runInitCommand({ cwd: scopedDir, name: 'metroride-app' });
+    expect(scopedInit.ok).toBe(true);
+    if (scopedInit.ok) {
+      expect(scopedInit.config.namespace).toBe('@metroride');
+    }
+
+    const unscopedDir = makeTempDir();
+    writeFileSync(
+      path.join(unscopedDir, 'package.json'),
+      JSON.stringify({ name: 'cityhopper', private: true }),
+    );
+    const unscopedInit = runInitCommand({ cwd: unscopedDir, name: 'other-app' });
+    expect(unscopedInit.ok).toBe(true);
+    if (unscopedInit.ok) {
+      expect(unscopedInit.config.namespace).toBe('@cityhopper');
+    }
+
+    const noPkgDir = makeTempDir();
+    const noPkgInit = runInitCommand({ cwd: noPkgDir, name: 'acme-rides' });
+    expect(noPkgInit.ok).toBe(true);
+    if (noPkgInit.ok) {
+      expect(noPkgInit.config.namespace).toBe('@acme-rides');
+    }
+
+    const malformedPkgDir = makeTempDir();
+    writeFileSync(path.join(malformedPkgDir, 'package.json'), '{not-valid-json');
+    const malformedInit = runInitCommand({ cwd: malformedPkgDir, name: 'fallback-app' });
+    expect(malformedInit.ok).toBe(true);
+    if (malformedInit.ok) {
+      expect(malformedInit.config.namespace).toBe('@fallback-app');
+    }
   });
 
   it('loads and validates the monorepo root kinetik.config.json', () => {

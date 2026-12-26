@@ -3,7 +3,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { safeValidateScreenArchetype } from '@maetek/kinetik-ui/archetypes';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runGenerateScreenCommand, runTokensBuildCommand } from '../src';
+import {
+  runCli,
+  runGenerateScreenCommand,
+  runInitCommand,
+  runTokensBuildCommand,
+  runValidateCommand,
+} from '../src';
 
 const tempDirs: string[] = [];
 
@@ -89,5 +95,58 @@ describe('tokens build & generate screen', () => {
     if (!refused.ok) {
       expect(refused.error.code).toBe('FILE_EXISTS');
     }
+  });
+
+  it('writes archetypes to configured domain.screensDir when kinetik.config.json exists and validates them', async () => {
+    const dir = makeTempDir();
+    const initResult = runInitCommand({ cwd: dir, name: 'metroride' });
+    expect(initResult.ok).toBe(true);
+
+    const genResult = runGenerateScreenCommand({
+      cwd: dir,
+      name: 'ride_booking',
+      targets: ['web', 'mobile'],
+    });
+    expect(genResult.ok).toBe(true);
+    if (!genResult.ok) {
+      return;
+    }
+
+    const webArchetype = path.join(dir, 'config/screens/ride-booking.web.json');
+    const mobileArchetype = path.join(dir, 'config/screens/ride-booking.mobile.json');
+    expect(existsSync(webArchetype)).toBe(true);
+    expect(existsSync(mobileArchetype)).toBe(true);
+    expect(existsSync(path.join(dir, 'generated/screens/screens/ride-booking.web.json'))).toBe(
+      false,
+    );
+    expect(existsSync(path.join(dir, 'generated/screens/shared/ride-booking.logic.ts'))).toBe(true);
+    expect(existsSync(path.join(dir, 'generated/screens/web/RideBookingScreen.tsx'))).toBe(true);
+
+    const validated = runValidateCommand({ cwd: dir });
+    expect(validated.ok).toBe(true);
+    const screenResults = validated.results.filter((item) => item.kind === 'screen');
+    expect(screenResults).toHaveLength(2);
+    expect(screenResults.every((item) => item.valid)).toBe(true);
+
+    const stdoutChunks: string[] = [];
+    const exitCode = await runCli(
+      [
+        'generate',
+        'screen',
+        'fare_estimate',
+        '--targets',
+        'web',
+        '--screens-dir',
+        'custom/screens',
+        '--json',
+      ],
+      {
+        cwd: dir,
+        stdout: (chunk) => stdoutChunks.push(chunk),
+      },
+    );
+    expect(exitCode).toBe(0);
+    expect(existsSync(path.join(dir, 'custom/screens/fare-estimate.web.json'))).toBe(true);
+    expect(existsSync(path.join(dir, 'config/screens/fare-estimate.web.json'))).toBe(false);
   });
 });
