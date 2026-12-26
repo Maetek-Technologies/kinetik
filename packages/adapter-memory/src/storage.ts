@@ -11,12 +11,14 @@ import {
   type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
   type SessionCurrencyTotals,
   type SessionPage,
   type SessionSummaryBucket,
+  type SessionSummaryGroupBy,
   type SessionSummaryReport,
   type SessionTelemetrySnapshot,
   type StockLevel,
@@ -26,6 +28,7 @@ import {
   decodeKeysetCursor,
   encodeKeysetCursor,
   isReservationActive,
+  isValidSessionMetadataKey,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -61,6 +64,80 @@ function asFiniteNumber(value: unknown): number {
 
 function asNonNegativeFiniteNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+interface CompiledMetadataFilters {
+  includeEntries: Array<[string, string]>;
+  excludeEntries: Array<[string, string]>;
+}
+
+function compileMetadataFilters(options: ListSessionsOptions): CompiledMetadataFilters {
+  const includeEntries: Array<[string, string]> = [];
+  const excludeEntries: Array<[string, string]> = [];
+  let total = 0;
+
+  if (options.metadata !== undefined) {
+    for (const key of Object.keys(options.metadata)) {
+      if (!isValidSessionMetadataKey(key)) {
+        throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+      }
+      const value = options.metadata[key];
+      if (value === undefined) {
+        continue;
+      }
+      total += 1;
+      if (total > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+        throw new KinetikError(
+          'INVALID_QUERY',
+          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+        );
+      }
+      includeEntries.push([key, String(value)]);
+    }
+  }
+
+  if (options.excludeMetadata !== undefined) {
+    for (const key of Object.keys(options.excludeMetadata)) {
+      if (!isValidSessionMetadataKey(key)) {
+        throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+      }
+      const value = options.excludeMetadata[key];
+      if (value === undefined) {
+        continue;
+      }
+      total += 1;
+      if (total > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+        throw new KinetikError(
+          'INVALID_QUERY',
+          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+        );
+      }
+      excludeEntries.push([key, String(value)]);
+    }
+  }
+
+  return { includeEntries, excludeEntries };
+}
+
+function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummaryGroupBy): string {
+  switch (groupBy) {
+    case 'productId':
+      return session.productId;
+    case 'status':
+      return session.status;
+    case 'state':
+      return session.currentState;
+    case 'day': {
+      const parsedMs = Date.parse(session.createdAt);
+      return Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString().slice(0, 10) : 'unknown';
+    }
+    case 'operatorId':
+      return typeof session.operatorId === 'string' && session.operatorId.length > 0
+        ? session.operatorId
+        : typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+          ? session.context.operatorId
+          : 'unassigned';
+  }
 }
 
 function mergeLatestTelemetry(
@@ -421,6 +498,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private matchesSessionFilters(
     session: CheckoutSession,
     options: ListSessionsOptions,
+    metadataFilters: CompiledMetadataFilters,
     dueBeforeMs?: number,
   ): boolean {
     if (options.state !== undefined && session.currentState !== options.state) {
@@ -483,6 +561,35 @@ export class MemoryStorageAdapter implements StorageAdapter {
         return false;
       }
     }
+    if (metadataFilters.includeEntries.length > 0) {
+      const metadata = session.metadata;
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        return false;
+      }
+      for (const [key, expected] of metadataFilters.includeEntries) {
+        if (!Object.hasOwn(metadata, key)) {
+          return false;
+        }
+        const actual = metadata[key];
+        if (actual === undefined || actual === null || String(actual) !== expected) {
+          return false;
+        }
+      }
+    }
+    if (metadataFilters.excludeEntries.length > 0) {
+      const metadata = session.metadata;
+      if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+        for (const [key, excluded] of metadataFilters.excludeEntries) {
+          if (!Object.hasOwn(metadata, key)) {
+            continue;
+          }
+          const actual = metadata[key];
+          if (actual !== undefined && actual !== null && String(actual) === excluded) {
+            return false;
+          }
+        }
+      }
+    }
     return true;
   }
 
@@ -491,6 +598,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     options: ListSessionsOptions = {},
   ): Promise<SessionPage> {
     const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    const metadataFilters = compileMetadataFilters(options);
     if (options.dueTimeoutBefore !== undefined) {
       if (cursor !== undefined) {
         throw new KinetikError(
@@ -510,7 +618,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       sortBy === 'createdAt' ? session.createdAt : session.updatedAt;
     const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
-      if (!this.matchesSessionFilters(session, options)) {
+      if (!this.matchesSessionFilters(session, options, metadataFilters)) {
         return false;
       }
       if (cursor !== undefined && cursorMs !== undefined) {
@@ -547,6 +655,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     options: SummarizeSessionsOptions = {},
   ): Promise<SessionSummaryReport> {
+    const metadataFilters = compileMetadataFilters(options);
     const dueBeforeMs =
       options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
     const overall = createEmptySummaryBucket();
@@ -554,7 +663,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       options.groupBy !== undefined ? {} : undefined;
 
     for (const session of this.sessions.get(tenantId)?.values() ?? []) {
-      if (!this.matchesSessionFilters(session, options, dueBeforeMs)) {
+      if (!this.matchesSessionFilters(session, options, metadataFilters, dueBeforeMs)) {
         continue;
       }
       const paymentStatus =
@@ -597,15 +706,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       );
 
       if (groups !== undefined && options.groupBy !== undefined) {
-        const rawGroupKey =
-          options.groupBy === 'productId'
-            ? session.productId
-            : typeof session.operatorId === 'string' && session.operatorId.length > 0
-              ? session.operatorId
-              : typeof session.context.operatorId === 'string' &&
-                  session.context.operatorId.length > 0
-                ? session.context.operatorId
-                : 'unassigned';
+        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy);
         let groupBucket = groups[rawGroupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();
@@ -636,10 +737,11 @@ export class MemoryStorageAdapter implements StorageAdapter {
       return (await this.listSessionsPage(tenantId, options)).sessions;
     }
 
+    const metadataFilters = compileMetadataFilters(options);
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const dueBeforeMs = Date.parse(options.dueTimeoutBefore);
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) =>
-      this.matchesSessionFilters(session, options, dueBeforeMs),
+      this.matchesSessionFilters(session, options, metadataFilters, dueBeforeMs),
     );
 
     sessions.sort((a, b) => {

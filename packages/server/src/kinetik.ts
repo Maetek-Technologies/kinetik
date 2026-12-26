@@ -16,6 +16,7 @@ import {
   KinetikValidationError,
   KinetikWorkflowError,
   type ListSessionsOptions,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type PaymentIntentStatus,
   type PendingTransition,
   RESERVED_CONTEXT_KEYS,
@@ -23,6 +24,8 @@ import {
   type ReconciliationReport,
   type SaveDefinitionOptions,
   SavedAddressSchema,
+  type SessionMetadata,
+  SessionMetadataSchema,
   SessionPaymentStatusSchema,
   type SessionQuoteSummary,
   type SessionSortBy,
@@ -42,6 +45,7 @@ import {
   findReservedContextKeys,
   formatSlotSku,
   getAvailableTransitions,
+  isValidSessionMetadataKey,
   replaySessionPricing,
   transitionSession,
   validateAgainstJsonSchema,
@@ -232,6 +236,38 @@ function parseSessionFilterQuery(
   const operatorId = c.req.query('operatorId')?.trim() || undefined;
   const productId = c.req.query('productId')?.trim() || undefined;
 
+  const metadata: Record<string, string> = {};
+  const excludeMetadata: Record<string, string> = {};
+  let metadataFilterCount = 0;
+  const searchParams = new URL(c.req.url).searchParams;
+  searchParams.forEach((paramValue, paramName) => {
+    let target: Record<string, string>;
+    let key: string;
+    if (paramName.startsWith('metadata.')) {
+      target = metadata;
+      key = paramName.slice('metadata.'.length);
+    } else if (paramName.startsWith('excludeMetadata.')) {
+      target = excludeMetadata;
+      key = paramName.slice('excludeMetadata.'.length);
+    } else {
+      return;
+    }
+    if (!isValidSessionMetadataKey(key)) {
+      throw new HttpError(400, 'INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+    }
+    if (!Object.hasOwn(target, key)) {
+      metadataFilterCount += 1;
+      if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+        throw new HttpError(
+          400,
+          'INVALID_QUERY',
+          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+        );
+      }
+    }
+    target[key] = paramValue;
+  });
+
   return {
     ...(state !== undefined ? { state } : {}),
     ...(states !== undefined ? { states } : {}),
@@ -245,20 +281,33 @@ function parseSessionFilterQuery(
     ...(createdBefore !== undefined ? { createdBefore } : {}),
     ...(updatedAfter !== undefined ? { updatedAfter } : {}),
     ...(updatedBefore !== undefined ? { updatedBefore } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+    ...(Object.keys(excludeMetadata).length > 0 ? { excludeMetadata } : {}),
     ...(sortBy !== undefined ? { sortBy } : {}),
   };
 }
 
+const VALID_SESSION_REPORT_GROUP_BY: ReadonlySet<SessionSummaryGroupBy> = new Set([
+  'operatorId',
+  'productId',
+  'status',
+  'state',
+  'day',
+]);
+
 function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undefined {
   const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
-  if (groupByRaw !== undefined && groupByRaw !== 'operatorId' && groupByRaw !== 'productId') {
+  if (
+    groupByRaw !== undefined &&
+    !VALID_SESSION_REPORT_GROUP_BY.has(groupByRaw as SessionSummaryGroupBy)
+  ) {
     throw new HttpError(
       400,
       'INVALID_QUERY',
-      'Query parameter "groupBy" must be "operatorId" or "productId"',
+      'Query parameter "groupBy" must be "operatorId", "productId", "status", "state", or "day"',
     );
   }
-  return groupByRaw;
+  return groupByRaw as SessionSummaryGroupBy | undefined;
 }
 
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
@@ -2880,6 +2929,29 @@ export class Kinetik {
         );
       }
 
+      let metadata: SessionMetadata | undefined;
+      if (Object.hasOwn(body, 'metadata') && body.metadata !== undefined) {
+        if (!isBackOfficeRole(auth.role)) {
+          throw new HttpError(
+            403,
+            'FORBIDDEN',
+            'Only back-office roles (admin or system) may set session metadata',
+          );
+        }
+        const parsedMetadata = SessionMetadataSchema.safeParse(body.metadata);
+        if (!parsedMetadata.success) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', {
+            issues: parsedMetadata.error.issues.map((issue) => ({
+              path:
+                issue.path.length > 0 ? `metadata.${issue.path.map(String).join('.')}` : 'metadata',
+              message: issue.message,
+              code: issue.code,
+            })),
+          });
+        }
+        metadata = parsedMetadata.data;
+      }
+
       const nowIso = this.now();
       let productId = typeof body.productId === 'string' ? body.productId : undefined;
       let customerId = typeof body.customerId === 'string' ? body.customerId : undefined;
@@ -3018,6 +3090,7 @@ export class Kinetik {
         ...(quote ? { quoteSummary: toQuoteSummary(quote) } : {}),
         customerId,
         initialContext,
+        ...(metadata !== undefined ? { metadata } : {}),
         timestamp: nowIso,
       });
 

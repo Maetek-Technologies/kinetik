@@ -9,6 +9,7 @@ import {
   type PaymentAdapter,
   type PaymentCustomerRecord,
   PendingTransitionSchema,
+  SessionMetadataSchema,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   SessionTelemetrySnapshotSchema,
@@ -1914,5 +1915,54 @@ describe('checkout workflow state machine', () => {
         timestamp: readyTs,
       }),
     ).toMatchObject({ allowed: false, code: 'GUARD_FAILED' });
+  });
+
+  it('validates SessionMetadataSchema and persists valid metadata on createCheckoutSession', () => {
+    expect(SessionMetadataSchema.parse({ synthetic: true, batch: 3, tag: 'seed_1.v2-a' })).toEqual({
+      synthetic: true,
+      batch: 3,
+      tag: 'seed_1.v2-a',
+    });
+    expect(SessionMetadataSchema.safeParse({}).success).toBe(true);
+
+    // Rejects prototype pollution keys (including own __proto__ from JSON.parse)
+    const protoPayload = JSON.parse('{"__proto__": true}');
+    expect(SessionMetadataSchema.safeParse(protoPayload).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ constructor: 'x' }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ prototype: true }).success).toBe(false);
+
+    // Rejects invalid key characters / lengths and non-primitive or non-finite values
+    expect(SessionMetadataSchema.safeParse({ '': 'empty' }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ 'bad key': 'space' }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ bad$key: 'dollar' }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ ['k'.repeat(65)]: 'long' }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ nested: { a: 1 } }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ arr: [1] }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ nil: null }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ nan: Number.NaN }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse({ inf: Number.POSITIVE_INFINITY }).success).toBe(false);
+    expect(SessionMetadataSchema.safeParse(['not', 'an', 'object']).success).toBe(false);
+
+    const created = createCheckoutSession(linearRetailWorkflow, {
+      id: 'sess_meta_1',
+      productId: sneakerProduct.id,
+      metadata: { synthetic: true, batch: 3, tag: 'seed' },
+      timestamp: '2026-12-25T10:00:00.000Z',
+    });
+    expect(created.session.metadata).toEqual({ synthetic: true, batch: 3, tag: 'seed' });
+    expect(CheckoutSessionSchema.parse(created.session).metadata).toEqual({
+      synthetic: true,
+      batch: 3,
+      tag: 'seed',
+    });
+
+    expect(() =>
+      createCheckoutSession(linearRetailWorkflow, {
+        id: 'sess_meta_bad',
+        productId: sneakerProduct.id,
+        metadata: protoPayload,
+        timestamp: '2026-12-25T10:00:00.000Z',
+      }),
+    ).toThrow(KinetikValidationError);
   });
 });

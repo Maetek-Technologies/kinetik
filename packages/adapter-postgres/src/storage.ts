@@ -11,6 +11,7 @@ import {
   type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
@@ -25,6 +26,7 @@ import {
   type SummarizeSessionsOptions,
   decodeKeysetCursor,
   encodeKeysetCursor,
+  isValidSessionMetadataKey,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -946,6 +948,47 @@ export class PostgresStorageAdapter implements StorageAdapter {
       conditions.push(isNotNull(kinetikSessions.stateTimeoutAt));
       conditions.push(lte(kinetikSessions.stateTimeoutAt, new Date(options.dueTimeoutBefore)));
     }
+    let metadataFilterCount = 0;
+    if (options.metadata !== undefined) {
+      for (const key of Object.keys(options.metadata)) {
+        if (!isValidSessionMetadataKey(key)) {
+          throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+        }
+        const value = options.metadata[key];
+        if (value === undefined) {
+          continue;
+        }
+        metadataFilterCount += 1;
+        if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+          throw new KinetikError(
+            'INVALID_QUERY',
+            `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+          );
+        }
+        conditions.push(sql`${kinetikSessions.payload}->'metadata'->>${key} = ${String(value)}`);
+      }
+    }
+    if (options.excludeMetadata !== undefined) {
+      for (const key of Object.keys(options.excludeMetadata)) {
+        if (!isValidSessionMetadataKey(key)) {
+          throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+        }
+        const value = options.excludeMetadata[key];
+        if (value === undefined) {
+          continue;
+        }
+        metadataFilterCount += 1;
+        if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+          throw new KinetikError(
+            'INVALID_QUERY',
+            `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+          );
+        }
+        conditions.push(
+          sql`(${kinetikSessions.payload}->'metadata'->>${key}) IS DISTINCT FROM ${String(value)}`,
+        );
+      }
+    }
 
     return conditions;
   }
@@ -1022,9 +1065,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
     const groupKeySql =
       options.groupBy === 'productId'
         ? sql<string>`${kinetikSessions.productId}`
-        : options.groupBy === 'operatorId'
-          ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
-          : undefined;
+        : options.groupBy === 'status'
+          ? sql<string>`${kinetikSessions.status}`
+          : options.groupBy === 'state'
+            ? sql<string>`${kinetikSessions.currentState}`
+            : options.groupBy === 'day'
+              ? sql<string>`to_char((${kinetikSessions.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')`
+              : options.groupBy === 'operatorId'
+                ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
+                : undefined;
 
     const baseSelect = {
       status: kinetikSessions.status,

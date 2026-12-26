@@ -7,6 +7,8 @@ import {
   CheckoutWorkflowSchema,
   ClientTimestampSchema,
   RESERVED_CONTEXT_KEYS,
+  type SessionMetadata,
+  SessionMetadataSchema,
   type SessionQuoteSummary,
   type TransitionHistoryEntry,
   type WorkflowActor,
@@ -24,6 +26,7 @@ export interface CreateCheckoutSessionParams {
   quoteSummary?: SessionQuoteSummary;
   customerId?: string;
   initialContext?: Record<string, unknown>;
+  metadata?: SessionMetadata;
   timestamp: string;
 }
 
@@ -120,6 +123,22 @@ export function createCheckoutSession(
     ? computeStateTimeoutAt(params.timestamp, initialNode.timeout.afterSeconds)
     : null;
 
+  let validatedMetadata: SessionMetadata | undefined;
+  if (params.metadata !== undefined) {
+    const parsedMetadata = SessionMetadataSchema.safeParse(params.metadata);
+    if (!parsedMetadata.success) {
+      throw new KinetikValidationError(
+        'Invalid session metadata',
+        parsedMetadata.error.issues.map((issue) => ({
+          path: issue.path.length > 0 ? `metadata.${issue.path.map(String).join('.')}` : 'metadata',
+          message: issue.message,
+          code: issue.code,
+        })),
+      );
+    }
+    validatedMetadata = { ...parsedMetadata.data };
+  }
+
   const session: CheckoutSession = {
     id: params.id,
     tenantId: workflow.tenantId,
@@ -134,6 +153,7 @@ export function createCheckoutSession(
     stateEnteredAt: params.timestamp,
     stateTimeoutAt,
     context: params.initialContext ? { ...params.initialContext } : {},
+    ...(validatedMetadata !== undefined ? { metadata: validatedMetadata } : {}),
     history: [],
     processedIdempotencyKeys: [],
     createdAt: params.timestamp,

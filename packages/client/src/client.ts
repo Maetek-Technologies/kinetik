@@ -114,6 +114,20 @@ function appendSessionFilterParams(query: URLSearchParams, params?: ListSessions
   if (params.updatedBefore !== undefined) {
     query.set('updatedBefore', params.updatedBefore);
   }
+  if (params.metadata !== undefined) {
+    for (const [key, value] of Object.entries(params.metadata)) {
+      if (value !== undefined) {
+        query.set(`metadata.${key}`, String(value));
+      }
+    }
+  }
+  if (params.excludeMetadata !== undefined) {
+    for (const [key, value] of Object.entries(params.excludeMetadata)) {
+      if (value !== undefined) {
+        query.set(`excludeMetadata.${key}`, String(value));
+      }
+    }
+  }
   if (params.sortBy !== undefined) {
     query.set('sortBy', params.sortBy);
   }

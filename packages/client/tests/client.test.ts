@@ -1107,4 +1107,81 @@ describe('@maetek/kinetik-client', () => {
     expect(proxyStates).toContain('reconnecting');
     expect(proxyStates.at(-1)).toBe('closed');
   });
+
+  it('sends session metadata and serializes metadata/excludeMetadata filters and expanded groupBy', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    // Customer cannot set metadata
+    await expect(
+      customer.createSession({
+        productId: product.id,
+        metadata: { synthetic: true },
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // Admin creates a seeded ride with metadata
+    const qSynth = await admin.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const synth = await admin.createSession({
+      quoteId: qSynth.quote.id,
+      metadata: { synthetic: true, batch: 3, tag: 'seed' },
+    });
+    expect(synth.session.metadata).toEqual({ synthetic: true, batch: 3, tag: 'seed' });
+
+    // Customer creates a real ride with no metadata and completes it with a tip
+    const qReal = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const real = await customer.createSession({ quoteId: qReal.quote.id });
+    expect(real.session.metadata).toBeUndefined();
+    await customer.dispatchEvent(real.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operator.dispatchEvent(real.session.id, { event: 'CLAIM' });
+    await operator.dispatchEvent(real.session.id, {
+      event: 'COMPLETE',
+      payload: { actualDistanceMiles: 5, tipMinor: 150 },
+    });
+
+    const onlySynth = await admin.listSessions({ metadata: { synthetic: true, batch: 3 } });
+    expect(onlySynth.sessions.map((s) => s.id)).toEqual([synth.session.id]);
+
+    const onlyReal = await admin.listSessions({ excludeMetadata: { synthetic: true } });
+    expect(onlyReal.sessions.map((s) => s.id)).toEqual([real.session.id]);
+
+    const dayReport = await admin.admin.getSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+    });
+    expect(dayReport.count).toBe(1);
+    expect(dayReport.groupBy).toBe('day');
+    expect(dayReport.groups?.['2026-12-22']?.byCurrency.USD?.tipMinor).toBe(150);
+
+    const statusReport = await admin.admin.getSessionReport({ groupBy: 'status' });
+    expect(statusReport.groupBy).toBe('status');
+    expect(statusReport.groups?.active?.count).toBe(1);
+    expect(statusReport.groups?.completed?.count).toBe(1);
+
+    const opStateReport = await operator.getOperatorSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'state',
+    });
+    expect(opStateReport.groupBy).toBe('state');
+    expect(opStateReport.groups?.Done?.count).toBe(1);
+  });
 });

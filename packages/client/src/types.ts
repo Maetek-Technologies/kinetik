@@ -16,6 +16,7 @@ import type {
   RuleSet,
   SaveDefinitionOptions,
   SavedAddress,
+  SessionMetadataValue,
   SessionQuoteSummary,
   SessionReplayResult,
   SessionSummaryReport,
@@ -142,6 +143,8 @@ export interface CreateSessionRequest {
   /** Owner of the session. Ignored for customers, who always own the sessions they create. */
   customerId?: string;
   initialContext?: Record<string, unknown>;
+  /** Optional back-office-only primitive metadata tags. Rejected with 403 for customers and operators. */
+  metadata?: Record<string, SessionMetadataValue>;
 }
 
 export interface CreateSessionResponse {

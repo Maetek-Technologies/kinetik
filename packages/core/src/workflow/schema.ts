@@ -670,6 +670,65 @@ export const SessionQuoteSummarySchema = z.object({
 
 export type SessionQuoteSummary = z.infer<typeof SessionQuoteSummarySchema>;
 
+export const SESSION_METADATA_KEY_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
+
+export const FORBIDDEN_SESSION_METADATA_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+export const MAX_SESSION_METADATA_FILTER_ENTRIES = 20;
+
+export function isValidSessionMetadataKey(key: string): boolean {
+  return SESSION_METADATA_KEY_REGEX.test(key) && !FORBIDDEN_SESSION_METADATA_KEYS.has(key);
+}
+
+export const SessionMetadataValueSchema = z.union([z.string(), z.number().finite(), z.boolean()]);
+
+export type SessionMetadataValue = z.infer<typeof SessionMetadataValueSchema>;
+
+export const SessionMetadataSchema = z
+  .custom<Record<string, SessionMetadataValue>>(
+    (val) => {
+      if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+        return false;
+      }
+      const proto = Object.getPrototypeOf(val);
+      return proto === Object.prototype || proto === null;
+    },
+    { message: 'metadata must be a plain object' },
+  )
+  .superRefine((val, ctx) => {
+    for (const key of Object.keys(val)) {
+      if (FORBIDDEN_SESSION_METADATA_KEYS.has(key)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Metadata key "${key}" is forbidden`,
+        });
+      } else if (!SESSION_METADATA_KEY_REGEX.test(key)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Metadata key "${key}" must match ${SESSION_METADATA_KEY_REGEX.source}`,
+        });
+      }
+      const parsedVal = SessionMetadataValueSchema.safeParse(val[key]);
+      if (!parsedVal.success) {
+        for (const issue of parsedVal.error.issues) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key, ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    }
+  });
+
+export type SessionMetadata = Record<string, SessionMetadataValue>;
+
 export const CheckoutSessionSchema = z.object({
   id: z.string().min(1),
   tenantId: z.string().min(1),
@@ -695,6 +754,8 @@ export const CheckoutSessionSchema = z.object({
   /** Most recent operator/driver telemetry ping persisted for snapshot and reload hydration. */
   latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
   context: z.record(z.string(), z.unknown()),
+  /** Back-office-only primitive tags (e.g. `{ synthetic: true }`) for filtering and reporting. */
+  metadata: SessionMetadataSchema.optional(),
   history: z.array(TransitionHistoryEntrySchema),
   processedIdempotencyKeys: z.array(z.string()),
   createdAt: z.string().min(1),

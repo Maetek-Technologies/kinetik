@@ -8,6 +8,7 @@ import type { Product } from '../products/schema';
 import type {
   CheckoutSession,
   CheckoutWorkflow,
+  SessionMetadataValue,
   SessionTelemetrySnapshot,
 } from '../workflow/schema';
 
@@ -44,7 +45,7 @@ export interface ListProductsOptions {
 
 export type SessionSortBy = 'updatedAt' | 'createdAt';
 
-export type SessionSummaryGroupBy = 'operatorId' | 'productId';
+export type SessionSummaryGroupBy = 'operatorId' | 'productId' | 'status' | 'state' | 'day';
 
 export interface ListSessionsOptions {
   state?: string;
@@ -66,6 +67,10 @@ export interface ListSessionsOptions {
   updatedBefore?: string;
   /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
   dueTimeoutBefore?: string;
+  /** Match sessions whose `metadata[key]` equals `String(value)` for every entry. */
+  metadata?: Record<string, SessionMetadataValue>;
+  /** Exclude sessions whose `metadata[key]` equals `String(value)`. Missing `metadata` or missing keys match. */
+  excludeMetadata?: Record<string, SessionMetadataValue>;
   /** Keyset sort column. Default: `'updatedAt'`. */
   sortBy?: SessionSortBy;
   limit?: number;
@@ -112,7 +117,7 @@ export interface SessionSummaryBucket {
 
 export interface SessionSummaryReport extends SessionSummaryBucket {
   groupBy?: SessionSummaryGroupBy;
-  /** Present when `groupBy` is requested. Missing `operatorId` values are grouped under `'unassigned'`. */
+  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses UTC `YYYY-MM-DD`. */
   groups?: Record<string, SessionSummaryBucket>;
 }
 

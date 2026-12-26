@@ -1800,6 +1800,198 @@ function runStorageContractSuite(
       }
     });
 
+    it('filters by metadata/excludeMetadata and groups summaries by day, status, and state with UTC rollover', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+          ...overrides,
+        });
+
+        // No metadata (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_none', {
+            createdAt: '2026-12-25T18:00:00.000Z',
+            updatedAt: '2026-12-25T18:00:00.000Z',
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 1000,
+              capturedAmountMinor: 1000,
+              tipMinor: 100,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        // Metadata without `synthetic` key (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_other_key', {
+            createdAt: '2026-12-25T23:30:00-05:00', // UTC 2026-12-26T04:30:00Z
+            updatedAt: '2026-12-26T04:30:00.000Z',
+            metadata: { channel: 'web', batch: 3 },
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 2000,
+              capturedAmountMinor: 2000,
+              tipMinor: 250,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        // Metadata with synthetic: false (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_false', {
+            currentState: 'Cancelled',
+            createdAt: '2026-12-26T12:00:00.000Z',
+            updatedAt: '2026-12-26T12:00:00.000Z',
+            metadata: { synthetic: false, tag: 'prod' },
+            context: {
+              currency: 'EUR',
+              quotedTotalMinor: 1500,
+              capturedAmountMinor: 500,
+              refundedAmountMinor: 500,
+              paymentStatus: 'refunded',
+            },
+          }),
+        );
+        // Metadata with synthetic: true (seeded ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_synth_true', {
+            status: 'active',
+            currentState: 'InProgress',
+            createdAt: '2026-12-26T15:00:00.000Z',
+            updatedAt: '2026-12-26T15:00:00.000Z',
+            metadata: { synthetic: true, batch: 3, tag: 'seed' },
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 9999,
+              capturedAmountMinor: 9999,
+              tipMinor: 999,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+
+        // Include filter matches boolean, number, and string values identically via string coercion
+        const synthOnly = await adapter.listSessions('tnt_1', { metadata: { synthetic: true } });
+        expect(synthOnly.map((s) => s.id)).toEqual(['m_synth_true']);
+
+        const batch3 = await adapter.listSessions('tnt_1', { metadata: { batch: '3' } });
+        expect(batch3.map((s) => s.id).sort()).toEqual(['m_real_other_key', 'm_synth_true']);
+
+        const seedTag = await adapter.listSessions('tnt_1', {
+          metadata: { tag: 'seed', batch: 3 },
+        });
+        expect(seedTag.map((s) => s.id)).toEqual(['m_synth_true']);
+
+        // Exclude filter preserves missing metadata, missing key, and different value
+        const realOnly = await adapter.listSessions('tnt_1', {
+          excludeMetadata: { synthetic: true },
+        });
+        expect(realOnly.map((s) => s.id).sort()).toEqual([
+          'm_real_false',
+          'm_real_none',
+          'm_real_other_key',
+        ]);
+
+        // Combined include + exclude
+        const batch3Real = await adapter.listSessions('tnt_1', {
+          metadata: { batch: 3 },
+          excludeMetadata: { synthetic: true },
+        });
+        expect(batch3Real.map((s) => s.id)).toEqual(['m_real_other_key']);
+
+        // Summary with excludeMetadata excludes synthetic ride and matches UTC day rollover
+        const byDay = await adapter.summarizeSessions('tnt_1', {
+          excludeMetadata: { synthetic: true },
+          groupBy: 'day',
+        });
+        expect(byDay.count).toBe(3);
+        expect(byDay.groupBy).toBe('day');
+        expect(Object.keys(byDay.groups ?? {}).sort()).toEqual(['2026-12-25', '2026-12-26']);
+        expect(byDay.groups?.['2026-12-25']?.count).toBe(1);
+        expect(byDay.groups?.['2026-12-25']?.byCurrency.USD).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 1000,
+          tipMinor: 100,
+          netCapturedMinor: 1000,
+        });
+        expect(byDay.groups?.['2026-12-26']?.count).toBe(2);
+        expect(byDay.groups?.['2026-12-26']?.byCurrency.USD).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 2000,
+          tipMinor: 250,
+          netCapturedMinor: 2000,
+        });
+        expect(byDay.groups?.['2026-12-26']?.byCurrency.EUR).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 500,
+          refundedMinor: 500,
+          netCapturedMinor: 0,
+        });
+
+        // Summary with groupBy: 'status' and groupBy: 'state'
+        const byStatus = await adapter.summarizeSessions('tnt_1', { groupBy: 'status' });
+        expect(byStatus.groupBy).toBe('status');
+        expect(byStatus.groups?.completed?.count).toBe(3);
+        expect(byStatus.groups?.active?.count).toBe(1);
+        expect(byStatus.groups?.active?.byCurrency.USD?.tipMinor).toBe(999);
+
+        const byState = await adapter.summarizeSessions('tnt_1', { groupBy: 'state' });
+        expect(byState.groupBy).toBe('state');
+        expect(byState.groups?.Completed?.count).toBe(2);
+        expect(byState.groups?.Completed?.byCurrency.USD?.tipMinor).toBe(350);
+        expect(byState.groups?.Cancelled?.count).toBe(1);
+        expect(byState.groups?.InProgress?.count).toBe(1);
+
+        // Invalid metadata filter keys and > 20 entries throw INVALID_QUERY
+        const protoFilter = JSON.parse('{"__proto__": "true"}') as Record<string, string>;
+        await expect(
+          adapter.listSessions('tnt_1', { metadata: protoFilter }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        await expect(
+          adapter.summarizeSessions('tnt_1', { excludeMetadata: { constructor: 'x' } }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        await expect(
+          adapter.listSessions('tnt_1', { metadata: { "bad'key": '1' } }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        const tooManyInclude: Record<string, string> = {};
+        for (let i = 0; i < 11; i += 1) {
+          tooManyInclude[`k${i}`] = 'v';
+        }
+        const tooManyExclude: Record<string, string> = {};
+        for (let i = 0; i < 10; i += 1) {
+          tooManyExclude[`x${i}`] = 'v';
+        }
+        await expect(
+          adapter.listSessions('tnt_1', {
+            metadata: tooManyInclude,
+            excludeMetadata: tooManyExclude,
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('aggregates non-negative finite context.tipMinor in summarizeSessions and ignores negative or non-numeric values', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {
