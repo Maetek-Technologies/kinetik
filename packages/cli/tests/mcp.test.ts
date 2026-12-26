@@ -559,7 +559,28 @@ describe('kinetik mcp server', () => {
     expect(replayPayload.candidateComparison.initialQuote.deltaMinor).toBe(1000);
   });
 
-  it('omits full traces by default on kinetik_check_rule_invariants and includes them when includeTraces: true or scenario fails', () => {
+  it('omits full traces and lineItems by default on passing kinetik_check_rule_invariants scenarios while preserving rejections and supporting includeLineItems/includeTraces', () => {
+    const toolDef = MCP_TOOLS.find((t) => t.name === 'kinetik_check_rule_invariants');
+    expect(
+      (toolDef?.inputSchema.properties as Record<string, unknown>)?.includeLineItems,
+    ).toBeDefined();
+
+    const eligibilityRuleSet = {
+      ...sampleRuleSet,
+      rules: [
+        {
+          id: 'min_qty',
+          name: 'Minimum Quantity',
+          phase: 'eligibility',
+          priority: 1,
+          enabled: true,
+          conditions: { all: [{ fact: 'inputs.qty', operator: 'lt', value: 1 }] },
+          actions: [{ type: 'reject', code: 'MIN_QTY', message: 'Minimum quantity is 1' }],
+        },
+        ...sampleRuleSet.rules,
+      ],
+    };
+
     const defaultInvRes = handleMcpRequest({
       jsonrpc: '2.0',
       id: 40,
@@ -568,8 +589,11 @@ describe('kinetik mcp server', () => {
         name: 'kinetik_check_rule_invariants',
         arguments: {
           product: sampleProduct,
-          ruleSet: sampleRuleSet,
-          scenarios: [{ id: 'pass_1', cart: { inputs: { qty: 2 } }, expectEligible: true }],
+          ruleSet: eligibilityRuleSet,
+          scenarios: [
+            { id: 'pass_1', cart: { inputs: { qty: 2 } }, expectEligible: true },
+            { id: 'pass_rejected', cart: { inputs: { qty: 0 } }, expectEligible: false },
+          ],
         },
       },
     });
@@ -578,9 +602,25 @@ describe('kinetik mcp server', () => {
       results: Array<{ scenarioId: string; result: Record<string, unknown> }>;
     };
     expect(defaultInv.ok).toBe(true);
-    expect(defaultInv.results[0]?.result.trace).toBeUndefined();
+    const pass1 = defaultInv.results.find((r) => r.scenarioId === 'pass_1')?.result;
+    expect(pass1).toEqual({
+      eligible: true,
+      currency: 'USD',
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      lineItemCount: 1,
+    });
+    expect(pass1?.lineItems).toBeUndefined();
+    expect(pass1?.trace).toBeUndefined();
 
-    const withTracesInvRes = handleMcpRequest({
+    const passRejected = defaultInv.results.find((r) => r.scenarioId === 'pass_rejected')?.result;
+    expect(passRejected?.eligible).toBe(false);
+    expect(passRejected?.lineItems).toBeUndefined();
+    expect(passRejected?.trace).toBeUndefined();
+    expect(passRejected?.lineItemCount).toBe(0);
+    expect((passRejected?.rejections as Array<{ code: string }>)[0]?.code).toBe('MIN_QTY');
+
+    const withTracesOnlyRes = handleMcpRequest({
       jsonrpc: '2.0',
       id: 41,
       method: 'tools/call',
@@ -594,11 +634,34 @@ describe('kinetik mcp server', () => {
         },
       },
     });
-    const withTracesInv = parseToolText(withTracesInvRes).invariants as {
-      results: Array<{ scenarioId: string; result: { trace?: unknown[] } }>;
+    const withTracesOnly = parseToolText(withTracesOnlyRes).invariants as {
+      results: Array<{ scenarioId: string; result: Record<string, unknown> }>;
     };
-    expect(Array.isArray(withTracesInv.results[0]?.result.trace)).toBe(true);
-    expect(withTracesInv.results[0]?.result.trace?.length).toBeGreaterThan(0);
+    expect(Array.isArray(withTracesOnly.results[0]?.result.trace)).toBe(true);
+    expect((withTracesOnly.results[0]?.result.trace as unknown[]).length).toBeGreaterThan(0);
+    expect(withTracesOnly.results[0]?.result.lineItems).toBeUndefined();
+    expect(withTracesOnly.results[0]?.result.lineItemCount).toBe(1);
+
+    const withLineItemsOnlyRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 415,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          scenarios: [{ id: 'pass_1', cart: { inputs: { qty: 2 } }, expectEligible: true }],
+          includeLineItems: true,
+        },
+      },
+    });
+    const withLineItemsOnly = parseToolText(withLineItemsOnlyRes).invariants as {
+      results: Array<{ scenarioId: string; result: Record<string, unknown> }>;
+    };
+    expect(Array.isArray(withLineItemsOnly.results[0]?.result.lineItems)).toBe(true);
+    expect(withLineItemsOnly.results[0]?.result.lineItems as unknown[]).toHaveLength(1);
+    expect(withLineItemsOnly.results[0]?.result.trace).toBeUndefined();
 
     const mixedInvRes = handleMcpRequest({
       jsonrpc: '2.0',
@@ -619,14 +682,18 @@ describe('kinetik mcp server', () => {
     expect((mixedInvRes?.result as { isError?: boolean }).isError).toBe(true);
     const mixedInv = parseToolText(mixedInvRes).invariants as {
       ok: boolean;
-      results: Array<{ scenarioId: string; result: { trace?: unknown[] } }>;
+      results: Array<{ scenarioId: string; result: Record<string, unknown> }>;
     };
     expect(mixedInv.ok).toBe(false);
     const passEntry = mixedInv.results.find((r) => r.scenarioId === 'pass_scenario');
     const failEntry = mixedInv.results.find((r) => r.scenarioId === 'fail_scenario');
     expect(passEntry?.result.trace).toBeUndefined();
+    expect(passEntry?.result.lineItems).toBeUndefined();
+    expect(passEntry?.result.lineItemCount).toBe(1);
     expect(Array.isArray(failEntry?.result.trace)).toBe(true);
-    expect(failEntry?.result.trace?.length).toBeGreaterThan(0);
+    expect((failEntry?.result.trace as unknown[]).length).toBeGreaterThan(0);
+    expect(Array.isArray(failEntry?.result.lineItems)).toBe(true);
+    expect(failEntry?.result.lineItems as unknown[]).toHaveLength(1);
 
     // Workflow quote output also omits trace by default and includes it when includeTraces: true
     const wfDefault = handleMcpRequest({
@@ -1414,5 +1481,68 @@ describe('kinetik mcp server', () => {
     const traceKeys = Object.keys(guardFailWithTracesPayload);
     expect(traceKeys.indexOf('error')).toBeLessThan(traceKeys.indexOf('quote'));
     expect(traceKeys.indexOf('workflowRun')).toBeLessThan(traceKeys.indexOf('quote'));
+  });
+
+  it('preserves documented workflow graph error codes through kinetik_validate_domain', () => {
+    const invalidWorkflow = {
+      ...sampleWorkflow,
+      states: {
+        Open: {
+          ...sampleWorkflow.states.Open,
+          transitions: [
+            {
+              event: 'FINISH',
+              target: 'Done',
+              allowedActors: ['admin'],
+              payloadSchema: { type: 'object', properties: { amountMinor: { type: 'number' } } },
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'noshow', referenceState: 'MissingState' },
+                },
+                { type: 'REFUND_PAYMENT' },
+              ],
+            },
+          ],
+        },
+        Done: sampleWorkflow.states.Done,
+      },
+    };
+
+    const res = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 94,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_validate_domain',
+        arguments: {
+          kind: 'workflow',
+          document: invalidWorkflow,
+        },
+      },
+    });
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res) as {
+      valid: boolean;
+      issues: Array<{ code: string; path: string }>;
+    };
+    expect(payload.valid).toBe(false);
+    expect(payload.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[0].params.mode',
+        }),
+        expect.objectContaining({
+          code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+          path: 'states.Open.transitions[0].effects[0].params.referenceState',
+        }),
+        expect.objectContaining({
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          path: 'states.Open.transitions[0].payloadSchema.properties.amountMinor',
+        }),
+      ]),
+    );
+    expect(payload.issues.every((i) => i.code !== 'custom')).toBe(true);
   });
 });

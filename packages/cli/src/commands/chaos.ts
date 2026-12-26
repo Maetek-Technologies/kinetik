@@ -7,6 +7,7 @@ import {
 } from '@maetek/kinetik-adapter-memory';
 import {
   CartContextSchema,
+  type CheckoutSession,
   EnvironmentContextSchema,
   type PaymentIntentRecord,
   type QuoteResult,
@@ -87,6 +88,112 @@ const DEFAULT_CHAOS_FAULTS: MemoryPaymentFault[] = [
   { operation: 'createHold', mode: 'indeterminate_after', times: 1 },
   { operation: 'capture', mode: 'indeterminate_after', times: 1 },
 ];
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Verifies ledger integrity and total captured bounds across single- and multi-intent
+ * (hold + shortfall) chaos simulations.
+ */
+export function evaluateChaosPaymentInvariant(
+  session: CheckoutSession | null,
+  paymentIntents: readonly PaymentIntentRecord[],
+  operationLog: readonly MemoryPaymentOperationLogEntry[],
+): { singleChargePreserved: boolean; details: string[] } {
+  const capturedIntents = paymentIntents.filter((intent) => intent.status === 'captured');
+  const totalCapturedMinor = capturedIntents.reduce(
+    (sum, intent) => sum + intent.capturedAmountMinor,
+    0,
+  );
+
+  const ctx = session?.context ?? {};
+  const rawLedger = Array.isArray(ctx.paymentIntents) ? ctx.paymentIntents : [];
+  const ledgerEntries = rawLedger.filter(
+    (entry): entry is Record<string, unknown> =>
+      typeof entry === 'object' &&
+      entry !== null &&
+      !Array.isArray(entry) &&
+      typeof (entry as Record<string, unknown>).paymentIntentId === 'string',
+  );
+
+  const usedLedgerIndices = new Set<number>();
+  const orphanIntentIds: string[] = [];
+  const mismatchedAmountIntentIds: string[] = [];
+  for (const intent of capturedIntents) {
+    const matchIndex = ledgerEntries.findIndex(
+      (entry, idx) => !usedLedgerIndices.has(idx) && entry.paymentIntentId === intent.id,
+    );
+    if (matchIndex < 0) {
+      orphanIntentIds.push(intent.id);
+      continue;
+    }
+    usedLedgerIndices.add(matchIndex);
+    const ledgerCaptured = asFiniteNumber(ledgerEntries[matchIndex]?.capturedAmountMinor);
+    if (ledgerCaptured !== undefined && ledgerCaptured !== intent.capturedAmountMinor) {
+      mismatchedAmountIntentIds.push(intent.id);
+    }
+  }
+
+  const contextCapturedMinor = asFiniteNumber(ctx.capturedAmountMinor);
+  const contextCapturedMatches =
+    contextCapturedMinor === undefined || totalCapturedMinor === contextCapturedMinor;
+
+  const rawTipMinor = asFiniteNumber(ctx.tipMinor);
+  const tipMinor = rawTipMinor !== undefined && rawTipMinor > 0 ? rawTipMinor : 0;
+  const finalChargeMinor = asFiniteNumber(ctx.finalChargeMinor);
+  const finalTotalMinor = asFiniteNumber(ctx.finalTotalMinor);
+  const quotedTotalMinor = asFiniteNumber(ctx.quotedTotalMinor);
+  // `finalChargeMinor` already includes `tipMinor` in effect-executor.ts.
+  const expectedTotalDue =
+    finalChargeMinor !== undefined
+      ? finalChargeMinor
+      : finalTotalMinor !== undefined
+        ? finalTotalMinor + tipMinor
+        : quotedTotalMinor !== undefined
+          ? quotedTotalMinor + tipMinor
+          : undefined;
+  const withinExpectedTotal =
+    expectedTotalDue === undefined || totalCapturedMinor <= expectedTotalDue;
+
+  const singleChargePreserved =
+    orphanIntentIds.length === 0 &&
+    mismatchedAmountIntentIds.length === 0 &&
+    contextCapturedMatches &&
+    withinExpectedTotal;
+
+  const details = [
+    `Total payment intents created: ${paymentIntents.length}`,
+    `Captured intents: ${capturedIntents.length}`,
+    `Total captured minor: ${totalCapturedMinor}`,
+    ...(contextCapturedMinor !== undefined
+      ? [`Session captured minor: ${contextCapturedMinor}`]
+      : []),
+    ...(expectedTotalDue !== undefined ? [`Expected total due minor: ${expectedTotalDue}`] : []),
+    ...(orphanIntentIds.length > 0
+      ? [`Orphan captured intents missing from session ledger: ${orphanIntentIds.join(', ')}`]
+      : []),
+    ...(mismatchedAmountIntentIds.length > 0
+      ? [
+          `Captured amount mismatch between adapter and session ledger: ${mismatchedAmountIntentIds.join(', ')}`,
+        ]
+      : []),
+    ...(!contextCapturedMatches
+      ? [
+          `Captured total mismatch: adapter=${totalCapturedMinor}, session.context.capturedAmountMinor=${contextCapturedMinor}`,
+        ]
+      : []),
+    ...(!withinExpectedTotal
+      ? [
+          `Captured total exceeds expected total due: captured=${totalCapturedMinor}, expected=${expectedTotalDue}`,
+        ]
+      : []),
+    `Idempotent cache replays: ${operationLog.filter((entry) => entry.replayedFromCache).length}`,
+  ];
+
+  return { singleChargePreserved, details };
+}
 
 /**
  * Runs an end-to-end checkout workflow against an in-process `@maetek/kinetik-server`
@@ -286,7 +393,9 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
         }
 
         const intents = payments.listIntents(tenantId);
-        const capturedIntents = intents.filter((intent) => intent.status === 'captured');
+        const opLog = payments.getOperationLog();
+        const currentSession = await storage.getSessionById(tenantId, sessionId);
+        const invariants = evaluateChaosPaymentInvariant(currentSession, intents, opLog);
         return {
           ok: false,
           command: 'simulate',
@@ -296,11 +405,8 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
           retriesPerformed,
           faultsInjected,
           paymentIntents: intents,
-          operationLog: payments.getOperationLog(),
-          invariants: {
-            singleChargePreserved: capturedIntents.length <= 1,
-            details: [`Captured payment intents: ${capturedIntents.length}`],
-          },
+          operationLog: opLog,
+          invariants,
           error: {
             event: step.event,
             code: eventJson.error?.code,
@@ -317,16 +423,11 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
 
     const paymentIntents = payments.listIntents(tenantId);
     const operationLog = payments.getOperationLog();
-    const capturedIntents = paymentIntents.filter((intent) => intent.status === 'captured');
-    const singleChargePreserved = paymentIntents.length <= 1 && capturedIntents.length <= 1;
-    const details = [
-      `Total payment intents created: ${paymentIntents.length}`,
-      `Captured intents: ${capturedIntents.length}`,
-      `Idempotent cache replays: ${operationLog.filter((entry) => entry.replayedFromCache).length}`,
-    ];
+    const finalSession = await storage.getSessionById(tenantId, sessionId);
+    const invariants = evaluateChaosPaymentInvariant(finalSession, paymentIntents, operationLog);
 
     return {
-      ok: singleChargePreserved,
+      ok: invariants.singleChargePreserved,
       command: 'simulate',
       mode: 'chaos',
       quote,
@@ -335,7 +436,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
       faultsInjected,
       paymentIntents,
       operationLog,
-      invariants: { singleChargePreserved, details },
+      invariants,
     };
   } catch (error) {
     return {

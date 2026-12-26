@@ -148,6 +148,7 @@ export {
 
 // Checkout Workflow State Machine
 export {
+  AMBIGUOUS_REFUND_PAYLOAD_KEYS,
   type CheckoutSession,
   CheckoutSessionSchema,
   type CheckoutWorkflow,
@@ -251,8 +252,11 @@ export type {
   PaymentIntentStatus,
   PaymentWebhookEvent,
   PaymentWebhookRequest,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   RefundPaymentInput,
   ReleasePaymentHoldInput,
+  SaveSessionTelemetryOptions,
   SessionCurrencyTotals,
   SessionPage,
   SessionSortBy,
@@ -260,10 +264,16 @@ export type {
   SessionSummaryGroupBy,
   SessionSummaryReport,
   StorageAdapter,
+  StorageHealthResult,
   StoredQuote,
   SummarizeSessionsOptions,
 } from './adapters/contracts';
-export { mergeLatestTelemetry } from './adapters/helpers';
+export {
+  type SanitizeSessionTelemetryOptions,
+  isValidTimeZone,
+  mergeLatestTelemetry,
+  sanitizeSessionTelemetry,
+} from './adapters/helpers';
 export {
   type InventoryReservation,
   type ReservationStatus,

@@ -214,7 +214,7 @@ async function createCheckout(requiresAction = false, authorizeLabel?: string) {
     },
   });
   const { session } = await client.createSession({ quoteId: quote.id });
-  return { client, session, payments };
+  return { client, session, payments, storage };
 }
 
 describe('@maetek/kinetik-ui components', () => {
@@ -1187,5 +1187,99 @@ describe('@maetek/kinetik-ui components', () => {
     });
     expect(receivedPayloads).toEqual([{ event: 'CANCEL' }]);
     unmount();
+  });
+
+  it('CheckoutOrchestrator shows "Total" when payment is authorized and "Total charged" only after capture or refund', async () => {
+    const { client, session, storage } = await createCheckout();
+
+    await storage.saveSession('tnt_ui', {
+      ...session,
+      currentState: 'PreAuthHold',
+      context: {
+        ...session.context,
+        currency: 'USD',
+        paymentStatus: 'authorized',
+        finalChargeMinor: 1114,
+      },
+    });
+
+    const { rerender, unmount } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} />
+      </KinetikProvider>,
+    );
+
+    await waitFor(() => {
+      const finalChargeEl = document.querySelector('[data-kinetik-final-charge="true"]');
+      expect(finalChargeEl?.textContent).toBe('Total: $11.14');
+    });
+    expect(document.body.textContent).not.toContain('Total charged');
+
+    // Custom totalPrefix label when not yet captured
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} labels={{ totalPrefix: 'Estimated total' }} />
+      </KinetikProvider>,
+    );
+    expect(document.querySelector('[data-kinetik-final-charge="true"]')?.textContent).toBe(
+      'Estimated total: $11.14',
+    );
+    unmount();
+
+    // Captured payment shows "Total charged"
+    await storage.saveSession('tnt_ui', {
+      ...session,
+      currentState: 'PreAuthHold',
+      context: {
+        ...session.context,
+        currency: 'USD',
+        paymentStatus: 'captured',
+        finalChargeMinor: 1114,
+      },
+    });
+
+    const { rerender: rerenderCaptured, unmount: unmountCaptured } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} />
+      </KinetikProvider>,
+    );
+
+    await waitFor(() => {
+      const finalChargeEl = document.querySelector('[data-kinetik-final-charge="true"]');
+      expect(finalChargeEl?.textContent).toBe('Total charged: $11.14');
+    });
+
+    rerenderCaptured(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} labels={{ totalChargedPrefix: 'Paid' }} />
+      </KinetikProvider>,
+    );
+    expect(document.querySelector('[data-kinetik-final-charge="true"]')?.textContent).toBe(
+      'Paid: $11.14',
+    );
+    unmountCaptured();
+
+    // Refunded payment or positive capturedAmountMinor also uses "Total charged"
+    await storage.saveSession('tnt_ui', {
+      ...session,
+      currentState: 'PreAuthHold',
+      context: {
+        ...session.context,
+        currency: 'USD',
+        paymentStatus: 'refunded',
+        finalChargeMinor: 1114,
+      },
+    });
+    const { unmount: unmountRefunded } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} />
+      </KinetikProvider>,
+    );
+    await waitFor(() => {
+      expect(document.querySelector('[data-kinetik-final-charge="true"]')?.textContent).toBe(
+        'Total charged: $11.14',
+      );
+    });
+    unmountRefunded();
   });
 });

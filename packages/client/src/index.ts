@@ -35,6 +35,8 @@ export type {
   CustomerPage,
   ListCustomersOptions,
   ListSessionsOptions,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   SaveDefinitionOptions,
   SessionCurrencyTotals,
   SessionPage,
@@ -76,6 +78,8 @@ export type {
   ListSessionsResponse,
   ListWorkflowVersionsResponse,
   PendingPayment,
+  PublishDefinitionsRequest,
+  PublishDefinitionsResponse,
   PublishTelemetryRequest,
   PublishTelemetryResponse,
   ReconciliationResponse,
@@ -93,4 +97,5 @@ export type {
   StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
+  UpdateSessionMetadataRequest,
 } from './types';

@@ -14,7 +14,7 @@ import {
 } from '@maetek/kinetik-core';
 import { DEMO_TOKENS } from '@maetek/kinetik-example-rideshare';
 import { KinetikTargetProvider } from '@maetek/kinetik-ui';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { MobileSimulator } from './components/MobileSimulator';
 import { ProductBuilder } from './components/ProductBuilder';
 import { RuleSandbox } from './components/RuleSandbox';
@@ -28,7 +28,13 @@ import {
   cloneTemplateWorkspace,
   getStudioTemplate,
 } from './data/templates';
-import { type PublishConflictItem, detectPublishConflicts } from './utils/publish-diff';
+import {
+  type PublishConflictItem,
+  type RebaseArtifactPlan,
+  type StudioBaseSnapshot,
+  buildRebasePlan,
+  detectPublishConflicts,
+} from './utils/publish-diff';
 
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
 
@@ -45,6 +51,46 @@ interface StudioWorkspace {
   ruleSet: RuleSet;
   workflow: CheckoutWorkflow;
   templateId: StudioTemplateId | null;
+  baseWorkspace: StudioBaseSnapshot | null;
+}
+
+function cloneArtifact<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function cloneBaseSnapshot(snapshot: StudioBaseSnapshot): StudioBaseSnapshot {
+  return {
+    products: snapshot.products.map(cloneArtifact),
+    ruleSet: cloneArtifact(snapshot.ruleSet),
+    workflow: cloneArtifact(snapshot.workflow),
+  };
+}
+
+function rebaseItemKey(item: Pick<RebaseArtifactPlan, 'kind' | 'id'>): string {
+  return `${item.kind}:${item.id}`;
+}
+
+function parseOptionalBaseWorkspace(raw: unknown): StudioBaseSnapshot | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  try {
+    const candidate = raw as {
+      products?: unknown;
+      ruleSet?: unknown;
+      workflow?: unknown;
+    };
+    if (!Array.isArray(candidate.products) || candidate.products.length === 0) {
+      return null;
+    }
+    return cloneBaseSnapshot({
+      products: candidate.products.map((item) => validateProduct(item)),
+      ruleSet: validateRuleSet(candidate.ruleSet),
+      workflow: validateWorkflow(candidate.workflow),
+    });
+  } catch {
+    return null;
+  }
 }
 
 function cloneProductVariant(source: Product, existingProducts: Product[]): Product {
@@ -76,12 +122,18 @@ function defaultWorkspace(): StudioWorkspace {
     ruleSet: cloned.ruleSet,
     workflow: cloned.workflow,
     templateId: rideshare.id,
+    baseWorkspace: cloneBaseSnapshot({
+      products: [cloned.product],
+      ruleSet: cloned.ruleSet,
+      workflow: cloned.workflow,
+    }),
   };
 }
 
 function validateWorkspaceBundle(
   raw: unknown,
   templateId: StudioTemplateId | null = null,
+  baseWorkspace: StudioBaseSnapshot | null = null,
 ): StudioWorkspace {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error(
@@ -122,6 +174,7 @@ function validateWorkspaceBundle(
     ruleSet: validateRuleSet(bundle.ruleSet),
     workflow: validateWorkflow(bundle.workflow),
     templateId,
+    baseWorkspace,
   };
 }
 
@@ -179,6 +232,11 @@ function loadInitialWorkspace(): StudioWorkspace {
         ruleSet: cloned.ruleSet,
         workflow: cloned.workflow,
         templateId: matchedTemplate.id,
+        baseWorkspace: cloneBaseSnapshot({
+          products: [cloned.product],
+          ruleSet: cloned.ruleSet,
+          workflow: cloned.workflow,
+        }),
       };
     }
   } catch {
@@ -192,7 +250,11 @@ function loadInitialWorkspace(): StudioWorkspace {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<StudioWorkspace>;
         const tplId = getStudioTemplate(parsed.templateId ?? undefined)?.id ?? null;
-        return validateWorkspaceBundle(parsed, tplId);
+        return validateWorkspaceBundle(
+          parsed,
+          tplId,
+          parseOptionalBaseWorkspace(parsed.baseWorkspace),
+        );
       }
     }
   } catch {
@@ -247,6 +309,9 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [activeProductIndex, setActiveProductIndex] = useState<number>(initial.activeProductIndex);
   const [ruleSet, setRuleSet] = useState<RuleSet>(initial.ruleSet);
   const [workflow, setWorkflow] = useState<CheckoutWorkflow>(initial.workflow);
+  const [baseWorkspace, setBaseWorkspace] = useState<StudioBaseSnapshot | null>(
+    initial.baseWorkspace,
+  );
 
   const safeActiveIndex = activeProductIndex < products.length ? activeProductIndex : 0;
   const activeProduct = products[safeActiveIndex] as Product;
@@ -260,6 +325,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishConflict, setPublishConflict] = useState<string | null>(null);
   const [publishConflicts, setPublishConflicts] = useState<PublishConflictItem[]>([]);
+  const [manualChoices, setManualChoices] = useState<Record<string, 'local' | 'remote'>>({});
   const [confirmAction, setConfirmAction] = useState<'discard' | 'force' | null>(null);
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [copyFallbackJson, setCopyFallbackJson] = useState<string | null>(null);
@@ -267,9 +333,33 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [reloading, setReloading] = useState(false);
   const isBusy = publishing || reloading;
 
+  const rebasePlan = useMemo(() => {
+    if (publishConflicts.length === 0) return [];
+    const remoteProducts = publishConflicts
+      .filter((item) => item.kind === 'product')
+      .map((item) => item.remote as Product);
+    const remoteRuleSets = publishConflicts
+      .filter((item) => item.kind === 'ruleSet')
+      .map((item) => item.remote as RuleSet);
+    const remoteWorkflows = publishConflicts
+      .filter((item) => item.kind === 'workflow')
+      .map((item) => item.remote as CheckoutWorkflow);
+    return buildRebasePlan(
+      { products, ruleSet, workflow },
+      { products: remoteProducts, ruleSets: remoteRuleSets, workflows: remoteWorkflows },
+      baseWorkspace,
+      publishConflicts,
+    );
+  }, [products, ruleSet, workflow, baseWorkspace, publishConflicts]);
+
+  const hasUnresolvedManualChoices = rebasePlan.some(
+    (item) => item.resolution === 'manual_required' && !manualChoices[rebaseItemKey(item)],
+  );
+
   const clearConflictState = () => {
     setPublishConflict(null);
     setPublishConflicts([]);
+    setManualChoices({});
     setConfirmAction(null);
     setCopyStatus(null);
     setCopyFallbackJson(null);
@@ -286,13 +376,14 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             ruleSet,
             workflow,
             templateId,
+            baseWorkspace,
           }),
         );
       }
     } catch {
       // Ignore storage quota or restricted environments
     }
-  }, [products, safeActiveIndex, ruleSet, workflow, templateId]);
+  }, [products, safeActiveIndex, ruleSet, workflow, templateId, baseWorkspace]);
 
   const handleUpdateActiveProduct = (next: Product) => {
     setProducts((prev) => prev.map((item, idx) => (idx === safeActiveIndex ? next : item)));
@@ -330,6 +421,13 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setActiveProductIndex(0);
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
+    setBaseWorkspace(
+      cloneBaseSnapshot({
+        products: [next.product],
+        ruleSet: next.ruleSet,
+        workflow: next.workflow,
+      }),
+    );
     setPublishError(null);
     clearConflictState();
     setPublishStatus(`Loaded ${tpl.name} template (${tpl.product.slug}).`);
@@ -357,7 +455,13 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     const client = getClient();
     let savedProductsSnapshot = products;
     let savedRuleSetSnapshot = ruleSet;
+    const nextBaseSnapshot = baseWorkspace ? cloneBaseSnapshot(baseWorkspace) : null;
+    let savedAny = false;
+    const publishedLabels: string[] = [];
     try {
+      let remoteProductIds: Set<string> | null = null;
+      let remoteRuleSetIds: Set<string> | null = null;
+      let remoteWorkflowIds: Set<string> | null = null;
       if (!force) {
         const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
           client.admin.listProducts(),
@@ -381,6 +485,62 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           );
           return;
         }
+        remoteProductIds = new Set(remoteProducts.map((item) => item.id));
+        remoteRuleSetIds = new Set(remoteRuleSets.map((item) => item.id));
+        remoteWorkflowIds = new Set(remoteWorkflows.map((item) => item.id));
+      }
+
+      const atomicOptions = (
+        existsRemotely: boolean,
+        version: number,
+      ): SaveDefinitionRequestOptions =>
+        force ? { allowAutoIncrement: true } : { expectedVersion: existsRemotely ? version : null };
+
+      if (typeof client.admin.publishDefinitions === 'function') {
+        let shouldFallback = false;
+        try {
+          const published = await client.admin.publishDefinitions({
+            products: products.map((product) => ({
+              product,
+              options: atomicOptions(remoteProductIds?.has(product.id) ?? true, product.version),
+            })),
+            ruleSet: {
+              ruleSet,
+              options: atomicOptions(remoteRuleSetIds?.has(ruleSet.id) ?? true, ruleSet.version),
+            },
+            workflow: {
+              workflow,
+              options: atomicOptions(remoteWorkflowIds?.has(workflow.id) ?? true, workflow.version),
+            },
+          });
+          const nextProducts = published.products;
+          const savedRuleSet = published.ruleSet ?? ruleSet;
+          const savedWorkflow = published.workflow ?? workflow;
+          setProducts(nextProducts);
+          setRuleSet(savedRuleSet);
+          setWorkflow(savedWorkflow);
+          setBaseWorkspace(
+            cloneBaseSnapshot({
+              products: nextProducts,
+              ruleSet: savedRuleSet,
+              workflow: savedWorkflow,
+            }),
+          );
+          const productSummary = nextProducts.map((item) => item.slug).join(', ');
+          setPublishStatus(
+            `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
+          );
+          return;
+        } catch (err) {
+          if (err instanceof KinetikClientError && err.status === 404) {
+            shouldFallback = true;
+          } else {
+            throw err;
+          }
+        }
+        if (!shouldFallback) {
+          return;
+        }
       }
 
       const nextProducts = [...products];
@@ -396,6 +556,18 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
           );
           nextProducts[i] = savedProduct;
           savedProductsSnapshot = nextProducts;
+          savedAny = true;
+          publishedLabels.push(`Product (${savedProduct.slug} v${savedProduct.version})`);
+          if (nextBaseSnapshot) {
+            const baseIdx = nextBaseSnapshot.products.findIndex(
+              (item) => item.id === savedProduct.id,
+            );
+            if (baseIdx >= 0) {
+              nextBaseSnapshot.products[baseIdx] = cloneArtifact(savedProduct);
+            } else {
+              nextBaseSnapshot.products.push(cloneArtifact(savedProduct));
+            }
+          }
         } catch (err) {
           if (i > 0) {
             setProducts(nextProducts);
@@ -412,6 +584,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         force,
       );
       savedRuleSetSnapshot = savedRuleSet;
+      savedAny = true;
+      publishedLabels.push(`RuleSet (${savedRuleSet.id} v${savedRuleSet.version})`);
+      if (nextBaseSnapshot) {
+        nextBaseSnapshot.ruleSet = cloneArtifact(savedRuleSet);
+      }
       setRuleSet(savedRuleSet);
 
       const savedWorkflow = await saveWithOptimisticConcurrency(
@@ -420,18 +597,33 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         (opts) => client.admin.upsertWorkflow(workflow, opts),
         force,
       );
+      savedAny = true;
+      publishedLabels.push(`Workflow (${savedWorkflow.id} v${savedWorkflow.version})`);
       setWorkflow(savedWorkflow);
+      setBaseWorkspace(
+        cloneBaseSnapshot({
+          products: nextProducts,
+          ruleSet: savedRuleSet,
+          workflow: savedWorkflow,
+        }),
+      );
 
       const productSummary = nextProducts.map((item) => item.slug).join(', ');
       setPublishStatus(
         `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
+      const alreadyPublishedNote =
+        publishedLabels.length > 0 ? ` Already published: ${publishedLabels.join(', ')}.` : '';
+      if (savedAny && nextBaseSnapshot) {
+        setBaseWorkspace(nextBaseSnapshot);
+      }
       const isConflict =
         err instanceof PublishConflictError ||
         (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT');
       if (isConflict) {
         setConfirmAction(null);
+        setManualChoices({});
         try {
           const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
             client.admin.listProducts(),
@@ -450,9 +642,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         } catch {
           setPublishConflicts([]);
         }
-        setPublishConflict(err.message);
+        setPublishConflict(`${err.message}${alreadyPublishedNote}`);
       } else {
-        setPublishError(err instanceof Error ? err.message : String(err));
+        setPublishError(
+          `${err instanceof Error ? err.message : String(err)}${alreadyPublishedNote}`,
+        );
       }
     } finally {
       setPublishing(false);
@@ -462,42 +656,96 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const handlePublish = () => publishWorkspace(false);
 
   const handleRebaseOntoLatest = () => {
-    if (publishConflicts.length === 0) return;
+    if (rebasePlan.length === 0 || hasUnresolvedManualChoices) return;
 
-    const productVersions = new Map<string, number>();
-    let nextRuleSetVersion: number | null = null;
-    let nextWorkflowVersion: number | null = null;
-    const summaryParts: string[] = [];
+    const productResolutions = new Map<string, { choice: 'local' | 'remote'; remote: Product }>();
+    let ruleSetResolution: { choice: 'local' | 'remote'; remote: RuleSet } | null = null;
+    let workflowResolution: { choice: 'local' | 'remote'; remote: CheckoutWorkflow } | null = null;
+    const adoptedSummaries: string[] = [];
+    const keptSummaries: string[] = [];
 
-    for (const conflict of publishConflicts) {
-      if (conflict.kind === 'product') {
-        productVersions.set(conflict.id, conflict.remoteVersion);
-      } else if (conflict.kind === 'ruleSet') {
-        nextRuleSetVersion = conflict.remoteVersion;
-      } else if (conflict.kind === 'workflow') {
-        nextWorkflowVersion = conflict.remoteVersion;
+    for (const item of rebasePlan) {
+      const choice: 'local' | 'remote' =
+        item.resolution === 'auto_take_remote'
+          ? 'remote'
+          : item.resolution === 'auto_keep_local'
+            ? 'local'
+            : (manualChoices[rebaseItemKey(item)] as 'local' | 'remote');
+
+      if (choice === 'remote') {
+        adoptedSummaries.push(`${item.label} (${item.id} v${item.remote.version})`);
+      } else {
+        keptSummaries.push(`${item.label} (${item.id} → v${item.remote.version})`);
       }
-      summaryParts.push(`${conflict.label} (${conflict.id} → v${conflict.remoteVersion})`);
+
+      if (item.kind === 'product') {
+        productResolutions.set(item.id, { choice, remote: item.remote as Product });
+      } else if (item.kind === 'ruleSet') {
+        ruleSetResolution = { choice, remote: item.remote as RuleSet };
+      } else {
+        workflowResolution = { choice, remote: item.remote as CheckoutWorkflow };
+      }
     }
 
-    if (productVersions.size > 0) {
+    if (productResolutions.size > 0) {
       setProducts((prev) =>
         prev.map((item) => {
-          const remoteVersion = productVersions.get(item.id);
-          return remoteVersion !== undefined ? { ...item, version: remoteVersion } : item;
+          const resolution = productResolutions.get(item.id);
+          if (!resolution) return item;
+          return resolution.choice === 'remote'
+            ? cloneArtifact(resolution.remote)
+            : { ...item, version: resolution.remote.version };
         }),
       );
     }
-    if (nextRuleSetVersion !== null) {
-      setRuleSet((prev) => ({ ...prev, version: nextRuleSetVersion }));
+    if (ruleSetResolution) {
+      const nextRuleSetResolution = ruleSetResolution;
+      setRuleSet((prev) =>
+        nextRuleSetResolution.choice === 'remote'
+          ? cloneArtifact(nextRuleSetResolution.remote)
+          : { ...prev, version: nextRuleSetResolution.remote.version },
+      );
     }
-    if (nextWorkflowVersion !== null) {
-      setWorkflow((prev) => ({ ...prev, version: nextWorkflowVersion }));
+    if (workflowResolution) {
+      const nextWorkflowResolution = workflowResolution;
+      setWorkflow((prev) =>
+        nextWorkflowResolution.choice === 'remote'
+          ? cloneArtifact(nextWorkflowResolution.remote)
+          : { ...prev, version: nextWorkflowResolution.remote.version },
+      );
+    }
+
+    setBaseWorkspace((prev) => {
+      if (!prev) return null;
+      const nextBase = cloneBaseSnapshot(prev);
+      for (const [id, resolution] of productResolutions.entries()) {
+        const idx = nextBase.products.findIndex((item) => item.id === id);
+        if (idx >= 0) {
+          nextBase.products[idx] = cloneArtifact(resolution.remote);
+        } else {
+          nextBase.products.push(cloneArtifact(resolution.remote));
+        }
+      }
+      if (ruleSetResolution) {
+        nextBase.ruleSet = cloneArtifact(ruleSetResolution.remote);
+      }
+      if (workflowResolution) {
+        nextBase.workflow = cloneArtifact(workflowResolution.remote);
+      }
+      return nextBase;
+    });
+
+    const summaryParts: string[] = [];
+    if (adoptedSummaries.length > 0) {
+      summaryParts.push(`adopted server ${adoptedSummaries.join(', ')}`);
+    }
+    if (keptSummaries.length > 0) {
+      summaryParts.push(`kept local ${keptSummaries.join(', ')}`);
     }
 
     clearConflictState();
     setPublishStatus(
-      `Rebased local changes onto latest server versions: ${summaryParts.join(', ')}. Review and click Publish to Server.`,
+      `Rebased workspace (${summaryParts.join('; ')}). Review and click Publish to Server.`,
     );
   };
 
@@ -533,17 +781,19 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         client.admin.listWorkflows(),
       ]);
 
-      let matchedAnyProduct = false;
+      const matchedProductFlags: boolean[] = [];
       const nextProducts = products.map((current) => {
         const match =
           remoteProducts.find((item) => item.id === current.id) ??
           remoteProducts.find((item) => item.slug === current.slug);
         if (match) {
-          matchedAnyProduct = true;
+          matchedProductFlags.push(true);
           return match;
         }
+        matchedProductFlags.push(false);
         return current;
       });
+      const matchedAnyProduct = matchedProductFlags.some(Boolean);
       const remoteRuleSet = ruleSets.find((item) => item.id === ruleSet.id);
       const remoteWorkflow = workflows.find((item) => item.id === workflow.id);
 
@@ -559,6 +809,38 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       if (matchedAnyProduct) setProducts(nextProducts);
       if (remoteRuleSet) setRuleSet(remoteRuleSet);
       if (remoteWorkflow) setWorkflow(remoteWorkflow);
+
+      if (matchedProductFlags.every(Boolean) && remoteRuleSet && remoteWorkflow) {
+        setBaseWorkspace(
+          cloneBaseSnapshot({
+            products: nextProducts,
+            ruleSet: remoteRuleSet,
+            workflow: remoteWorkflow,
+          }),
+        );
+      } else {
+        setBaseWorkspace((prev) => {
+          if (!prev) return null;
+          const nextBase = cloneBaseSnapshot(prev);
+          for (let i = 0; i < nextProducts.length; i += 1) {
+            if (!matchedProductFlags[i]) continue;
+            const reloadedProduct = nextProducts[i] as Product;
+            const idx = nextBase.products.findIndex((item) => item.id === reloadedProduct.id);
+            if (idx >= 0) {
+              nextBase.products[idx] = cloneArtifact(reloadedProduct);
+            } else {
+              nextBase.products.push(cloneArtifact(reloadedProduct));
+            }
+          }
+          if (remoteRuleSet) {
+            nextBase.ruleSet = cloneArtifact(remoteRuleSet);
+          }
+          if (remoteWorkflow) {
+            nextBase.workflow = cloneArtifact(remoteWorkflow);
+          }
+          return nextBase;
+        });
+      }
 
       clearConflictState();
       const productSummary = nextProducts
@@ -581,12 +863,13 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setPublishStatus(null);
     try {
       const parsed = JSON.parse(importText) as unknown;
-      const loaded = validateWorkspaceBundle(parsed, null);
+      const loaded = validateWorkspaceBundle(parsed, null, null);
       setTemplateId(null);
       setProducts(loaded.products);
       setActiveProductIndex(loaded.activeProductIndex);
       setRuleSet(loaded.ruleSet);
       setWorkflow(loaded.workflow);
+      setBaseWorkspace(null);
       setShowImport(false);
       setImportText('');
       const importedSummary = loaded.products.map((item) => item.slug).join(', ');
@@ -625,6 +908,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setActiveProductIndex(next.activeProductIndex);
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
+    setBaseWorkspace(next.baseWorkspace);
     setPublishError(null);
     clearConflictState();
     setPublishStatus('Reset workspace to MetroRide defaults.');
@@ -783,42 +1067,97 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                 <strong>Publish conflict:</strong> {publishConflict}
               </div>
 
-              {publishConflicts.length > 0 ? (
+              {rebasePlan.length > 0 ? (
                 <ul className="conflict-list">
-                  {publishConflicts.map((item) => (
-                    <li
-                      key={`${item.kind}-${item.id}`}
-                      className="conflict-item"
-                      data-testid={`conflict-item-${item.kind}-${item.id}`}
-                    >
-                      <div className="conflict-item-header">
-                        <strong>{item.label}:</strong> <code>{item.id}</code>{' '}
-                        <span className="muted">
-                          (local v{item.localVersion} vs remote v{item.remoteVersion})
-                        </span>
-                      </div>
-                      {item.diffLines.length > 0 ? (
-                        <ul className="conflict-diff-list">
-                          {item.diffLines.map((line) => (
-                            <li key={line}>{line}</li>
-                          ))}
-                        </ul>
-                      ) : null}
-                      <details className="conflict-json-details">
-                        <summary>Compare JSON ({item.id})</summary>
-                        <div className="conflict-json-grid">
-                          <div>
-                            <span className="meta-label">Local (v{item.localVersion})</span>
-                            <pre>{JSON.stringify(item.local, null, 2)}</pre>
-                          </div>
-                          <div>
-                            <span className="meta-label">Remote (v{item.remoteVersion})</span>
-                            <pre>{JSON.stringify(item.remote, null, 2)}</pre>
-                          </div>
+                  {rebasePlan.map((item) => {
+                    const itemKey = rebaseItemKey(item);
+                    const selectedChoice = manualChoices[itemKey];
+                    return (
+                      <li
+                        key={`${item.kind}-${item.id}`}
+                        className="conflict-item"
+                        data-testid={`conflict-item-${item.kind}-${item.id}`}
+                      >
+                        <div className="conflict-item-header">
+                          <strong>{item.label}:</strong> <code>{item.id}</code>{' '}
+                          <span className="muted">
+                            (local v{item.local.version} vs remote v{item.remote.version})
+                          </span>
                         </div>
-                      </details>
-                    </li>
-                  ))}
+                        {item.resolution === 'auto_take_remote' ? (
+                          <p
+                            className="conflict-resolution-note auto-take"
+                            data-testid={`rebase-resolution-${item.kind}-${item.id}`}
+                          >
+                            Unchanged locally — will adopt server v{item.remote.version}
+                          </p>
+                        ) : item.resolution === 'auto_keep_local' ? (
+                          <p
+                            className="conflict-resolution-note auto-keep"
+                            data-testid={`rebase-resolution-${item.kind}-${item.id}`}
+                          >
+                            Changed locally only — will keep local changes on server v
+                            {item.remote.version}
+                          </p>
+                        ) : (
+                          <fieldset
+                            className="conflict-choice-group"
+                            data-testid={`rebase-choice-${item.kind}-${item.id}`}
+                          >
+                            <legend>
+                              {baseWorkspace === null
+                                ? 'No local baseline available — choose which version to keep:'
+                                : 'Both local and server changed — choose which version to keep:'}
+                            </legend>
+                            <label className="inline-check">
+                              <input
+                                type="radio"
+                                name={`rebase-choice-${itemKey}`}
+                                value="local"
+                                checked={selectedChoice === 'local'}
+                                onChange={() =>
+                                  setManualChoices((prev) => ({ ...prev, [itemKey]: 'local' }))
+                                }
+                              />
+                              <span>Keep My Version (overwrite server v{item.remote.version})</span>
+                            </label>
+                            <label className="inline-check">
+                              <input
+                                type="radio"
+                                name={`rebase-choice-${itemKey}`}
+                                value="remote"
+                                checked={selectedChoice === 'remote'}
+                                onChange={() =>
+                                  setManualChoices((prev) => ({ ...prev, [itemKey]: 'remote' }))
+                                }
+                              />
+                              <span>Take Server Version (v{item.remote.version})</span>
+                            </label>
+                          </fieldset>
+                        )}
+                        {item.diffLines.length > 0 ? (
+                          <ul className="conflict-diff-list">
+                            {item.diffLines.map((line) => (
+                              <li key={line}>{line}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        <details className="conflict-json-details">
+                          <summary>Compare JSON ({item.id})</summary>
+                          <div className="conflict-json-grid">
+                            <div>
+                              <span className="meta-label">Local (v{item.local.version})</span>
+                              <pre>{JSON.stringify(item.local, null, 2)}</pre>
+                            </div>
+                            <div>
+                              <span className="meta-label">Remote (v{item.remote.version})</span>
+                              <pre>{JSON.stringify(item.remote, null, 2)}</pre>
+                            </div>
+                          </div>
+                        </details>
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : null}
 
@@ -826,7 +1165,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                 <button
                   type="button"
                   className="primary"
-                  disabled={isBusy || publishConflicts.length === 0}
+                  disabled={isBusy || publishConflicts.length === 0 || hasUnresolvedManualChoices}
                   onClick={handleRebaseOntoLatest}
                 >
                   Rebase My Changes onto Latest Versions

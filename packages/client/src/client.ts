@@ -1,10 +1,13 @@
 import type {
+  CheckoutSession,
   CheckoutWorkflow,
   Customer,
   ListCustomersOptions,
   ListSessionsOptions,
   PricingAuditRecord,
   Product,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   ReconciliationOptions,
   ReconciliationReport,
   RuleSet,
@@ -57,6 +60,7 @@ import type {
   StreamTenantEventsOptions,
   SweepResponse,
   UpdateCustomerMeRequest,
+  UpdateSessionMetadataRequest,
 } from './types';
 
 const CONFIRM_ATTEMPTS = 6;
@@ -145,6 +149,9 @@ function buildSessionReportPath(basePath: string, options?: SummarizeSessionsOpt
   if (options?.groupBy !== undefined) {
     query.set('groupBy', options.groupBy);
   }
+  if (options?.timeZone !== undefined) {
+    query.set('timeZone', options.timeZone);
+  }
   const qs = query.toString();
   return `${basePath}${qs ? `?${qs}` : ''}`;
 }
@@ -184,6 +191,10 @@ export interface KinetikAdminClient {
     version: number,
     options?: RequestOptions,
   ): Promise<CheckoutWorkflow>;
+  publishDefinitions(
+    input: PublishDefinitionsInput,
+    options?: RequestOptions,
+  ): Promise<PublishDefinitionsResult>;
   listStock(options?: RequestOptions): Promise<StockLevel[]>;
   getStock(sku: string, options?: RequestOptions): Promise<StockLevel>;
   /** Replaces the on-hand count, e.g. after a stocktake. Use adjustStock for deliveries. */
@@ -231,6 +242,11 @@ export interface KinetikAdminClient {
     input?: ReplaySessionRequest,
     options?: RequestOptions,
   ): Promise<SessionReplayResult>;
+  updateSessionMetadata(
+    sessionId: string,
+    input: UpdateSessionMetadataRequest,
+    options?: RequestOptions,
+  ): Promise<CheckoutSession>;
 }
 
 export class KinetikClient {
@@ -330,6 +346,12 @@ export class KinetikClient {
           { options },
         );
         return res.workflow;
+      },
+      publishDefinitions: async (input, options) => {
+        return this.request<PublishDefinitionsResult>('POST', '/v1/admin/definitions/publish', {
+          body: input,
+          options,
+        });
       },
       listStock: async (options) => {
         const res = await this.request<{ stock: StockLevel[] }>('GET', '/v1/admin/inventory', {
@@ -480,6 +502,17 @@ export class KinetikClient {
           },
         );
         return res.replay;
+      },
+      updateSessionMetadata: async (sessionId, input, options) => {
+        const res = await this.request<{ session: CheckoutSession }>(
+          'PATCH',
+          `/v1/admin/sessions/${encodeURIComponent(sessionId)}/metadata`,
+          {
+            body: input,
+            options,
+          },
+        );
+        return res.session;
       },
     };
   }

@@ -1,6 +1,7 @@
 import { KINETIK_TOKENS, type KinetikUiTarget } from '@maetek/kinetik-tokens';
 import { type ReactNode, useState } from 'react';
 import { useKinetikTarget } from '../target-provider';
+import { KINETIK_SECONDARY_BUTTON_STYLE } from './styles';
 
 export interface KinetikPageProps {
   title: string;
@@ -73,6 +74,7 @@ export function KinetikPage({
                 data-kinetik-action="toggle-sidebar"
                 onClick={() => setSidebarOpen((open) => !open)}
                 style={{
+                  ...KINETIK_SECONDARY_BUTTON_STYLE,
                   minHeight: preset.controlMinHeight,
                   padding: `0 ${KINETIK_TOKENS.spacing.sm}`,
                   borderColor: 'var(--kinetik-color-brand-primary)',

@@ -300,7 +300,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_check_rule_invariants',
     description:
-      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios. Supports `productPath`, `ruleSetPath`, and `scenariosPath`. Omits full traces on passing scenarios by default unless `includeTraces: true`.',
+      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios. Supports `productPath`, `ruleSetPath`, and `scenariosPath`. Omits full traces and lineItems on passing scenarios by default unless `includeTraces: true` / `includeLineItems: true`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -328,6 +328,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           default: false,
           description:
             'Include full per-rule pricing traces on passing scenarios (default: false; failed scenarios always retain trace).',
+        },
+        includeLineItems: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include full lineItems on passing scenarios (default: false; passing scenarios return lineItemCount instead, while failed scenarios always retain full lineItems).',
         },
       },
     },
@@ -523,6 +529,7 @@ const CheckRuleInvariantsArgsSchema = z.object({
   scenariosPath: z.string().min(1).optional(),
   options: z.record(z.string(), z.unknown()).optional(),
   includeTraces: z.boolean().optional(),
+  includeLineItems: z.boolean().optional(),
 });
 
 const LiveListSessionsArgsSchema = z
@@ -876,13 +883,14 @@ function callDesignTimeTool(
           loadJsonOrPath(parsed.data.scenarios, parsed.data.scenariosPath, 'scenarios', cwd),
         );
         const includeTraces = parsed.data.includeTraces === true;
+        const includeLineItems = parsed.data.includeLineItems === true;
         const result = runInvariantsInProcess({
           product,
           ruleSet,
           scenarios,
           options: parsed.data.options,
         });
-        if (!includeTraces && result.invariants) {
+        if ((!includeTraces || !includeLineItems) && result.invariants) {
           const failedIds = new Set<string>();
           for (const violation of result.invariants.violations) {
             failedIds.add(violation.scenarioId);
@@ -895,14 +903,38 @@ function callDesignTimeTool(
               failedIds.add(higherId);
             }
           }
-          const compactResults = result.invariants.results.map((entry) =>
-            failedIds.has(entry.scenarioId)
-              ? entry
-              : {
-                  ...entry,
-                  result: omitQuoteTrace(entry.result),
+          const compactResults = result.invariants.results.map((entry) => {
+            if (failedIds.has(entry.scenarioId)) {
+              return entry;
+            }
+            if (!includeLineItems) {
+              const {
+                eligible,
+                currency,
+                subtotalMinor,
+                totalMinor,
+                lineItems,
+                rejections,
+                trace,
+              } = entry.result;
+              return {
+                ...entry,
+                result: {
+                  eligible,
+                  currency,
+                  subtotalMinor,
+                  totalMinor,
+                  lineItemCount: lineItems.length,
+                  ...(rejections.length > 0 ? { rejections } : {}),
+                  ...(includeTraces ? { trace } : {}),
                 },
-          );
+              };
+            }
+            return {
+              ...entry,
+              result: omitQuoteTrace(entry.result),
+            };
+          });
           return toolTextResult(
             {
               ...result,

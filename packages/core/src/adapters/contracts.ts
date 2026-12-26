@@ -85,6 +85,8 @@ export interface SessionPage {
 export interface SummarizeSessionsOptions
   extends Omit<ListSessionsOptions, 'limit' | 'cursor' | 'sortBy'> {
   groupBy?: SessionSummaryGroupBy;
+  /** Optional IANA time zone (e.g. `'America/Los_Angeles'`) used when `groupBy === 'day'`. Defaults to `'UTC'`. */
+  timeZone?: string;
 }
 
 export interface SessionCurrencyTotals {
@@ -117,7 +119,7 @@ export interface SessionSummaryBucket {
 
 export interface SessionSummaryReport extends SessionSummaryBucket {
   groupBy?: SessionSummaryGroupBy;
-  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses UTC `YYYY-MM-DD`. */
+  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses `YYYY-MM-DD` in `options.timeZone` (default `'UTC'`). */
   groups?: Record<string, SessionSummaryBucket>;
 }
 
@@ -157,7 +159,48 @@ export interface CompareAndSaveSessionOptions {
   };
 }
 
+export interface SaveSessionTelemetryOptions {
+  /**
+   * When `true` (default), operator telemetry is only persisted if the session is currently
+   * assigned to `telemetry.data.actorId`. When `false` (used in `tenant_wide` mode), unassigned
+   * sessions also accept operator telemetry while sessions assigned to a different operator are
+   * still rejected.
+   */
+  requireAssignedOperator?: boolean;
+}
+
+export interface StorageHealthResult {
+  ok: boolean;
+  missingTables?: string[];
+  message?: string;
+}
+
+export interface PublishDefinitionsInput {
+  products?: Array<{ product: Product; options?: SaveDefinitionOptions }>;
+  ruleSet?: { ruleSet: RuleSet; options?: SaveDefinitionOptions };
+  workflow?: { workflow: CheckoutWorkflow; options?: SaveDefinitionOptions };
+}
+
+export interface PublishDefinitionsResult {
+  products: Product[];
+  ruleSet?: RuleSet;
+  workflow?: CheckoutWorkflow;
+}
+
 export interface StorageAdapter {
+  /** Verifies storage connectivity and required schema objects when supported by the adapter. */
+  checkHealth?(): Promise<StorageHealthResult>;
+
+  /**
+   * Atomically saves any combination of products, a ruleset, and a workflow for a tenant.
+   * If any artifact fails validation, slug uniqueness, or optimistic concurrency checks, no
+   * partial writes may remain.
+   */
+  publishDefinitions?(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult>;
+
   saveProduct(
     tenantId: string,
     product: Product,
@@ -228,13 +271,22 @@ export interface StorageAdapter {
   /**
    * Optional out-of-band persistence for the session's latest telemetry snapshot without bumping
    * `session.revision` or interfering with `pendingTransition` leases. Must be a no-op if the
-   * session does not exist in `tenantId`.
+   * session does not exist in `tenantId`, or if `telemetry.data.actorRole === 'operator'` and
+   * `telemetry.data.actorId` does not match the session's currently assigned operator (unless
+   * `options.requireAssignedOperator === false`, in which case unassigned sessions are also
+   * permitted).
    */
   saveSessionTelemetry?(
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
+    options?: SaveSessionTelemetryOptions,
   ): Promise<void>;
+  /**
+   * Optional out-of-band removal of the session's latest telemetry snapshot (e.g. when an
+   * operator is unassigned or reassigned) without bumping `session.revision`.
+   */
+  clearSessionTelemetry?(tenantId: string, sessionId: string): Promise<void>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
   /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(${sortBy} DESC, id DESC)`. */

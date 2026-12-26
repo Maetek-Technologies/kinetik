@@ -11,6 +11,8 @@ import type {
   PaymentIntentStatus,
   PricingAuditRecord,
   Product,
+  PublishDefinitionsInput,
+  PublishDefinitionsResult,
   QuoteResult,
   ReconciliationReport,
   RuleSet,
@@ -45,6 +47,9 @@ export interface RequestOptions {
 }
 
 export interface SaveDefinitionRequestOptions extends RequestOptions, SaveDefinitionOptions {}
+
+export type PublishDefinitionsRequest = PublishDefinitionsInput;
+export type PublishDefinitionsResponse = PublishDefinitionsResult;
 
 export interface ExecutedEffectSummary {
   type: WorkflowEffectType;
@@ -145,6 +150,11 @@ export interface CreateSessionRequest {
   initialContext?: Record<string, unknown>;
   /** Optional back-office-writable primitive metadata tags (visible on session reads/snapshots; rejected with 403 for customers and operators). Do not store secrets or sensitive internal notes. */
   metadata?: Record<string, SessionMetadataValue>;
+}
+
+export interface UpdateSessionMetadataRequest {
+  metadata: Record<string, SessionMetadataValue | null>;
+  mode?: 'merge' | 'replace';
 }
 
 export interface CreateSessionResponse {

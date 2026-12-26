@@ -72,11 +72,16 @@ export interface WorkflowSimulationSummary {
   operatorId?: string;
   steps: SimulatedTransitionStep[];
   requiredCustomEffects: string[];
+  note?: string;
   error?: {
     event: string;
+    code?: string;
     message: string;
   };
 }
+
+const SIMULATION_EFFECT_NOTE =
+  'Payment, inventory, and custom effects are not executed in pure in-process simulation. Use `kinetik simulate --chaos` for full effect execution.';
 
 export interface SimulateResult {
   ok: boolean;
@@ -179,6 +184,100 @@ function applyOperatorEffects(
   };
 }
 
+/** Mirrors server `effect-executor.ts` early-no-show wait check for `APPLY_CANCELLATION_POLICY`. */
+function validateSimulatedCancellationEffects(
+  product: Product,
+  session: CheckoutSession,
+  effects: readonly WorkflowEffect[],
+  stepTimestamp: string,
+): void {
+  const productPolicy =
+    product.archetype === 'on_demand_service' || product.archetype === 'time_slot_resource'
+      ? product.fulfillmentConfig.cancellationPolicy
+      : undefined;
+
+  for (const effect of effects) {
+    if (effect.type !== 'APPLY_CANCELLATION_POLICY') {
+      continue;
+    }
+    const mode = effect.params?.mode === 'no_show' ? 'no_show' : 'cancel';
+    const onEarlyNoShow = effect.params?.onEarlyNoShow === 'reject' ? 'reject' : 'release';
+    if (mode !== 'no_show' || onEarlyNoShow !== 'reject') {
+      continue;
+    }
+
+    const paramNoShowWaitSeconds =
+      typeof effect.params?.noShowWaitSeconds === 'number' &&
+      Number.isInteger(effect.params.noShowWaitSeconds) &&
+      effect.params.noShowWaitSeconds >= 0
+        ? effect.params.noShowWaitSeconds
+        : undefined;
+    const noShowWaitSeconds = paramNoShowWaitSeconds ?? productPolicy?.noShowWaitSeconds;
+    if (noShowWaitSeconds === undefined) {
+      continue;
+    }
+
+    const referenceState = asNonEmptyString(effect.params?.referenceState);
+    const lastHistoryEntry = session.history[session.history.length - 1];
+    const currentEntryAppended =
+      lastHistoryEntry !== undefined &&
+      lastHistoryEntry.toState === session.currentState &&
+      lastHistoryEntry.timestamp === stepTimestamp;
+    const priorHistory = currentEntryAppended ? session.history.slice(0, -1) : session.history;
+
+    let anchorEntry: (typeof priorHistory)[number] | undefined;
+    let anchorTimestamp: string;
+    if (referenceState) {
+      for (let idx = priorHistory.length - 1; idx >= 0; idx -= 1) {
+        if (priorHistory[idx]?.toState === referenceState) {
+          anchorEntry = priorHistory[idx];
+          break;
+        }
+      }
+      anchorTimestamp =
+        anchorEntry?.timestamp ??
+        (session.history[0]?.fromState === referenceState ? session.createdAt : stepTimestamp);
+    } else {
+      const originState = currentEntryAppended ? lastHistoryEntry.fromState : undefined;
+      if (originState) {
+        for (let idx = priorHistory.length - 1; idx >= 0; idx -= 1) {
+          if (priorHistory[idx]?.toState === originState) {
+            anchorEntry = priorHistory[idx];
+            break;
+          }
+        }
+      } else if (priorHistory.length > 0) {
+        anchorEntry = priorHistory[priorHistory.length - 1];
+      }
+      anchorTimestamp =
+        anchorEntry?.timestamp ??
+        (currentEntryAppended ? session.createdAt : session.stateEnteredAt) ??
+        session.createdAt;
+    }
+
+    const nowMs = Date.parse(stepTimestamp);
+    const anchorMs = Date.parse(anchorTimestamp);
+    const elapsedSeconds =
+      Number.isFinite(nowMs) && Number.isFinite(anchorMs)
+        ? Math.max(0, (nowMs - anchorMs) / 1000)
+        : 0;
+
+    if (elapsedSeconds < noShowWaitSeconds) {
+      const remainingSeconds = Math.ceil(noShowWaitSeconds - elapsedSeconds);
+      throw new KinetikError(
+        'NO_SHOW_WAIT_NOT_ELAPSED',
+        `No-show wait window has not elapsed (${remainingSeconds}s remaining)`,
+        {
+          elapsedSeconds,
+          elapsedSource: 'server',
+          noShowWaitSeconds,
+          remainingSeconds,
+        },
+      );
+    }
+  }
+}
+
 /**
  * Evaluates pricing rules and optional workflow transitions strictly in-process
  * using `@maetek/kinetik-core` with zero server startup.
@@ -266,14 +365,23 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
 
     for (const step of spec.events ?? []) {
       const fromState = currentSession.currentState;
+      const stepTimestamp = step.timestamp ?? timestamp;
       try {
         const result = transitionSession(workflow, currentSession, {
           event: step.event,
           actor: step.actor,
           payload: step.payload,
           idempotencyKey: step.idempotencyKey,
-          timestamp: step.timestamp ?? timestamp,
+          timestamp: stepTimestamp,
         });
+        if (!result.replayed) {
+          validateSimulatedCancellationEffects(
+            product,
+            result.session,
+            result.effectsToExecute,
+            stepTimestamp,
+          );
+        }
         currentSession = result.replayed
           ? result.session
           : applyOperatorEffects(
@@ -302,8 +410,10 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
               : {}),
             steps,
             requiredCustomEffects: customEffects.requiredCustomEffects,
+            note: SIMULATION_EFFECT_NOTE,
             error: {
               event: step.event,
+              ...(error instanceof KinetikError ? { code: error.code } : {}),
               message: error instanceof Error ? error.message : String(error),
             },
           },
@@ -323,6 +433,7 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
           : {}),
         steps,
         requiredCustomEffects: customEffects.requiredCustomEffects,
+        note: SIMULATION_EFFECT_NOTE,
       },
     };
   } catch (error) {

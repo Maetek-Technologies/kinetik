@@ -824,7 +824,7 @@ describe('validate & simulate commands', () => {
     expect(regRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
   });
 
-  it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', () => {
+  it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', async () => {
     const validWorkflow = {
       ...SAMPLE_WORKFLOW,
       states: {
@@ -858,41 +858,53 @@ describe('validate & simulate commands', () => {
     };
     expect(validateDomainDocument('workflow', validWorkflow).valid).toBe(true);
 
-    const invalidCases: Array<{ name: string; effect: unknown; expectedPath: string }> = [
+    const invalidCases: Array<{
+      name: string;
+      effect: unknown;
+      expectedPath: string;
+      expectedCode: string;
+    }> = [
       {
         name: 'misspelled mode',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { mode: 'noshow' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.mode',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'misspelled onFailure',
         effect: { type: 'COLLECT_PAYMENT_SHORTFALL', params: { onFailure: 'recordshortfall' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.onFailure',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'unknown referenceState',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { referenceState: 'MissingState' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.referenceState',
+        expectedCode: 'UNKNOWN_EFFECT_REFERENCE_STATE',
       },
       {
         name: 'unknown param key freeWindow',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { freeWindow: 60 } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.freeWindow',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'typo enforceEligiblity',
         effect: { type: 'RECALCULATE_FINAL_QUOTE', params: { enforceEligiblity: true } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.enforceEligiblity',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'invalid onEarlyNoShow',
         effect: { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'invalid' } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.onEarlyNoShow',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
       {
         name: 'stray key on UNASSIGN_OPERATOR',
         effect: { type: 'UNASSIGN_OPERATOR', params: { force: true } },
         expectedPath: 'states.Pay.transitions[0].effects[0].params.force',
+        expectedCode: 'INVALID_EFFECT_PARAMS',
       },
     ];
 
@@ -917,10 +929,61 @@ describe('validate & simulate commands', () => {
       const result = validateDomainDocument('workflow', wf);
       expect(result.valid, tc.name).toBe(false);
       expect(
-        result.issues.some((i) => i.path === tc.expectedPath),
-        `${tc.name}: expected path ${tc.expectedPath}, got ${JSON.stringify(result.issues)}`,
+        result.issues.some((i) => i.path === tc.expectedPath && i.code === tc.expectedCode),
+        `${tc.name}: expected code ${tc.expectedCode} at path ${tc.expectedPath}, got ${JSON.stringify(result.issues)}`,
       ).toBe(true);
     }
+
+    // Verify CLI `kinetik validate --file ... --kind workflow --json` preserves documented graph codes
+    const cliDir = makeTempDir();
+    const cliBadWfPath = path.join(cliDir, 'bad-wf.json');
+    writeFileSync(
+      cliBadWfPath,
+      JSON.stringify({
+        ...SAMPLE_WORKFLOW,
+        states: {
+          Pay: {
+            ...SAMPLE_WORKFLOW.states.Pay,
+            transitions: [
+              {
+                event: 'SUBMIT_PAYMENT',
+                target: 'Receipt',
+                allowedActors: ['admin'],
+                payloadSchema: { type: 'object', properties: { amountMinor: { type: 'number' } } },
+                effects: [
+                  {
+                    type: 'APPLY_CANCELLATION_POLICY',
+                    params: { mode: 'noshow', referenceState: 'GhostState' },
+                  },
+                  { type: 'REFUND_PAYMENT' },
+                ],
+              },
+            ],
+          },
+          Receipt: SAMPLE_WORKFLOW.states.Receipt,
+        },
+      }),
+    );
+    const cliOut: string[] = [];
+    const cliExit = await runCli(
+      ['validate', '--file', cliBadWfPath, '--kind', 'workflow', '--json'],
+      { cwd: cliDir, stdout: (chunk) => cliOut.push(chunk) },
+    );
+    expect(cliExit).toBe(1);
+    const cliJson = JSON.parse(cliOut.join('')) as {
+      ok: boolean;
+      results: Array<{ issues: Array<{ code: string; path: string }> }>;
+    };
+    expect(cliJson.ok).toBe(false);
+    const cliCodes = cliJson.results[0]?.issues.map((i) => i.code);
+    expect(cliCodes).toEqual(
+      expect.arrayContaining([
+        'INVALID_EFFECT_PARAMS',
+        'UNKNOWN_EFFECT_REFERENCE_STATE',
+        'REFUND_PAYLOAD_AMOUNT_KEY',
+      ]),
+    );
+    expect(cliCodes).not.toContain('custom');
   });
 
   it('blocks workflow simulation on ineligible quotes while preserving pricing-only ok: true', () => {
@@ -963,5 +1026,327 @@ describe('validate & simulate commands', () => {
     expect(withWorkflow.quote?.eligible).toBe(false);
     expect(Array.isArray(withWorkflow.quote?.trace)).toBe(true);
     expect(withWorkflow.quote?.trace.length).toBeGreaterThan(0);
+  });
+
+  it('rejects REFUND_PAYMENT transitions declaring ambiguous payloadSchema amount keys without refundAmountMinor', () => {
+    const buildWf = (
+      properties: Record<string, { type: 'number' | 'string' }>,
+      useOnEnter = false,
+    ) => ({
+      ...SAMPLE_WORKFLOW,
+      states: {
+        Pay: {
+          ...SAMPLE_WORKFLOW.states.Pay,
+          transitions: [
+            {
+              event: 'SUBMIT_PAYMENT',
+              target: 'Receipt',
+              allowedActors: ['admin'],
+              payloadSchema: { type: 'object', properties },
+              effects: useOnEnter ? [] : [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Receipt: {
+          ...SAMPLE_WORKFLOW.states.Receipt,
+          ...(useOnEnter ? { onEnterEffects: [{ type: 'REFUND_PAYMENT' }] } : {}),
+        },
+      },
+    });
+
+    const badTransition = validateDomainDocument(
+      'workflow',
+      buildWf({ amountMinor: { type: 'number' } }),
+    );
+    expect(badTransition.valid).toBe(false);
+    expect(
+      badTransition.issues.some(
+        (i) =>
+          i.code === 'REFUND_PAYLOAD_AMOUNT_KEY' &&
+          i.path === 'states.Pay.transitions[0].payloadSchema.properties.amountMinor' &&
+          i.message.includes('refundAmountMinor'),
+      ),
+    ).toBe(true);
+
+    const badOnEnter = validateDomainDocument(
+      'workflow',
+      buildWf({ refundAmount: { type: 'number' } }, true),
+    );
+    expect(badOnEnter.valid).toBe(false);
+    expect(
+      badOnEnter.issues.some(
+        (i) =>
+          i.code === 'REFUND_PAYLOAD_AMOUNT_KEY' &&
+          i.path === 'states.Pay.transitions[0].payloadSchema.properties.refundAmount' &&
+          i.message.includes('refundAmountMinor'),
+      ),
+    ).toBe(true);
+
+    expect(
+      validateDomainDocument(
+        'workflow',
+        buildWf({ refundAmountMinor: { type: 'number' }, reason: { type: 'string' } }),
+      ).valid,
+    ).toBe(true);
+    expect(validateDomainDocument('workflow', buildWf({ reason: { type: 'string' } })).valid).toBe(
+      true,
+    );
+  });
+
+  it('enforces APPLY_CANCELLATION_POLICY early no-show wait window and exposes simulation note in runSimulateInProcess', () => {
+    const noShowProduct = {
+      id: 'prod_noshow',
+      tenantId: 'tnt_demo',
+      slug: 'noshow-ride',
+      name: 'No-Show Ride',
+      archetype: 'on_demand_service',
+      baseCurrency: 'USD',
+      active: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          origin: {
+            type: 'object',
+            properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            required: ['lat', 'lng'],
+          },
+          destination: {
+            type: 'object',
+            properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            required: ['lat', 'lng'],
+          },
+          vehicleTier: { type: 'string', enum: ['standard'] },
+        },
+        required: ['origin', 'destination', 'vehicleTier'],
+      },
+      fulfillmentConfig: {
+        requiresOperatorMatch: true,
+        requiresOriginDestination: true,
+        supportsLiveMetering: false,
+        cancellationPolicy: {
+          freeWindowSeconds: 120,
+          feeMinor: 500,
+          noShowWaitSeconds: 300,
+          noShowFeeMinor: 500,
+        },
+      },
+    };
+
+    const makeNoShowWorkflow = (params: Record<string, unknown>) => ({
+      id: 'wf_noshow',
+      tenantId: 'tnt_demo',
+      name: 'No-Show Workflow',
+      version: 1,
+      initialState: 'Requested',
+      states: {
+        Requested: {
+          id: 'Requested',
+          label: 'Requested',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment', title: 'Requested' },
+          transitions: [
+            {
+              event: 'ARRIVE',
+              target: 'Arrived',
+              allowedActors: ['operator'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+          ],
+        },
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment', title: 'Arrived' },
+          transitions: [
+            {
+              event: 'MARK_NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [{ type: 'APPLY_CANCELLATION_POLICY', params }],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt', title: 'No Show' },
+          transitions: [],
+        },
+      },
+    });
+
+    const baseInput = {
+      product: noShowProduct,
+      ruleSet: {
+        ...SAMPLE_RULESET,
+        rules: [
+          {
+            ...SAMPLE_RULESET.rules[0],
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1500 }],
+          },
+        ],
+      },
+      cart: {
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+        },
+      },
+      environment: { timestamp: '2026-12-23T15:00:00.000Z' },
+      session: { timestamp: '2026-12-23T15:00:00.000Z' },
+    };
+
+    // Explicit referenceState: 10s elapsed of 300s -> rejected with NO_SHOW_WAIT_NOT_ELAPSED
+    const earlyWithRef = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        referenceState: 'Arrived',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyWithRef.ok).toBe(false);
+    expect(earlyWithRef.workflowRun?.finalState).toBe('Arrived');
+    expect(earlyWithRef.workflowRun?.steps).toHaveLength(1);
+    expect(earlyWithRef.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(earlyWithRef.workflowRun?.error?.message).toContain('290s remaining');
+    expect(earlyWithRef.workflowRun?.note).toContain('kinetik simulate --chaos');
+
+    // Without referenceState (origin-state fallback): 10s elapsed -> rejected
+    const earlyOrigin = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyOrigin.ok).toBe(false);
+    expect(earlyOrigin.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+
+    // At 300s elapsed -> allowed
+    const afterWait = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        referenceState: 'Arrived',
+        onEarlyNoShow: 'reject',
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:05:00.000Z',
+        },
+      ],
+    });
+    expect(afterWait.ok).toBe(true);
+    expect(afterWait.workflowRun?.finalState).toBe('NoShow');
+    expect(afterWait.workflowRun?.note).toContain('kinetik simulate --chaos');
+
+    // Effect param override of noShowWaitSeconds (60s overrides product 300s)
+    const paramOverride = runSimulateInProcess({
+      ...baseInput,
+      workflow: makeNoShowWorkflow({
+        mode: 'no_show',
+        onEarlyNoShow: 'reject',
+        noShowWaitSeconds: 60,
+      }),
+      events: [
+        {
+          event: 'ARRIVE',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:00.000Z',
+        },
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:01:00.000Z',
+        },
+      ],
+    });
+    expect(paramOverride.ok).toBe(true);
+    expect(paramOverride.workflowRun?.finalState).toBe('NoShow');
+
+    // Initial state as origin (uses session.createdAt)
+    const initialOriginWorkflow = {
+      id: 'wf_noshow_init',
+      tenantId: 'tnt_demo',
+      name: 'No-Show Init',
+      version: 1,
+      initialState: 'Arrived',
+      states: {
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment', title: 'Arrived' },
+          transitions: [
+            {
+              event: 'MARK_NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'no_show', onEarlyNoShow: 'reject' },
+                },
+              ],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt', title: 'No Show' },
+          transitions: [],
+        },
+      },
+    };
+    const earlyInit = runSimulateInProcess({
+      ...baseInput,
+      workflow: initialOriginWorkflow,
+      events: [
+        {
+          event: 'MARK_NO_SHOW',
+          actor: { id: 'drv_1', role: 'operator' },
+          timestamp: '2026-12-23T15:00:10.000Z',
+        },
+      ],
+    });
+    expect(earlyInit.ok).toBe(false);
+    expect(earlyInit.workflowRun?.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
   });
 });

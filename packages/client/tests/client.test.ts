@@ -1183,5 +1183,99 @@ describe('@maetek/kinetik-client', () => {
     });
     expect(opStateReport.groupBy).toBe('state');
     expect(opStateReport.groups?.Done?.count).toBe(1);
+
+    // Serializes timeZone on both admin and operator report endpoints (2026-12-22T08:00:00Z is 2026-12-21T22:00:00-10:00 in Pacific/Honolulu)
+    const adminHstReport = await admin.admin.getSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+      timeZone: 'Pacific/Honolulu',
+    });
+    expect(adminHstReport.count).toBe(1);
+    expect(Object.keys(adminHstReport.groups ?? {})).toEqual(['2026-12-21']);
+
+    const opHstReport = await operator.getOperatorSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+      timeZone: 'Pacific/Honolulu',
+    });
+    expect(opHstReport.count).toBe(1);
+    expect(Object.keys(opHstReport.groups ?? {})).toEqual(['2026-12-21']);
+
+    await expect(
+      admin.admin.getSessionReport({ groupBy: 'day', timeZone: 'Mars/Olympus' }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_QUERY' });
+  });
+
+  it('updates session metadata via admin.updateSessionMetadata with merge, delete, and replace', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const { session } = await customer.createSession({ productId: product.id });
+
+    await expect(
+      customer.admin.updateSessionMetadata(session.id, { metadata: { synthetic: true } }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADMIN_REQUIRED' });
+    await expect(
+      operator.admin.updateSessionMetadata(session.id, { metadata: { synthetic: true } }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADMIN_REQUIRED' });
+
+    const merged = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { testAccount: true, batch: 4 },
+    });
+    expect(merged.metadata).toEqual({ testAccount: true, batch: 4 });
+
+    const deleted = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { batch: null, note: 'manual' },
+      mode: 'merge',
+    });
+    expect(deleted.metadata).toEqual({ testAccount: true, note: 'manual' });
+
+    const replaced = await admin.admin.updateSessionMetadata(session.id, {
+      metadata: { final: true },
+      mode: 'replace',
+    });
+    expect(replaced.metadata).toEqual({ final: true });
+  });
+
+  it('publishes definitions atomically via admin.publishDefinitions and surfaces conflict details', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+
+    const created = await admin.admin.publishDefinitions({
+      products: [{ product, options: { expectedVersion: null } }],
+      ruleSet: { ruleSet, options: { expectedVersion: null } },
+      workflow: { workflow, options: { expectedVersion: null } },
+    });
+    expect(created.products[0]?.version).toBe(1);
+    expect(created.ruleSet?.version).toBe(1);
+    expect(created.workflow?.version).toBe(1);
+
+    await admin.admin.upsertRuleSet(
+      { ...ruleSet, name: 'City Ride Pricing v2' },
+      { expectedVersion: 1 },
+    );
+
+    await expect(
+      admin.admin.publishDefinitions({
+        products: [
+          { product: { ...product, name: 'Should Rollback' }, options: { expectedVersion: 1 } },
+        ],
+        ruleSet: { ruleSet: { ...ruleSet, name: 'Stale RS' }, options: { expectedVersion: 1 } },
+        workflow: { workflow, options: { expectedVersion: 1 } },
+      }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 409,
+      code: 'VERSION_CONFLICT',
+      details: expect.objectContaining({ artifactKind: 'ruleSet', artifactId: ruleSet.id }),
+    });
+
+    expect((await admin.admin.listProducts())[0]?.name).toBe('City Ride');
   });
 });

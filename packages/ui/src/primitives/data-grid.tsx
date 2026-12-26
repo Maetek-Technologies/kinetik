@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import { useKinetikTarget } from '../target-provider';
+import { KINETIK_SECONDARY_BUTTON_STYLE } from './styles';
 
 export interface KinetikDataGridColumn<T> {
   key: string;
@@ -244,6 +245,10 @@ export function KinetikDataGrid<T>({
                     gap: KINETIK_TOKENS.spacing.xs,
                     background: 'transparent',
                     border: 'none',
+                    font: 'inherit',
+                    fontFamily: 'inherit',
+                    fontSize: 'inherit',
+                    color: 'inherit',
                     padding: KINETIK_TOKENS.spacing.xs,
                     cursor: onRowSelect ? 'pointer' : 'default',
                   }}
@@ -281,6 +286,7 @@ export function KinetikDataGrid<T>({
                         data-kinetik-swipe-action={action.id}
                         onClick={() => action.onSelect(row)}
                         style={{
+                          ...KINETIK_SECONDARY_BUTTON_STYLE,
                           minHeight: KINETIK_TOKENS.touch.minTarget,
                           minWidth: KINETIK_TOKENS.touch.minTarget,
                           padding: `0 ${KINETIK_TOKENS.spacing.md}`,
@@ -316,6 +322,7 @@ export function KinetikDataGrid<T>({
             data-kinetik-action="export"
             onClick={() => onExport(sortedData)}
             style={{
+              ...KINETIK_SECONDARY_BUTTON_STYLE,
               minHeight: preset.controlMinHeight,
               padding: `0 ${KINETIK_TOKENS.spacing.sm}`,
             }}
@@ -358,6 +365,10 @@ export function KinetikDataGrid<T>({
                           minHeight: preset.controlMinHeight,
                           background: 'transparent',
                           border: 'none',
+                          font: 'inherit',
+                          fontFamily: 'inherit',
+                          fontSize: 'inherit',
+                          color: 'inherit',
                           fontWeight: 600,
                           cursor: 'pointer',
                           padding: 0,

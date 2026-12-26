@@ -1280,4 +1280,304 @@ describe('offline command queue sync', () => {
     expect(storedCommand.event).toBe('TRIP_STARTED');
     expect(storedCommand.payload.note).toBe('original');
   });
+
+  async function createNoShowRideHarness() {
+    const storage = new MemoryStorageAdapter();
+    const payments = new MemoryPaymentAdapter({
+      now: () => '2026-12-24T10:00:00Z',
+      autoIncrementAuthorization: true,
+    });
+    const eventBus = new MemoryEventBusAdapter();
+    const users: Record<string, KinetikAuthContext> = {
+      tok_admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
+      tok_cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
+      tok_op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
+    };
+    let seq = 0;
+
+    const server = createKinetikServer({
+      storage,
+      payments,
+      eventBus,
+      now: () => '2026-12-24T10:00:00Z',
+      generateId: (prefix) => `${prefix}_${++seq}`,
+      auth: {
+        verifyRequest: (req) => {
+          const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+          return token ? (users[token] ?? null) : null;
+        },
+      },
+    });
+
+    const serverFetch: FetchLike = async (input, init) => server.fetch(new Request(input, init));
+    const makeClient = (token: string) =>
+      createKinetikClient({
+        baseUrl: 'https://kinetik.test',
+        tenantId: TENANT_ID,
+        getAuthToken: () => token,
+        fetch: serverFetch,
+      });
+
+    const admin = makeClient('tok_admin');
+    const customer = makeClient('tok_cust');
+    const operator = makeClient('tok_op');
+
+    const nsProduct: OnDemandService = {
+      ...product,
+      id: 'prod_ns_ride',
+      slug: 'ns-ride',
+      defaultWorkflowId: 'wf_ns_ride',
+      fulfillmentConfig: {
+        ...product.fulfillmentConfig,
+        cancellationPolicy: {
+          freeWindowSeconds: 120,
+          feeMinor: 500,
+          noShowFeeMinor: 500,
+          noShowWaitSeconds: 300,
+        },
+      },
+    };
+    const nsWorkflow: CheckoutWorkflow = {
+      ...workflow,
+      id: 'wf_ns_ride',
+      states: {
+        ...workflow.states,
+        Matched: {
+          id: 'Matched',
+          label: 'Matched',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'ARRIVE',
+              target: 'Arrived',
+              allowedActors: ['operator'],
+            },
+            {
+              event: 'TRIP_STARTED',
+              target: 'InProgress',
+              allowedActors: ['operator'],
+            },
+            {
+              event: 'CANCEL',
+              target: 'Cancelled',
+              allowedActors: ['customer', 'operator'],
+              effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          terminal: false,
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: { mode: 'no_show', onEarlyNoShow: 'reject' },
+                },
+              ],
+            },
+            {
+              event: 'TRIP_STARTED',
+              target: 'InProgress',
+              allowedActors: ['operator'],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'post_fulfillment' },
+          transitions: [],
+        },
+      },
+    };
+
+    await admin.admin.upsertProduct(nsProduct);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(nsWorkflow);
+
+    const createMatchedRide = async () => {
+      const { quote } = await customer.createQuote({
+        productSlug: 'ns-ride',
+        inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      });
+      const created = await customer.createSession({ quoteId: quote.id });
+      await customer.dispatchEvent(created.session.id, {
+        event: 'AUTHORIZE',
+        payload: { paymentMethodId: 'pm_card' },
+      });
+      const matched = await operator.dispatchEvent(created.session.id, {
+        event: 'ACCEPT_DISPATCH',
+      });
+      return matched.session;
+    };
+
+    return { operator, createMatchedRide };
+  }
+
+  it('drops only NO_SHOW on NO_SHOW_WAIT_NOT_ELAPSED when later transitions for the same session are queued', async () => {
+    const { operator, createMatchedRide } = await createNoShowRideHarness();
+    const ride = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_arrive',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'ARRIVE',
+      payload: {},
+      createdAt: '2026-12-24T10:00:00Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_reject',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'NO_SHOW',
+      payload: {},
+      createdAt: '2026-12-24T10:00:01Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_start',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:00:10Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_complete',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'TRIP_COMPLETED',
+      payload: {},
+      createdAt: '2026-12-24T10:05:00Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(3);
+    expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual([
+      'idem_ns_arrive',
+      'idem_ns_start',
+      'idem_ns_complete',
+    ]);
+    expect(result.dropped).toHaveLength(1);
+    expect(result.dropped[0]?.command.idempotencyKey).toBe('idem_ns_reject');
+    expect(result.dropped[0]?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(result.remaining).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect((await operator.getSession(ride.id)).session.currentState).toBe('Completed');
+  });
+
+  it('keeps NO_SHOW in queue for retry on NO_SHOW_WAIT_NOT_ELAPSED when no later transition exists for that session', async () => {
+    const { operator, createMatchedRide } = await createNoShowRideHarness();
+    const ride = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_only_arrive',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'ARRIVE',
+      payload: {},
+      createdAt: '2026-12-24T10:00:00Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_only_reject',
+      sessionId: ride.id,
+      kind: 'transition',
+      event: 'NO_SHOW',
+      payload: {},
+      createdAt: '2026-12-24T10:00:01Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(1);
+    expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual(['idem_ns_only_arrive']);
+    expect(result.dropped).toEqual([]);
+    expect(result.remaining).toBe(1);
+    expect(result.error).toContain('wait window');
+
+    const queued = await queue.list();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.idempotencyKey).toBe('idem_ns_only_reject');
+    expect(queued[0]?.attempts).toBe(1);
+    expect(queued[0]?.lastError).toContain('wait window');
+  });
+
+  it('preserves trailing telemetry for the deferred session on NO_SHOW_WAIT_NOT_ELAPSED while continuing to flush other sessions', async () => {
+    const { operator, createMatchedRide } = await createNoShowRideHarness();
+    const rideA = await createMatchedRide();
+    const rideB = await createMatchedRide();
+
+    const queue = createOfflineCommandQueue();
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_def_a_arrive',
+      sessionId: rideA.id,
+      kind: 'transition',
+      event: 'ARRIVE',
+      payload: {},
+      createdAt: '2026-12-24T10:00:00Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_def_a_reject',
+      sessionId: rideA.id,
+      kind: 'transition',
+      event: 'NO_SHOW',
+      payload: {},
+      createdAt: '2026-12-24T10:00:01Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_def_a_gps',
+      sessionId: rideA.id,
+      kind: 'telemetry',
+      payload: { coordinates: PICKUP, speedKmh: 0 },
+      createdAt: '2026-12-24T10:00:05Z',
+      attempts: 0,
+    });
+    await queue.enqueue({
+      idempotencyKey: 'idem_ns_def_b_start',
+      sessionId: rideB.id,
+      kind: 'transition',
+      event: 'TRIP_STARTED',
+      payload: {},
+      createdAt: '2026-12-24T10:00:06Z',
+      attempts: 0,
+    });
+
+    const result = await flushOfflineQueue(queue, operator);
+
+    expect(result.flushed).toBe(2);
+    expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual([
+      'idem_ns_def_a_arrive',
+      'idem_ns_def_b_start',
+    ]);
+    expect(result.dropped).toEqual([]);
+    expect(result.remaining).toBe(2);
+    expect(result.error).toContain('wait window');
+
+    const queued = await queue.list();
+    expect(queued.map((c) => [c.idempotencyKey, c.attempts])).toEqual([
+      ['idem_ns_def_a_reject', 1],
+      ['idem_ns_def_a_gps', 0],
+    ]);
+    expect((await operator.getSession(rideB.id)).session.currentState).toBe('InProgress');
+  });
 });

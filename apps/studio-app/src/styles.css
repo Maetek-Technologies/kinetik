@@ -284,6 +284,38 @@ select {
   margin-bottom: 0.35rem;
 }
 
+.conflict-resolution-note {
+  margin: 0.35rem 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.conflict-resolution-note.auto-take {
+  color: #7dd3fc;
+}
+
+.conflict-resolution-note.auto-keep {
+  color: #86efac;
+}
+
+.conflict-choice-group {
+  margin: 0.4rem 0 0.5rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  color: #fde68a;
+  font-size: 0.8rem;
+}
+
+.conflict-choice-group legend {
+  padding: 0 0.25rem;
+  font-weight: 600;
+}
+
 .conflict-diff-list {
   margin: 0.35rem 0 0.5rem;
   padding-left: 1.2rem;

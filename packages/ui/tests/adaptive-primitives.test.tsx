@@ -1,4 +1,4 @@
-import { KINETIK_TARGET_PRESETS } from '@maetek/kinetik-tokens';
+import { KINETIK_TARGET_PRESETS, KINETIK_TOKENS } from '@maetek/kinetik-tokens';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -161,6 +161,10 @@ describe('Kinetik.Page', () => {
     const toggle = screen.getByRole('button', { name: 'Hide Sidebar' });
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(toggle.style.borderColor).toBe('var(--kinetik-color-brand-primary)');
+    expect(toggle.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(toggle.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(toggle.style.borderRadius).toBe(KINETIK_TOKENS.radius.sm);
+    expect(toggle.style.cursor).toBe('pointer');
 
     fireEvent.click(toggle);
     expect(document.querySelector('[data-kinetik-slot="sidebar"]')).toBeNull();
@@ -257,7 +261,11 @@ describe('Kinetik.DataGrid', () => {
     expect(document.querySelector('[data-kinetik-datagrid-mode="table"]')).not.toBeNull();
 
     // Multi-sort: primary by Tier asc, secondary by Fare asc (Shift+click)
-    fireEvent.click(screen.getByRole('button', { name: /Tier/ }));
+    const tierSortBtn = screen.getByRole('button', { name: /Tier/ });
+    expect(tierSortBtn.style.fontFamily).toBe('inherit');
+    expect(tierSortBtn.style.fontSize).toBe('inherit');
+    expect(tierSortBtn.style.color).toBe('inherit');
+    fireEvent.click(tierSortBtn);
     fireEvent.click(screen.getByRole('button', { name: /Fare/ }), { shiftKey: true });
 
     const rows = Array.from(document.querySelectorAll('tbody tr'));
@@ -272,7 +280,12 @@ describe('Kinetik.DataGrid', () => {
     expect(onRowSelect).toHaveBeenCalledWith(SAMPLE_ROWS[0]);
 
     // Export callback receives currently sorted rows
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    const exportBtn = screen.getByRole('button', { name: 'Export' });
+    expect(exportBtn.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(exportBtn.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(exportBtn.style.borderRadius).toBe(KINETIK_TOKENS.radius.sm);
+    expect(exportBtn.style.cursor).toBe('pointer');
+    fireEvent.click(exportBtn);
     expect(onExport).toHaveBeenCalledWith([SAMPLE_ROWS[2], SAMPLE_ROWS[0], SAMPLE_ROWS[1]]);
   });
 
@@ -298,13 +311,21 @@ describe('Kinetik.DataGrid', () => {
     const rowButtons = Array.from(document.querySelectorAll('[data-kinetik-row-select="true"]'));
     expect(rowButtons).toHaveLength(3);
     expect((rowButtons[0] as HTMLElement).style.minHeight).toBe('48px');
+    expect((rowButtons[0] as HTMLElement).style.fontFamily).toBe('inherit');
+    expect((rowButtons[0] as HTMLElement).style.fontSize).toBe('inherit');
+    expect((rowButtons[0] as HTMLElement).style.color).toBe('inherit');
 
     fireEvent.click(rowButtons[1] as HTMLElement);
     expect(onRowSelect).toHaveBeenCalledWith(SAMPLE_ROWS[1]);
 
     const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-    expect((editButtons[0] as HTMLElement).style.minHeight).toBe('48px');
-    fireEvent.click(editButtons[0] as HTMLElement);
+    const editBtn = editButtons[0] as HTMLElement;
+    expect(editBtn.style.minHeight).toBe('48px');
+    expect(editBtn.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(editBtn.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(editBtn.style.borderRadius).toBe(KINETIK_TOKENS.radius.sm);
+    expect(editBtn.style.cursor).toBe('pointer');
+    fireEvent.click(editBtn);
     expect(onSwipeEdit).toHaveBeenCalledWith(SAMPLE_ROWS[0]);
   });
 

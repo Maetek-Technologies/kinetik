@@ -32,6 +32,7 @@ interface ParsedArgs {
 const VALUE_FLAGS = new Set([
   'name',
   'out',
+  'screens-dir',
   'targets',
   'config',
   'file',
@@ -142,7 +143,7 @@ function formatHelp(): string {
     'Usage:',
     '  kinetik init [--name <name>] [--force] [--json]',
     '  kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]',
-    '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]',
+    '  kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--screens-dir <dir>] [--force] [--json]',
     '  kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]',
     '  kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json>] [--json]',
     '  kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] [--json]',
@@ -237,6 +238,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         name: screenName,
         targets: parseUiTargets(getStringFlag(flags, 'targets')),
         outDir: getStringFlag(flags, 'out'),
+        screensDir: getStringFlag(flags, 'screens-dir'),
         force: flags.force === true,
       });
       if (jsonMode) {

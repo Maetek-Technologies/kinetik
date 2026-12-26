@@ -63,6 +63,7 @@ export {
   type KinetikConfig,
   KinetikConfigSchema,
   type LoadConfigResult,
+  detectPackageNamespace,
   detectWorkspaceConfig,
   getKinetikConfigJsonSchema,
   loadKinetikConfig,

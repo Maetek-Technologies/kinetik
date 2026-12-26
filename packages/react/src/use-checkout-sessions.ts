@@ -1,4 +1,8 @@
-import type { CheckoutSession, ListSessionsOptions } from '@maetek/kinetik-core';
+import type {
+  CheckoutSession,
+  ListSessionsOptions,
+  SessionMetadataValue,
+} from '@maetek/kinetik-core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useKinetikClient } from './context';
 
@@ -42,6 +46,18 @@ function mergeSessionsById(
   return merged;
 }
 
+function stableRecordKey(record?: Record<string, SessionMetadataValue>): string | undefined {
+  if (record === undefined) {
+    return undefined;
+  }
+  const sorted = Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map((key) => [key, record[key]]),
+  );
+  return JSON.stringify(sorted);
+}
+
 /**
  * Lists tenant-scoped checkout sessions with optional state/status/actor/date filters, stable sorting,
  * cursor pagination (`loadMore`), and polling.
@@ -62,6 +78,8 @@ export function useCheckoutSessions(
     createdBefore,
     updatedAfter,
     updatedBefore,
+    metadata,
+    excludeMetadata,
     sortBy,
     limit,
     cursor,
@@ -87,6 +105,24 @@ export function useCheckoutSessions(
     [statesKey],
   );
 
+  const metadataKey = stableRecordKey(metadata);
+  const stableMetadata = useMemo(
+    () =>
+      metadataKey !== undefined
+        ? (JSON.parse(metadataKey) as Record<string, SessionMetadataValue>)
+        : undefined,
+    [metadataKey],
+  );
+
+  const excludeMetadataKey = stableRecordKey(excludeMetadata);
+  const stableExcludeMetadata = useMemo(
+    () =>
+      excludeMetadataKey !== undefined
+        ? (JSON.parse(excludeMetadataKey) as Record<string, SessionMetadataValue>)
+        : undefined,
+    [excludeMetadataKey],
+  );
+
   const baseParams = useMemo<Omit<ListSessionsOptions, 'cursor'>>(
     () => ({
       state,
@@ -101,6 +137,8 @@ export function useCheckoutSessions(
       createdBefore,
       updatedAfter,
       updatedBefore,
+      metadata: stableMetadata,
+      excludeMetadata: stableExcludeMetadata,
       sortBy,
       limit,
     }),
@@ -114,6 +152,8 @@ export function useCheckoutSessions(
       paymentStatus,
       productId,
       sortBy,
+      stableExcludeMetadata,
+      stableMetadata,
       stableStates,
       state,
       status,

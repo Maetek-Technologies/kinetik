@@ -1533,10 +1533,19 @@ describe('checkout workflow state machine', () => {
             noShowFeeMinor: 1000,
             noShowWaitSeconds: 300,
             onEarlyNoShow: 'reject',
+            waitTimeSource: 'client_bounded',
+            maxClockDriftSeconds: 120,
             reason: 'rider_no_show',
           },
         },
-        { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'release' } },
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { onEarlyNoShow: 'release', waitTimeSource: 'server', maxClockDriftSeconds: 0 },
+        },
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { maxClockDriftSeconds: 300 },
+        },
         { type: 'REFUND_PAYMENT', params: { amountMinor: 250, reason: 'goodwill' } },
         // Open effects accept arbitrary params (and CUSTOM missing name stays a CLI check)
         { type: 'EMIT_DISPATCH_EVENT', params: { channel: 'nearby', radiusKm: 5 } },
@@ -1640,6 +1649,23 @@ describe('checkout workflow state machine', () => {
       ]),
     );
     expect(safeValidateWorkflow(invalidWorkflow).success).toBe(false);
+    const safeInvalid = safeValidateWorkflow(invalidWorkflow);
+    expect(safeInvalid.success).toBe(false);
+    if (!safeInvalid.success) {
+      expect(safeInvalid.error.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'INVALID_EFFECT_PARAMS',
+            path: 'states.Open.onEnterEffects[0].params.mode',
+          }),
+          expect.objectContaining({
+            code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+            path: 'states.Open.transitions[0].effects[0].params.referenceState',
+          }),
+        ]),
+      );
+      expect(safeInvalid.error.issues.every((i) => i.code !== 'custom')).toBe(true);
+    }
 
     // Empty referenceState emits INVALID_EFFECT_PARAMS without duplicate UNKNOWN_EFFECT_REFERENCE_STATE
     const emptyRefIssues = validateWorkflowGraph(
@@ -1649,13 +1675,25 @@ describe('checkout workflow state machine', () => {
     );
     expect(emptyRefIssues.map((i) => i.code)).toEqual(['INVALID_EFFECT_PARAMS']);
 
-    // Non-finite holdBufferPercent and non-positive requiresActionTimeoutSeconds are rejected
+    // Non-finite holdBufferPercent, non-positive requiresActionTimeoutSeconds, and invalid drift bounds are rejected
     const numericEdgeIssues = validateWorkflowGraph(
       buildWorkflow({
         transitionEffects: [
           { type: 'CREATE_PAYMENT_HOLD', params: { holdBufferPercent: Number.NaN } },
           { type: 'COLLECT_PAYMENT_SHORTFALL', params: { requiresActionTimeoutSeconds: 0 } },
           { type: 'REFUND_PAYMENT', params: { amountMinor: 1.5 } },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { waitTimeSource: 'client', maxClockDriftSeconds: 301 },
+          },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { maxClockDriftSeconds: -1 },
+          },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { maxClockDriftSeconds: 1.5 },
+          },
         ],
       }),
     );
@@ -1663,6 +1701,10 @@ describe('checkout workflow state machine', () => {
       'states.Open.transitions[0].effects[0].params.holdBufferPercent',
       'states.Open.transitions[0].effects[1].params.requiresActionTimeoutSeconds',
       'states.Open.transitions[0].effects[2].params.amountMinor',
+      'states.Open.transitions[0].effects[3].params.waitTimeSource',
+      'states.Open.transitions[0].effects[3].params.maxClockDriftSeconds',
+      'states.Open.transitions[0].effects[4].params.maxClockDriftSeconds',
+      'states.Open.transitions[0].effects[5].params.maxClockDriftSeconds',
     ]);
   });
 
@@ -1964,5 +2006,113 @@ describe('checkout workflow state machine', () => {
         timestamp: '2026-12-25T10:00:00.000Z',
       }),
     ).toThrow(KinetikValidationError);
+  });
+
+  it('rejects ambiguous refund payloadSchema amount keys without refundAmountMinor', () => {
+    const buildRefundWorkflow = (options: {
+      transitionEffects?: CheckoutWorkflow['states'][string]['transitions'][number]['effects'];
+      targetOnEnterEffects?: CheckoutWorkflow['states'][string]['onEnterEffects'];
+      properties?: Record<string, { type: 'number' | 'string' }>;
+    }): CheckoutWorkflow => ({
+      id: 'wf_refund_keys',
+      tenantId: 'tnt',
+      name: 'Refund Keys',
+      version: 1,
+      initialState: 'Paid',
+      states: {
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: false,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'PARTIAL_REFUND',
+              target: 'Refunded',
+              allowedActors: ['admin'],
+              payloadSchema: options.properties
+                ? { type: 'object', properties: options.properties }
+                : undefined,
+              effects: options.transitionEffects,
+            },
+          ],
+        },
+        Refunded: {
+          id: 'Refunded',
+          label: 'Refunded',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          onEnterEffects: options.targetOnEnterEffects,
+          transitions: [],
+        },
+      },
+    });
+
+    for (const badKey of ['amountMinor', 'amount', 'refundAmount', 'refundMinor']) {
+      const wf = buildRefundWorkflow({
+        transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+        properties: { [badKey]: { type: 'number' }, reason: { type: 'string' } },
+      });
+      const issues = validateWorkflowGraph(wf);
+      expect(issues).toEqual([
+        {
+          path: `states.Paid.transitions[0].payloadSchema.properties.${badKey}`,
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          message: `Transition "PARTIAL_REFUND" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+        },
+      ]);
+      const safeResult = safeValidateWorkflow(wf);
+      expect(safeResult.success).toBe(false);
+      if (!safeResult.success) {
+        expect(safeResult.error.issues).toEqual([
+          expect.objectContaining({
+            path: `states.Paid.transitions[0].payloadSchema.properties.${badKey}`,
+            code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          }),
+        ]);
+      }
+    }
+
+    // Also catches REFUND_PAYMENT declared in target state's onEnterEffects
+    const onEnterWf = buildRefundWorkflow({
+      targetOnEnterEffects: [{ type: 'REFUND_PAYMENT' }],
+      properties: { amountMinor: { type: 'number' }, refundAmount: { type: 'number' } },
+    });
+    expect(validateWorkflowGraph(onEnterWf).map((i) => ({ code: i.code, path: i.path }))).toEqual([
+      {
+        code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        path: 'states.Paid.transitions[0].payloadSchema.properties.amountMinor',
+      },
+      {
+        code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        path: 'states.Paid.transitions[0].payloadSchema.properties.refundAmount',
+      },
+    ]);
+
+    // Accepts refundAmountMinor, reason-only, or refundAmountMinor alongside legacy keys
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { refundAmountMinor: { type: 'number' }, reason: { type: 'string' } },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { reason: { type: 'string' } },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { refundAmountMinor: { type: 'number' }, amountMinor: { type: 'number' } },
+        }),
+      ),
+    ).toEqual([]);
   });
 });

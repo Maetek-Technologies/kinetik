@@ -565,4 +565,220 @@ describe('admin optimistic concurrency', () => {
       createdBy: 'usr_admin_a',
     });
   });
+
+  it('publishes multi-artifact bundles atomically via POST /v1/admin/definitions/publish and enforces admin RBAC and tenant scoping', async () => {
+    const t = await setup({
+      config: {
+        auth: {
+          verifyRequest: (req) => {
+            const token = req.headers.get('Authorization');
+            if (token === 'adminA')
+              return { userId: 'usr_admin_a', role: 'admin', tenantId: TENANT };
+            if (token === 'alice')
+              return { userId: 'usr_alice', role: 'customer', tenantId: TENANT };
+            if (token === 'driver')
+              return { userId: 'usr_driver', role: 'operator', tenantId: TENANT };
+            if (token === 'auditor')
+              return { userId: 'usr_auditor', role: 'auditor', tenantId: TENANT };
+            return null;
+          },
+        },
+      },
+    });
+
+    const prod = (await t.storage.getProductById(TENANT, 'shoe')) as Product;
+    const rs = (await t.storage.getRuleSetById(TENANT, 'default')) as RuleSet;
+    const wf = (await t.storage.getWorkflowById(TENANT, 'checkout')) as CheckoutWorkflow;
+
+    // Non-admin roles receive 403
+    for (const token of ['alice', 'driver', 'auditor']) {
+      const denied = await adminPost(
+        t.server.app,
+        '/v1/admin/definitions/publish',
+        { products: [{ product: prod, options: { expectedVersion: 1 } }] },
+        { Authorization: token },
+      );
+      expect(denied.status, `expected 403 for ${token}`).toBe(403);
+      expect(denied.body.error?.code).toBe('ADMIN_REQUIRED');
+    }
+
+    // Invalid bundle payload shapes return 400
+    const badShape = await adminPost(
+      t.server.app,
+      '/v1/admin/definitions/publish',
+      { products: 'not-an-array' },
+      { Authorization: 'adminA' },
+    );
+    expect(badShape.status).toBe(400);
+
+    // Invalid artifact fails validation before any write runs
+    const badProd = await adminPost(
+      t.server.app,
+      '/v1/admin/definitions/publish',
+      {
+        products: [
+          { product: { ...prod, baseCurrency: 'INVALID' }, options: { expectedVersion: 1 } },
+        ],
+        ruleSet: { ruleSet: { ...rs, name: 'Should Not Write' }, options: { expectedVersion: 1 } },
+      },
+      { Authorization: 'adminA' },
+    );
+    expect(badProd.status).toBe(422);
+    expect((await t.storage.getRuleSetById(TENANT, 'default'))?.version).toBe(1);
+
+    // Happy path: stamps tenantId, updatedBy/createdBy, ignores client-forged metadata
+    const ok = await adminPost(
+      t.server.app,
+      '/v1/admin/definitions/publish',
+      {
+        products: [
+          {
+            product: {
+              ...prod,
+              tenantId: 'spoofed_tenant',
+              name: 'Bundle Product v2',
+              updatedAt: '1999-01-01T00:00:00.000Z',
+              updatedBy: 'forged',
+            },
+            options: { expectedVersion: 1 },
+          },
+        ],
+        ruleSet: {
+          ruleSet: {
+            ...rs,
+            tenantId: 'spoofed_tenant',
+            name: 'Bundle RuleSet v2',
+            createdAt: '1999-01-01T00:00:00.000Z',
+            createdBy: 'forged',
+          },
+          options: { expectedVersion: 1 },
+        },
+        workflow: {
+          workflow: {
+            ...wf,
+            tenantId: 'spoofed_tenant',
+            name: 'Bundle Workflow v2',
+            createdAt: '1999-01-01T00:00:00.000Z',
+            createdBy: 'forged',
+          },
+          options: { expectedVersion: 1 },
+        },
+      },
+      { Authorization: 'adminA' },
+    );
+    expect(ok.status).toBe(200);
+    const okData = ok.body.data as {
+      products: Product[];
+      ruleSet: RuleSet;
+      workflow: CheckoutWorkflow;
+    };
+    expect(okData.products[0]).toMatchObject({
+      tenantId: TENANT,
+      version: 2,
+      name: 'Bundle Product v2',
+      updatedBy: 'usr_admin_a',
+      updatedAt: '2026-12-22T08:00:00.000Z',
+    });
+    expect(okData.ruleSet).toMatchObject({
+      tenantId: TENANT,
+      version: 2,
+      name: 'Bundle RuleSet v2',
+      createdBy: 'usr_admin_a',
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+    expect(okData.workflow).toMatchObject({
+      tenantId: TENANT,
+      version: 2,
+      name: 'Bundle Workflow v2',
+      createdBy: 'usr_admin_a',
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    // Stale RuleSet rolls back Product update atomically and names conflicting artifact
+    const conflictRs = await adminPost(
+      t.server.app,
+      '/v1/admin/definitions/publish',
+      {
+        products: [
+          { product: { ...prod, name: 'Should Rollback' }, options: { expectedVersion: 2 } },
+        ],
+        ruleSet: { ruleSet: { ...rs, name: 'Stale RS' }, options: { expectedVersion: 1 } },
+        workflow: {
+          workflow: { ...wf, name: 'Should Rollback WF' },
+          options: { expectedVersion: 2 },
+        },
+      },
+      { Authorization: 'adminA' },
+    );
+    expect(conflictRs.status).toBe(409);
+    expect(conflictRs.body.error?.code).toBe('VERSION_CONFLICT');
+    expect(conflictRs.body.error?.details).toMatchObject({
+      artifactKind: 'ruleSet',
+      artifactId: 'default',
+    });
+    expect((await t.storage.getProductById(TENANT, 'shoe'))?.version).toBe(2);
+    expect((await t.storage.getProductById(TENANT, 'shoe'))?.name).toBe('Bundle Product v2');
+    expect((await t.storage.getWorkflowById(TENANT, 'checkout'))?.version).toBe(2);
+
+    // Stale Workflow rolls back Product and RuleSet updates atomically
+    const conflictWf = await adminPost(
+      t.server.app,
+      '/v1/admin/definitions/publish',
+      {
+        products: [
+          { product: { ...prod, name: 'Should Rollback 2' }, options: { expectedVersion: 2 } },
+        ],
+        ruleSet: {
+          ruleSet: { ...rs, name: 'Should Rollback RS 2' },
+          options: { expectedVersion: 2 },
+        },
+        workflow: { workflow: { ...wf, name: 'Stale WF' }, options: { expectedVersion: 1 } },
+      },
+      { Authorization: 'adminA' },
+    );
+    expect(conflictWf.status).toBe(409);
+    expect(conflictWf.body.error?.code).toBe('VERSION_CONFLICT');
+    expect(conflictWf.body.error?.details).toMatchObject({
+      artifactKind: 'workflow',
+      artifactId: 'checkout',
+    });
+    expect((await t.storage.getProductById(TENANT, 'shoe'))?.version).toBe(2);
+    expect((await t.storage.getRuleSetById(TENANT, 'default'))?.version).toBe(2);
+  });
+
+  it('falls back to sequential saves on custom storage adapters without publishDefinitions and reports alreadyPublished on failure', async () => {
+    const base = await setup();
+    const { publishDefinitions: _omit, ...legacyStorage } = base.storage as typeof base.storage & {
+      publishDefinitions?: unknown;
+    };
+    const boundStorage = Object.assign(
+      Object.create(Object.getPrototypeOf(base.storage)),
+      legacyStorage,
+      {
+        publishDefinitions: undefined,
+      },
+    );
+    const t = await setup({ config: { storage: boundStorage } });
+    // Re-seed onto base.storage directly so boundStorage sees the data
+    const prod = (await base.storage.getProductById(TENANT, 'shoe')) as Product;
+    const rs = (await base.storage.getRuleSetById(TENANT, 'default')) as RuleSet;
+    const wf = (await base.storage.getWorkflowById(TENANT, 'checkout')) as CheckoutWorkflow;
+    await base.storage.saveRuleSet(TENANT, { ...rs, name: 'RS v2' }, { expectedVersion: 1 });
+
+    const res = await adminPost(t.server.app, '/v1/admin/definitions/publish', {
+      products: [{ product: { ...prod, name: 'Prod v2' }, options: { expectedVersion: 1 } }],
+      ruleSet: { ruleSet: { ...rs, name: 'Stale RS' }, options: { expectedVersion: 1 } },
+      workflow: { workflow: { ...wf, name: 'WF v2' }, options: { expectedVersion: 1 } },
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.error?.code).toBe('VERSION_CONFLICT');
+    expect(res.body.error?.message).toContain('Already published: Product (shoe v2).');
+    expect(res.body.error?.details).toMatchObject({
+      artifactKind: 'ruleSet',
+      artifactId: 'default',
+      alreadyPublished: ['Product (shoe v2)'],
+    });
+    expect((await base.storage.getProductById(TENANT, 'shoe'))?.version).toBe(2);
+    expect((await base.storage.getWorkflowById(TENANT, 'checkout'))?.version).toBe(1);
+  });
 });

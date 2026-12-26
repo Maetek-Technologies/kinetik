@@ -49,5 +49,7 @@ export {
   type ResolvedPricingContext,
   type SessionAction,
   type SessionAuthorizationRequest,
+  type SessionMetadataResolver,
+  type SessionMetadataResolverRequest,
   type SessionQuoteSummary,
 } from './types';

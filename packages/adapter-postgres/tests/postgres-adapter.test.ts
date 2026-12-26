@@ -387,6 +387,152 @@ function runStorageContractSuite(
       }
     });
 
+    it('publishes product, ruleSet, and workflow atomically and rolls back all writes on conflict', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(typeof adapter.publishDefinitions).toBe('function');
+
+        // Seed v1 of all three artifacts
+        const seedResult = await adapter.publishDefinitions?.('tnt_1', {
+          products: [{ product: sampleProductA, options: { expectedVersion: null } }],
+          ruleSet: { ruleSet: sampleRuleSet, options: { expectedVersion: null } },
+          workflow: { workflow: sampleWorkflow, options: { expectedVersion: null } },
+        });
+        expect(seedResult?.products).toHaveLength(1);
+        expect(seedResult?.products[0]?.version).toBe(1);
+        expect(seedResult?.ruleSet?.version).toBe(1);
+        expect(seedResult?.workflow?.version).toBe(1);
+
+        // Advance ruleSet to v2 independently
+        const rsV2 = await adapter.saveRuleSet(
+          'tnt_1',
+          { ...sampleRuleSet, name: 'Standard Pricing v2' },
+          { expectedVersion: 1 },
+        );
+        expect(rsV2.version).toBe(2);
+
+        // Valid Product + stale RuleSet -> VERSION_CONFLICT naming RuleSet AND Product stays untouched
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: {
+                  ...sampleProductA,
+                  slug: 'ride-standard-renamed',
+                  name: 'Should Not Save',
+                },
+                options: { expectedVersion: 1 },
+              },
+            ],
+            ruleSet: {
+              ruleSet: { ...sampleRuleSet, name: 'Stale RS' },
+              options: { expectedVersion: 1 },
+            },
+            workflow: {
+              workflow: { ...sampleWorkflow, name: 'Should Not Save WF' },
+              options: { expectedVersion: 1 },
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'VERSION_CONFLICT',
+          details: expect.objectContaining({ artifactKind: 'ruleSet', artifactId: 'rs_1' }),
+        });
+
+        const prodAfterRsConflict = await adapter.getProductById('tnt_1', 'prod_a');
+        expect(prodAfterRsConflict?.version).toBe(1);
+        expect(prodAfterRsConflict?.name).toBe('Ride Standard');
+        expect(prodAfterRsConflict?.slug).toBe('ride-standard');
+        expect(await adapter.getProductBySlug('tnt_1', 'ride-standard-renamed')).toBeNull();
+        expect((await adapter.getWorkflowById('tnt_1', 'wf_1'))?.version).toBe(1);
+        expect((await adapter.getWorkflowById('tnt_1', 'wf_1'))?.name).toBe('Simple Flow');
+
+        // Valid Product + valid RuleSet + stale Workflow -> VERSION_CONFLICT naming Workflow AND neither Product nor RuleSet changes
+        const wfV2 = await adapter.saveWorkflow(
+          'tnt_1',
+          { ...sampleWorkflow, name: 'Simple Flow v2' },
+          { expectedVersion: 1 },
+        );
+        expect(wfV2.version).toBe(2);
+
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: { ...sampleProductA, name: 'Should Rollback Prod' },
+                options: { expectedVersion: 1 },
+              },
+            ],
+            ruleSet: {
+              ruleSet: { ...sampleRuleSet, name: 'Should Rollback RS' },
+              options: { expectedVersion: 2 },
+            },
+            workflow: {
+              workflow: { ...sampleWorkflow, name: 'Stale WF' },
+              options: { expectedVersion: 1 },
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'VERSION_CONFLICT',
+          details: expect.objectContaining({ artifactKind: 'workflow', artifactId: 'wf_1' }),
+        });
+
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.version).toBe(1);
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.name).toBe('Ride Standard');
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.version).toBe(2);
+        expect((await adapter.getRuleSetById('tnt_1', 'rs_1'))?.name).toBe('Standard Pricing v2');
+
+        // Valid Product A + duplicate-slug Product B -> DUPLICATE_SLUG AND Product A stays unchanged
+        await expect(
+          adapter.publishDefinitions?.('tnt_1', {
+            products: [
+              {
+                product: { ...sampleProductA, name: 'Product A Renamed' },
+                options: { expectedVersion: 1 },
+              },
+              {
+                product: {
+                  ...sampleProductA,
+                  id: 'prod_b',
+                  slug: 'ride-standard',
+                  name: 'Dup Slug',
+                },
+                options: { expectedVersion: null },
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({
+          code: 'DUPLICATE_SLUG',
+          details: expect.objectContaining({ artifactKind: 'product', artifactId: 'prod_b' }),
+        });
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.version).toBe(1);
+        expect((await adapter.getProductById('tnt_1', 'prod_a'))?.name).toBe('Ride Standard');
+        expect(await adapter.getProductById('tnt_1', 'prod_b')).toBeNull();
+
+        // Matching versions publish all three atomically
+        const okResult = await adapter.publishDefinitions?.('tnt_1', {
+          products: [
+            {
+              product: { ...sampleProductA, name: 'Ride Standard v2' },
+              options: { expectedVersion: 1 },
+            },
+          ],
+          ruleSet: {
+            ruleSet: { ...sampleRuleSet, name: 'Standard Pricing v3' },
+            options: { expectedVersion: 2 },
+          },
+          workflow: {
+            workflow: { ...sampleWorkflow, name: 'Simple Flow v3' },
+            options: { expectedVersion: 2 },
+          },
+        });
+        expect(okResult?.products[0]?.version).toBe(2);
+        expect(okResult?.ruleSet?.version).toBe(3);
+        expect(okResult?.workflow?.version).toBe(3);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports tenant-scoped CRUD, activeOnly, slug rename, and DUPLICATE_SLUG conflicts', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {
@@ -2057,6 +2203,92 @@ function runStorageContractSuite(
       }
     });
 
+    it('groups summarizeSessions groupBy=day using IANA timeZone and rejects invalid timeZone', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        await adapter.saveSession('tnt_tz', {
+          id: 'tz_pst_prev_day',
+          tenantId: 'tnt_tz',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          operatorId: 'op_tz',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {
+            currency: 'USD',
+            quotedTotalMinor: 1800,
+            capturedAmountMinor: 1800,
+            tipMinor: 200,
+            paymentStatus: 'captured',
+          },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-26T02:00:00.000Z', // 2026-12-25T18:00:00-08:00 (PST)
+          updatedAt: '2026-12-26T02:00:00.000Z',
+        });
+
+        const utcDefault = await adapter.summarizeSessions('tnt_tz', { groupBy: 'day' });
+        expect(utcDefault.groupBy).toBe('day');
+        expect(Object.keys(utcDefault.groups ?? {})).toEqual(['2026-12-26']);
+        expect(utcDefault.groups?.['2026-12-26']?.count).toBe(1);
+        expect(utcDefault.groups?.['2026-12-26']?.byCurrency.USD?.tipMinor).toBe(200);
+
+        const utcExplicit = await adapter.summarizeSessions('tnt_tz', {
+          groupBy: 'day',
+          timeZone: 'UTC',
+        });
+        expect(Object.keys(utcExplicit.groups ?? {})).toEqual(['2026-12-26']);
+
+        const pst = await adapter.summarizeSessions('tnt_tz', {
+          groupBy: 'day',
+          timeZone: 'America/Los_Angeles',
+        });
+        expect(pst.groupBy).toBe('day');
+        expect(Object.keys(pst.groups ?? {})).toEqual(['2026-12-25']);
+        expect(pst.groups?.['2026-12-25']?.count).toBe(1);
+        expect(pst.groups?.['2026-12-25']?.byCurrency.USD?.tipMinor).toBe(200);
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'Mars/Olympus',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            timeZone: 'America/Los Angeles',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'UTC\n',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'A'.repeat(101),
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        for (const offset of ['+05:00', '-08:00', '+0500', '+05']) {
+          await expect(
+            adapter.summarizeSessions('tnt_tz', {
+              groupBy: 'day',
+              timeZone: offset,
+            }),
+          ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        }
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('isolates saveSessionTelemetry from session revision and merges newer telemetry on read', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {
@@ -2075,11 +2307,12 @@ function runStorageContractSuite(
           workflowId: 'wf_1',
           workflowVersion: 1,
           productId: 'prod_a',
+          operatorId: 'drv_1',
           currentState: 'Active',
           status: 'active',
           stateTimeoutAt: '2026-12-25T12:00:00.000Z',
           revision: 3,
-          context: {},
+          context: { operatorId: 'drv_1' },
           history: [],
           processedIdempotencyKeys: [],
           createdAt: '2026-12-25T10:00:00.000Z',
@@ -2207,6 +2440,168 @@ function runStorageContractSuite(
         await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005Updated);
         expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
           tel1005Updated,
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('clears isolated telemetry via clearSessionTelemetry and rejects stale operator telemetry writes', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(adapter.clearSessionTelemetry).toBeDefined();
+
+        // Clearing a missing session is a safe no-op
+        await adapter.clearSessionTelemetry?.('tnt_1', 'sess_missing');
+
+        const assignedSession: CheckoutSession = {
+          id: 'sess_clear',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          operatorId: 'drv_1',
+          currentState: 'Active',
+          status: 'active',
+          revision: 4,
+          context: { operatorId: 'drv_1' },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        };
+        await adapter.saveSession('tnt_1', assignedSession);
+
+        const drv1Tel = {
+          timestamp: '2026-12-25T10:01:00.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 35,
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', drv1Tel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Stale or different operator write must be ignored without overwriting drv_1
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', {
+          timestamp: '2026-12-25T10:02:00.000Z',
+          data: {
+            coordinates: { lat: 37.8, lng: -122.5 },
+            actorId: 'drv_2',
+            actorRole: 'operator',
+            speedKmh: 99,
+          },
+        });
+        // Operator telemetry missing actorId must also be ignored
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', {
+          timestamp: '2026-12-25T10:03:00.000Z',
+          data: {
+            coordinates: { lat: 37.81, lng: -122.51 },
+            actorRole: 'operator',
+          },
+        });
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Cross-tenant clearSessionTelemetry must not affect tnt_1
+        await adapter.clearSessionTelemetry?.('tnt_2', 'sess_clear');
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Tenant-scoped clear removes isolated telemetry without bumping revision
+        await adapter.clearSessionTelemetry?.('tnt_1', 'sess_clear');
+        const afterClear = await adapter.getSessionById('tnt_1', 'sess_clear');
+        expect(afterClear?.revision).toBe(4);
+        expect(afterClear?.latestTelemetry).toBeUndefined();
+        expect((await adapter.listSessions('tnt_1'))[0]?.latestTelemetry).toBeUndefined();
+        expect(
+          (await adapter.listSessionsPage('tnt_1')).sessions[0]?.latestTelemetry,
+        ).toBeUndefined();
+
+        // Context-only operatorId fallback still accepts the matching operator
+        const ctxAssignedSession: CheckoutSession = {
+          ...assignedSession,
+          id: 'sess_ctx_op',
+          operatorId: undefined,
+          context: { operatorId: 'drv_ctx' },
+        };
+        await adapter.saveSession('tnt_1', ctxAssignedSession);
+        const drvCtxTel = {
+          timestamp: '2026-12-25T10:04:00.000Z',
+          data: {
+            coordinates: { lat: 37.77, lng: -122.41 },
+            actorId: 'drv_ctx',
+            actorRole: 'operator',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_ctx_op', drvCtxTel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_ctx_op'))?.latestTelemetry).toEqual(
+          drvCtxTel,
+        );
+
+        // Unassigned session rejects operator telemetry but allows admin telemetry
+        const unassignedSession: CheckoutSession = {
+          ...assignedSession,
+          id: 'sess_unassigned',
+          operatorId: undefined,
+          context: {},
+        };
+        await adapter.saveSession('tnt_1', unassignedSession);
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', drv1Tel);
+        expect(
+          (await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry,
+        ).toBeUndefined();
+
+        const adminTel = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: {
+            coordinates: { lat: 37.76, lng: -122.43 },
+            actorId: 'adm_1',
+            actorRole: 'admin',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', adminTel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry).toEqual(
+          adminTel,
+        );
+
+        // requireAssignedOperator: false permits unassigned operator telemetry while still blocking rival operators on assigned sessions
+        const unassignedOpTel = {
+          timestamp: '2026-12-25T10:06:00.000Z',
+          data: {
+            coordinates: { lat: 37.765, lng: -122.425 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', unassignedOpTel, {
+          requireAssignedOperator: false,
+        });
+        expect((await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry).toEqual(
+          unassignedOpTel,
+        );
+
+        await adapter.saveSessionTelemetry?.(
+          'tnt_1',
+          'sess_ctx_op',
+          {
+            timestamp: '2026-12-25T10:07:00.000Z',
+            data: {
+              coordinates: { lat: 37.9, lng: -122.9 },
+              actorId: 'drv_rival',
+              actorRole: 'operator',
+            },
+          },
+          { requireAssignedOperator: false },
+        );
+        expect((await adapter.getSessionById('tnt_1', 'sess_ctx_op'))?.latestTelemetry).toEqual(
+          drvCtxTel,
         );
       } finally {
         await cleanup?.();
@@ -3051,6 +3446,12 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
             uiStepSchema: { stepType: 'live_fulfillment' },
             transitions: [
               {
+                event: 'CLAIM',
+                target: 'Active',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+              {
                 event: 'STEP',
                 target: 'Active',
                 allowedActors: ['operator'],
@@ -3112,7 +3513,20 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         data: { session: { id: string; revision?: number } };
       };
       const sessionId = createData.data.session.id;
-      const initialRevision = createData.data.session.revision ?? 0;
+      const claimRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-role': 'operator',
+          'x-user': 'op_1',
+        },
+        body: JSON.stringify({ event: 'CLAIM', payload: {} }),
+      });
+      expect(claimRes.status).toBe(200);
+      const claimData = (await claimRes.json()) as {
+        data: { session: { revision?: number } };
+      };
+      const initialRevision = claimData.data.session.revision ?? 0;
 
       // Fire 20 telemetry pings interleaved with 5 sequential state transitions
       const telemetryTasks: Promise<Response>[] = [];
@@ -3205,6 +3619,200 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
     } finally {
       await client.close();
     }
+  });
+
+  it('uses FOR SHARE when guarding operator saveSessionTelemetry in PostgreSQL', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const capturedSql: string[] = [];
+      const origExecute = db.execute.bind(db);
+      const dialect = new PgDialect();
+      db.execute = ((query: Parameters<typeof origExecute>[0]) => {
+        if (query && typeof query === 'object' && 'getSQL' in query) {
+          capturedSql.push(dialect.sqlToQuery(query.getSQL()).sql);
+        }
+        return origExecute(query);
+      }) as typeof db.execute;
+
+      const storage = new PostgresStorageAdapter({ db });
+      await storage.saveSession('tnt_1', {
+        id: 'sess_lock',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: 'drv_1',
+        currentState: 'Active',
+        status: 'active',
+        context: { operatorId: 'drv_1' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+
+      const tel = {
+        timestamp: '2026-12-25T10:01:00.000Z',
+        data: {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          actorId: 'drv_1',
+          actorRole: 'operator',
+        },
+      };
+      await storage.saveSessionTelemetry('tnt_1', 'sess_lock', tel);
+      expect((await storage.getSessionById('tnt_1', 'sess_lock'))?.latestTelemetry).toEqual(tel);
+      expect(
+        capturedSql.some(
+          (stmt) =>
+            stmt.includes('kinetik_session_telemetry') &&
+            stmt.includes('FOR SHARE') &&
+            stmt.includes(
+              "nullif(coalesce(nullif(payload->>'operatorId', ''), payload->'context'->>'operatorId'), '')",
+            ),
+        ),
+      ).toBe(true);
+
+      // Empty-string operatorId normalizes to NULL identically to Memory/core.
+      await storage.saveSession('tnt_1', {
+        id: 'sess_empty_op',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: '',
+        currentState: 'OfferOpen',
+        status: 'active',
+        context: { operatorId: '' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_op', tel, {
+        requireAssignedOperator: true,
+      });
+      expect(
+        (await storage.getSessionById('tnt_1', 'sess_empty_op'))?.latestTelemetry,
+      ).toBeUndefined();
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_op', tel, {
+        requireAssignedOperator: false,
+      });
+      expect((await storage.getSessionById('tnt_1', 'sess_empty_op'))?.latestTelemetry).toEqual(
+        tel,
+      );
+
+      await storage.saveSession('tnt_1', {
+        id: 'sess_empty_top_ctx_op',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: '',
+        currentState: 'Active',
+        status: 'active',
+        context: { operatorId: 'drv_1' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_top_ctx_op', tel, {
+        requireAssignedOperator: true,
+      });
+      expect(
+        (await storage.getSessionById('tnt_1', 'sess_empty_top_ctx_op'))?.latestTelemetry,
+      ).toEqual(tel);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('verifies all 14 required tables in checkHealth() using search_path-aware to_regclass', async () => {
+    const memoryStorage = new MemoryStorageAdapter();
+    expect(await memoryStorage.checkHealth()).toEqual({ ok: true });
+
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+
+      const schemaTables = Object.values(kinetikSchema).map((table) => getTableConfig(table).name);
+      expect(schemaTables).toHaveLength(14);
+
+      await db.execute(sql`DROP TABLE kinetik_session_telemetry`);
+      const missingResult = await storage.checkHealth();
+      expect(missingResult.ok).toBe(false);
+      expect(missingResult.missingTables).toEqual(['kinetik_session_telemetry']);
+      expect(missingResult.message).toContain('kinetik_session_telemetry');
+      expect(missingResult.message).toContain(
+        'Run Kinetik migrations before starting this release.',
+      );
+
+      // Unqualified to_regclass respects search_path for custom schemas.
+      await db.execute(sql`CREATE SCHEMA custom_kinetik`);
+      await db.execute(sql`SET search_path TO custom_kinetik`);
+      const emptyCustomResult = await storage.checkHealth();
+      expect(emptyCustomResult.ok).toBe(false);
+      expect(emptyCustomResult.missingTables).toHaveLength(14);
+      expect(emptyCustomResult.missingTables?.slice().sort()).toEqual(schemaTables.slice().sort());
+
+      await bootstrapKinetikSchema(db);
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('handles array-shaped db.execute results and query failures in checkHealth()', async () => {
+    const arrayDb = {
+      execute: async () => [{ name: 'kinetik_customers' }],
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const arrayStorage = new PostgresStorageAdapter({ db: arrayDb });
+    const missing = await arrayStorage.checkHealth();
+    expect(missing).toEqual({
+      ok: false,
+      missingTables: ['kinetik_customers'],
+      message:
+        'Missing required Kinetik database tables: kinetik_customers. Run Kinetik migrations before starting this release.',
+    });
+
+    const unexpectedObjectDb = {
+      execute: async () => ({ command: 'SELECT' }),
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const unexpectedObjectStorage = new PostgresStorageAdapter({ db: unexpectedObjectDb });
+    expect(await unexpectedObjectStorage.checkHealth()).toEqual({
+      ok: false,
+      message: 'Unexpected database health check result shape',
+    });
+
+    const nullDb = {
+      execute: async () => null,
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const nullStorage = new PostgresStorageAdapter({ db: nullDb });
+    expect(await nullStorage.checkHealth()).toEqual({
+      ok: false,
+      message: 'Unexpected database health check result shape',
+    });
+
+    const rawError = new Error('database connection refused');
+    const failingDb = {
+      execute: async () => {
+        throw rawError;
+      },
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const failingStorage = new PostgresStorageAdapter({ db: failingDb });
+    const failingHealth = await failingStorage.checkHealth();
+    expect(failingHealth).toEqual({
+      ok: false,
+      message: 'database connection refused',
+    });
+    expect(Object.keys(failingHealth)).not.toContain('cause');
+    expect((failingHealth as { cause?: unknown }).cause).toBe(rawError);
   });
 });
 

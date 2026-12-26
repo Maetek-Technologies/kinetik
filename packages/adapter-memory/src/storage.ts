@@ -13,8 +13,11 @@ import {
   type ListSessionsOptions,
   MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
+  type PublishDefinitionsInput,
+  type PublishDefinitionsResult,
   type RuleSet,
   type SaveDefinitionOptions,
+  type SaveSessionTelemetryOptions,
   type SessionCurrencyTotals,
   type SessionPage,
   type SessionSummaryBucket,
@@ -23,12 +26,14 @@ import {
   type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
+  type StorageHealthResult,
   type StoredQuote,
   type SummarizeSessionsOptions,
   decodeKeysetCursor,
   encodeKeysetCursor,
   isReservationActive,
   isValidSessionMetadataKey,
+  isValidTimeZone,
   mergeLatestTelemetry,
   planProductVersion,
   planReservation,
@@ -120,7 +125,11 @@ function compileMetadataFilters(options: ListSessionsOptions): CompiledMetadataF
   return { includeEntries, excludeEntries };
 }
 
-function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummaryGroupBy): string {
+function resolveSessionGroupKey(
+  session: CheckoutSession,
+  groupBy: SessionSummaryGroupBy,
+  dayFormatter?: Intl.DateTimeFormat,
+): string {
   switch (groupBy) {
     case 'productId':
       return session.productId;
@@ -130,7 +139,9 @@ function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummar
       return session.currentState;
     case 'day': {
       const parsedMs = Date.parse(session.createdAt);
-      return Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString().slice(0, 10) : 'unknown';
+      return Number.isFinite(parsedMs) && dayFormatter !== undefined
+        ? dayFormatter.format(new Date(parsedMs))
+        : 'unknown';
     }
     case 'operatorId':
       return typeof session.operatorId === 'string' && session.operatorId.length > 0
@@ -195,11 +206,11 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly customers = new Map<string, Map<string, Customer>>();
   private readonly customerIdentities = new Map<string, Map<string, string>>();
 
-  async saveProduct(
+  private saveProductSync(
     tenantId: string,
     product: Product,
     options?: SaveDefinitionOptions,
-  ): Promise<Product> {
+  ): Product {
     const bucket = getOrCreateBucket(this.products, tenantId);
     const slugIndex = getOrCreateBucket(this.productSlugs, tenantId);
 
@@ -230,6 +241,14 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return deepClone(cloned);
   }
 
+  async saveProduct(
+    tenantId: string,
+    product: Product,
+    options?: SaveDefinitionOptions,
+  ): Promise<Product> {
+    return this.saveProductSync(tenantId, product, options);
+  }
+
   async getProductById(tenantId: string, productId: string): Promise<Product | null> {
     const found = this.products.get(tenantId)?.get(productId);
     return found ? deepClone(found) : null;
@@ -253,11 +272,11 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return filtered.map((item) => deepClone(item));
   }
 
-  async saveRuleSet(
+  private saveRuleSetSync(
     tenantId: string,
     ruleSet: RuleSet,
     options?: SaveDefinitionOptions,
-  ): Promise<RuleSet> {
+  ): RuleSet {
     const versions = getOrCreateBucket(this.ruleSets, tenantId);
     const existing = versions.get(ruleSet.id) ?? [];
     const latest = existing.at(-1) ?? null;
@@ -266,6 +285,14 @@ export class MemoryStorageAdapter implements StorageAdapter {
       versions.set(ruleSet.id, [...existing, deepClone(saved)]);
     }
     return deepClone(saved);
+  }
+
+  async saveRuleSet(
+    tenantId: string,
+    ruleSet: RuleSet,
+    options?: SaveDefinitionOptions,
+  ): Promise<RuleSet> {
+    return this.saveRuleSetSync(tenantId, ruleSet, options);
   }
 
   async getRuleSetById(tenantId: string, ruleSetId: string): Promise<RuleSet | null> {
@@ -305,11 +332,11 @@ export class MemoryStorageAdapter implements StorageAdapter {
     );
   }
 
-  async saveWorkflow(
+  private saveWorkflowSync(
     tenantId: string,
     workflow: CheckoutWorkflow,
     options?: SaveDefinitionOptions,
-  ): Promise<CheckoutWorkflow> {
+  ): CheckoutWorkflow {
     const versions = getOrCreateBucket(this.workflows, tenantId);
     const existing = versions.get(workflow.id) ?? [];
     const latest = existing.at(-1) ?? null;
@@ -318,6 +345,113 @@ export class MemoryStorageAdapter implements StorageAdapter {
       versions.set(workflow.id, [...existing, deepClone(saved)]);
     }
     return deepClone(saved);
+  }
+
+  async saveWorkflow(
+    tenantId: string,
+    workflow: CheckoutWorkflow,
+    options?: SaveDefinitionOptions,
+  ): Promise<CheckoutWorkflow> {
+    return this.saveWorkflowSync(tenantId, workflow, options);
+  }
+
+  async publishDefinitions(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult> {
+    const hadProducts = this.products.has(tenantId);
+    const prevProducts = hadProducts ? new Map(this.products.get(tenantId)) : undefined;
+    const hadSlugs = this.productSlugs.has(tenantId);
+    const prevSlugs = hadSlugs ? new Map(this.productSlugs.get(tenantId)) : undefined;
+    const hadRuleSets = this.ruleSets.has(tenantId);
+    const prevRuleSets = hadRuleSets ? new Map(this.ruleSets.get(tenantId)) : undefined;
+    const hadWorkflows = this.workflows.has(tenantId);
+    const prevWorkflows = hadWorkflows ? new Map(this.workflows.get(tenantId)) : undefined;
+
+    const restore = () => {
+      if (hadProducts && prevProducts) {
+        this.products.set(tenantId, prevProducts);
+      } else {
+        this.products.delete(tenantId);
+      }
+      if (hadSlugs && prevSlugs) {
+        this.productSlugs.set(tenantId, prevSlugs);
+      } else {
+        this.productSlugs.delete(tenantId);
+      }
+      if (hadRuleSets && prevRuleSets) {
+        this.ruleSets.set(tenantId, prevRuleSets);
+      } else {
+        this.ruleSets.delete(tenantId);
+      }
+      if (hadWorkflows && prevWorkflows) {
+        this.workflows.set(tenantId, prevWorkflows);
+      } else {
+        this.workflows.delete(tenantId);
+      }
+    };
+
+    const wrapArtifactError = (
+      error: unknown,
+      artifactKind: 'product' | 'ruleSet' | 'workflow',
+      artifactId: string,
+      label: string,
+    ): never => {
+      if (error instanceof KinetikError) {
+        throw new KinetikError(error.code, `${label} "${artifactId}": ${error.message}`, {
+          ...(error.details ?? {}),
+          artifactKind,
+          artifactId,
+        });
+      }
+      throw error;
+    };
+
+    try {
+      const savedProducts: Product[] = [];
+      for (const entry of input.products ?? []) {
+        try {
+          savedProducts.push(this.saveProductSync(tenantId, entry.product, entry.options));
+        } catch (error) {
+          wrapArtifactError(error, 'product', entry.product.id, 'Product');
+        }
+      }
+
+      let savedRuleSet: RuleSet | undefined;
+      if (input.ruleSet) {
+        try {
+          savedRuleSet = this.saveRuleSetSync(
+            tenantId,
+            input.ruleSet.ruleSet,
+            input.ruleSet.options,
+          );
+        } catch (error) {
+          wrapArtifactError(error, 'ruleSet', input.ruleSet.ruleSet.id, 'RuleSet');
+        }
+      }
+
+      let savedWorkflow: CheckoutWorkflow | undefined;
+      if (input.workflow) {
+        try {
+          savedWorkflow = this.saveWorkflowSync(
+            tenantId,
+            input.workflow.workflow,
+            input.workflow.options,
+          );
+        } catch (error) {
+          wrapArtifactError(error, 'workflow', input.workflow.workflow.id, 'Workflow');
+        }
+      }
+
+      return {
+        products: savedProducts,
+        ...(savedRuleSet !== undefined ? { ruleSet: savedRuleSet } : {}),
+        ...(savedWorkflow !== undefined ? { workflow: savedWorkflow } : {}),
+      };
+    } catch (error) {
+      restore();
+      throw error;
+    }
   }
 
   async getWorkflowById(tenantId: string, workflowId: string): Promise<CheckoutWorkflow | null> {
@@ -462,15 +596,37 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
+    options?: SaveSessionTelemetryOptions,
   ): Promise<void> {
-    if (!this.sessions.get(tenantId)?.has(sessionId)) {
+    const session = this.sessions.get(tenantId)?.get(sessionId);
+    if (!session) {
       return;
+    }
+    if (telemetry.data?.actorRole === 'operator') {
+      const requireAssignedOperator = options?.requireAssignedOperator ?? true;
+      const rawOperatorId = session.operatorId ?? session.context.operatorId;
+      const currentOperatorId =
+        typeof rawOperatorId === 'string' && rawOperatorId.length > 0 ? rawOperatorId : undefined;
+      if (typeof telemetry.data.actorId !== 'string' || telemetry.data.actorId.length === 0) {
+        return;
+      }
+      if (requireAssignedOperator) {
+        if (currentOperatorId !== telemetry.data.actorId) {
+          return;
+        }
+      } else if (currentOperatorId !== undefined && currentOperatorId !== telemetry.data.actorId) {
+        return;
+      }
     }
     const bucket = getOrCreateBucket(this.sessionTelemetry, tenantId);
     const existing = bucket.get(sessionId);
     if (mergeLatestTelemetry(existing, telemetry) === telemetry) {
       bucket.set(sessionId, deepClone(telemetry));
     }
+  }
+
+  async clearSessionTelemetry(tenantId: string, sessionId: string): Promise<void> {
+    this.sessionTelemetry.get(tenantId)?.delete(sessionId);
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
@@ -639,6 +795,19 @@ export class MemoryStorageAdapter implements StorageAdapter {
     options: SummarizeSessionsOptions = {},
   ): Promise<SessionSummaryReport> {
     const metadataFilters = compileMetadataFilters(options);
+    const timeZone = options.timeZone ?? 'UTC';
+    if (!isValidTimeZone(timeZone)) {
+      throw new KinetikError('INVALID_QUERY', `Invalid timeZone "${timeZone}"`);
+    }
+    const dayFormatter =
+      options.groupBy === 'day'
+        ? new Intl.DateTimeFormat('en-CA', {
+            timeZone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          })
+        : undefined;
     const dueBeforeMs =
       options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
     const overall = createEmptySummaryBucket();
@@ -689,7 +858,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       );
 
       if (groups !== undefined && options.groupBy !== undefined) {
-        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy);
+        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy, dayFormatter);
         let groupBucket = groups[rawGroupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();
@@ -1060,6 +1229,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
     };
     bucket.set(customerId, updated);
     return deepClone(updated);
+  }
+
+  async checkHealth(): Promise<StorageHealthResult> {
+    return { ok: true };
   }
 
   clear(): void {

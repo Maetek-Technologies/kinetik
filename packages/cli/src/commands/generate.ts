@@ -5,12 +5,14 @@ import {
   type ScreenArchetypeDefinition,
   validateScreenArchetype,
 } from '@maetek/kinetik-ui/archetypes';
+import { KINETIK_CONFIG_FILENAME, loadKinetikConfig } from '../config';
 
 export interface GenerateScreenOptions {
   cwd: string;
   name: string;
   targets?: readonly KinetikUiTarget[];
   outDir?: string;
+  screensDir?: string;
   force?: boolean;
 }
 
@@ -292,6 +294,18 @@ export function ${componentName}WebScreen() {
 `;
 }
 
+function resolveArchetypeDir(cwd: string, outRoot: string, explicitScreensDir?: string): string {
+  if (explicitScreensDir) {
+    return path.resolve(cwd, explicitScreensDir);
+  }
+  const resolvedCwd = path.resolve(cwd);
+  if (existsSync(path.join(resolvedCwd, KINETIK_CONFIG_FILENAME))) {
+    const loaded = loadKinetikConfig(resolvedCwd);
+    return path.resolve(resolvedCwd, loaded.config.domain.screensDir);
+  }
+  return path.join(outRoot, 'screens');
+}
+
 /** Scaffolds shared logic, archetype-validated JSON specs, and React templates per target. */
 export function runGenerateScreenCommand(
   options: GenerateScreenOptions,
@@ -315,6 +329,7 @@ export function runGenerateScreenCommand(
       ? [...new Set(options.targets)]
       : ['web', 'desktop', 'mobile'];
   const outRoot = path.resolve(options.cwd, options.outDir ?? 'generated/screens');
+  const archetypeDir = resolveArchetypeDir(options.cwd, outRoot, options.screensDir);
 
   const planned: Array<{ absPath: string; content: string; meta: GeneratedScreenFile }> = [];
 
@@ -337,7 +352,7 @@ export function runGenerateScreenCommand(
       meta: { path: componentPath, kind: 'component', target },
     });
 
-    const archetypePath = path.join(outRoot, 'screens', `${screenId}.${target}.json`);
+    const archetypePath = path.join(archetypeDir, `${screenId}.${target}.json`);
     planned.push({
       absPath: archetypePath,
       content: `${JSON.stringify(archetype, null, 2)}\n`,

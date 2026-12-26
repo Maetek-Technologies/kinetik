@@ -7,9 +7,9 @@ Agent-first CLI, declarative manifest schema (`kinetik.config.json`), multi-plat
 Every command (except `kinetik mcp`, which speaks JSON-RPC 2.0 over stdio) supports `--json` to emit pure machine-readable JSON to stdout:
 
 ```bash
-kinetik init [--name <name>] [--force] [--json]
+kinetik init [--name <name>] [--force] [--json]               # infers namespace from package.json
 kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]
-kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--force] [--json]
+kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--screens-dir <dir>] [--force] [--json]
 kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]
 kinetik simulate --input <path> [--chaos | --invariants | --candidate <ruleset.json> [--max-delta-minor <n>] [--max-delta-percent <n>]] [--json]
 kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--audit]) [--candidate <ruleset.json>] [--json]
@@ -39,11 +39,11 @@ kinetik mcp --api-url https://api.example.com --token "$KINETIK_API_TOKEN" --ten
 - `kinetik_list_components` (`category?`) — Lists verified `@maetek/kinetik-ui` adaptive primitives and commerce components.
 - `kinetik_get_archetype_rules` (`target?`) — Returns enforceable layout archetype rules and reference screens.
 - `kinetik_validate_screen` (`screen` | `screenPath`) — Validates a screen archetype definition inline or from disk.
-- `kinetik_validate_domain` (`kind`, `document` | `documentPath`, `registeredCustomEffects?`) — Validates `config`, `product`, `ruleset`, `workflow`, or `screen` JSON with structured issue paths.
+- `kinetik_validate_domain` (`kind`, `document` | `documentPath`, `registeredCustomEffects?`) — Validates `config`, `product`, `ruleset`, `workflow`, or `screen` JSON with structured issue paths, preserving workflow graph error codes (including `REFUND_PAYLOAD_AMOUNT_KEY`).
 - `kinetik_simulate_pricing` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `cart`, `environment?`) — Runs deterministic in-process `evaluatePricing()`.
-- `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`) — Runs pricing + checkout workflow transitions (`validateProductInputs` cross-validation including `serviceTiers`, `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` effect execution mirroring server behavior, blocks workflow transitions with `ok: false` when `quote.eligible` is `false` while retaining `quote.trace`, omits `quote.trace` on eligible quotes including workflow failures unless `includeTraces: true`, and orders `error` and `workflowRun` before `quote` on step failures).
+- `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`) — Runs pricing + checkout workflow transitions (`validateProductInputs` cross-validation including `serviceTiers`, `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` effect execution mirroring server behavior, early no-show wait window checks for `APPLY_CANCELLATION_POLICY` with `onEarlyNoShow: 'reject'`, blocks workflow transitions with `ok: false` when `quote.eligible` is `false` while retaining `quote.trace`, omits `quote.trace` on eligible quotes including workflow failures unless `includeTraces: true`, and orders `error` and `workflowRun` before `quote` on step failures). `kinetik simulate --chaos` also enforces the two-part charge ledger invariant.
 - `kinetik_replay_pricing` (`session` | `sessionPath`, `quote` | `quotePath`, `product` | `productPath`, `pinnedRuleSet` | `pinnedRuleSetPath`, `candidateRuleSet?` | `candidateRuleSetPath?`) — Replays a session quote against its pinned ruleset and optionally diffs a candidate ruleset.
-- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`) — Checks `validateProductInputs` cross-validation, non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` defaults to `false` on passing scenarios).
+- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?`) — Checks `validateProductInputs` cross-validation, non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead).
 
 ### Read-Only Live Tools (4)
 

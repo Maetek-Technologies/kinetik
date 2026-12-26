@@ -40,6 +40,33 @@ export const KinetikConfigSchema = z.object({
 
 export type KinetikConfig = z.infer<typeof KinetikConfigSchema>;
 
+/** Infers a workspace namespace from `package.json` (scope or package name), falling back to `@<name>`. */
+export function detectPackageNamespace(cwd: string, resolvedName: string): string {
+  const pkgPath = path.join(path.resolve(cwd), 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown };
+      if (typeof parsed.name === 'string') {
+        const pkgName = parsed.name.trim();
+        if (pkgName.startsWith('@')) {
+          const slashIdx = pkgName.indexOf('/');
+          if (slashIdx > 1) {
+            return pkgName.slice(0, slashIdx);
+          }
+          if (slashIdx === -1 && pkgName.length > 1) {
+            return pkgName;
+          }
+        } else if (pkgName.length > 0) {
+          return `@${pkgName}`;
+        }
+      }
+    } catch {
+      // Malformed or unreadable package.json falls back to resolved workspace name.
+    }
+  }
+  return resolvedName.startsWith('@') ? resolvedName : `@${resolvedName}`;
+}
+
 /** Inspects a workspace directory and builds a default `kinetik.config.json` manifest. */
 export function detectWorkspaceConfig(cwd: string, name?: string): KinetikConfig {
   const resolvedName = name?.trim() || path.basename(path.resolve(cwd)) || 'kinetik-app';
@@ -78,7 +105,7 @@ export function detectWorkspaceConfig(cwd: string, name?: string): KinetikConfig
   return {
     $schema: KINETIK_CONFIG_SCHEMA_URL,
     name: resolvedName,
-    namespace: '@maetek/kinetik',
+    namespace: detectPackageNamespace(cwd, resolvedName),
     targets,
     shared,
     domain: {

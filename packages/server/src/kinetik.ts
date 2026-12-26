@@ -10,6 +10,7 @@ import {
   CustomerStatusSchema,
   type EnvironmentContext,
   EnvironmentContextSchema,
+  FORBIDDEN_SESSION_METADATA_KEYS,
   GeoPointSchema,
   KinetikError,
   type KinetikStreamEvent,
@@ -19,21 +20,29 @@ import {
   MAX_SESSION_METADATA_FILTER_ENTRIES,
   type PaymentIntentStatus,
   type PendingTransition,
+  type Product,
+  type PublishDefinitionsInput,
+  type PublishDefinitionsResult,
   RESERVED_CONTEXT_KEYS,
   type ReconciliationOptions,
   type ReconciliationReport,
+  type RuleSet,
   type SaveDefinitionOptions,
   SavedAddressSchema,
   type SessionMetadata,
   SessionMetadataSchema,
+  type SessionMetadataValue,
+  SessionMetadataValueSchema,
   SessionPaymentStatusSchema,
   type SessionQuoteSummary,
   type SessionSortBy,
   type SessionSummaryGroupBy,
   type StockLevel,
+  type StorageHealthResult,
   type StoredQuote,
   type SweepOptions,
   type SweepReport,
+  type ValidationIssue,
   type WorkflowActor,
   type WorkflowActorRole,
   buildPricingAuditRecord,
@@ -46,7 +55,9 @@ import {
   formatSlotSku,
   getAvailableTransitions,
   isValidSessionMetadataKey,
+  isValidTimeZone,
   replaySessionPricing,
+  sanitizeSessionTelemetry,
   transitionSession,
   validateAgainstJsonSchema,
   validateCustomer,
@@ -310,6 +321,105 @@ function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undef
   return groupByRaw as SessionSummaryGroupBy | undefined;
 }
 
+function parseSessionReportTimeZone(c: AppContext): string | undefined {
+  const timeZoneRaw = c.req.query('timeZone')?.trim() || undefined;
+  if (timeZoneRaw !== undefined && !isValidTimeZone(timeZoneRaw)) {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      `Query parameter "timeZone" must be a valid IANA time zone (got "${timeZoneRaw}")`,
+    );
+  }
+  return timeZoneRaw;
+}
+
+function parseSessionMetadataPatch(body: Record<string, unknown>): {
+  mode: 'merge' | 'replace';
+  entries: Array<[string, SessionMetadataValue | null]>;
+} {
+  const rawMode = body.mode === undefined ? 'merge' : body.mode;
+  if (rawMode !== 'merge' && rawMode !== 'replace') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'mode must be "merge" or "replace"', {
+      issues: [
+        {
+          path: 'mode',
+          message: 'mode must be "merge" or "replace"',
+          code: 'custom',
+        },
+      ],
+    });
+  }
+
+  const rawMetadata = body.metadata;
+  const isPlainObj =
+    typeof rawMetadata === 'object' &&
+    rawMetadata !== null &&
+    !Array.isArray(rawMetadata) &&
+    (Object.getPrototypeOf(rawMetadata) === Object.prototype ||
+      Object.getPrototypeOf(rawMetadata) === null);
+  if (!isPlainObj) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', {
+      issues: [
+        {
+          path: 'metadata',
+          message: 'metadata must be a plain object',
+          code: 'custom',
+        },
+      ],
+    });
+  }
+
+  const record = rawMetadata as Record<string, unknown>;
+  const issues: ValidationIssue[] = [];
+  const entries: Array<[string, SessionMetadataValue | null]> = [];
+
+  for (const key of Object.keys(record)) {
+    if (!isValidSessionMetadataKey(key)) {
+      issues.push({
+        path: `metadata.${key}`,
+        message: FORBIDDEN_SESSION_METADATA_KEYS.has(key)
+          ? `Metadata key "${key}" is forbidden`
+          : `Metadata key "${key}" is invalid`,
+        code: 'custom',
+      });
+    }
+    const value = record[key];
+    if (value === null) {
+      if (rawMode === 'replace') {
+        issues.push({
+          path: `metadata.${key}`,
+          message: 'null values are not allowed when mode is "replace"',
+          code: 'custom',
+        });
+      } else {
+        entries.push([key, null]);
+      }
+      continue;
+    }
+    const parsedVal = SessionMetadataValueSchema.safeParse(value);
+    if (!parsedVal.success) {
+      for (const issue of parsedVal.error.issues) {
+        issues.push({
+          path:
+            issue.path.length > 0
+              ? `metadata.${key}.${issue.path.map(String).join('.')}`
+              : `metadata.${key}`,
+          message: issue.message,
+          code: issue.code,
+        });
+      }
+      continue;
+    }
+    entries.push([key, parsedVal.data]);
+  }
+
+  if (issues.length > 0) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', { issues });
+  }
+
+  return { mode: rawMode, entries };
+}
+
 async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
@@ -386,6 +496,37 @@ function parseIfMatchHeader(raw: string | undefined): number | undefined {
   return parsed;
 }
 
+function parseExpectedVersionValue(rawExpectedVersion: unknown): number | null | undefined {
+  if (rawExpectedVersion === undefined) {
+    return undefined;
+  }
+  if (rawExpectedVersion === null) {
+    return null;
+  }
+  if (
+    typeof rawExpectedVersion === 'number' &&
+    Number.isSafeInteger(rawExpectedVersion) &&
+    rawExpectedVersion >= 0
+  ) {
+    return rawExpectedVersion;
+  }
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    'expectedVersion must be null or a non-negative integer',
+  );
+}
+
+function parseAllowAutoIncrementValue(rawAllowAutoIncrement: unknown): boolean | undefined {
+  if (rawAllowAutoIncrement === undefined) {
+    return undefined;
+  }
+  if (typeof rawAllowAutoIncrement !== 'boolean') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
+  }
+  return rawAllowAutoIncrement;
+}
+
 function parseSaveDefinitionRequest(
   rawIfMatch: string | undefined,
   body: Record<string, unknown>,
@@ -401,24 +542,7 @@ function parseSaveDefinitionRequest(
     ...rest
   } = body;
 
-  let bodyExpectedVersion: number | null | undefined;
-  if (rawExpectedVersion !== undefined) {
-    if (rawExpectedVersion === null) {
-      bodyExpectedVersion = null;
-    } else if (
-      typeof rawExpectedVersion === 'number' &&
-      Number.isSafeInteger(rawExpectedVersion) &&
-      rawExpectedVersion >= 0
-    ) {
-      bodyExpectedVersion = rawExpectedVersion;
-    } else {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        'expectedVersion must be null or a non-negative integer',
-      );
-    }
-  }
+  const bodyExpectedVersion = parseExpectedVersionValue(rawExpectedVersion);
 
   if (headerExpectedVersion !== undefined && bodyExpectedVersion !== undefined) {
     const normalizedBody = bodyExpectedVersion === null ? 0 : bodyExpectedVersion;
@@ -432,13 +556,7 @@ function parseSaveDefinitionRequest(
     }
   }
 
-  let allowAutoIncrement: boolean | undefined;
-  if (rawAllowAutoIncrement !== undefined) {
-    if (typeof rawAllowAutoIncrement !== 'boolean') {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
-    }
-    allowAutoIncrement = rawAllowAutoIncrement;
-  }
+  const allowAutoIncrement = parseAllowAutoIncrementValue(rawAllowAutoIncrement);
 
   const expectedVersion =
     bodyExpectedVersion !== undefined ? bodyExpectedVersion : headerExpectedVersion;
@@ -451,6 +569,58 @@ function parseSaveDefinitionRequest(
       : undefined;
 
   return { definitionBody: rest, options };
+}
+
+function parseDefinitionOptionsObject(
+  rawOptions: unknown,
+  fieldPath: string,
+): SaveDefinitionOptions | undefined {
+  if (rawOptions === undefined) {
+    return undefined;
+  }
+  if (!isPlainRecord(rawOptions)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${fieldPath} must be a JSON object`);
+  }
+  const expectedVersion = parseExpectedVersionValue(rawOptions.expectedVersion);
+  const allowAutoIncrement = parseAllowAutoIncrementValue(rawOptions.allowAutoIncrement);
+  if (expectedVersion === undefined && allowAutoIncrement === undefined) {
+    return undefined;
+  }
+  return {
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
+  };
+}
+
+function stripClientAuditMetadata(body: Record<string, unknown>): Record<string, unknown> {
+  const {
+    createdAt: _clientCreatedAt,
+    createdBy: _clientCreatedBy,
+    updatedAt: _clientUpdatedAt,
+    updatedBy: _clientUpdatedBy,
+    ...rest
+  } = body;
+  return rest;
+}
+
+function wrapPublishArtifactError(
+  error: unknown,
+  artifactKind: 'product' | 'ruleSet' | 'workflow',
+  artifactId: string,
+  label: string,
+  alreadyPublished: string[],
+): never {
+  if (error instanceof KinetikError) {
+    const suffix =
+      alreadyPublished.length > 0 ? ` Already published: ${alreadyPublished.join(', ')}.` : '';
+    throw new KinetikError(error.code, `${label} "${artifactId}": ${error.message}${suffix}`, {
+      ...(error.details ?? {}),
+      artifactKind,
+      artifactId,
+      ...(alreadyPublished.length > 0 ? { alreadyPublished } : {}),
+    });
+  }
+  throw error;
 }
 
 function requireAdmin(auth: KinetikAuthContext): void {
@@ -567,6 +737,17 @@ interface SseStreamWriter {
   close: () => void;
 }
 
+interface SharedTenantEventEnvelope {
+  event: KinetikStreamEvent;
+  /** Lazily fetches the session at most once across all operator listeners for this event. */
+  getSession: () => Promise<CheckoutSession | null>;
+}
+
+interface TenantEventHub {
+  listeners: Set<(envelope: SharedTenantEventEnvelope) => void>;
+  unsubscribe: () => void;
+}
+
 function formatSseFrame(event: SseFramePayload): string {
   const payload = JSON.stringify(event);
   return `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`;
@@ -575,6 +756,7 @@ function formatSseFrame(event: SseFramePayload): string {
 const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
 const SNAPSHOT_SESSION_LIMIT = 200;
 const SNAPSHOT_MAX_PAGE_SCANS = 10;
+const MAX_TENANT_WORKFLOW_CACHE_ENTRIES = 500;
 
 function parseEventTypesQuery(raw: string | undefined): Set<string> | null {
   const trimmed = raw?.trim();
@@ -595,6 +777,25 @@ function getAssignedOperatorId(session: CheckoutSession): string | undefined {
   return typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
     ? session.context.operatorId
     : undefined;
+}
+
+function isStaleOperatorTelemetryEvent(
+  event: KinetikStreamEvent,
+  session: CheckoutSession,
+  allowUnassignedOperator = false,
+): boolean {
+  if (event.type !== 'session.telemetry' || event.data.actorRole !== 'operator') {
+    return false;
+  }
+  const actorId = event.data.actorId;
+  const currentOperatorId = getAssignedOperatorId(session);
+  if (typeof actorId !== 'string' || actorId.length === 0) {
+    return true;
+  }
+  if (allowUnassignedOperator) {
+    return currentOperatorId !== undefined && actorId !== currentOperatorId;
+  }
+  return !currentOperatorId || actorId !== currentOperatorId;
 }
 
 function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
@@ -661,8 +862,13 @@ function stripClientSecret(value: unknown): unknown {
   return sanitized;
 }
 
-function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, unknown> {
-  const session = withoutPending(rawSession);
+function toCompactSessionSummary(
+  rawSession: CheckoutSession,
+  allowUnassignedOperator = false,
+): Record<string, unknown> {
+  const session = sanitizeSessionTelemetry(withoutPending(rawSession), {
+    allowUnassignedOperator,
+  });
   const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
   if (isPlainRecord(compactContext.finalQuote)) {
     const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
@@ -809,6 +1015,8 @@ export class Kinetik {
   private readonly maxClientTimestampFutureSkewSeconds: number;
   private readonly clientTimestampFuturePolicy: 'flag' | 'reject';
   private readonly runner: TransitionRunner;
+  private readonly tenantHubs = new Map<string, TenantEventHub>();
+  private readonly tenantWorkflowCache = new Map<string, CheckoutWorkflow | null>();
   private sweeperTimer: ReturnType<typeof setInterval> | null = null;
   private sweeperInFlight = false;
 
@@ -1016,6 +1224,43 @@ export class Kinetik {
     this.sweeperTimer = timer;
   }
 
+  private async runHealthCheckWithCause(): Promise<{
+    health: StorageHealthResult;
+    rawError?: unknown;
+  }> {
+    if (!this.config.storage.checkHealth) {
+      return { health: { ok: true } };
+    }
+    try {
+      const health = await this.config.storage.checkHealth();
+      const cause =
+        typeof health === 'object' && health !== null && 'cause' in health
+          ? (health as { cause?: unknown }).cause
+          : undefined;
+      return { health, rawError: cause };
+    } catch (error) {
+      const health: StorageHealthResult = {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+      Object.defineProperty(health, 'cause', {
+        value: error,
+        enumerable: false,
+        configurable: true,
+      });
+      return { health, rawError: error };
+    }
+  }
+
+  /**
+   * Checks storage health when the configured adapter implements `checkHealth()`.
+   * Returns `{ ok: true }` if the adapter does not expose a health check hook.
+   */
+  async checkHealth(): Promise<StorageHealthResult> {
+    const { health } = await this.runHealthCheckWithCause();
+    return health;
+  }
+
   /** Stops the periodic background sweeper if it is running. */
   stopSweeper(): void {
     if (this.sweeperTimer !== null) {
@@ -1033,6 +1278,10 @@ export class Kinetik {
     } catch {
       // Ignore errors thrown synchronously by user-provided onError callbacks.
     }
+  }
+
+  private get allowUnassignedOperatorTelemetry(): boolean {
+    return this.config.operatorSessionAccess === 'tenant_wide';
   }
 
   private canOperatorAccessSession(
@@ -1057,16 +1306,92 @@ export class Kinetik {
     return isStateClaimableByOperator(workflow, session.currentState);
   }
 
+  private createEventEnvelope(
+    tenantId: string,
+    event: KinetikStreamEvent,
+  ): SharedTenantEventEnvelope {
+    let sessionPromise: Promise<CheckoutSession | null> | undefined;
+    return {
+      event,
+      getSession: () => {
+        if (!sessionPromise) {
+          sessionPromise = this.config.storage.getSessionById(tenantId, event.sessionId);
+        }
+        return sessionPromise;
+      },
+    };
+  }
+
+  private subscribeTenantShared(
+    tenantId: string,
+    listener: (envelope: SharedTenantEventEnvelope) => void,
+  ): () => void {
+    let hub = this.tenantHubs.get(tenantId);
+    if (!hub) {
+      const listeners = new Set<(envelope: SharedTenantEventEnvelope) => void>();
+      listeners.add(listener);
+      const unsubscribe = this.config.eventBus.subscribeTenant(tenantId, (event) => {
+        const envelope = this.createEventEnvelope(tenantId, event);
+        // Snapshot listeners so synchronous add/remove during dispatch cannot skip entries.
+        for (const entry of Array.from(listeners)) {
+          if (!listeners.has(entry)) {
+            continue;
+          }
+          entry(envelope);
+        }
+      });
+      hub = { listeners, unsubscribe };
+      this.tenantHubs.set(tenantId, hub);
+    } else {
+      hub.listeners.add(listener);
+    }
+
+    const ownedHub = hub;
+    let removed = false;
+    return () => {
+      if (removed) {
+        return;
+      }
+      removed = true;
+      const currentHub = this.tenantHubs.get(tenantId);
+      if (currentHub !== ownedHub) {
+        return;
+      }
+      currentHub.listeners.delete(listener);
+      if (currentHub.listeners.size === 0) {
+        this.tenantHubs.delete(tenantId);
+        currentHub.unsubscribe();
+      }
+    };
+  }
+
   private async resolveWorkflowCached(
     session: CheckoutSession,
     workflowCache: Map<string, CheckoutWorkflow | null>,
   ): Promise<CheckoutWorkflow | null> {
-    const cacheKey = `${session.workflowId}:${session.workflowVersion}`;
+    const cacheKey = JSON.stringify([
+      session.tenantId,
+      session.workflowId,
+      session.workflowVersion,
+    ]);
     if (workflowCache.has(cacheKey)) {
-      return workflowCache.get(cacheKey) ?? null;
+      const cached = workflowCache.get(cacheKey) ?? null;
+      workflowCache.delete(cacheKey);
+      workflowCache.set(cacheKey, cached);
+      return cached;
     }
-    const workflow = await this.findSessionWorkflow(session);
-    workflowCache.set(cacheKey, workflow);
+    const { workflow, cacheable } = await this.findSessionWorkflowWithCacheability(session);
+    if (cacheable && workflow !== null) {
+      if (workflowCache.has(cacheKey)) {
+        workflowCache.delete(cacheKey);
+      } else if (workflowCache.size >= MAX_TENANT_WORKFLOW_CACHE_ENTRIES) {
+        const oldestKey = workflowCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          workflowCache.delete(oldestKey);
+        }
+      }
+      workflowCache.set(cacheKey, workflow);
+    }
     return workflow;
   }
 
@@ -1132,7 +1457,9 @@ export class Kinetik {
     if (isClosed()) {
       return null;
     }
-    const compactSessions = hydratedSessions.map((session) => toCompactSessionSummary(session));
+    const compactSessions = hydratedSessions.map((session) =>
+      toCompactSessionSummary(session, this.allowUnassignedOperatorTelemetry),
+    );
     return {
       id: this.generateId('evt'),
       type: 'tenant.snapshot',
@@ -1233,18 +1560,32 @@ export class Kinetik {
 
   private async filterOperatorStreamEvent(
     auth: KinetikAuthContext,
-    event: KinetikStreamEvent,
+    envelope: SharedTenantEventEnvelope,
     workflowCache: Map<string, CheckoutWorkflow | null>,
   ): Promise<KinetikStreamEvent | null> {
+    const { event } = envelope;
     if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
       return null;
     }
-    const session = await this.config.storage.getSessionById(auth.tenantId, event.sessionId);
+    if (
+      auth.role === 'operator' &&
+      event.type === 'session.telemetry' &&
+      this.config.operatorSessionAccess !== 'tenant_wide' &&
+      event.data.actorRole === 'operator' &&
+      typeof event.data.actorId === 'string' &&
+      event.data.actorId !== auth.userId
+    ) {
+      return null;
+    }
+    const session = await envelope.getSession();
     if (!session) {
       return null;
     }
     const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
     if (allowed) {
+      if (isStaleOperatorTelemetryEvent(event, session, this.allowUnassignedOperatorTelemetry)) {
+        return null;
+      }
       return {
         ...event,
         data: stripClientSecret(event.data) as Record<string, unknown>,
@@ -1266,10 +1607,10 @@ export class Kinetik {
     return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
       let closed = false;
       let phase: 'buffering' | 'live' = 'buffering';
-      const bufferedLive: KinetikStreamEvent[] = [];
+      const bufferedLive: SharedTenantEventEnvelope[] = [];
       const seenIds = new Set<string>();
-      const workflowCache = new Map<string, CheckoutWorkflow | null>();
-      const operatorQueue: KinetikStreamEvent[] = [];
+      const workflowCache = this.tenantWorkflowCache;
+      const operatorQueue: SharedTenantEventEnvelope[] = [];
       let operatorDraining = false;
 
       const matchesFilter = (event: KinetikStreamEvent): boolean =>
@@ -1306,30 +1647,30 @@ export class Kinetik {
         }
       };
 
-      const dispatchEvent = (event: KinetikStreamEvent) => {
+      const dispatchEvent = (envelope: SharedTenantEventEnvelope) => {
         if (closed) {
           return;
         }
         if (mode === 'admin') {
-          if (matchesFilter(event)) {
-            writer.sendEvent(event);
+          if (matchesFilter(envelope.event)) {
+            writer.sendEvent(envelope.event);
           }
           return;
         }
-        operatorQueue.push(event);
+        operatorQueue.push(envelope);
         void processOperatorQueue();
       };
 
       // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
-      const unsubBus = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+      const unsubBus = this.subscribeTenantShared(auth.tenantId, (envelope) => {
         if (closed) {
           return;
         }
         if (phase === 'buffering') {
-          bufferedLive.push(event);
+          bufferedLive.push(envelope);
           return;
         }
-        dispatchEvent(event);
+        dispatchEvent(envelope);
       });
 
       writer.sendComment('connected');
@@ -1375,7 +1716,7 @@ export class Kinetik {
                   continue;
                 }
                 seenIds.add(event.id);
-                dispatchEvent(event);
+                dispatchEvent(this.createEventEnvelope(auth.tenantId, event));
               }
             }
           } else {
@@ -1394,12 +1735,12 @@ export class Kinetik {
 
           while (!closed && bufferedLive.length > 0) {
             const batch = bufferedLive.splice(0, bufferedLive.length);
-            for (const event of batch) {
-              if (seenIds.has(event.id)) {
+            for (const envelope of batch) {
+              if (seenIds.has(envelope.event.id)) {
                 continue;
               }
-              seenIds.add(event.id);
-              dispatchEvent(event);
+              seenIds.add(envelope.event.id);
+              dispatchEvent(envelope);
             }
           }
           phase = 'live';
@@ -1419,12 +1760,25 @@ export class Kinetik {
     });
   }
 
-  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+  private async findSessionWorkflowWithCacheability(
+    session: CheckoutSession,
+  ): Promise<{ workflow: CheckoutWorkflow | null; cacheable: boolean }> {
     const { tenantId, workflowId, workflowVersion } = session;
-    return (
-      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
-      (await this.config.storage.getWorkflowById(tenantId, workflowId))
+    const versioned = await this.config.storage.getWorkflowVersion(
+      tenantId,
+      workflowId,
+      workflowVersion,
     );
+    if (versioned !== null) {
+      return { workflow: versioned, cacheable: true };
+    }
+    const fallback = await this.config.storage.getWorkflowById(tenantId, workflowId);
+    return { workflow: fallback, cacheable: false };
+  }
+
+  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+    const { workflow } = await this.findSessionWorkflowWithCacheability(session);
+    return workflow;
   }
 
   private async canAccessSession(
@@ -1451,13 +1805,9 @@ export class Kinetik {
         action !== 'telemetry' &&
         assignedOperatorId === undefined
       ) {
-        const cacheKey = `${clean.workflowId}:${clean.workflowVersion}`;
-        if (workflowCache?.has(cacheKey)) {
-          workflow = workflowCache.get(cacheKey) ?? null;
-        } else {
-          workflow = await this.findSessionWorkflow(clean);
-          workflowCache?.set(cacheKey, workflow);
-        }
+        workflow = workflowCache
+          ? await this.resolveWorkflowCached(clean, workflowCache)
+          : await this.findSessionWorkflow(clean);
       }
       allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
     }
@@ -1473,11 +1823,13 @@ export class Kinetik {
     sessionId: string,
     action: SessionAction,
   ): Promise<CheckoutSession> {
-    const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-    if (!session || !(await this.canAccessSession(auth, session, action))) {
+    const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+    if (!rawSession || !(await this.canAccessSession(auth, rawSession, action))) {
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
-    return session;
+    return sanitizeSessionTelemetry(rawSession, {
+      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+    });
   }
 
   private async loadWorkflow(tenantId: string, workflowId: string): Promise<CheckoutWorkflow> {
@@ -1806,6 +2158,72 @@ export class Kinetik {
     return responseBody;
   }
 
+  private async publishDefinitionsSequentially(
+    tenantId: string,
+    input: PublishDefinitionsInput,
+  ): Promise<PublishDefinitionsResult> {
+    const alreadyPublished: string[] = [];
+    const savedProducts: Product[] = [];
+    for (const entry of input.products ?? []) {
+      try {
+        const savedProduct = await this.config.storage.saveProduct(
+          tenantId,
+          entry.product,
+          entry.options,
+        );
+        savedProducts.push(savedProduct);
+        alreadyPublished.push(`Product (${savedProduct.slug} v${savedProduct.version})`);
+      } catch (error) {
+        wrapPublishArtifactError(error, 'product', entry.product.id, 'Product', alreadyPublished);
+      }
+    }
+
+    let savedRuleSet: RuleSet | undefined;
+    if (input.ruleSet) {
+      try {
+        savedRuleSet = await this.config.storage.saveRuleSet(
+          tenantId,
+          input.ruleSet.ruleSet,
+          input.ruleSet.options,
+        );
+        alreadyPublished.push(`RuleSet (${savedRuleSet.id} v${savedRuleSet.version})`);
+      } catch (error) {
+        wrapPublishArtifactError(
+          error,
+          'ruleSet',
+          input.ruleSet.ruleSet.id,
+          'RuleSet',
+          alreadyPublished,
+        );
+      }
+    }
+
+    let savedWorkflow: CheckoutWorkflow | undefined;
+    if (input.workflow) {
+      try {
+        savedWorkflow = await this.config.storage.saveWorkflow(
+          tenantId,
+          input.workflow.workflow,
+          input.workflow.options,
+        );
+      } catch (error) {
+        wrapPublishArtifactError(
+          error,
+          'workflow',
+          input.workflow.workflow.id,
+          'Workflow',
+          alreadyPublished,
+        );
+      }
+    }
+
+    return {
+      products: savedProducts,
+      ...(savedRuleSet !== undefined ? { ruleSet: savedRuleSet } : {}),
+      ...(savedWorkflow !== undefined ? { workflow: savedWorkflow } : {}),
+    };
+  }
+
   private async publishTransition(
     session: CheckoutSession,
     event: string | undefined,
@@ -1859,7 +2277,9 @@ export class Kinetik {
   }
 
   private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
-    const session = withoutPending(stored);
+    const session = sanitizeSessionTelemetry(withoutPending(stored), {
+      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+    });
     const [workflow, pendingPayment, quoteSummary] = await Promise.all([
       this.loadSessionWorkflow(session),
       this.describePendingPayment(auth, stored),
@@ -2292,7 +2712,28 @@ export class Kinetik {
     }
 
     // Public health endpoint
-    this.app.get('/v1/health', (c) => {
+    this.app.get('/v1/health', async (c) => {
+      const { health, rawError } = await this.runHealthCheckWithCause();
+      if (!health.ok) {
+        const hasMissingTables =
+          Array.isArray(health.missingTables) && health.missingTables.length > 0;
+        const internalMessage = health.message ?? 'Storage health check failed';
+        this.notifyOnError(rawError ?? new Error(internalMessage), {
+          method: c.req.method,
+          path: c.req.path,
+        });
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'STORAGE_UNHEALTHY',
+              message: hasMissingTables ? internalMessage : 'Storage health check failed',
+              ...(hasMissingTables ? { details: { missingTables: health.missingTables } } : {}),
+            },
+          },
+          503,
+        );
+      }
       return c.json(
         success({
           status: 'ok',
@@ -2503,6 +2944,93 @@ export class Kinetik {
       return c.json(success({ workflow }));
     });
 
+    this.app.post('/v1/admin/definitions/publish', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const body = await readJsonBody(c);
+      const nowIso = this.now();
+
+      const publishProducts: Array<{ product: Product; options?: SaveDefinitionOptions }> = [];
+      if (body.products !== undefined) {
+        if (!Array.isArray(body.products)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'products must be an array');
+        }
+        for (let i = 0; i < body.products.length; i += 1) {
+          const entry = body.products[i];
+          if (!isPlainRecord(entry) || !isPlainRecord(entry.product)) {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              `products[${i}] must be an object with a product object`,
+            );
+          }
+          const options = parseDefinitionOptionsObject(entry.options, `products[${i}].options`);
+          const validated = validateProduct({
+            ...stripClientAuditMetadata(entry.product),
+            tenantId: auth.tenantId,
+          });
+          publishProducts.push({
+            product: { ...validated, updatedAt: nowIso, updatedBy: auth.userId },
+            ...(options ? { options } : {}),
+          });
+        }
+      }
+
+      let publishRuleSet: { ruleSet: RuleSet; options?: SaveDefinitionOptions } | undefined;
+      if (body.ruleSet !== undefined) {
+        if (!isPlainRecord(body.ruleSet) || !isPlainRecord(body.ruleSet.ruleSet)) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'ruleSet must be an object with a ruleSet object',
+          );
+        }
+        const options = parseDefinitionOptionsObject(body.ruleSet.options, 'ruleSet.options');
+        const validated = validateRuleSet({
+          ...stripClientAuditMetadata(body.ruleSet.ruleSet),
+          tenantId: auth.tenantId,
+        });
+        publishRuleSet = {
+          ruleSet: { ...validated, createdAt: nowIso, createdBy: auth.userId },
+          ...(options ? { options } : {}),
+        };
+      }
+
+      let publishWorkflow:
+        | { workflow: CheckoutWorkflow; options?: SaveDefinitionOptions }
+        | undefined;
+      if (body.workflow !== undefined) {
+        if (!isPlainRecord(body.workflow) || !isPlainRecord(body.workflow.workflow)) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'workflow must be an object with a workflow object',
+          );
+        }
+        const options = parseDefinitionOptionsObject(body.workflow.options, 'workflow.options');
+        const validated = validateWorkflow({
+          ...stripClientAuditMetadata(body.workflow.workflow),
+          tenantId: auth.tenantId,
+        });
+        publishWorkflow = {
+          workflow: { ...validated, createdAt: nowIso, createdBy: auth.userId },
+          ...(options ? { options } : {}),
+        };
+      }
+
+      const publishInput: PublishDefinitionsInput = {
+        products: publishProducts,
+        ...(publishRuleSet ? { ruleSet: publishRuleSet } : {}),
+        ...(publishWorkflow ? { workflow: publishWorkflow } : {}),
+      };
+
+      const result: PublishDefinitionsResult = this.config.storage.publishDefinitions
+        ? await this.config.storage.publishDefinitions(auth.tenantId, publishInput)
+        : await this.publishDefinitionsSequentially(auth.tenantId, publishInput);
+
+      return c.json(success(result), 200);
+    });
+
     // Inventory
     this.app.get('/v1/admin/inventory', async (c) => {
       const auth = c.get('auth');
@@ -2635,9 +3163,11 @@ export class Kinetik {
       requireAdminRead(auth);
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
       const groupBy = parseSessionReportGroupBy(c);
+      const timeZone = parseSessionReportTimeZone(c);
       const report = await this.config.storage.summarizeSessions(auth.tenantId, {
         ...filters,
         ...(groupBy !== undefined ? { groupBy } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
       });
       return c.json(success({ report }));
     });
@@ -2654,6 +3184,7 @@ export class Kinetik {
       }
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
       const groupBy = parseSessionReportGroupBy(c);
+      const timeZone = parseSessionReportTimeZone(c);
       let scopedOperatorId = filters.operatorId;
       if (auth.role === 'operator') {
         if (filters.operatorId !== undefined && filters.operatorId !== auth.userId) {
@@ -2676,6 +3207,7 @@ export class Kinetik {
         ...filters,
         ...(scopedOperatorId !== undefined ? { operatorId: scopedOperatorId } : {}),
         ...(groupBy !== undefined ? { groupBy } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
       });
       return c.json(success({ report }));
     });
@@ -2898,7 +3430,12 @@ export class Kinetik {
             const result =
               started.pendingTransition?.kind === 'create'
                 ? await this.runner.resume(tenantId, started, started.pendingTransition)
-                : { session: withoutPending(started), effectsExecuted: [] };
+                : {
+                    session: sanitizeSessionTelemetry(withoutPending(started), {
+                      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                    }),
+                    effectsExecuted: [],
+                  };
             return c.json(
               await this.completeSessionCreation(
                 auth,
@@ -2929,7 +3466,7 @@ export class Kinetik {
         );
       }
 
-      let metadata: SessionMetadata | undefined;
+      let callerMetadata: SessionMetadata | undefined;
       if (Object.hasOwn(body, 'metadata') && body.metadata !== undefined) {
         if (!isBackOfficeRole(auth.role)) {
           throw new HttpError(
@@ -2949,7 +3486,7 @@ export class Kinetik {
             })),
           });
         }
-        metadata = parsedMetadata.data;
+        callerMetadata = parsedMetadata.data;
       }
 
       const nowIso = this.now();
@@ -3063,6 +3600,45 @@ export class Kinetik {
         initialContext.quotedSubtotalMinor = quote.result.subtotalMinor;
         initialContext.quotedTotalMinor = quote.result.totalMinor;
         initialContext.currency = quote.result.currency;
+      }
+
+      let metadata: SessionMetadata | undefined = callerMetadata;
+      if (this.config.resolveSessionMetadata) {
+        const rawResolved = await this.config.resolveSessionMetadata({
+          tenantId,
+          auth,
+          product,
+          ...(quote ? { quote } : {}),
+          workflow,
+          ...(Object.keys(initialContext).length > 0
+            ? { initialContext: { ...initialContext } }
+            : {}),
+          ...(callerMetadata !== undefined ? { requestedMetadata: { ...callerMetadata } } : {}),
+        });
+        if (rawResolved !== undefined) {
+          const parsedResolved = SessionMetadataSchema.safeParse(rawResolved);
+          if (!parsedResolved.success) {
+            throw new KinetikError(
+              'INVALID_CONFIG',
+              'resolveSessionMetadata returned invalid session metadata',
+              {
+                issues: parsedResolved.error.issues.map((issue) => ({
+                  path:
+                    issue.path.length > 0
+                      ? `metadata.${issue.path.map(String).join('.')}`
+                      : 'metadata',
+                  message: issue.message,
+                  code: issue.code,
+                })),
+              },
+            );
+          }
+          const merged: SessionMetadata = {
+            ...parsedResolved.data,
+            ...(callerMetadata ?? {}),
+          };
+          metadata = Object.keys(merged).length > 0 ? merged : callerMetadata;
+        }
       }
 
       if (idempotency && !sessionId) {
@@ -3179,7 +3755,11 @@ export class Kinetik {
         });
         const sessions = await this.hydrateSessionQuoteSummaries(
           auth.tenantId,
-          page.sessions.map((session) => withoutPending(session)),
+          page.sessions.map((session) =>
+            sanitizeSessionTelemetry(withoutPending(session), {
+              allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+            }),
+          ),
         );
         return c.json(
           success({
@@ -3208,7 +3788,11 @@ export class Kinetik {
         for (const session of page.sessions) {
           if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
             if (visible.length < limit) {
-              visible.push(withoutPending(session));
+              visible.push(
+                sanitizeSessionTelemetry(withoutPending(session), {
+                  allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                }),
+              );
             } else {
               foundExtraVisible = true;
               break;
@@ -3585,10 +4169,13 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const sessionId = c.req.param('sessionId');
-      const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-      if (!session) {
+      const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+      if (!rawSession) {
         throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
       }
+      const session = sanitizeSessionTelemetry(rawSession, {
+        allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+      });
       if (!session.quoteId) {
         throw new HttpError(
           404,
@@ -3674,6 +4261,67 @@ export class Kinetik {
         ...(candidateRuleSet ? { candidateRuleSet } : {}),
       });
       return c.json(success({ replay }));
+    });
+
+    // Admin session metadata merge/replace (CAS-safe, preserves pendingTransition & latestTelemetry)
+    this.app.patch('/v1/admin/sessions/:sessionId/metadata', async (c) => {
+      const auth = c.get('auth');
+      requireAdmin(auth);
+      const sessionId = c.req.param('sessionId');
+      const body = await readJsonBody(c);
+      const { mode, entries } = parseSessionMetadataPatch(body);
+
+      const maxCasRetries = 3;
+      for (let attempt = 0; attempt <= maxCasRetries; attempt += 1) {
+        const existing = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+        if (!existing) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Checkout session "${sessionId}" not found`,
+          );
+        }
+
+        const nextMetadata: SessionMetadata =
+          mode === 'replace' ? {} : { ...(existing.metadata ?? {}) };
+        for (const [key, value] of entries) {
+          if (value === null) {
+            delete nextMetadata[key];
+          } else {
+            nextMetadata[key] = value;
+          }
+        }
+
+        const { metadata: _previousMetadata, ...rest } = existing;
+        const expectedRevision = existing.revision ?? 0;
+        const updated: CheckoutSession = {
+          ...rest,
+          ...(Object.keys(nextMetadata).length > 0 ? { metadata: nextMetadata } : {}),
+          revision: expectedRevision + 1,
+          updatedAt: this.now(),
+        };
+
+        const saved = await this.config.storage.compareAndSaveSession(
+          auth.tenantId,
+          updated,
+          expectedRevision,
+        );
+        if (saved) {
+          return c.json(
+            success({
+              session: sanitizeSessionTelemetry(withoutPending(updated), {
+                allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+              }),
+            }),
+          );
+        }
+      }
+
+      throw new HttpError(
+        409,
+        'SESSION_CONFLICT',
+        'Session was modified concurrently; please retry',
+      );
     });
 
     // Finishes a transition after the customer has authenticated its payment
@@ -3859,10 +4507,19 @@ export class Kinetik {
         ...(clientTimestampSkewed ? { clientTimestampSkewed: true } : {}),
         data: telemetryData,
       };
+      const reportTelemetryPersistenceError = (err: unknown): void => {
+        this.notifyOnError(err, {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: auth.tenantId,
+        });
+      };
       if (this.config.storage.saveSessionTelemetry) {
         await this.config.storage
-          .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot)
-          .catch(() => {});
+          .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot, {
+            requireAssignedOperator: !this.allowUnassignedOperatorTelemetry,
+          })
+          .catch(reportTelemetryPersistenceError);
       } else if (!session.pendingTransition) {
         const expectedRevision = session.revision ?? 0;
         await this.config.storage
@@ -3875,7 +4532,10 @@ export class Kinetik {
             },
             expectedRevision,
           )
-          .catch(() => false);
+          .catch((err) => {
+            reportTelemetryPersistenceError(err);
+            return false;
+          });
       }
 
       const event = {
@@ -3917,9 +4577,68 @@ export class Kinetik {
 
       return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
         if (!needsLiveAuthCheck) {
+          let closed = false;
+          const pendingQueue: KinetikStreamEvent[] = [];
+          let checking = false;
+
+          const drainQueue = async () => {
+            if (checking || closed) {
+              return;
+            }
+            checking = true;
+            try {
+              while (!closed && pendingQueue.length > 0) {
+                const next = pendingQueue.shift();
+                if (!next) {
+                  continue;
+                }
+                if (next.type === 'session.telemetry' && next.data.actorRole === 'operator') {
+                  let latest: CheckoutSession | null = null;
+                  try {
+                    latest = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+                  } catch {
+                    // Fail closed so stale operator telemetry is never leaked on lookup failure.
+                    latest = null;
+                  }
+                  if (closed) {
+                    return;
+                  }
+                  if (
+                    !latest ||
+                    isStaleOperatorTelemetryEvent(
+                      next,
+                      latest,
+                      this.allowUnassignedOperatorTelemetry,
+                    )
+                  ) {
+                    continue;
+                  }
+                }
+                writer.sendEvent(sanitizeEvent(next));
+              }
+            } finally {
+              checking = false;
+              if (!closed && pendingQueue.length > 0) {
+                void drainQueue();
+              }
+            }
+          };
+
           // Subscribe before sending snapshot so no in-flight transition is missed.
           const unsub = this.config.eventBus.subscribe(auth.tenantId, sessionId, (event) => {
-            writer.sendEvent(sanitizeEvent(event));
+            if (closed) {
+              return;
+            }
+            if (
+              !checking &&
+              pendingQueue.length === 0 &&
+              !(event.type === 'session.telemetry' && event.data.actorRole === 'operator')
+            ) {
+              writer.sendEvent(sanitizeEvent(event));
+              return;
+            }
+            pendingQueue.push(event);
+            void drainQueue();
           });
 
           writer.sendEvent({
@@ -3931,13 +4650,18 @@ export class Kinetik {
             data: snapshotData,
           });
 
-          return unsub;
+          return () => {
+            closed = true;
+            pendingQueue.length = 0;
+            unsub();
+          };
         }
 
         let closed = false;
         const workflowCache = new Map<string, CheckoutWorkflow | null>();
         const eventQueue: KinetikStreamEvent[] = [];
         let draining = false;
+        let lastAuthorizedSession: CheckoutSession = session;
 
         const closeRevoked = async (event: KinetikStreamEvent, latest: CheckoutSession | null) => {
           if (closed) {
@@ -3954,6 +4678,42 @@ export class Kinetik {
               );
             } catch {
               unavailable = null;
+            }
+          }
+          if (closed) {
+            return;
+          }
+          if (
+            unavailable === null &&
+            auth.role === 'operator' &&
+            this.config.operatorSessionAccess !== 'tenant_wide' &&
+            event.type !== 'session.transitioned'
+          ) {
+            let authorized = true;
+            if (this.config.authorizeSession) {
+              try {
+                authorized = await this.config.authorizeSession({
+                  auth,
+                  session: lastAuthorizedSession,
+                  action: 'stream',
+                });
+              } catch {
+                authorized = false;
+              }
+            }
+            if (authorized) {
+              unavailable = {
+                id: event.id,
+                type: 'session.unavailable',
+                tenantId: auth.tenantId,
+                sessionId,
+                timestamp: event.timestamp,
+                data: {
+                  sessionId,
+                  fromState: lastAuthorizedSession.currentState,
+                  ...(latest ? { toState: latest.currentState } : {}),
+                },
+              };
             }
           }
           if (closed) {
@@ -3994,6 +4754,15 @@ export class Kinetik {
               if (!allowed) {
                 await closeRevoked(next, latest);
                 return;
+              }
+              if (latest) {
+                lastAuthorizedSession = withoutPending(latest);
+              }
+              if (
+                latest &&
+                isStaleOperatorTelemetryEvent(next, latest, this.allowUnassignedOperatorTelemetry)
+              ) {
+                continue;
               }
               writer.sendEvent(sanitizeEvent(next));
             }

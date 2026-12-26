@@ -1497,4 +1497,80 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       reason: 'requires_action_fallback',
     });
   });
+
+  it('rejects ambiguous refund payload amount keys instead of issuing a silent full refund', async () => {
+    const t = await setupRideFlow();
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+
+    for (const badKey of ['amountMinor', 'amount', 'refundAmount', 'refundMinor']) {
+      const rejected = await t.send(sessionId, 'PARTIAL_REFUND', { [badKey]: 450 }, 'admin');
+      const error = rejected.body.error as { code: string; message?: string };
+      expect(rejected.status).toBe(422);
+      expect(error.code).toBe('INVALID_TRANSITION_PAYLOAD');
+      expect(error.message).toContain(badKey);
+      expect(error.message).toContain('refundAmountMinor');
+    }
+
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sessionId),
+    ).toHaveLength(0);
+
+    const inspected = await t.get(sessionId, 'admin');
+    expect(inspected.body.data.session.pendingTransition).toBeUndefined();
+    expect(inspected.body.data.session.context.refundedAmountMinor ?? 0).toBe(0);
+
+    // Explicit refundAmountMinor refunds exactly 450
+    const partial = await t.send(sessionId, 'PARTIAL_REFUND', { refundAmountMinor: 450 }, 'admin');
+    expect(partial.status).toBe(200);
+    expect(partial.body.data.session.context.refundedAmountMinor).toBe(450);
+
+    // Omitting amount keys (e.g. reason only) still performs a full refund on a fresh session
+    const { sessionId: sFull } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sFull, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver')).status,
+    ).toBe(200);
+    const full = await t.send(sFull, 'REFUND', { reason: 'goodwill' }, 'admin');
+    expect(full.status).toBe(200);
+    expect(full.body.data.session.context.refundedAmountMinor).toBe(3627);
+    expect(full.body.data.session.context.paymentStatus).toBe('refunded');
+
+    // Also rejects ambiguous key even when effect.params.amountMinor is configured, while preserving default when omitted
+    const tDefault = await setupRideFlow({
+      partialRefundEffects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: 200 } }],
+    });
+    const { sessionId: sDefault } = await tDefault.createAuthorizedRide(1414);
+    expect(
+      (await tDefault.send(sDefault, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+
+    const rejectedWithDefault = await tDefault.send(
+      sDefault,
+      'PARTIAL_REFUND',
+      { amountMinor: 450 },
+      'admin',
+    );
+    expect(rejectedWithDefault.status).toBe(422);
+    expect(rejectedWithDefault.body.error.code).toBe('INVALID_TRANSITION_PAYLOAD');
+    expect(
+      tDefault.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sDefault),
+    ).toHaveLength(0);
+
+    const defaultApplied = await tDefault.send(
+      sDefault,
+      'PARTIAL_REFUND',
+      { reason: 'goodwill' },
+      'admin',
+    );
+    expect(defaultApplied.status).toBe(200);
+    expect(defaultApplied.body.data.session.context.refundedAmountMinor).toBe(200);
+  });
 });
