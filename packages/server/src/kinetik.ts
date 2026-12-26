@@ -568,6 +568,17 @@ interface SseStreamWriter {
   close: () => void;
 }
 
+interface SharedTenantEventEnvelope {
+  event: KinetikStreamEvent;
+  /** Lazily fetches the session at most once across all operator listeners for this event. */
+  getSession: () => Promise<CheckoutSession | null>;
+}
+
+interface TenantEventHub {
+  listeners: Set<(envelope: SharedTenantEventEnvelope) => void>;
+  unsubscribe: () => void;
+}
+
 function formatSseFrame(event: SseFramePayload): string {
   const payload = JSON.stringify(event);
   return `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`;
@@ -576,6 +587,7 @@ function formatSseFrame(event: SseFramePayload): string {
 const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
 const SNAPSHOT_SESSION_LIMIT = 200;
 const SNAPSHOT_MAX_PAGE_SCANS = 10;
+const MAX_TENANT_WORKFLOW_CACHE_ENTRIES = 500;
 
 function parseEventTypesQuery(raw: string | undefined): Set<string> | null {
   const trimmed = raw?.trim();
@@ -834,6 +846,8 @@ export class Kinetik {
   private readonly maxClientTimestampFutureSkewSeconds: number;
   private readonly clientTimestampFuturePolicy: 'flag' | 'reject';
   private readonly runner: TransitionRunner;
+  private readonly tenantHubs = new Map<string, TenantEventHub>();
+  private readonly tenantWorkflowCache = new Map<string, CheckoutWorkflow | null>();
   private sweeperTimer: ReturnType<typeof setInterval> | null = null;
   private sweeperInFlight = false;
 
@@ -1086,15 +1100,83 @@ export class Kinetik {
     return isStateClaimableByOperator(workflow, session.currentState);
   }
 
+  private createEventEnvelope(
+    tenantId: string,
+    event: KinetikStreamEvent,
+  ): SharedTenantEventEnvelope {
+    let sessionPromise: Promise<CheckoutSession | null> | undefined;
+    return {
+      event,
+      getSession: () => {
+        if (!sessionPromise) {
+          sessionPromise = this.config.storage.getSessionById(tenantId, event.sessionId);
+        }
+        return sessionPromise;
+      },
+    };
+  }
+
+  private subscribeTenantShared(
+    tenantId: string,
+    listener: (envelope: SharedTenantEventEnvelope) => void,
+  ): () => void {
+    let hub = this.tenantHubs.get(tenantId);
+    if (!hub) {
+      const listeners = new Set<(envelope: SharedTenantEventEnvelope) => void>();
+      listeners.add(listener);
+      const unsubscribe = this.config.eventBus.subscribeTenant(tenantId, (event) => {
+        const envelope = this.createEventEnvelope(tenantId, event);
+        // Snapshot listeners so synchronous add/remove during dispatch cannot skip entries.
+        for (const entry of Array.from(listeners)) {
+          if (!listeners.has(entry)) {
+            continue;
+          }
+          entry(envelope);
+        }
+      });
+      hub = { listeners, unsubscribe };
+      this.tenantHubs.set(tenantId, hub);
+    } else {
+      hub.listeners.add(listener);
+    }
+
+    const ownedHub = hub;
+    let removed = false;
+    return () => {
+      if (removed) {
+        return;
+      }
+      removed = true;
+      const currentHub = this.tenantHubs.get(tenantId);
+      if (currentHub !== ownedHub) {
+        return;
+      }
+      currentHub.listeners.delete(listener);
+      if (currentHub.listeners.size === 0) {
+        this.tenantHubs.delete(tenantId);
+        currentHub.unsubscribe();
+      }
+    };
+  }
+
   private async resolveWorkflowCached(
     session: CheckoutSession,
     workflowCache: Map<string, CheckoutWorkflow | null>,
   ): Promise<CheckoutWorkflow | null> {
-    const cacheKey = `${session.workflowId}:${session.workflowVersion}`;
+    const cacheKey = `${session.tenantId}:${session.workflowId}:${session.workflowVersion}`;
     if (workflowCache.has(cacheKey)) {
-      return workflowCache.get(cacheKey) ?? null;
+      const cached = workflowCache.get(cacheKey) ?? null;
+      workflowCache.delete(cacheKey);
+      workflowCache.set(cacheKey, cached);
+      return cached;
     }
     const workflow = await this.findSessionWorkflow(session);
+    if (workflowCache.size >= MAX_TENANT_WORKFLOW_CACHE_ENTRIES) {
+      const oldestKey = workflowCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        workflowCache.delete(oldestKey);
+      }
+    }
     workflowCache.set(cacheKey, workflow);
     return workflow;
   }
@@ -1264,13 +1346,23 @@ export class Kinetik {
 
   private async filterOperatorStreamEvent(
     auth: KinetikAuthContext,
-    event: KinetikStreamEvent,
+    envelope: SharedTenantEventEnvelope,
     workflowCache: Map<string, CheckoutWorkflow | null>,
   ): Promise<KinetikStreamEvent | null> {
+    const { event } = envelope;
     if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
       return null;
     }
-    const session = await this.config.storage.getSessionById(auth.tenantId, event.sessionId);
+    if (
+      event.type === 'session.telemetry' &&
+      this.config.operatorSessionAccess !== 'tenant_wide' &&
+      event.data.actorRole === 'operator' &&
+      typeof event.data.actorId === 'string' &&
+      event.data.actorId !== auth.userId
+    ) {
+      return null;
+    }
+    const session = await envelope.getSession();
     if (!session) {
       return null;
     }
@@ -1300,10 +1392,10 @@ export class Kinetik {
     return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
       let closed = false;
       let phase: 'buffering' | 'live' = 'buffering';
-      const bufferedLive: KinetikStreamEvent[] = [];
+      const bufferedLive: SharedTenantEventEnvelope[] = [];
       const seenIds = new Set<string>();
-      const workflowCache = new Map<string, CheckoutWorkflow | null>();
-      const operatorQueue: KinetikStreamEvent[] = [];
+      const workflowCache = this.tenantWorkflowCache;
+      const operatorQueue: SharedTenantEventEnvelope[] = [];
       let operatorDraining = false;
 
       const matchesFilter = (event: KinetikStreamEvent): boolean =>
@@ -1340,30 +1432,30 @@ export class Kinetik {
         }
       };
 
-      const dispatchEvent = (event: KinetikStreamEvent) => {
+      const dispatchEvent = (envelope: SharedTenantEventEnvelope) => {
         if (closed) {
           return;
         }
         if (mode === 'admin') {
-          if (matchesFilter(event)) {
-            writer.sendEvent(event);
+          if (matchesFilter(envelope.event)) {
+            writer.sendEvent(envelope.event);
           }
           return;
         }
-        operatorQueue.push(event);
+        operatorQueue.push(envelope);
         void processOperatorQueue();
       };
 
       // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
-      const unsubBus = this.config.eventBus.subscribeTenant(auth.tenantId, (event) => {
+      const unsubBus = this.subscribeTenantShared(auth.tenantId, (envelope) => {
         if (closed) {
           return;
         }
         if (phase === 'buffering') {
-          bufferedLive.push(event);
+          bufferedLive.push(envelope);
           return;
         }
-        dispatchEvent(event);
+        dispatchEvent(envelope);
       });
 
       writer.sendComment('connected');
@@ -1409,7 +1501,7 @@ export class Kinetik {
                   continue;
                 }
                 seenIds.add(event.id);
-                dispatchEvent(event);
+                dispatchEvent(this.createEventEnvelope(auth.tenantId, event));
               }
             }
           } else {
@@ -1428,12 +1520,12 @@ export class Kinetik {
 
           while (!closed && bufferedLive.length > 0) {
             const batch = bufferedLive.splice(0, bufferedLive.length);
-            for (const event of batch) {
-              if (seenIds.has(event.id)) {
+            for (const envelope of batch) {
+              if (seenIds.has(envelope.event.id)) {
                 continue;
               }
-              seenIds.add(event.id);
-              dispatchEvent(event);
+              seenIds.add(envelope.event.id);
+              dispatchEvent(envelope);
             }
           }
           phase = 'live';
@@ -1485,13 +1577,9 @@ export class Kinetik {
         action !== 'telemetry' &&
         assignedOperatorId === undefined
       ) {
-        const cacheKey = `${clean.workflowId}:${clean.workflowVersion}`;
-        if (workflowCache?.has(cacheKey)) {
-          workflow = workflowCache.get(cacheKey) ?? null;
-        } else {
-          workflow = await this.findSessionWorkflow(clean);
-          workflowCache?.set(cacheKey, workflow);
-        }
+        workflow = workflowCache
+          ? await this.resolveWorkflowCached(clean, workflowCache)
+          : await this.findSessionWorkflow(clean);
       }
       allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
     }

@@ -1779,4 +1779,423 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     expect(match?.latestTelemetry).toBeUndefined();
     expect(JSON.stringify(match)).not.toContain('drv_A');
   });
+
+  it('shares a single tenant subscription and lazy getSessionById across 20 operator streams and fast-path skips unrelated operator telemetry', async () => {
+    const baseBus = new MemoryEventBusAdapter();
+    let subscribeTenantCalls = 0;
+    let unsubscribeTenantCalls = 0;
+    let fanOutCaptureActive = false;
+    const onPublishStart = { fn: null as (() => void) | null };
+
+    const trackedBus: EventBusAdapter = {
+      publish: async (event) => {
+        if (fanOutCaptureActive && event.type === 'session.transitioned') {
+          onPublishStart.fn?.();
+        }
+        await baseBus.publish(event);
+      },
+      subscribe: (t, s, h) => baseBus.subscribe(t, s, h),
+      subscribeTenant: (t, h) => {
+        subscribeTenantCalls += 1;
+        const unsub = baseBus.subscribeTenant(t, h);
+        return () => {
+          unsubscribeTenantCalls += 1;
+          unsub();
+        };
+      },
+      listTenantEventsAfter: (t, id, opts) => baseBus.listTenantEventsAfter(t, id, opts),
+    };
+
+    const driverTokens: Record<string, KinetikAuthContext> = {
+      'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId: 'tnt_live' },
+    };
+    for (let i = 1; i <= 20; i += 1) {
+      driverTokens[`Bearer drv_${i}`] = {
+        userId: `drv_${i}`,
+        role: 'operator',
+        tenantId: 'tnt_live',
+      };
+    }
+
+    const { server, storage, reqJson, createSessionFor } = await createLiveStreamFixture(
+      {
+        auth: {
+          verifyRequest: (req) => driverTokens[req.headers.get('Authorization') ?? ''] ?? null,
+        },
+      },
+      trackedBus,
+    );
+
+    const openSessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${openSessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const assignedSessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${assignedSessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer drv_1', 'POST', `/v1/checkout/sessions/${assignedSessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    const streams: Array<{
+      driverId: string;
+      ctrl: AbortController;
+      reader: Awaited<ReturnType<typeof openStreamReader>>;
+    }> = [];
+
+    for (let i = 1; i <= 20; i += 1) {
+      const driverId = `drv_${i}`;
+      const ctrl = new AbortController();
+      const res = await server.fetch(
+        new Request('http://localhost/v1/operator/events/stream', {
+          headers: { Authorization: `Bearer ${driverId}` },
+          signal: ctrl.signal,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const reader = await openStreamReader(res);
+      const [snap] = await reader.readUntil(1);
+      expect(snap?.event).toBe('tenant.snapshot');
+      streams.push({ driverId, ctrl, reader });
+    }
+
+    // All 20 operator streams share ONE subscribeTenant registration.
+    expect(subscribeTenantCalls).toBe(1);
+    expect(unsubscribeTenantCalls).toBe(0);
+
+    const getSessionSpy = vi.spyOn(storage, 'getSessionById');
+
+    // 1. Telemetry ping from drv_1 on assignedSessId -> <= 2 getSessionById calls (1 POST + <= 1 for drv_1).
+    getSessionSpy.mockClear();
+    expect(
+      (
+        await reqJson('Bearer drv_1', 'POST', `/v1/checkout/sessions/${assignedSessId}/telemetry`, {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          speedKmh: 42,
+        })
+      ).status,
+    ).toBe(202);
+
+    const drv1TelemetryFrames = await streams[0]?.reader.readUntil(2);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(getSessionSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(drv1TelemetryFrames?.[1]?.event).toBe('session.telemetry');
+    for (let i = 1; i < 20; i += 1) {
+      expect(streams[i]?.reader.getFrames()).toHaveLength(1);
+    }
+
+    // 2. session.transitioned (drv_1 claims openSessId) -> exactly 1 getSessionById call from stream fan-out.
+    let fanOutCalls = 0;
+    onPublishStart.fn = () => {
+      getSessionSpy.mockClear();
+    };
+    fanOutCaptureActive = true;
+    expect(
+      (
+        await reqJson('Bearer drv_1', 'POST', `/v1/checkout/sessions/${openSessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    fanOutCaptureActive = false;
+    onPublishStart.fn = null;
+
+    const drv1ClaimFrames = await streams[0]?.reader.readUntil(3);
+    expect(drv1ClaimFrames?.[2]?.event).toBe('session.transitioned');
+    expect(drv1ClaimFrames?.[2]?.data.sessionId).toBe(openSessId);
+    expect(drv1ClaimFrames?.[2]?.data.data.toState).toBe('Assigned');
+
+    for (let i = 1; i < 20; i += 1) {
+      const frames = await streams[i]?.reader.readUntil(2);
+      expect(frames?.[1]?.event).toBe('session.unavailable');
+      expect(frames?.[1]?.data.data).toEqual({
+        sessionId: openSessId,
+        fromState: 'OfferOpen',
+        toState: 'Assigned',
+      });
+    }
+    fanOutCalls = getSessionSpy.mock.calls.length;
+    expect(fanOutCalls).toBe(1);
+
+    // 3. Replay past drv_1's telemetry on drv_2 skips unrelated operator telemetry without calling getSessionById.
+    const anchorBeforeTel = baseBus
+      .getPublishedEvents('tnt_live')
+      .find((e) => e.type === 'session.transitioned' && e.sessionId === assignedSessId);
+    expect(anchorBeforeTel).toBeDefined();
+    getSessionSpy.mockClear();
+    const replayCtrl = new AbortController();
+    const replayRes = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream?types=session.telemetry', {
+        headers: {
+          Authorization: 'Bearer drv_2',
+          'Last-Event-ID': anchorBeforeTel?.id ?? '',
+        },
+        signal: replayCtrl.signal,
+      }),
+    );
+    const replayReader = await openStreamReader(replayRes);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    replayCtrl.abort();
+    await replayReader.close();
+    expect(replayReader.getFrames()).toHaveLength(0);
+    // Replay still calls getSessionById once for the CLAIM transition (not 2x for telemetry).
+    const replaySessionLookupsForTel = getSessionSpy.mock.calls.filter(
+      ([, sessionId]) => sessionId === assignedSessId,
+    );
+    expect(replaySessionLookupsForTel).toHaveLength(1);
+
+    // 4. Disconnecting 19 of 20 streams keeps hub subscribed; disconnecting the 20th unsubscribes once.
+    for (let i = 0; i < 19; i += 1) {
+      streams[i]?.ctrl.abort();
+      await streams[i]?.reader.close();
+    }
+    expect(unsubscribeTenantCalls).toBe(0);
+    streams[19]?.ctrl.abort();
+    await streams[19]?.reader.close();
+    expect(unsubscribeTenantCalls).toBe(1);
+
+    // Reconnecting after full disconnect creates a fresh hub subscription.
+    const reconnectCtrl = new AbortController();
+    const reconnectRes = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer drv_1' },
+        signal: reconnectCtrl.signal,
+      }),
+    );
+    const reconnectReader = await openStreamReader(reconnectRes);
+    await reconnectReader.readUntil(1);
+    expect(subscribeTenantCalls).toBe(2);
+    reconnectCtrl.abort();
+    await reconnectReader.close();
+    expect(unsubscribeTenantCalls).toBe(2);
+
+    getSessionSpy.mockRestore();
+  });
+
+  it('preserves tenant_wide fan-out, stale operator telemetry guard, and authorizeSession fail-closed behavior with shared envelopes', async () => {
+    const authzCalls: Array<{ userId: string; sessionId: string }> = [];
+    let throwOnAuthz = false;
+    const tokens: Record<string, KinetikAuthContext> = {
+      'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId: 'tnt_live' },
+      'Bearer drv_allow': { userId: 'drv_allow', role: 'operator', tenantId: 'tnt_live' },
+      'Bearer drv_peer': { userId: 'drv_peer', role: 'operator', tenantId: 'tnt_live' },
+      'Bearer drv_deny': { userId: 'drv_deny', role: 'operator', tenantId: 'tnt_live' },
+      'Bearer drv_throw': { userId: 'drv_throw', role: 'operator', tenantId: 'tnt_live' },
+    };
+
+    const { server, storage, eventBus, tenantId, reqJson, createSessionFor } =
+      await createLiveStreamFixture({
+        operatorSessionAccess: 'tenant_wide',
+        auth: {
+          verifyRequest: (req) => tokens[req.headers.get('Authorization') ?? ''] ?? null,
+        },
+        authorizeSession: ({ auth, session, action }) => {
+          if (action !== 'stream') {
+            return true;
+          }
+          authzCalls.push({ userId: auth.userId, sessionId: session.id });
+          if (auth.userId === 'drv_deny') {
+            return false;
+          }
+          if (auth.userId === 'drv_throw' && throwOnAuthz) {
+            throw new Error('authz failure');
+          }
+          return true;
+        },
+      });
+
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer drv_allow', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    const openFor = async (bearer: string) => {
+      const ctrl = new AbortController();
+      const res = await server.fetch(
+        new Request('http://localhost/v1/operator/events/stream', {
+          headers: { Authorization: bearer },
+          signal: ctrl.signal,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const reader = await openStreamReader(res);
+      await reader.readUntil(1);
+      return { ctrl, reader };
+    };
+
+    const allowStream = await openFor('Bearer drv_allow');
+    const peerStream = await openFor('Bearer drv_peer');
+    const denyStream = await openFor('Bearer drv_deny');
+    const throwStream = await openFor('Bearer drv_throw');
+
+    const getSessionSpy = vi.spyOn(storage, 'getSessionById');
+    authzCalls.length = 0;
+    throwOnAuthz = true;
+
+    // Live telemetry from drv_allow: tenant_wide bypasses assigned_only fast path, shares 1 getSessionById across all 4 listeners.
+    await eventBus.publish({
+      id: 'evt_tw_tel_1',
+      type: 'session.telemetry',
+      tenantId,
+      sessionId: sessId,
+      timestamp: '2026-12-25T15:05:00Z',
+      data: { actorId: 'drv_allow', actorRole: 'operator', speedKmh: 33 },
+    });
+
+    const allowFrames = await allowStream.reader.readUntil(2);
+    const peerFrames = await peerStream.reader.readUntil(2);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+    expect(allowFrames[1]?.id).toBe('evt_tw_tel_1');
+    expect(peerFrames[1]?.id).toBe('evt_tw_tel_1');
+    expect(denyStream.reader.getFrames()).toHaveLength(1);
+    expect(throwStream.reader.getFrames()).toHaveLength(1);
+    expect(authzCalls.map((c) => c.userId).sort()).toEqual([
+      'drv_allow',
+      'drv_deny',
+      'drv_peer',
+      'drv_throw',
+    ]);
+
+    // Stale operator telemetry from a different operator must still be suppressed even in tenant_wide mode.
+    getSessionSpy.mockClear();
+    await eventBus.publish({
+      id: 'evt_tw_stale_1',
+      type: 'session.telemetry',
+      tenantId,
+      sessionId: sessId,
+      timestamp: '2026-12-25T15:05:01Z',
+      data: { actorId: 'drv_other_stale', actorRole: 'operator', speedKmh: 99 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(getSessionSpy).toHaveBeenCalledTimes(1);
+    expect(allowStream.reader.getFrames()).toHaveLength(2);
+    expect(peerStream.reader.getFrames()).toHaveLength(2);
+    expect(denyStream.reader.getFrames()).toHaveLength(1);
+    expect(throwStream.reader.getFrames()).toHaveLength(1);
+
+    allowStream.ctrl.abort();
+    peerStream.ctrl.abort();
+    denyStream.ctrl.abort();
+    throwStream.ctrl.abort();
+    await Promise.all([
+      allowStream.reader.close(),
+      peerStream.reader.close(),
+      denyStream.reader.close(),
+      throwStream.reader.close(),
+    ]);
+    getSessionSpy.mockRestore();
+  });
+
+  it('skips authorizeSession on unrelated operator telemetry in assigned_only mode', async () => {
+    const authzUsers: string[] = [];
+    const tokens: Record<string, KinetikAuthContext> = {
+      'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId: 'tnt_live' },
+      'Bearer drv_1': { userId: 'drv_1', role: 'operator', tenantId: 'tnt_live' },
+      'Bearer drv_2': { userId: 'drv_2', role: 'operator', tenantId: 'tnt_live' },
+      'Bearer drv_3': { userId: 'drv_3', role: 'operator', tenantId: 'tnt_live' },
+    };
+
+    const { server, storage, reqJson, createSessionFor } = await createLiveStreamFixture({
+      auth: {
+        verifyRequest: (req) => tokens[req.headers.get('Authorization') ?? ''] ?? null,
+      },
+      authorizeSession: ({ auth, action }) => {
+        if (action === 'stream') {
+          authzUsers.push(auth.userId);
+        }
+        return true;
+      },
+    });
+
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer drv_1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    const openFor = async (bearer: string) => {
+      const ctrl = new AbortController();
+      const res = await server.fetch(
+        new Request('http://localhost/v1/operator/events/stream', {
+          headers: { Authorization: bearer },
+          signal: ctrl.signal,
+        }),
+      );
+      const reader = await openStreamReader(res);
+      await reader.readUntil(1);
+      return { ctrl, reader };
+    };
+
+    const s1 = await openFor('Bearer drv_1');
+    const s2 = await openFor('Bearer drv_2');
+    const s3 = await openFor('Bearer drv_3');
+
+    const getSessionSpy = vi.spyOn(storage, 'getSessionById');
+    authzUsers.length = 0;
+
+    expect(
+      (
+        await reqJson('Bearer drv_1', 'POST', `/v1/checkout/sessions/${sessId}/telemetry`, {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          speedKmh: 25,
+        })
+      ).status,
+    ).toBe(202);
+    await s1.reader.readUntil(2);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(getSessionSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(authzUsers).toEqual(['drv_1']);
+    expect(s2.reader.getFrames()).toHaveLength(1);
+    expect(s3.reader.getFrames()).toHaveLength(1);
+
+    s1.ctrl.abort();
+    s2.ctrl.abort();
+    s3.ctrl.abort();
+    await Promise.all([s1.reader.close(), s2.reader.close(), s3.reader.close()]);
+    getSessionSpy.mockRestore();
+  });
 });
