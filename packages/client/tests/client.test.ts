@@ -728,6 +728,7 @@ describe('@maetek/kinetik-client', () => {
       id: quote.id,
       productSlug: 'city-ride',
       inputs: quoteInputs,
+      metrics: { distanceMiles: 3 },
       subtotalMinor: 1000,
       totalMinor: 1000,
       currency: 'USD',

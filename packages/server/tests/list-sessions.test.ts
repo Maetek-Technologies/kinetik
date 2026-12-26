@@ -842,4 +842,131 @@ describe('GET /v1/checkout/sessions', () => {
     expect(fbById.get('s_legacy_1')?.quoteSummary?.inputs).toEqual({ pickupLabel: 'Dock A' });
     expect(fbById.get('s_legacy_2')?.quoteSummary?.inputs).toEqual({ pickupLabel: 'Dock B' });
   });
+
+  it('includes quote metrics in quoteSummary on session creation and list hydration', async () => {
+    const storage = new MemoryStorageAdapter();
+    const adminAuth: KinetikAuthContext = { userId: 'usr_admin', role: 'admin', tenantId: TENANT };
+
+    await storage.saveRuleSet(
+      TENANT,
+      validateRuleSet({
+        id: 'rs_metrics',
+        tenantId: TENANT,
+        name: 'Pricing',
+        version: 1,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'base',
+            name: 'Base',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions: {},
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1500 }],
+          },
+        ],
+      }),
+    );
+    await storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_metrics',
+        tenantId: TENANT,
+        name: 'Flow',
+        version: 1,
+        initialState: 'Open',
+        states: {
+          Open: {
+            id: 'Open',
+            label: 'Open',
+            terminal: true,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [],
+          },
+        },
+      }),
+    );
+    await storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_metrics',
+        tenantId: TENANT,
+        slug: 'ride-metrics',
+        name: 'Ride Metrics',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_metrics',
+        defaultWorkflowId: 'wf_metrics',
+        active: true,
+        inputSchema: { type: 'object', properties: { pickupLabel: { type: 'string' } } },
+        fulfillmentConfig: { deliveryMethod: 'api_entitlement' },
+      }),
+    );
+
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      now: () => '2026-12-25T12:00:00.000Z',
+      auth: { verifyRequest: () => adminAuth },
+    });
+
+    const qRes = await server.fetch(
+      new Request('http://local/v1/quotes', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productSlug: 'ride-metrics',
+          inputs: { pickupLabel: 'Airport' },
+          metrics: { distanceMiles: 8.4, durationMinutes: 19 },
+        }),
+      }),
+    );
+    expect(qRes.status).toBe(201);
+    const quote = ((await qRes.json()) as { data: { quote: StoredQuote } }).data.quote;
+
+    const sRes = await server.fetch(
+      new Request('http://local/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quoteId: quote.id }),
+      }),
+    );
+    expect(sRes.status).toBe(201);
+    const created = (await sRes.json()) as {
+      data: { session: CheckoutSession; quoteSummary: unknown };
+    };
+    const expectedSummary = {
+      id: quote.id,
+      productSlug: 'ride-metrics',
+      inputs: { pickupLabel: 'Airport' },
+      metrics: { distanceMiles: 8.4, durationMinutes: 19 },
+      subtotalMinor: 1500,
+      totalMinor: 1500,
+      currency: 'USD',
+    };
+    expect(created.data.quoteSummary).toEqual(expectedSummary);
+    expect(created.data.session.quoteSummary).toEqual(expectedSummary);
+
+    // Legacy session without persisted quoteSummary also receives metrics via list hydration
+    const { quoteSummary: _omitted, ...legacySession } = created.data.session;
+    await storage.saveSession(TENANT, {
+      ...legacySession,
+      id: 'sess_legacy_metrics',
+      updatedAt: '2026-12-25T11:00:00.000Z',
+    });
+
+    const listRes = await server.fetch(
+      new Request('http://local/v1/checkout/sessions', {
+        headers: { Authorization: 'Bearer admin', 'X-Kinetik-Tenant': TENANT },
+      }),
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { data: { sessions: CheckoutSession[] } };
+    const byId = new Map(listJson.data.sessions.map((s) => [s.id, s]));
+    expect(byId.get(created.data.session.id)?.quoteSummary).toEqual(expectedSummary);
+    expect(byId.get('sess_legacy_metrics')?.quoteSummary).toEqual(expectedSummary);
+  });
 });

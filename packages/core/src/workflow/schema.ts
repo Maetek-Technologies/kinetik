@@ -503,6 +503,7 @@ export const SessionQuoteSummarySchema = z.object({
   id: z.string().min(1),
   productSlug: z.string().min(1),
   inputs: z.record(z.string(), z.unknown()),
+  metrics: z.record(z.string(), z.unknown()).optional(),
   subtotalMinor: z.number().int(),
   totalMinor: z.number().int(),
   currency: CurrencyCodeSchema,

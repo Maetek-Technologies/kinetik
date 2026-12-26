@@ -393,6 +393,7 @@ describe('@maetek/kinetik-react hooks', () => {
     const { quote } = await customerClient.createQuote({
       productSlug: 'metroride-standard',
       inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4.2 },
       environment: { geofences: { downtown: GEOFENCE } },
     });
     const { session } = await customerClient.createSession({ quoteId: quote.id });
@@ -445,6 +446,12 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(streamResult.current.latestTelemetry?.type).toBe('session.telemetry');
     });
     expect(streamResult.current.isLoading).toBe(true);
+    expect(streamResult.current.quoteSummary).toMatchObject({
+      id: quote.id,
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4.2 },
+    });
     expect(streamResult.current.latestTelemetry?.data).toMatchObject({
       coordinates: PICKUP,
       heading: 135,
@@ -460,6 +467,7 @@ describe('@maetek/kinetik-react hooks', () => {
       destination: DROPOFF,
       vehicleTier: 'standard',
     });
+    expect(streamResult.current.quoteSummary?.metrics).toEqual({ distanceMiles: 4.2 });
   });
 
   it('reloads step, transitions, and pendingPayment when reconnect snapshot has a newer state or revision', async () => {

@@ -10,7 +10,7 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
 
 interface ParsedFrame {
@@ -765,6 +765,153 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     await fbReader.close();
     expect(fbSnap?.event).toBe('tenant.snapshot');
     expect(fbSnap?.data.data.truncated).toBe(true);
+  });
+
+  it('includes quoteSummary with metrics in tenant.snapshot and session.snapshot and batch-hydrates legacy sessions', async () => {
+    const { server, storage, tenantId, reqJson } = await createLiveStreamFixture({
+      allowClientPricingContext: true,
+    });
+
+    const makeQuotedSession = async (distanceMiles: number, pickupLabel: string) => {
+      const qRes = await reqJson<{ data: { quote: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/quotes',
+        {
+          productSlug: 'ride',
+          inputs: { pickupLabel },
+          metrics: { distanceMiles },
+        },
+      );
+      expect(qRes.status).toBe(201);
+      const quoteId = qRes.body.data.quote.id;
+      const sRes = await reqJson<{ data: { session: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/checkout/sessions',
+        { quoteId },
+      );
+      expect(sRes.status).toBe(201);
+      const sessionId = sRes.body.data.session.id;
+      const reqRes = await reqJson(
+        'Bearer rider1',
+        'POST',
+        `/v1/checkout/sessions/${sessionId}/events`,
+        { event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_1' } },
+      );
+      expect(reqRes.status).toBe(200);
+      return { sessionId, quoteId };
+    };
+
+    const fresh = await makeQuotedSession(4.5, 'Airport');
+    const legacy = await makeQuotedSession(7.2, 'Harbor');
+
+    // Strip persisted quoteSummary from the legacy session to simulate pre-quoteSummary records.
+    const storedLegacy = await storage.getSessionById(tenantId, legacy.sessionId);
+    expect(storedLegacy).not.toBeNull();
+    if (storedLegacy) {
+      const { quoteSummary: _omitted, ...withoutQuoteSummary } = storedLegacy;
+      await storage.saveSession(tenantId, withoutQuoteSummary);
+    }
+
+    const batchSpy = vi.spyOn(storage, 'getQuotesByIds');
+    const singleSpy = vi.spyOn(storage, 'getQuoteById');
+
+    // 1. Admin tenant.snapshot includes quoteSummary.metrics and batch-hydrates legacy session
+    const adminCtrl = new AbortController();
+    const adminRes = await server.fetch(
+      new Request('http://localhost/v1/admin/events/stream', {
+        headers: { Authorization: 'Bearer admin' },
+        signal: adminCtrl.signal,
+      }),
+    );
+    const adminReader = await openStreamReader(adminRes);
+    const [adminSnap] = await adminReader.readUntil(1);
+    adminCtrl.abort();
+    await adminReader.close();
+
+    expect(adminSnap?.event).toBe('tenant.snapshot');
+    const adminSessions = adminSnap?.data.data.sessions as Array<Record<string, unknown>>;
+    const adminById = new Map(adminSessions.map((s) => [s.id as string, s]));
+    expect(adminById.get(fresh.sessionId)?.quoteSummary).toEqual({
+      id: fresh.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Airport' },
+      metrics: { distanceMiles: 4.5 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(adminById.get(legacy.sessionId)?.quoteSummary).toEqual({
+      id: legacy.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Harbor' },
+      metrics: { distanceMiles: 7.2 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(batchSpy).toHaveBeenCalledWith(tenantId, [legacy.quoteId]);
+    expect(singleSpy).not.toHaveBeenCalled();
+
+    // 2. Operator tenant.snapshot also batch-hydrates legacy quoteSummary.metrics
+    batchSpy.mockClear();
+    const opCtrl = new AbortController();
+    const opRes = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverA' },
+        signal: opCtrl.signal,
+      }),
+    );
+    const opReader = await openStreamReader(opRes);
+    const [opSnap] = await opReader.readUntil(1);
+    opCtrl.abort();
+    await opReader.close();
+
+    expect(opSnap?.event).toBe('tenant.snapshot');
+    const opSessions = opSnap?.data.data.sessions as Array<Record<string, unknown>>;
+    const opById = new Map(opSessions.map((s) => [s.id as string, s]));
+    expect(opById.get(legacy.sessionId)?.quoteSummary).toEqual({
+      id: legacy.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Harbor' },
+      metrics: { distanceMiles: 7.2 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(batchSpy).toHaveBeenCalledWith(tenantId, [legacy.quoteId]);
+
+    // 3. Session stream snapshot hydrates legacy session.quoteSummary for both customer and operator
+    for (const bearer of ['Bearer rider1', 'Bearer driverA']) {
+      const sessCtrl = new AbortController();
+      const sessRes = await server.fetch(
+        new Request(`http://localhost/v1/checkout/sessions/${legacy.sessionId}/stream`, {
+          headers: { Authorization: bearer },
+          signal: sessCtrl.signal,
+        }),
+      );
+      const sessReader = await openStreamReader(sessRes);
+      const [sessSnap] = await sessReader.readUntil(1);
+      sessCtrl.abort();
+      await sessReader.close();
+
+      expect(sessSnap?.event).toBe('session.snapshot');
+      const snapSession = sessSnap?.data.data.session as Record<string, unknown>;
+      expect(snapSession.quoteSummary).toEqual({
+        id: legacy.quoteId,
+        productSlug: 'ride',
+        inputs: { pickupLabel: 'Harbor' },
+        metrics: { distanceMiles: 7.2 },
+        subtotalMinor: 2000,
+        totalMinor: 2000,
+        currency: 'USD',
+      });
+    }
+
+    batchSpy.mockRestore();
+    singleSpy.mockRestore();
   });
 
   it('serializes async operator auth checks and stops processing queued events after disconnect', async () => {

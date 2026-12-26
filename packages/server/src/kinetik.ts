@@ -458,6 +458,7 @@ function toQuoteSummary(quote: StoredQuote): SessionQuoteSummary {
     id: quote.id,
     productSlug: quote.productSlug,
     inputs: quote.cartContext.inputs,
+    ...(quote.cartContext.metrics !== undefined ? { metrics: quote.cartContext.metrics } : {}),
     subtotalMinor: quote.result.subtotalMinor,
     totalMinor: quote.result.totalMinor,
     currency: quote.result.currency,
@@ -587,6 +588,9 @@ function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, un
     workflowVersion: session.workflowVersion,
     productId: session.productId,
     ...(session.quoteId !== undefined ? { quoteId: session.quoteId } : {}),
+    ...(session.quoteSummary !== undefined
+      ? { quoteSummary: stripClientSecret(session.quoteSummary) }
+      : {}),
     ...(session.customerId !== undefined ? { customerId: session.customerId } : {}),
     ...(session.operatorId !== undefined ? { operatorId: session.operatorId } : {}),
     ...(session.revision !== undefined ? { revision: session.revision } : {}),
@@ -961,7 +965,7 @@ export class Kinetik {
     workflowCache: Map<string, CheckoutWorkflow | null>,
     isClosed: () => boolean,
   ): Promise<KinetikStreamEvent | null> {
-    const compactSessions: Array<Record<string, unknown>> = [];
+    const visibleSessions: CheckoutSession[] = [];
     let hasMore = false;
 
     if (mode === 'admin') {
@@ -971,9 +975,7 @@ export class Kinetik {
       if (isClosed()) {
         return null;
       }
-      for (const session of page.sessions) {
-        compactSessions.push(toCompactSessionSummary(session));
-      }
+      visibleSessions.push(...page.sessions);
       hasMore = page.nextCursor !== null;
     } else {
       let pageCursor: string | undefined;
@@ -990,8 +992,8 @@ export class Kinetik {
             return null;
           }
           if (await this.canAccessSession(auth, session, 'stream', workflowCache)) {
-            if (compactSessions.length < SNAPSHOT_SESSION_LIMIT) {
-              compactSessions.push(toCompactSessionSummary(session));
+            if (visibleSessions.length < SNAPSHOT_SESSION_LIMIT) {
+              visibleSessions.push(session);
             } else {
               hasMore = true;
               break;
@@ -1011,6 +1013,14 @@ export class Kinetik {
     if (isClosed()) {
       return null;
     }
+    const hydratedSessions = await this.hydrateSessionQuoteSummaries(
+      auth.tenantId,
+      visibleSessions,
+    );
+    if (isClosed()) {
+      return null;
+    }
+    const compactSessions = hydratedSessions.map((session) => toCompactSessionSummary(session));
     return {
       id: this.generateId('evt'),
       type: 'tenant.snapshot',
@@ -3667,7 +3677,10 @@ export class Kinetik {
     this.app.get('/v1/checkout/sessions/:sessionId/stream', async (c) => {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
-      const session = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
+      const loadedSession = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
+      const [session = loadedSession] = await this.hydrateSessionQuoteSummaries(auth.tenantId, [
+        loadedSession,
+      ]);
       const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
       const needsLiveAuthCheck =
         Boolean(this.config.authorizeSession) ||
