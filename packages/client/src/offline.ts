@@ -90,6 +90,14 @@ const TRANSIENT_CONFLICT_CODES = new Set([
 ]);
 const NON_KINETIK_ERROR_CODES = new Set(['INVALID_RESPONSE', 'REQUEST_FAILED']);
 
+export function isWaitNotElapsedError(error: unknown): error is KinetikClientError {
+  return (
+    error instanceof KinetikClientError &&
+    error.status === 422 &&
+    error.code === 'NO_SHOW_WAIT_NOT_ELAPSED'
+  );
+}
+
 export function classifyOfflineSyncError(error: unknown): OfflineSyncErrorKind {
   if (!(error instanceof KinetikClientError)) {
     return 'transient';
@@ -190,9 +198,20 @@ export async function flushOfflineQueue(
   const flushedCommands: QueuedOperatorCommand[] = [];
   const dropped: DroppedOfflineCommand[] = [];
   const droppedSessions = new Map<string, { code: string; message: string }>();
+  const deferredSessions = new Set<string>();
+  let deferredError: string | undefined;
   let flushed = 0;
 
-  for (const command of pending) {
+  for (let i = 0; i < pending.length; i += 1) {
+    const command = pending[i];
+    if (!command) {
+      continue;
+    }
+
+    if (deferredSessions.has(command.sessionId)) {
+      continue;
+    }
+
     const sessionDropReason = droppedSessions.get(command.sessionId);
     if (sessionDropReason) {
       await queue.ack(command.idempotencyKey);
@@ -238,8 +257,26 @@ export async function flushOfflineQueue(
       flushed += 1;
       flushedCommands.push(cloneCommand(command));
     } catch (err) {
-      const classification = classifyOfflineSyncError(err);
       const message = err instanceof Error ? err.message : String(err);
+
+      if (isWaitNotElapsedError(err)) {
+        const hasLaterTransition = pending
+          .slice(i + 1)
+          .some((later) => later.sessionId === command.sessionId && later.kind === 'transition');
+        if (hasLaterTransition) {
+          await queue.ack(command.idempotencyKey);
+          dropped.push({ command, code: err.code, message });
+          continue;
+        }
+        if (typeof queue.recordAttempt === 'function') {
+          await queue.recordAttempt(command.idempotencyKey, message);
+        }
+        deferredSessions.add(command.sessionId);
+        deferredError ??= message;
+        continue;
+      }
+
+      const classification = classifyOfflineSyncError(err);
 
       if (classification === 'permanent') {
         const code = err instanceof KinetikClientError ? err.code : 'PERMANENT_ERROR';
@@ -270,5 +307,6 @@ export async function flushOfflineQueue(
     flushedCommands,
     remaining: (await queue.list()).length,
     dropped,
+    ...(deferredError !== undefined ? { error: deferredError } : {}),
   };
 }

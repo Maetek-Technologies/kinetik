@@ -906,3 +906,401 @@ describe('APPLY_CANCELLATION_POLICY built-in effect', () => {
     ).toEqual(['NO_SHOW']);
   });
 });
+
+describe('APPLY_CANCELLATION_POLICY client_bounded waitTimeSource', () => {
+  const T0_MS = Date.parse('2026-12-22T08:00:00.000Z');
+  const isoAt = (offsetSeconds: number) => new Date(T0_MS + offsetSeconds * 1000).toISOString();
+
+  async function setupOfflineNoShow(options: {
+    waitTimeSource?: 'server' | 'client_bounded';
+    maxClockDriftSeconds?: number;
+    noShowFeeMinor?: number;
+    noShowWaitSeconds?: number;
+  }) {
+    const t = await setup({
+      config: { operatorSessionAccess: 'tenant_wide' },
+    });
+
+    await t.storage.saveRuleSet(
+      TENANT,
+      validateRuleSet({
+        id: 'rs_offline_ns',
+        tenantId: TENANT,
+        name: 'Offline No-Show Pricing',
+        version: 1,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'r_base',
+            name: 'Base fare',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions: {},
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base fare', amountMinor: 2500 }],
+          },
+        ],
+      }),
+    );
+
+    await t.storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_offline_ns',
+        tenantId: TENANT,
+        slug: 'offline-ns',
+        name: 'Offline No-Show Ride',
+        archetype: 'on_demand_service',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_offline_ns',
+        defaultWorkflowId: 'wf_offline_ns',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: {
+          requiresOperatorMatch: true,
+          requiresOriginDestination: false,
+          supportsLiveMetering: false,
+          cancellationPolicy: {
+            freeWindowSeconds: 120,
+            feeMinor: 500,
+            noShowFeeMinor: options.noShowFeeMinor ?? 500,
+            noShowWaitSeconds: options.noShowWaitSeconds ?? 300,
+          },
+        },
+      }),
+    );
+
+    await t.storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_offline_ns',
+        tenantId: TENANT,
+        name: 'Offline No-Show Workflow',
+        version: 1,
+        initialState: 'Requested',
+        states: {
+          Requested: {
+            id: 'Requested',
+            label: 'Requested',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'AUTHORIZE_PAYMENT',
+                target: 'PreAuthHold',
+                allowedActors: ['customer'],
+                payloadSchema: {
+                  type: 'object',
+                  required: ['paymentMethodId'],
+                  properties: { paymentMethodId: { type: 'string' } },
+                },
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          PreAuthHold: {
+            id: 'PreAuthHold',
+            label: 'Authorized',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'ACCEPT',
+                target: 'Assigned',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          Assigned: {
+            id: 'Assigned',
+            label: 'Driver Assigned',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'ARRIVE',
+                target: 'Arrived',
+                allowedActors: ['operator'],
+              },
+            ],
+          },
+          Arrived: {
+            id: 'Arrived',
+            label: 'Driver Arrived',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'NO_SHOW',
+                target: 'NoShow',
+                allowedActors: ['operator'],
+                effects: [
+                  {
+                    type: 'APPLY_CANCELLATION_POLICY',
+                    params: {
+                      mode: 'no_show',
+                      onEarlyNoShow: 'reject',
+                      ...(options.waitTimeSource !== undefined
+                        ? { waitTimeSource: options.waitTimeSource }
+                        : {}),
+                      ...(options.maxClockDriftSeconds !== undefined
+                        ? { maxClockDriftSeconds: options.maxClockDriftSeconds }
+                        : {}),
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          NoShow: {
+            id: 'NoShow',
+            label: 'No Show',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+          },
+        },
+      }),
+    );
+
+    const quoteRes = await t.quote({ productId: 'prod_offline_ns' });
+    const createRes = await t.create({ quoteId: quoteRes.body.data.quote.id });
+    const sessionId = createRes.body.data.session.id;
+    expect((await t.send(sessionId, 'AUTHORIZE_PAYMENT', CARD, 'alice')).status).toBe(200);
+    expect((await t.send(sessionId, 'ACCEPT', {}, 'driver')).status).toBe(200);
+
+    const sendWithClientTs = (event: string, clientTimestamp?: string) =>
+      t.call('driver', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+        event,
+        payload: {},
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+      });
+
+    return { ...t, sessionId, sendWithClientTs };
+  }
+
+  it('charges no-show fee when offline ARRIVE and NO_SHOW sync 1s apart after a 6 min offline wait with waitTimeSource: "client_bounded"', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    // Driver arrives at T+30, waits 6 min (360s) offline, marks NO_SHOW at T+390, syncs at T+400 & T+401
+    t.advance(400);
+    const arriveRes = await t.sendWithClientTs('ARRIVE', isoAt(30));
+    expect(arriveRes.status).toBe(200);
+
+    t.advance(1);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(390));
+    expect(noShowRes.status).toBe(200);
+    expect(noShowRes.body.data.session.currentState).toBe('NoShow');
+    expect(noShowRes.body.data.session.context.cancellationFeeMinor).toBe(500);
+    expect(noShowRes.body.data.session.context.capturedAmountMinor).toBe(500);
+    expect(noShowRes.body.data.session.context.paymentStatus).toBe('captured');
+
+    const executed = (
+      noShowRes.body.data as unknown as {
+        effectsExecuted: Array<{ type: string; details?: Record<string, unknown> }>;
+      }
+    ).effectsExecuted;
+    expect(executed[0]?.details).toMatchObject({
+      action: 'charged_fee',
+      elapsedSeconds: 360,
+      elapsedSource: 'client_bounded',
+    });
+  });
+
+  it('still rejects offline ARRIVE and NO_SHOW synced 1s apart under default waitTimeSource: "server"', async () => {
+    const t = await setupOfflineNoShow({
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    t.advance(400);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(30))).status).toBe(200);
+
+    t.advance(1);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(390));
+    expect(noShowRes.status).toBe(422);
+    expect(noShowRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(noShowRes.body.error.details).toMatchObject({
+      elapsedSeconds: 1,
+      elapsedSource: 'server',
+      noShowWaitSeconds: 300,
+      remainingSeconds: 299,
+    });
+  });
+
+  it('rejects spoof attempt where driver claims at T=0, backdates ARRIVE to T-10m, and sends NO_SHOW at T+5s', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    t.advance(5);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(-600))).status).toBe(200);
+
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(5));
+    expect(noShowRes.status).toBe(422);
+    expect(noShowRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(noShowRes.body.error.details).toMatchObject({
+      elapsedSeconds: 0,
+      elapsedSource: 'server',
+      noShowWaitSeconds: 300,
+      remainingSeconds: 300,
+    });
+  });
+
+  it('falls back to server clock and rejects 422 when clientTimestampSkewed is true on anchor or current entry', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    t.advance(400);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(30))).status).toBe(200);
+    const stored = await t.storage.getSessionById(TENANT, t.sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    const buildSessionWithSkew = (skewAnchor: boolean, skewCurrent: boolean) => ({
+      ...stored,
+      currentState: 'NoShow',
+      history: [
+        ...stored.history.map((entry) =>
+          skewAnchor && entry.event === 'ARRIVE'
+            ? { ...entry, clientTimestampSkewed: true }
+            : entry,
+        ),
+        {
+          event: 'NO_SHOW',
+          fromState: 'Arrived',
+          toState: 'NoShow',
+          actor: { id: 'driver', role: 'operator' as const },
+          timestamp: isoAt(401),
+          clientTimestamp: isoAt(390),
+          ...(skewCurrent ? { clientTimestampSkewed: true } : {}),
+          effectsEmitted: [],
+        },
+      ],
+    });
+
+    const runWith = (session: typeof stored) =>
+      executeEffects({
+        tenantId: TENANT,
+        session,
+        effects: [
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: {
+              mode: 'no_show',
+              onEarlyNoShow: 'reject',
+              waitTimeSource: 'client_bounded',
+            },
+          },
+        ],
+        payload: {},
+        actor: { id: 'driver', role: 'operator' },
+        timestamp: isoAt(401),
+        now: () => isoAt(401),
+        inventoryTtlSeconds: 900,
+        storage: t.storage,
+        payments: t.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_1`,
+      });
+
+    await expect(runWith(buildSessionWithSkew(true, false))).rejects.toMatchObject({
+      code: 'NO_SHOW_WAIT_NOT_ELAPSED',
+      details: expect.objectContaining({ elapsedSeconds: 1, elapsedSource: 'server' }),
+    });
+    await expect(runWith(buildSessionWithSkew(false, true))).rejects.toMatchObject({
+      code: 'NO_SHOW_WAIT_NOT_ELAPSED',
+      details: expect.objectContaining({ elapsedSeconds: 1, elapsedSource: 'server' }),
+    });
+  });
+
+  it('rejects genuine early offline no-show (60s on phone clock, 6 min since assignment)', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    t.advance(360);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(200))).status).toBe(200);
+
+    t.advance(1);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(260));
+    expect(noShowRes.status).toBe(422);
+    expect(noShowRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(noShowRes.body.error.details).toMatchObject({
+      elapsedSeconds: 60,
+      elapsedSource: 'client_bounded',
+      noShowWaitSeconds: 300,
+      remainingSeconds: 240,
+    });
+  });
+
+  it('falls back to server clock when clientTimestamp drift exceeds maxClockDriftSeconds', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      maxClockDriftSeconds: 60,
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    // Server wall-clock since assignment (T+0) is 361s (>= 300s),
+    // but ARRIVE clientTimestamp (T-120) is 120s before pre-anchor (exceeds 60s drift).
+    t.advance(360);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(-120))).status).toBe(200);
+
+    t.advance(1);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(361));
+    expect(noShowRes.status).toBe(422);
+    expect(noShowRes.body.error.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(noShowRes.body.error.details).toMatchObject({
+      elapsedSeconds: 1,
+      elapsedSource: 'server',
+      noShowWaitSeconds: 300,
+      remainingSeconds: 299,
+    });
+  });
+
+  it('rejects invalid waitTimeSource and maxClockDriftSeconds in executeEffects', async () => {
+    const t = await setupOfflineNoShow({ waitTimeSource: 'client_bounded' });
+    const stored = await t.storage.getSessionById(TENANT, t.sessionId);
+    expect(stored).not.toBeNull();
+    if (!stored) {
+      return;
+    }
+
+    for (const params of [
+      { mode: 'no_show', waitTimeSource: 'client' },
+      { mode: 'no_show', maxClockDriftSeconds: 301 },
+      { mode: 'no_show', maxClockDriftSeconds: -1 },
+    ]) {
+      await expect(
+        executeEffects({
+          tenantId: TENANT,
+          session: stored,
+          effects: [{ type: 'APPLY_CANCELLATION_POLICY', params }],
+          payload: {},
+          actor: { id: 'driver', role: 'operator' },
+          timestamp: isoAt(10),
+          now: () => isoAt(10),
+          inventoryTtlSeconds: 900,
+          storage: t.storage,
+          payments: t.payments,
+          eventBus: new MemoryEventBusAdapter(),
+          generateId: (prefix) => `${prefix}_1`,
+        }),
+      ).rejects.toMatchObject({
+        name: KinetikError.name,
+        code: 'INVALID_EFFECT_PARAMS',
+      });
+    }
+  });
+});

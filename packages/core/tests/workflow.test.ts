@@ -1533,10 +1533,19 @@ describe('checkout workflow state machine', () => {
             noShowFeeMinor: 1000,
             noShowWaitSeconds: 300,
             onEarlyNoShow: 'reject',
+            waitTimeSource: 'client_bounded',
+            maxClockDriftSeconds: 120,
             reason: 'rider_no_show',
           },
         },
-        { type: 'APPLY_CANCELLATION_POLICY', params: { onEarlyNoShow: 'release' } },
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { onEarlyNoShow: 'release', waitTimeSource: 'server', maxClockDriftSeconds: 0 },
+        },
+        {
+          type: 'APPLY_CANCELLATION_POLICY',
+          params: { maxClockDriftSeconds: 300 },
+        },
         { type: 'REFUND_PAYMENT', params: { amountMinor: 250, reason: 'goodwill' } },
         // Open effects accept arbitrary params (and CUSTOM missing name stays a CLI check)
         { type: 'EMIT_DISPATCH_EVENT', params: { channel: 'nearby', radiusKm: 5 } },
@@ -1649,13 +1658,25 @@ describe('checkout workflow state machine', () => {
     );
     expect(emptyRefIssues.map((i) => i.code)).toEqual(['INVALID_EFFECT_PARAMS']);
 
-    // Non-finite holdBufferPercent and non-positive requiresActionTimeoutSeconds are rejected
+    // Non-finite holdBufferPercent, non-positive requiresActionTimeoutSeconds, and invalid drift bounds are rejected
     const numericEdgeIssues = validateWorkflowGraph(
       buildWorkflow({
         transitionEffects: [
           { type: 'CREATE_PAYMENT_HOLD', params: { holdBufferPercent: Number.NaN } },
           { type: 'COLLECT_PAYMENT_SHORTFALL', params: { requiresActionTimeoutSeconds: 0 } },
           { type: 'REFUND_PAYMENT', params: { amountMinor: 1.5 } },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { waitTimeSource: 'client', maxClockDriftSeconds: 301 },
+          },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { maxClockDriftSeconds: -1 },
+          },
+          {
+            type: 'APPLY_CANCELLATION_POLICY',
+            params: { maxClockDriftSeconds: 1.5 },
+          },
         ],
       }),
     );
@@ -1663,6 +1684,10 @@ describe('checkout workflow state machine', () => {
       'states.Open.transitions[0].effects[0].params.holdBufferPercent',
       'states.Open.transitions[0].effects[1].params.requiresActionTimeoutSeconds',
       'states.Open.transitions[0].effects[2].params.amountMinor',
+      'states.Open.transitions[0].effects[3].params.waitTimeSource',
+      'states.Open.transitions[0].effects[3].params.maxClockDriftSeconds',
+      'states.Open.transitions[0].effects[4].params.maxClockDriftSeconds',
+      'states.Open.transitions[0].effects[5].params.maxClockDriftSeconds',
     ]);
   });
 

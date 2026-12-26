@@ -69,6 +69,8 @@ const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodType>>
       noShowFeeMinor: z.number().int().min(0).optional(),
       noShowWaitSeconds: z.number().int().min(0).optional(),
       onEarlyNoShow: z.enum(['release', 'reject']).optional(),
+      waitTimeSource: z.enum(['server', 'client_bounded']).optional(),
+      maxClockDriftSeconds: z.number().int().min(0).max(300).optional(),
       reason: z.string().min(1).optional(),
     })
     .strict(),

@@ -1453,6 +1453,33 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         }
         const onEarlyNoShow: 'release' | 'reject' = onEarlyNoShowRaw ?? 'release';
 
+        const waitTimeSourceRaw = effect.params?.waitTimeSource;
+        if (
+          waitTimeSourceRaw !== undefined &&
+          waitTimeSourceRaw !== 'server' &&
+          waitTimeSourceRaw !== 'client_bounded'
+        ) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'APPLY_CANCELLATION_POLICY waitTimeSource must be "server" or "client_bounded"',
+            { waitTimeSource: waitTimeSourceRaw },
+          );
+        }
+        const waitTimeSource: 'server' | 'client_bounded' = waitTimeSourceRaw ?? 'server';
+
+        const paramMaxClockDriftSeconds = parseOptionalNonNegativeIntParam(
+          effect.params?.maxClockDriftSeconds,
+          'maxClockDriftSeconds',
+        );
+        if (paramMaxClockDriftSeconds !== undefined && paramMaxClockDriftSeconds > 300) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'APPLY_CANCELLATION_POLICY maxClockDriftSeconds must be between 0 and 300',
+            { maxClockDriftSeconds: paramMaxClockDriftSeconds },
+          );
+        }
+        const maxClockDriftSeconds = paramMaxClockDriftSeconds ?? 60;
+
         const product = await storage.getProductById(tenantId, input.session.productId);
         const productPolicy =
           product &&
@@ -1474,43 +1501,118 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           ? input.session.history.slice(0, -1)
           : input.session.history;
 
+        let anchorEntry: (typeof priorHistory)[number] | undefined;
+        let anchorIndex = -1;
         let anchorTimestamp: string;
         if (referenceState) {
-          const match = [...priorHistory]
-            .reverse()
-            .find((entry) => entry.toState === referenceState);
+          for (let idx = priorHistory.length - 1; idx >= 0; idx -= 1) {
+            if (priorHistory[idx]?.toState === referenceState) {
+              anchorEntry = priorHistory[idx];
+              anchorIndex = idx;
+              break;
+            }
+          }
           anchorTimestamp =
-            match?.timestamp ??
+            anchorEntry?.timestamp ??
             (input.session.history[0]?.fromState === referenceState
               ? input.session.createdAt
               : timestamp);
         } else if (mode === 'no_show') {
           const originState = currentEntryAppended ? lastHistoryEntry.fromState : undefined;
-          const originEntry = originState
-            ? [...priorHistory].reverse().find((entry) => entry.toState === originState)
-            : priorHistory[priorHistory.length - 1];
+          if (originState) {
+            for (let idx = priorHistory.length - 1; idx >= 0; idx -= 1) {
+              if (priorHistory[idx]?.toState === originState) {
+                anchorEntry = priorHistory[idx];
+                anchorIndex = idx;
+                break;
+              }
+            }
+          } else if (priorHistory.length > 0) {
+            anchorIndex = priorHistory.length - 1;
+            anchorEntry = priorHistory[anchorIndex];
+          }
           anchorTimestamp =
-            originEntry?.timestamp ??
+            anchorEntry?.timestamp ??
             (currentEntryAppended ? input.session.createdAt : input.session.stateEnteredAt) ??
             input.session.createdAt;
         } else {
-          const holdEffectEntry = [...priorHistory]
-            .reverse()
-            .find((entry) =>
-              entry.effectsEmitted.some((emitted) => emitted.type === 'CREATE_PAYMENT_HOLD'),
-            );
-          const legacyHoldEntry = priorHistory.find((entry) => entry.toState === 'PreAuthHold');
-          anchorTimestamp =
-            holdEffectEntry?.timestamp ?? legacyHoldEntry?.timestamp ?? input.session.createdAt;
+          for (let idx = priorHistory.length - 1; idx >= 0; idx -= 1) {
+            if (
+              priorHistory[idx]?.effectsEmitted.some(
+                (emitted) => emitted.type === 'CREATE_PAYMENT_HOLD',
+              )
+            ) {
+              anchorEntry = priorHistory[idx];
+              anchorIndex = idx;
+              break;
+            }
+          }
+          if (!anchorEntry) {
+            const legacyIdx = priorHistory.findIndex((entry) => entry.toState === 'PreAuthHold');
+            if (legacyIdx >= 0) {
+              anchorIndex = legacyIdx;
+              anchorEntry = priorHistory[legacyIdx];
+            }
+          }
+          anchorTimestamp = anchorEntry?.timestamp ?? input.session.createdAt;
         }
 
-        // Always measure elapsed time against authoritative server receipt timestamp.
-        const nowMs = Date.parse(timestamp);
-        const anchorMs = Date.parse(anchorTimestamp);
-        const elapsedSeconds =
-          Number.isFinite(nowMs) && Number.isFinite(anchorMs)
-            ? Math.max(0, (nowMs - anchorMs) / 1000)
+        // Measure elapsed time against authoritative server receipt timestamp by default.
+        // Only opt into bounded client timestamps for no-show waits when explicitly enabled.
+        const serverNowMs = Date.parse(timestamp);
+        const anchorServerMs = Date.parse(anchorTimestamp);
+        const serverElapsedSeconds =
+          Number.isFinite(serverNowMs) && Number.isFinite(anchorServerMs)
+            ? Math.max(0, (serverNowMs - anchorServerMs) / 1000)
             : 0;
+
+        let elapsedSeconds = serverElapsedSeconds;
+        let elapsedSource: 'server' | 'client_bounded' = 'server';
+
+        if (
+          mode === 'no_show' &&
+          waitTimeSource === 'client_bounded' &&
+          noShowWaitSeconds !== undefined &&
+          serverElapsedSeconds < noShowWaitSeconds
+        ) {
+          const currentEntry = currentEntryAppended ? lastHistoryEntry : undefined;
+          const anchorClientTs = anchorEntry?.clientTimestamp;
+          const currentClientTs = currentEntry?.clientTimestamp;
+          const preAnchorServerTimestamp =
+            anchorIndex > 0
+              ? (priorHistory[anchorIndex - 1]?.timestamp ?? input.session.createdAt)
+              : input.session.createdAt;
+          const preAnchorServerMs = Date.parse(preAnchorServerTimestamp);
+          const clientAnchorMs =
+            anchorClientTs !== undefined ? Date.parse(anchorClientTs) : Number.NaN;
+          const clientNowMs =
+            currentClientTs !== undefined ? Date.parse(currentClientTs) : Number.NaN;
+          const maxDriftMs = maxClockDriftSeconds * 1000;
+
+          if (
+            anchorEntry !== undefined &&
+            anchorClientTs !== undefined &&
+            anchorEntry.clientTimestampSkewed !== true &&
+            currentEntry !== undefined &&
+            currentClientTs !== undefined &&
+            currentEntry.clientTimestampSkewed !== true &&
+            Number.isFinite(serverNowMs) &&
+            Number.isFinite(anchorServerMs) &&
+            Number.isFinite(preAnchorServerMs) &&
+            Number.isFinite(clientAnchorMs) &&
+            Number.isFinite(clientNowMs) &&
+            (serverNowMs - preAnchorServerMs) / 1000 >= noShowWaitSeconds &&
+            clientAnchorMs >= preAnchorServerMs - maxDriftMs &&
+            clientNowMs <= serverNowMs + maxDriftMs &&
+            clientAnchorMs <= anchorServerMs + maxDriftMs
+          ) {
+            const clientElapsedSeconds = Math.max(0, (clientNowMs - clientAnchorMs) / 1000);
+            if (clientElapsedSeconds > elapsedSeconds) {
+              elapsedSeconds = clientElapsedSeconds;
+              elapsedSource = 'client_bounded';
+            }
+          }
+        }
 
         const withinGraceWindow =
           mode === 'no_show'
@@ -1529,6 +1631,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             `No-show wait window has not elapsed (${remainingSeconds}s remaining)`,
             {
               elapsedSeconds,
+              elapsedSource,
               noShowWaitSeconds,
               remainingSeconds,
             },
@@ -1545,6 +1648,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               reason: 'No paymentIntentId on session context',
               mode,
               cancellationFeeMinor: 0,
+              elapsedSeconds,
+              elapsedSource,
             },
           });
           break;
@@ -1631,6 +1736,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               cancellationFeeMinor: intent.capturedAmountMinor,
               requestedFeeMinor: applicableFeeMinor,
               elapsedSeconds,
+              elapsedSource,
               anchorTimestamp,
               ...(cappedAtAuthorized ? { cappedAtAuthorized: true, authorizedAmountMinor } : {}),
             },
@@ -1692,6 +1798,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             status: intent.status,
             cancellationFeeMinor: 0,
             elapsedSeconds,
+            elapsedSource,
             anchorTimestamp,
             reason: releaseReason,
           },
