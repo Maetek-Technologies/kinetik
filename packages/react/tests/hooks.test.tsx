@@ -741,8 +741,8 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(
         seenEvents.some((e) => e.type === 'session.transitioned' && e.sessionId === session.id),
       ).toBe(true);
+      expect(result.current.latestEvent?.sessionId).toBe(session.id);
     });
-    expect(result.current.latestEvent?.sessionId).toBe(session.id);
 
     unmount();
     const subResult = subscribeSpy.mock.results[0]?.value as { close: () => void } | undefined;
