@@ -67,3 +67,31 @@ export function sanitizeSessionTelemetry(
   }
   return session;
 }
+
+/**
+ * Checks whether `value` is a valid IANA time zone identifier accepted by `Intl.DateTimeFormat`.
+ * Performs zero IO and never reads the current clock.
+ */
+export function isValidTimeZone(value: string): boolean {
+  if (value.length === 0 || value.length > 100) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      return false;
+    }
+  }
+  if (/\s/.test(value)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch (err) {
+    if (err instanceof RangeError) {
+      return false;
+    }
+    throw err;
+  }
+}

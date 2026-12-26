@@ -85,6 +85,8 @@ export interface SessionPage {
 export interface SummarizeSessionsOptions
   extends Omit<ListSessionsOptions, 'limit' | 'cursor' | 'sortBy'> {
   groupBy?: SessionSummaryGroupBy;
+  /** Optional IANA time zone (e.g. `'America/Los_Angeles'`) used when `groupBy === 'day'`. Defaults to `'UTC'`. */
+  timeZone?: string;
 }
 
 export interface SessionCurrencyTotals {
@@ -117,7 +119,7 @@ export interface SessionSummaryBucket {
 
 export interface SessionSummaryReport extends SessionSummaryBucket {
   groupBy?: SessionSummaryGroupBy;
-  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses UTC `YYYY-MM-DD`. */
+  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses `YYYY-MM-DD` in `options.timeZone` (default `'UTC'`). */
   groups?: Record<string, SessionSummaryBucket>;
 }
 

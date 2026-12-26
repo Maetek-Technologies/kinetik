@@ -2057,6 +2057,83 @@ function runStorageContractSuite(
       }
     });
 
+    it('groups summarizeSessions groupBy=day using IANA timeZone and rejects invalid timeZone', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        await adapter.saveSession('tnt_tz', {
+          id: 'tz_pst_prev_day',
+          tenantId: 'tnt_tz',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          operatorId: 'op_tz',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {
+            currency: 'USD',
+            quotedTotalMinor: 1800,
+            capturedAmountMinor: 1800,
+            tipMinor: 200,
+            paymentStatus: 'captured',
+          },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-26T02:00:00.000Z', // 2026-12-25T18:00:00-08:00 (PST)
+          updatedAt: '2026-12-26T02:00:00.000Z',
+        });
+
+        const utcDefault = await adapter.summarizeSessions('tnt_tz', { groupBy: 'day' });
+        expect(utcDefault.groupBy).toBe('day');
+        expect(Object.keys(utcDefault.groups ?? {})).toEqual(['2026-12-26']);
+        expect(utcDefault.groups?.['2026-12-26']?.count).toBe(1);
+        expect(utcDefault.groups?.['2026-12-26']?.byCurrency.USD?.tipMinor).toBe(200);
+
+        const utcExplicit = await adapter.summarizeSessions('tnt_tz', {
+          groupBy: 'day',
+          timeZone: 'UTC',
+        });
+        expect(Object.keys(utcExplicit.groups ?? {})).toEqual(['2026-12-26']);
+
+        const pst = await adapter.summarizeSessions('tnt_tz', {
+          groupBy: 'day',
+          timeZone: 'America/Los_Angeles',
+        });
+        expect(pst.groupBy).toBe('day');
+        expect(Object.keys(pst.groups ?? {})).toEqual(['2026-12-25']);
+        expect(pst.groups?.['2026-12-25']?.count).toBe(1);
+        expect(pst.groups?.['2026-12-25']?.byCurrency.USD?.tipMinor).toBe(200);
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'Mars/Olympus',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            timeZone: 'America/Los Angeles',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'UTC\n',
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        await expect(
+          adapter.summarizeSessions('tnt_tz', {
+            groupBy: 'day',
+            timeZone: 'A'.repeat(101),
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('isolates saveSessionTelemetry from session revision and merges newer telemetry on read', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {

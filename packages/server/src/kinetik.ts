@@ -51,6 +51,7 @@ import {
   formatSlotSku,
   getAvailableTransitions,
   isValidSessionMetadataKey,
+  isValidTimeZone,
   replaySessionPricing,
   sanitizeSessionTelemetry,
   transitionSession,
@@ -314,6 +315,18 @@ function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undef
     );
   }
   return groupByRaw as SessionSummaryGroupBy | undefined;
+}
+
+function parseSessionReportTimeZone(c: AppContext): string | undefined {
+  const timeZoneRaw = c.req.query('timeZone')?.trim() || undefined;
+  if (timeZoneRaw !== undefined && !isValidTimeZone(timeZoneRaw)) {
+    throw new HttpError(
+      400,
+      'INVALID_QUERY',
+      `Query parameter "timeZone" must be a valid IANA time zone (got "${timeZoneRaw}")`,
+    );
+  }
+  return timeZoneRaw;
 }
 
 function parseSessionMetadataPatch(body: Record<string, unknown>): {
@@ -2890,9 +2903,11 @@ export class Kinetik {
       requireAdminRead(auth);
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
       const groupBy = parseSessionReportGroupBy(c);
+      const timeZone = parseSessionReportTimeZone(c);
       const report = await this.config.storage.summarizeSessions(auth.tenantId, {
         ...filters,
         ...(groupBy !== undefined ? { groupBy } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
       });
       return c.json(success({ report }));
     });
@@ -2909,6 +2924,7 @@ export class Kinetik {
       }
       const { sortBy: _sortBy, ...filters } = parseSessionFilterQuery(c);
       const groupBy = parseSessionReportGroupBy(c);
+      const timeZone = parseSessionReportTimeZone(c);
       let scopedOperatorId = filters.operatorId;
       if (auth.role === 'operator') {
         if (filters.operatorId !== undefined && filters.operatorId !== auth.userId) {
@@ -2931,6 +2947,7 @@ export class Kinetik {
         ...filters,
         ...(scopedOperatorId !== undefined ? { operatorId: scopedOperatorId } : {}),
         ...(groupBy !== undefined ? { groupBy } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
       });
       return c.json(success({ report }));
     });

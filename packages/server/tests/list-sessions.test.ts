@@ -1429,5 +1429,63 @@ describe('GET /v1/checkout/sessions', () => {
     expect(opStatusJson.data.report.groupBy).toBe('status');
     expect(opStatusJson.data.report.byCurrency.USD?.tipMinor).toBe(900);
     expect(opStatusJson.data.report.groups.completed?.count).toBe(1);
+
+    // Timezone-aware groupBy=day shifts 2026-12-26T04:30:00Z into 2026-12-25 in America/Los_Angeles
+    const adminPstJson = (await (
+      await get(
+        'admin',
+        '/v1/admin/reports/sessions?excludeMetadata.synthetic=true&groupBy=day&timeZone=America/Los_Angeles',
+      )
+    ).json()) as {
+      data: {
+        report: {
+          count: number;
+          groupBy: string;
+          groups: Record<
+            string,
+            {
+              count: number;
+              byCurrency: Record<string, { tipMinor: number; netCapturedMinor: number }>;
+            }
+          >;
+        };
+      };
+    };
+    expect(adminPstJson.data.report.count).toBe(3);
+    expect(adminPstJson.data.report.groupBy).toBe('day');
+    expect(Object.keys(adminPstJson.data.report.groups)).toEqual(['2026-12-25']);
+    expect(adminPstJson.data.report.groups['2026-12-25']?.count).toBe(3);
+    expect(adminPstJson.data.report.groups['2026-12-25']?.byCurrency.USD).toMatchObject({
+      tipMinor: 300,
+      netCapturedMinor: 2000,
+    });
+
+    const opPstJson = (await (
+      await get(
+        'opA',
+        '/v1/operator/reports/sessions?excludeMetadata.synthetic=true&groupBy=day&timeZone=America/Los_Angeles',
+      )
+    ).json()) as {
+      data: {
+        report: {
+          count: number;
+          groupBy: string;
+          groups: Record<string, { count: number }>;
+        };
+      };
+    };
+    expect(opPstJson.data.report.count).toBe(2);
+    expect(opPstJson.data.report.groupBy).toBe('day');
+    expect(Object.keys(opPstJson.data.report.groups)).toEqual(['2026-12-25']);
+    expect(opPstJson.data.report.groups['2026-12-25']?.count).toBe(2);
+
+    // Invalid timeZone rejected with 400 INVALID_QUERY on both report routes
+    for (const path of ['/v1/admin/reports/sessions', '/v1/operator/reports/sessions']) {
+      const badTzRes = await get('admin', `${path}?groupBy=day&timeZone=Mars/Olympus`);
+      expect(badTzRes.status).toBe(400);
+      expect(((await badTzRes.json()) as { error: { code: string } }).error.code).toBe(
+        'INVALID_QUERY',
+      );
+    }
   });
 });

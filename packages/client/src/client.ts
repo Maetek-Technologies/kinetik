@@ -147,6 +147,9 @@ function buildSessionReportPath(basePath: string, options?: SummarizeSessionsOpt
   if (options?.groupBy !== undefined) {
     query.set('groupBy', options.groupBy);
   }
+  if (options?.timeZone !== undefined) {
+    query.set('timeZone', options.timeZone);
+  }
   const qs = query.toString();
   return `${basePath}${qs ? `?${qs}` : ''}`;
 }

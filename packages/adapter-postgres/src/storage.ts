@@ -29,6 +29,7 @@ import {
   decodeKeysetCursor,
   encodeKeysetCursor,
   isValidSessionMetadataKey,
+  isValidTimeZone,
   mergeLatestTelemetry,
   planProductVersion,
   planReservation,
@@ -1089,6 +1090,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
     options: SummarizeSessionsOptions = {},
   ): Promise<SessionSummaryReport> {
     const conditions = this.buildSessionFilterConditions(tenantId, options);
+    const timeZone = options.timeZone ?? 'UTC';
+    if (!isValidTimeZone(timeZone)) {
+      throw new KinetikError('INVALID_QUERY', `Invalid timeZone "${timeZone}"`);
+    }
     const paymentStatusSql = sql<string>`coalesce(nullif(${kinetikSessions.payload}->'context'->>'paymentStatus', ''), 'none')`;
     const currencySql = sql<
       string | null
@@ -1101,7 +1106,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
           : options.groupBy === 'state'
             ? sql<string>`${kinetikSessions.currentState}`
             : options.groupBy === 'day'
-              ? sql<string>`to_char((${kinetikSessions.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')`
+              ? sql<string>`to_char((${kinetikSessions.createdAt} AT TIME ZONE ${timeZone}), 'YYYY-MM-DD')`
               : options.groupBy === 'operatorId'
                 ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
                 : undefined;
@@ -1121,7 +1126,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     };
 
     const groupByExprs = [
-      ...(groupKeySql !== undefined ? [groupKeySql] : []),
+      ...(groupKeySql !== undefined ? [sql`"kinetik_group_key"`] : []),
       kinetikSessions.status,
       kinetikSessions.currentState,
       paymentStatusSql,
@@ -1129,7 +1134,11 @@ export class PostgresStorageAdapter implements StorageAdapter {
     ];
 
     const rows = await this.db
-      .select(groupKeySql !== undefined ? { ...baseSelect, groupKey: groupKeySql } : baseSelect)
+      .select(
+        groupKeySql !== undefined
+          ? { ...baseSelect, groupKey: sql<string>`${groupKeySql} as "kinetik_group_key"` }
+          : baseSelect,
+      )
       .from(kinetikSessions)
       .where(and(...conditions))
       .groupBy(...groupByExprs);

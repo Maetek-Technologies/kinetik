@@ -31,6 +31,7 @@ import {
   encodeKeysetCursor,
   isReservationActive,
   isValidSessionMetadataKey,
+  isValidTimeZone,
   mergeLatestTelemetry,
   planProductVersion,
   planReservation,
@@ -122,7 +123,11 @@ function compileMetadataFilters(options: ListSessionsOptions): CompiledMetadataF
   return { includeEntries, excludeEntries };
 }
 
-function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummaryGroupBy): string {
+function resolveSessionGroupKey(
+  session: CheckoutSession,
+  groupBy: SessionSummaryGroupBy,
+  dayFormatter?: Intl.DateTimeFormat,
+): string {
   switch (groupBy) {
     case 'productId':
       return session.productId;
@@ -132,7 +137,9 @@ function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummar
       return session.currentState;
     case 'day': {
       const parsedMs = Date.parse(session.createdAt);
-      return Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString().slice(0, 10) : 'unknown';
+      return Number.isFinite(parsedMs) && dayFormatter !== undefined
+        ? dayFormatter.format(new Date(parsedMs))
+        : 'unknown';
     }
     case 'operatorId':
       return typeof session.operatorId === 'string' && session.operatorId.length > 0
@@ -663,6 +670,19 @@ export class MemoryStorageAdapter implements StorageAdapter {
     options: SummarizeSessionsOptions = {},
   ): Promise<SessionSummaryReport> {
     const metadataFilters = compileMetadataFilters(options);
+    const timeZone = options.timeZone ?? 'UTC';
+    if (!isValidTimeZone(timeZone)) {
+      throw new KinetikError('INVALID_QUERY', `Invalid timeZone "${timeZone}"`);
+    }
+    const dayFormatter =
+      options.groupBy === 'day'
+        ? new Intl.DateTimeFormat('en-CA', {
+            timeZone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          })
+        : undefined;
     const dueBeforeMs =
       options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
     const overall = createEmptySummaryBucket();
@@ -713,7 +733,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       );
 
       if (groups !== undefined && options.groupBy !== undefined) {
-        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy);
+        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy, dayFormatter);
         let groupBucket = groups[rawGroupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();

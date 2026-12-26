@@ -268,6 +268,7 @@ export type {
 } from './adapters/contracts';
 export {
   type SanitizeSessionTelemetryOptions,
+  isValidTimeZone,
   mergeLatestTelemetry,
   sanitizeSessionTelemetry,
 } from './adapters/helpers';

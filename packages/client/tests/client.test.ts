@@ -1183,6 +1183,27 @@ describe('@maetek/kinetik-client', () => {
     });
     expect(opStateReport.groupBy).toBe('state');
     expect(opStateReport.groups?.Done?.count).toBe(1);
+
+    // Serializes timeZone on both admin and operator report endpoints (2026-12-22T08:00:00Z is 2026-12-21T22:00:00-10:00 in Pacific/Honolulu)
+    const adminHstReport = await admin.admin.getSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+      timeZone: 'Pacific/Honolulu',
+    });
+    expect(adminHstReport.count).toBe(1);
+    expect(Object.keys(adminHstReport.groups ?? {})).toEqual(['2026-12-21']);
+
+    const opHstReport = await operator.getOperatorSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+      timeZone: 'Pacific/Honolulu',
+    });
+    expect(opHstReport.count).toBe(1);
+    expect(Object.keys(opHstReport.groups ?? {})).toEqual(['2026-12-21']);
+
+    await expect(
+      admin.admin.getSessionReport({ groupBy: 'day', timeZone: 'Mars/Olympus' }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_QUERY' });
   });
 
   it('updates session metadata via admin.updateSessionMetadata with merge, delete, and replace', async () => {
