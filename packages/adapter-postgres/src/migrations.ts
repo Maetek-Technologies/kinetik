@@ -94,6 +94,13 @@ export const KINETIK_POSTGRES_SCHEMA_SQL: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS kinetik_sessions_active_claiming_operator_idx
     ON kinetik_sessions (tenant_id, (payload->'pendingTransition'->>'claimingOperatorId'))
     WHERE status = 'active' AND payload->'pendingTransition'->>'claimingOperatorId' IS NOT NULL;`,
+  `CREATE TABLE IF NOT EXISTS kinetik_session_telemetry (
+    tenant_id text NOT NULL,
+    session_id text NOT NULL,
+    payload jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, session_id)
+  );`,
   `CREATE TABLE IF NOT EXISTS kinetik_idempotency_keys (
     tenant_id text NOT NULL,
     scope text NOT NULL,

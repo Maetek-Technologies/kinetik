@@ -18,6 +18,7 @@ import {
   type SessionPage,
   type SessionSummaryBucket,
   type SessionSummaryReport,
+  type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
@@ -56,6 +57,27 @@ function createEmptySummaryBucket(): SessionSummaryBucket {
 
 function asFiniteNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function mergeLatestTelemetry(
+  legacy: SessionTelemetrySnapshot | undefined,
+  isolated: SessionTelemetrySnapshot | null | undefined,
+): SessionTelemetrySnapshot | undefined {
+  if (!isolated) {
+    return legacy;
+  }
+  if (!legacy) {
+    return isolated;
+  }
+  const legacyMs = Date.parse(legacy.timestamp);
+  const isolatedMs = Date.parse(isolated.timestamp);
+  if (Number.isFinite(legacyMs) && Number.isFinite(isolatedMs)) {
+    return legacyMs > isolatedMs ? legacy : isolated;
+  }
+  if (Number.isFinite(legacyMs) && !Number.isFinite(isolatedMs)) {
+    return legacy;
+  }
+  return isolated;
 }
 
 function addSessionToBucket(
@@ -103,6 +125,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly workflows = new Map<string, Map<string, CheckoutWorkflow[]>>();
   private readonly quotes = new Map<string, Map<string, StoredQuote>>();
   private readonly sessions = new Map<string, Map<string, CheckoutSession>>();
+  private readonly sessionTelemetry = new Map<string, Map<string, SessionTelemetrySnapshot>>();
   private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
   private readonly stock = new Map<string, Map<string, number>>();
   private readonly reservations = new Map<string, Map<string, InventoryReservation>>();
@@ -359,9 +382,34 @@ export class MemoryStorageAdapter implements StorageAdapter {
     return true;
   }
 
+  private withMergedTelemetry(tenantId: string, session: CheckoutSession): CheckoutSession {
+    const cloned = deepClone(session);
+    const isolated = this.sessionTelemetry.get(tenantId)?.get(session.id);
+    const merged = mergeLatestTelemetry(cloned.latestTelemetry, isolated);
+    if (merged === undefined) {
+      return cloned;
+    }
+    return {
+      ...cloned,
+      latestTelemetry: merged === isolated ? deepClone(merged) : merged,
+    };
+  }
+
+  async saveSessionTelemetry(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void> {
+    if (!this.sessions.get(tenantId)?.has(sessionId)) {
+      return;
+    }
+    const bucket = getOrCreateBucket(this.sessionTelemetry, tenantId);
+    bucket.set(sessionId, deepClone(telemetry));
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const found = this.sessions.get(tenantId)?.get(sessionId);
-    return found ? deepClone(found) : null;
+    return found ? this.withMergedTelemetry(tenantId, found) : null;
   }
 
   private matchesSessionFilters(
@@ -477,7 +525,9 @@ export class MemoryStorageAdapter implements StorageAdapter {
     });
 
     const hasMore = sessions.length > limit;
-    const pageItems = sessions.slice(0, limit).map((session) => deepClone(session));
+    const pageItems = sessions
+      .slice(0, limit)
+      .map((session) => this.withMergedTelemetry(tenantId, session));
     const lastItem = pageItems[pageItems.length - 1];
     const nextCursor =
       hasMore && lastItem
@@ -593,7 +643,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       return a.id.localeCompare(b.id);
     });
 
-    return sessions.slice(0, limit).map((session) => deepClone(session));
+    return sessions.slice(0, limit).map((session) => this.withMergedTelemetry(tenantId, session));
   }
 
   async getIdempotencyRecord(
@@ -927,6 +977,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     this.workflows.clear();
     this.quotes.clear();
     this.sessions.clear();
+    this.sessionTelemetry.clear();
     this.idempotencyRecords.clear();
     this.stock.clear();
     this.reservations.clear();

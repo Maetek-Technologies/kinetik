@@ -5,7 +5,11 @@ import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema
 import type { CurrencyCode } from '../primitives/money';
 import type { SaveDefinitionOptions } from '../primitives/versioning';
 import type { Product } from '../products/schema';
-import type { CheckoutSession, CheckoutWorkflow } from '../workflow/schema';
+import type {
+  CheckoutSession,
+  CheckoutWorkflow,
+  SessionTelemetrySnapshot,
+} from '../workflow/schema';
 
 export interface StoredQuote {
   id: string;
@@ -214,6 +218,16 @@ export interface StorageAdapter {
     options?: CompareAndSaveSessionOptions,
   ): Promise<boolean>;
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
+  /**
+   * Optional out-of-band persistence for the session's latest telemetry snapshot without bumping
+   * `session.revision` or interfering with `pendingTransition` leases. Must be a no-op if the
+   * session does not exist in `tenantId`.
+   */
+  saveSessionTelemetry?(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
   /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(${sortBy} DESC, id DESC)`. */

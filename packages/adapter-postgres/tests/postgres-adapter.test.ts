@@ -1796,6 +1796,138 @@ function runStorageContractSuite(
         await cleanup?.();
       }
     });
+
+    it('isolates saveSessionTelemetry from session revision and merges newer telemetry on read', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(adapter.saveSessionTelemetry).toBeDefined();
+
+        const missingTel = {
+          timestamp: '2026-12-25T10:00:00.000Z',
+          data: { coordinates: { lat: 0, lng: 0 }, actorId: 'drv_1', actorRole: 'operator' },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_missing', missingTel);
+        expect(await adapter.getSessionById('tnt_1', 'sess_missing')).toBeNull();
+
+        const baseSession: CheckoutSession = {
+          id: 'sess_tel',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Active',
+          status: 'active',
+          stateTimeoutAt: '2026-12-25T12:00:00.000Z',
+          revision: 3,
+          context: {},
+          history: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        };
+        await adapter.saveSession('tnt_1', baseSession);
+
+        // Cross-tenant telemetry write must not affect tnt_1's session
+        await adapter.saveSessionTelemetry?.('tnt_2', 'sess_tel', {
+          timestamp: '2026-12-25T11:00:00.000Z',
+          data: { coordinates: { lat: 99, lng: 99 }, actorId: 'evil', actorRole: 'operator' },
+        });
+
+        const tel1 = {
+          timestamp: '2026-12-25T10:00:10.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 30,
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1);
+        tel1.data.speedKmh = 999; // Caller mutation after save must not leak
+
+        const expectedTel1 = {
+          timestamp: '2026-12-25T10:00:10.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 30,
+          },
+        };
+
+        const loaded = await adapter.getSessionById('tnt_1', 'sess_tel');
+        expect(loaded?.revision).toBe(3);
+        expect(loaded?.latestTelemetry).toEqual(expectedTel1);
+        if (loaded?.latestTelemetry) {
+          loaded.latestTelemetry.data.speedKmh = 777; // Caller mutation on read must not leak
+        }
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          expectedTel1,
+        );
+
+        const listed = await adapter.listSessions('tnt_1');
+        expect(listed[0]?.latestTelemetry).toEqual(expectedTel1);
+        const paged = await adapter.listSessionsPage('tnt_1');
+        expect(paged.sessions[0]?.latestTelemetry).toEqual(expectedTel1);
+        const due = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-25T12:30:00.000Z',
+        });
+        expect(due[0]?.latestTelemetry).toEqual(expectedTel1);
+
+        // CAS at original revision 3 succeeds (telemetry never bumped revision), and older legacy telemetry loses to isolated
+        const olderLegacy = {
+          timestamp: '2026-12-25T10:00:05.000Z',
+          data: { coordinates: { lat: 1, lng: 1 }, speedKmh: 5 },
+        };
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            { ...baseSession, revision: 4, latestTelemetry: olderLegacy },
+            3,
+          ),
+        ).toBe(true);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          expectedTel1,
+        );
+
+        // Newer legacy telemetry wins over older isolated telemetry
+        const newerLegacy = {
+          timestamp: '2026-12-25T10:00:20.000Z',
+          data: { coordinates: { lat: 37.78, lng: -122.41 }, speedKmh: 45 },
+        };
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            { ...baseSession, revision: 5, latestTelemetry: newerLegacy },
+            4,
+          ),
+        ).toBe(true);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          newerLegacy,
+        );
+
+        // Tied timestamp favors isolated telemetry over legacy
+        const tiedIsolated = {
+          timestamp: '2026-12-25T10:00:20.000Z',
+          data: { coordinates: { lat: 37.781, lng: -122.409 }, speedKmh: 50 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tiedIsolated);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tiedIsolated,
+        );
+
+        // Newer isolated telemetry overwrites and wins cleanly
+        const tel2 = {
+          timestamp: '2026-12-25T10:00:30.000Z',
+          data: { coordinates: { lat: 37.79, lng: -122.4 }, speedKmh: 60 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel2);
+        const finalLoaded = await adapter.getSessionById('tnt_1', 'sess_tel');
+        expect(finalLoaded?.revision).toBe(5);
+        expect(finalLoaded?.latestTelemetry).toEqual(tel2);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 }
 
@@ -2606,6 +2738,180 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         'kinetik_sessions_active_claiming_operator_idx',
         'kinetik_sessions_active_operator_idx',
       ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('handles concurrent telemetry pings and state transitions with zero SESSION_CONFLICT errors in PostgreSQL (PGlite)', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter();
+      const eventBus = new MemoryEventBusAdapter();
+
+      await storage.saveRuleSet('tnt_1', sampleRuleSet);
+      await storage.saveWorkflow('tnt_1', {
+        id: 'wf_tel_stress',
+        tenantId: 'tnt_1',
+        name: 'Telemetry Stress Flow',
+        version: 1,
+        initialState: 'Active',
+        states: {
+          Active: {
+            id: 'Active',
+            label: 'Active',
+            terminal: false,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'STEP',
+                target: 'Active',
+                allowedActors: ['operator'],
+                effects: [{ type: 'CUSTOM', params: { name: 'tick' } }],
+              },
+              {
+                event: 'COMPLETE',
+                target: 'Done',
+                allowedActors: ['operator'],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      });
+      await storage.saveProduct('tnt_1', {
+        ...sampleProductA,
+        defaultWorkflowId: 'wf_tel_stress',
+      });
+
+      let clockMs = Date.parse('2026-12-25T15:00:00.000Z');
+      const server = createKinetikServer({
+        storage,
+        payments,
+        eventBus,
+        operatorSessionAccess: 'tenant_wide',
+        now: () => {
+          clockMs += 1000;
+          return new Date(clockMs).toISOString();
+        },
+        customEffectHandlers: {
+          tick: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return { ok: true };
+          },
+        },
+        auth: {
+          verifyRequest: (request) => ({
+            userId: request.headers.get('x-user') ?? 'op_1',
+            role: (request.headers.get('x-role') as 'operator' | 'admin') ?? 'operator',
+            tenantId: 'tnt_1',
+          }),
+        },
+      });
+
+      const createRes = await server.app.request('/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-role': 'admin', 'x-user': 'adm_1' },
+        body: JSON.stringify({ productId: 'prod_a' }),
+      });
+      expect(createRes.status).toBe(201);
+      const createData = (await createRes.json()) as {
+        data: { session: { id: string; revision?: number } };
+      };
+      const sessionId = createData.data.session.id;
+      const initialRevision = createData.data.session.revision ?? 0;
+
+      // Fire 20 telemetry pings interleaved with 5 sequential state transitions
+      const telemetryTasks: Promise<Response>[] = [];
+      const transitionResponses: Response[] = [];
+      const runTransitions = async () => {
+        for (let i = 0; i < 4; i += 1) {
+          transitionResponses.push(
+            await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-role': 'operator',
+                'x-user': 'op_1',
+              },
+              body: JSON.stringify({ event: 'STEP', payload: { step: i } }),
+            }),
+          );
+        }
+        transitionResponses.push(
+          await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-role': 'operator', 'x-user': 'op_1' },
+            body: JSON.stringify({ event: 'COMPLETE', payload: {} }),
+          }),
+        );
+      };
+
+      for (let i = 1; i <= 20; i += 1) {
+        telemetryTasks.push(
+          server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-role': 'operator', 'x-user': 'op_1' },
+            body: JSON.stringify({
+              coordinates: { lat: 37.77 + i * 0.001, lng: -122.41 },
+              speedKmh: i,
+            }),
+          }),
+        );
+      }
+
+      const [telemetryResponses] = await Promise.all([
+        Promise.all(telemetryTasks),
+        runTransitions(),
+      ]);
+
+      for (const res of telemetryResponses) {
+        expect(res.status).toBe(202);
+      }
+      for (const res of transitionResponses) {
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { ok: boolean; error?: { code: string } };
+        expect(body.ok).toBe(true);
+        expect(body.error?.code).not.toBe('SESSION_CONFLICT');
+      }
+
+      // Raw kinetik_sessions payload must have no telemetry-induced revision bumps
+      const rawRow = await db.execute<{
+        revision: number;
+      }>(
+        sql`SELECT (payload->>'revision')::integer AS revision FROM kinetik_sessions WHERE tenant_id = 'tnt_1' AND id = ${sessionId}`,
+      );
+      // 4 STEP transitions (each 2 CAS writes: pendingTransition lease + commit) + 1 COMPLETE (1 CAS write) = +9
+      expect(rawRow.rows[0]?.revision).toBe(initialRevision + 9);
+
+      const finalGet = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+        headers: { 'x-role': 'admin', 'x-user': 'adm_1' },
+      });
+      const finalBody = (await finalGet.json()) as {
+        data: {
+          session: {
+            currentState: string;
+            latestTelemetry?: { timestamp: string; data: { speedKmh?: number } };
+          };
+        };
+      };
+      expect(finalBody.data.session.currentState).toBe('Done');
+      const telRow = await db.execute<{ speed: string }>(
+        sql`SELECT payload->'data'->>'speedKmh' AS speed FROM kinetik_session_telemetry WHERE tenant_id = 'tnt_1' AND session_id = ${sessionId}`,
+      );
+      expect(finalBody.data.session.latestTelemetry?.data.speedKmh).toBe(
+        Number(telRow.rows[0]?.speed),
+      );
+      expect(finalBody.data.session.latestTelemetry?.data.speedKmh).toBe(20);
     } finally {
       await client.close();
     }

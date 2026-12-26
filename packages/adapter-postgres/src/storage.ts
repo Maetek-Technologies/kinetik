@@ -18,6 +18,7 @@ import {
   type SessionPage,
   type SessionSummaryBucket,
   type SessionSummaryReport,
+  type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
@@ -54,6 +55,7 @@ import {
   kinetikReservations,
   kinetikRuleSetVersions,
   kinetikRuleSets,
+  kinetikSessionTelemetry,
   kinetikSessions,
   kinetikStock,
   kinetikWorkflowVersions,
@@ -118,6 +120,38 @@ function withBackfilledCreatedAt<T extends { createdAt?: string }>(
     return definition;
   }
   return { ...definition, createdAt: createdAt.toISOString() };
+}
+
+function mergeLatestTelemetry(
+  legacy: SessionTelemetrySnapshot | undefined,
+  isolated: SessionTelemetrySnapshot | null | undefined,
+): SessionTelemetrySnapshot | undefined {
+  if (!isolated) {
+    return legacy;
+  }
+  if (!legacy) {
+    return isolated;
+  }
+  const legacyMs = Date.parse(legacy.timestamp);
+  const isolatedMs = Date.parse(isolated.timestamp);
+  if (Number.isFinite(legacyMs) && Number.isFinite(isolatedMs)) {
+    return legacyMs > isolatedMs ? legacy : isolated;
+  }
+  if (Number.isFinite(legacyMs) && !Number.isFinite(isolatedMs)) {
+    return legacy;
+  }
+  return isolated;
+}
+
+function withMergedTelemetry(
+  session: CheckoutSession,
+  telemetryPayload: SessionTelemetrySnapshot | null,
+): CheckoutSession {
+  const merged = mergeLatestTelemetry(session.latestTelemetry, telemetryPayload);
+  if (merged === undefined || merged === session.latestTelemetry) {
+    return session;
+  }
+  return { ...session, latestTelemetry: merged };
 }
 
 function createEmptySummaryBucket(): SessionSummaryBucket {
@@ -817,13 +851,42 @@ export class PostgresStorageAdapter implements StorageAdapter {
     );
   }
 
+  async saveSessionTelemetry(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void> {
+    const parsedMs = Date.parse(telemetry.timestamp);
+    const updatedAt = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
+    await this.db.execute(sql`
+      INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
+      SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
+      FROM kinetik_sessions
+      WHERE tenant_id = ${tenantId} AND id = ${sessionId}
+      ON CONFLICT (tenant_id, session_id) DO UPDATE
+        SET payload = EXCLUDED.payload,
+            updated_at = EXCLUDED.updated_at
+    `);
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const rows = await this.db
-      .select({ payload: kinetikSessions.payload })
+      .select({
+        payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
+      })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, sessionId)))
       .limit(1);
-    return rows[0]?.payload ?? null;
+    const row = rows[0];
+    return row ? withMergedTelemetry(row.payload, row.telemetryPayload) : null;
   }
 
   private buildSessionFilterConditions(tenantId: string, options: ListSessionsOptions) {
@@ -918,8 +981,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
         id: kinetikSessions.id,
         sortAt: sortColumn,
         payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
       })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(...conditions))
       .orderBy(desc(sortColumn), desc(kinetikSessions.id))
       .limit(limit + 1);
@@ -931,7 +1002,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       hasMore && lastRow ? encodeKeysetCursor(lastRow.sortAt.toISOString(), lastRow.id) : null;
 
     return {
-      sessions: pageRows.map((row) => row.payload),
+      sessions: pageRows.map((row) => withMergedTelemetry(row.payload, row.telemetryPayload)),
       nextCursor,
     };
   }
@@ -1012,13 +1083,23 @@ export class PostgresStorageAdapter implements StorageAdapter {
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const conditions = this.buildSessionFilterConditions(tenantId, options);
     const rows = await this.db
-      .select({ payload: kinetikSessions.payload })
+      .select({
+        payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
+      })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(...conditions))
       .orderBy(asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id))
       .limit(limit);
 
-    return rows.map((row) => row.payload);
+    return rows.map((row) => withMergedTelemetry(row.payload, row.telemetryPayload));
   }
 
   async getIdempotencyRecord(

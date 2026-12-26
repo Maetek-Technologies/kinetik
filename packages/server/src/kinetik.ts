@@ -3626,7 +3626,16 @@ export class Kinetik {
       }
 
       const timestamp = this.now();
-      if (!session.pendingTransition) {
+      const telemetrySnapshot = {
+        timestamp,
+        ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+        data: telemetryData,
+      };
+      if (this.config.storage.saveSessionTelemetry) {
+        await this.config.storage
+          .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot)
+          .catch(() => {});
+      } else if (!session.pendingTransition) {
         const expectedRevision = session.revision ?? 0;
         await this.config.storage
           .compareAndSaveSession(
@@ -3634,11 +3643,7 @@ export class Kinetik {
             {
               ...session,
               revision: expectedRevision + 1,
-              latestTelemetry: {
-                timestamp,
-                ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
-                data: telemetryData,
-              },
+              latestTelemetry: telemetrySnapshot,
             },
             expectedRevision,
           )
