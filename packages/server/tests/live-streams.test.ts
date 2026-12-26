@@ -2308,4 +2308,179 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     await Promise.all([s1.reader.close(), s2.reader.close(), s3.reader.close()]);
     getSessionSpy.mockRestore();
   });
+
+  it('delivers operator session.telemetry to admin and system callers on /v1/operator/events/stream in assigned_only mode', async () => {
+    const { server, storage, reqJson, createSessionFor } = await createLiveStreamFixture();
+
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    const openFor = async (bearer: string) => {
+      const ctrl = new AbortController();
+      const res = await server.fetch(
+        new Request('http://localhost/v1/operator/events/stream', {
+          headers: { Authorization: bearer },
+          signal: ctrl.signal,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const reader = await openStreamReader(res);
+      await reader.readUntil(1);
+      return { ctrl, reader };
+    };
+
+    const adminStream = await openFor('Bearer admin');
+    const systemStream = await openFor('Bearer system');
+    const unrelatedStream = await openFor('Bearer driverB');
+
+    const getSessionSpy = vi.spyOn(storage, 'getSessionById');
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessId}/telemetry`, {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          speedKmh: 28,
+        })
+      ).status,
+    ).toBe(202);
+
+    const adminFrames = await adminStream.reader.readUntil(2);
+    const systemFrames = await systemStream.reader.readUntil(2);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(adminFrames[1]?.event).toBe('session.telemetry');
+    expect(systemFrames[1]?.event).toBe('session.telemetry');
+    expect(unrelatedStream.reader.getFrames()).toHaveLength(1);
+    // Only the telemetry ingest handler + shared envelope read (zero extra DB read for driverB).
+    expect(getSessionSpy.mock.calls.length).toBeLessThanOrEqual(2);
+
+    adminStream.ctrl.abort();
+    systemStream.ctrl.abort();
+    unrelatedStream.ctrl.abort();
+    await Promise.all([
+      adminStream.reader.close(),
+      systemStream.reader.close(),
+      unrelatedStream.reader.close(),
+    ]);
+    getSessionSpy.mockRestore();
+  });
+
+  it('does not cache null misses or mutable getWorkflowById fallbacks in tenantWorkflowCache', async () => {
+    const { server, storage, eventBus, tenantId, reqJson, createSessionFor } =
+      await createLiveStreamFixture();
+
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const immutableWorkflow = await storage.getWorkflowVersion(tenantId, 'wf_ride', 1);
+    const offerOpen = immutableWorkflow?.states.OfferOpen;
+    expect(immutableWorkflow).not.toBeNull();
+    expect(offerOpen).toBeDefined();
+    if (!immutableWorkflow || !offerOpen) {
+      throw new Error('Expected wf_ride v1 OfferOpen state to exist');
+    }
+
+    let phase: 'miss' | 'fallback_hidden' | 'fallback_visible' | 'immutable' = 'miss';
+    const versionSpy = vi.spyOn(storage, 'getWorkflowVersion').mockImplementation(async () => {
+      if (phase === 'immutable') {
+        return immutableWorkflow;
+      }
+      return null;
+    });
+    const latestSpy = vi.spyOn(storage, 'getWorkflowById').mockImplementation(async () => {
+      if (phase === 'fallback_visible') {
+        return immutableWorkflow;
+      }
+      if (phase === 'fallback_hidden') {
+        return {
+          ...immutableWorkflow,
+          states: {
+            ...immutableWorkflow.states,
+            OfferOpen: {
+              ...offerOpen,
+              transitions: offerOpen.transitions.filter(
+                (t) => !t.allowedActors.includes('operator'),
+              ),
+            },
+          },
+        };
+      }
+      return null;
+    });
+
+    const ctrl = new AbortController();
+    const res = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverA' },
+        signal: ctrl.signal,
+      }),
+    );
+    expect(res.status).toBe(200);
+    const reader = await openStreamReader(res);
+    const [initialSnap] = await reader.readUntil(1);
+    // Miss is not cached and hides the session.
+    expect(initialSnap?.data.data.sessions).toHaveLength(0);
+
+    const emitCheck = async (id: string) => {
+      await eventBus.publish({
+        id,
+        type: 'payment.updated',
+        tenantId,
+        sessionId: sessId,
+        timestamp: '2026-12-25T15:06:00Z',
+        data: { status: 'authorized' },
+      });
+    };
+
+    // Mutable fallback returning non-claimable workflow is not cached.
+    phase = 'fallback_hidden';
+    await emitCheck('evt_wf_hidden');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(reader.getFrames()).toHaveLength(1);
+
+    // Updating the mutable fallback makes the session visible immediately.
+    phase = 'fallback_visible';
+    await emitCheck('evt_wf_visible');
+    const afterVisible = await reader.readUntil(2);
+    expect(afterVisible[1]?.id).toBe('evt_wf_visible');
+
+    // Once getWorkflowVersion returns the immutable version, it is cached for subsequent lookups.
+    phase = 'immutable';
+    await emitCheck('evt_wf_imm_1');
+    const afterImm1 = await reader.readUntil(3);
+    expect(afterImm1[2]?.id).toBe('evt_wf_imm_1');
+
+    const versionCallsAfterCache = versionSpy.mock.calls.length;
+    const latestCallsAfterCache = latestSpy.mock.calls.length;
+    await emitCheck('evt_wf_imm_2');
+    const afterImm2 = await reader.readUntil(4);
+    expect(afterImm2[3]?.id).toBe('evt_wf_imm_2');
+    expect(versionSpy.mock.calls.length).toBe(versionCallsAfterCache);
+    expect(latestSpy.mock.calls.length).toBe(latestCallsAfterCache);
+
+    ctrl.abort();
+    await reader.close();
+    versionSpy.mockRestore();
+    latestSpy.mockRestore();
+  });
 });

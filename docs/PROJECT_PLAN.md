@@ -137,4 +137,4 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 | Phase 7.3B (PR #7 — 48/48 MetroRide Test-1 remediation) | Pass (16/16 + `cargo check`) | Pass (26/26) | Pass (293 files) | 395+ passed + Rust 3/3 | Published (`0.5.0`/`0.4.0`/`0.3.0`/`0.2.0`, Run `#51729086288`) |
 | Phase 7.3C (PR #10 — MetroRide Test-2 remediation) | Pass (16/16) | Pass (26/26) | Pass | Pass | Published (`0.6.0`/`0.5.0`/`0.4.1`/`0.4.0`/`0.3.0`/`0.2.1`, `e34b129`) |
 | Phase 7.3D (MetroRide Test-3 remediation, `#83`–`#105`, Vitest 4.1.12) | Pass (16/16) | Pass (26/26) | Pass (303 files, 0 errors) | 574 passed / 2 skipped live Stripe + `docs-snippets` 2/2 + Rust 6/6 | Changeset ready (pending PR/release) |
-| Phase 7.3E (MetroRide Test-4 remediation, `#106`–`#126`) | Pass | Pass | Pass | Pass (`docs-snippets` + PGlite + Rust) | Changeset ready (`.changeset/rideshare-test-4-remediation.md`) |
+| Phase 7.3E (MetroRide Test-4 remediation, `#106`–`#126`) | Pass (16/16) | Pass (26/26) | Pass (307 files, 0 errors) | 646 passed / 2 skipped live Stripe + `docs-snippets` 2/2 + PGlite 54/54 + Rust 6/6 | Changeset ready (`.changeset/rideshare-test-4-remediation.md`) |

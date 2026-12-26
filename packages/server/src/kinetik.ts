@@ -1224,22 +1224,41 @@ export class Kinetik {
     this.sweeperTimer = timer;
   }
 
+  private async runHealthCheckWithCause(): Promise<{
+    health: StorageHealthResult;
+    rawError?: unknown;
+  }> {
+    if (!this.config.storage.checkHealth) {
+      return { health: { ok: true } };
+    }
+    try {
+      const health = await this.config.storage.checkHealth();
+      const cause =
+        typeof health === 'object' && health !== null && 'cause' in health
+          ? (health as { cause?: unknown }).cause
+          : undefined;
+      return { health, rawError: cause };
+    } catch (error) {
+      const health: StorageHealthResult = {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+      Object.defineProperty(health, 'cause', {
+        value: error,
+        enumerable: false,
+        configurable: true,
+      });
+      return { health, rawError: error };
+    }
+  }
+
   /**
    * Checks storage health when the configured adapter implements `checkHealth()`.
    * Returns `{ ok: true }` if the adapter does not expose a health check hook.
    */
   async checkHealth(): Promise<StorageHealthResult> {
-    if (!this.config.storage.checkHealth) {
-      return { ok: true };
-    }
-    try {
-      return await this.config.storage.checkHealth();
-    } catch (error) {
-      return {
-        ok: false,
-        message: error instanceof Error ? error.message : String(error),
-      };
-    }
+    const { health } = await this.runHealthCheckWithCause();
+    return health;
   }
 
   /** Stops the periodic background sweeper if it is running. */
@@ -1350,21 +1369,29 @@ export class Kinetik {
     session: CheckoutSession,
     workflowCache: Map<string, CheckoutWorkflow | null>,
   ): Promise<CheckoutWorkflow | null> {
-    const cacheKey = `${session.tenantId}:${session.workflowId}:${session.workflowVersion}`;
+    const cacheKey = JSON.stringify([
+      session.tenantId,
+      session.workflowId,
+      session.workflowVersion,
+    ]);
     if (workflowCache.has(cacheKey)) {
       const cached = workflowCache.get(cacheKey) ?? null;
       workflowCache.delete(cacheKey);
       workflowCache.set(cacheKey, cached);
       return cached;
     }
-    const workflow = await this.findSessionWorkflow(session);
-    if (workflowCache.size >= MAX_TENANT_WORKFLOW_CACHE_ENTRIES) {
-      const oldestKey = workflowCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        workflowCache.delete(oldestKey);
+    const { workflow, cacheable } = await this.findSessionWorkflowWithCacheability(session);
+    if (cacheable && workflow !== null) {
+      if (workflowCache.has(cacheKey)) {
+        workflowCache.delete(cacheKey);
+      } else if (workflowCache.size >= MAX_TENANT_WORKFLOW_CACHE_ENTRIES) {
+        const oldestKey = workflowCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          workflowCache.delete(oldestKey);
+        }
       }
+      workflowCache.set(cacheKey, workflow);
     }
-    workflowCache.set(cacheKey, workflow);
     return workflow;
   }
 
@@ -1541,6 +1568,7 @@ export class Kinetik {
       return null;
     }
     if (
+      auth.role === 'operator' &&
       event.type === 'session.telemetry' &&
       this.config.operatorSessionAccess !== 'tenant_wide' &&
       event.data.actorRole === 'operator' &&
@@ -1732,12 +1760,25 @@ export class Kinetik {
     });
   }
 
-  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+  private async findSessionWorkflowWithCacheability(
+    session: CheckoutSession,
+  ): Promise<{ workflow: CheckoutWorkflow | null; cacheable: boolean }> {
     const { tenantId, workflowId, workflowVersion } = session;
-    return (
-      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
-      (await this.config.storage.getWorkflowById(tenantId, workflowId))
+    const versioned = await this.config.storage.getWorkflowVersion(
+      tenantId,
+      workflowId,
+      workflowVersion,
     );
+    if (versioned !== null) {
+      return { workflow: versioned, cacheable: true };
+    }
+    const fallback = await this.config.storage.getWorkflowById(tenantId, workflowId);
+    return { workflow: fallback, cacheable: false };
+  }
+
+  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
+    const { workflow } = await this.findSessionWorkflowWithCacheability(session);
+    return workflow;
   }
 
   private async canAccessSession(
@@ -2672,10 +2713,12 @@ export class Kinetik {
 
     // Public health endpoint
     this.app.get('/v1/health', async (c) => {
-      const health = await this.checkHealth();
+      const { health, rawError } = await this.runHealthCheckWithCause();
       if (!health.ok) {
-        const message = health.message ?? 'Storage health check failed';
-        this.notifyOnError(new Error(message), {
+        const hasMissingTables =
+          Array.isArray(health.missingTables) && health.missingTables.length > 0;
+        const internalMessage = health.message ?? 'Storage health check failed';
+        this.notifyOnError(rawError ?? new Error(internalMessage), {
           method: c.req.method,
           path: c.req.path,
         });
@@ -2684,8 +2727,8 @@ export class Kinetik {
             ok: false,
             error: {
               code: 'STORAGE_UNHEALTHY',
-              message,
-              ...(health.missingTables ? { details: { missingTables: health.missingTables } } : {}),
+              message: hasMissingTables ? internalMessage : 'Storage health check failed',
+              ...(hasMissingTables ? { details: { missingTables: health.missingTables } } : {}),
             },
           },
           503,

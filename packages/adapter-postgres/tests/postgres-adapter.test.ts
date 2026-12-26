@@ -3668,9 +3668,62 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
           (stmt) =>
             stmt.includes('kinetik_session_telemetry') &&
             stmt.includes('FOR SHARE') &&
-            stmt.includes("coalesce(payload->>'operatorId', payload->'context'->>'operatorId')"),
+            stmt.includes(
+              "nullif(coalesce(nullif(payload->>'operatorId', ''), payload->'context'->>'operatorId'), '')",
+            ),
         ),
       ).toBe(true);
+
+      // Empty-string operatorId normalizes to NULL identically to Memory/core.
+      await storage.saveSession('tnt_1', {
+        id: 'sess_empty_op',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: '',
+        currentState: 'OfferOpen',
+        status: 'active',
+        context: { operatorId: '' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_op', tel, {
+        requireAssignedOperator: true,
+      });
+      expect(
+        (await storage.getSessionById('tnt_1', 'sess_empty_op'))?.latestTelemetry,
+      ).toBeUndefined();
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_op', tel, {
+        requireAssignedOperator: false,
+      });
+      expect((await storage.getSessionById('tnt_1', 'sess_empty_op'))?.latestTelemetry).toEqual(
+        tel,
+      );
+
+      await storage.saveSession('tnt_1', {
+        id: 'sess_empty_top_ctx_op',
+        tenantId: 'tnt_1',
+        workflowId: 'wf_1',
+        workflowVersion: 1,
+        productId: 'prod_a',
+        operatorId: '',
+        currentState: 'Active',
+        status: 'active',
+        context: { operatorId: 'drv_1' },
+        history: [],
+        processedIdempotencyKeys: [],
+        createdAt: '2026-12-25T10:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      });
+      await storage.saveSessionTelemetry('tnt_1', 'sess_empty_top_ctx_op', tel, {
+        requireAssignedOperator: true,
+      });
+      expect(
+        (await storage.getSessionById('tnt_1', 'sess_empty_top_ctx_op'))?.latestTelemetry,
+      ).toEqual(tel);
     } finally {
       await client.close();
     }
@@ -3728,16 +3781,38 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         'Missing required Kinetik database tables: kinetik_customers. Run Kinetik migrations before starting this release.',
     });
 
+    const unexpectedObjectDb = {
+      execute: async () => ({ command: 'SELECT' }),
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const unexpectedObjectStorage = new PostgresStorageAdapter({ db: unexpectedObjectDb });
+    expect(await unexpectedObjectStorage.checkHealth()).toEqual({
+      ok: false,
+      message: 'Unexpected database health check result shape',
+    });
+
+    const nullDb = {
+      execute: async () => null,
+    } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const nullStorage = new PostgresStorageAdapter({ db: nullDb });
+    expect(await nullStorage.checkHealth()).toEqual({
+      ok: false,
+      message: 'Unexpected database health check result shape',
+    });
+
+    const rawError = new Error('database connection refused');
     const failingDb = {
       execute: async () => {
-        throw new Error('database connection refused');
+        throw rawError;
       },
     } as unknown as ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
     const failingStorage = new PostgresStorageAdapter({ db: failingDb });
-    expect(await failingStorage.checkHealth()).toEqual({
+    const failingHealth = await failingStorage.checkHealth();
+    expect(failingHealth).toEqual({
       ok: false,
       message: 'database connection refused',
     });
+    expect(Object.keys(failingHealth)).not.toContain('cause');
+    expect((failingHealth as { cause?: unknown }).cause).toBe(rawError);
   });
 });
 

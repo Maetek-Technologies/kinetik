@@ -88,7 +88,7 @@ describe('/v1/health and server.checkHealth()', () => {
     });
   });
 
-  it('returns 503 STORAGE_UNHEALTHY without details when storage.checkHealth reports a connection failure or throws', async () => {
+  it('returns sanitized 503 STORAGE_UNHEALTHY on non-migration failures while forwarding raw cause to onError', async () => {
     const onError = vi.fn();
     const t = await setup({ config: { onError } });
 
@@ -103,25 +103,61 @@ describe('/v1/health and server.checkHealth()', () => {
       ok: false,
       error: {
         code: 'STORAGE_UNHEALTHY',
-        message: 'DB unreachable',
+        message: 'Storage health check failed',
       },
     });
     expect(onError).toHaveBeenCalledTimes(1);
+    const [reportedConnErr] = onError.mock.calls[0] as [Error];
+    expect(reportedConnErr).toBeInstanceOf(Error);
+    expect(reportedConnErr.message).toBe('DB unreachable');
 
+    // Adapter-returned result with non-enumerable cause forwards the original error object.
+    const adapterCause = Object.assign(new Error('pg connect ECONNREFUSED'), {
+      code: 'ECONNREFUSED',
+    });
     t.storage.checkHealth = async () => {
-      throw new Error('socket hang up');
+      const result = { ok: false as const, message: adapterCause.message };
+      Object.defineProperty(result, 'cause', {
+        value: adapterCause,
+        enumerable: false,
+        configurable: true,
+      });
+      return result;
+    };
+    const adapterHealth = await t.server.checkHealth();
+    expect(adapterHealth).toEqual({ ok: false, message: 'pg connect ECONNREFUSED' });
+    expect((adapterHealth as { cause?: unknown }).cause).toBe(adapterCause);
+    const adapterRes = await t.server.fetch(new Request('http://localhost:4000/v1/health'));
+    expect(adapterRes.status).toBe(503);
+    expect(await adapterRes.json()).toEqual({
+      ok: false,
+      error: {
+        code: 'STORAGE_UNHEALTHY',
+        message: 'Storage health check failed',
+      },
+    });
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(onError.mock.calls[1]?.[0]).toBe(adapterCause);
+
+    const dbErr = new Error('socket hang up');
+    t.storage.checkHealth = async () => {
+      throw dbErr;
     };
     const thrownHealth = await t.server.checkHealth();
     expect(thrownHealth).toEqual({ ok: false, message: 'socket hang up' });
+    expect(Object.keys(thrownHealth)).not.toContain('cause');
+    expect((thrownHealth as { cause?: unknown }).cause).toBe(dbErr);
     const thrownRes = await t.server.fetch(new Request('http://localhost:4000/v1/health'));
     expect(thrownRes.status).toBe(503);
     expect(await thrownRes.json()).toEqual({
       ok: false,
       error: {
         code: 'STORAGE_UNHEALTHY',
-        message: 'socket hang up',
+        message: 'Storage health check failed',
       },
     });
-    expect(onError).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledTimes(3);
+    expect(onError.mock.calls[2]?.[0]).toBe(dbErr);
+    expect((onError.mock.calls[2]?.[0] as Error).stack).toBe(dbErr.stack);
   });
 });

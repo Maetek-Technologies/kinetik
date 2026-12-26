@@ -991,9 +991,10 @@ export class PostgresStorageAdapter implements StorageAdapter {
         return;
       }
       const requireAssignedOperator = options?.requireAssignedOperator ?? true;
+      const operatorExpr = sql`nullif(coalesce(nullif(payload->>'operatorId', ''), payload->'context'->>'operatorId'), '')`;
       const operatorCondition = requireAssignedOperator
-        ? sql`coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId}`
-        : sql`(coalesce(payload->>'operatorId', payload->'context'->>'operatorId') IS NULL OR coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId})`;
+        ? sql`${operatorExpr} = ${telemetry.data.actorId}`
+        : sql`(${operatorExpr} IS NULL OR ${operatorExpr} = ${telemetry.data.actorId})`;
       await this.db.execute(sql`
         INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
         SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
@@ -1882,11 +1883,21 @@ export class PostgresStorageAdapter implements StorageAdapter {
         FROM unnest(ARRAY[${tableNames}]::text[]) AS t(name)
         WHERE to_regclass(t.name) IS NULL
       `);
-      const rows = Array.isArray(result)
-        ? result
-        : Array.isArray((result as { rows?: unknown }).rows)
-          ? (result as { rows: Array<{ name?: unknown }> }).rows
-          : [];
+      let rows: Array<{ name?: unknown }>;
+      if (Array.isArray(result)) {
+        rows = result;
+      } else if (
+        typeof result === 'object' &&
+        result !== null &&
+        Array.isArray((result as { rows?: unknown }).rows)
+      ) {
+        rows = (result as { rows: Array<{ name?: unknown }> }).rows;
+      } else {
+        return {
+          ok: false,
+          message: 'Unexpected database health check result shape',
+        };
+      }
       const missingTables = rows
         .map((row) => row.name)
         .filter((name): name is string => typeof name === 'string');
@@ -1899,10 +1910,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
       }
       return { ok: true };
     } catch (error) {
-      return {
+      const health: StorageHealthResult = {
         ok: false,
         message: error instanceof Error ? error.message : String(error),
       };
+      Object.defineProperty(health, 'cause', {
+        value: error,
+        enumerable: false,
+        configurable: true,
+      });
+      return health;
     }
   }
 }
