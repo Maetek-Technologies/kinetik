@@ -53,6 +53,15 @@ Three monitors are registered in Uptime Kuma (`status.maetek.com`, 60s interval,
 - **Kinetik Studio (`studio.kinetik.build`)** — HTTP `200–299` on `https://studio.kinetik.build`
 - **Kinetik API (`api.kinetik.build`)** — Keyword `"status":"ok"` on `https://api.kinetik.build/v1/health`
 
+## Rolling Upgrades & Rollback Order
+
+When deploying a release that introduces new PostgreSQL tables/columns or new workflow effect types, parameters, condition operators, or schema fields:
+
+1. **Apply additive DB migrations first:** Run `bootstrapKinetikSchema(db)` (backward-compatible with older running API replicas).
+2. **Replace all API instances next:** Upgrade every `@maetek/kinetik-server` replica before publishing definitions using new features so no older replica remains in rotation.
+3. **Publish new workflows/rulesets last:** Only publish definitions referencing new effect types, params, or operators after all API instances run the new release (older replicas reject new sessions with `"Invalid checkout workflow definition"`).
+4. **Rollback order:** Before rolling `api` back to an earlier image tag, publish a compatible workflow/ruleset version as latest so older instances can validate new bookings (in-flight sessions pinned to versions with newer effects must complete before older code can run them).
+
 ## Auto-Deploy & Rollback (`.github/workflows/deploy.yml`)
 
 Every push to `main` triggers `.github/workflows/deploy.yml` **only after `CI` passes** (`workflow_run`), checks whether `apps/web/**`, `apps/studio-app/**`, `examples/rideshare-reference/**`, `packages/**`, `deploy/**`, `.github/workflows/deploy.yml`, or `pnpm-lock.yaml` changed, builds and pushes `:latest` and `:sha-<short>` images to GHCR, syncs `docker-compose.prod.yml` to `/opt/docker/sites/kinetik/` over SSH (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`), pulls/restarts containers, and smoke-checks all live HTTPS endpoints (including `www.kinetik.build` 301 → `kinetik.build`). Manual runs via `workflow_dispatch` bypass the path filter.
