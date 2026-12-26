@@ -964,4 +964,67 @@ describe('validate & simulate commands', () => {
     expect(Array.isArray(withWorkflow.quote?.trace)).toBe(true);
     expect(withWorkflow.quote?.trace.length).toBeGreaterThan(0);
   });
+
+  it('rejects REFUND_PAYMENT transitions declaring ambiguous payloadSchema amount keys without refundAmountMinor', () => {
+    const buildWf = (
+      properties: Record<string, { type: 'number' | 'string' }>,
+      useOnEnter = false,
+    ) => ({
+      ...SAMPLE_WORKFLOW,
+      states: {
+        Pay: {
+          ...SAMPLE_WORKFLOW.states.Pay,
+          transitions: [
+            {
+              event: 'SUBMIT_PAYMENT',
+              target: 'Receipt',
+              allowedActors: ['admin'],
+              payloadSchema: { type: 'object', properties },
+              effects: useOnEnter ? [] : [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Receipt: {
+          ...SAMPLE_WORKFLOW.states.Receipt,
+          ...(useOnEnter ? { onEnterEffects: [{ type: 'REFUND_PAYMENT' }] } : {}),
+        },
+      },
+    });
+
+    const badTransition = validateDomainDocument(
+      'workflow',
+      buildWf({ amountMinor: { type: 'number' } }),
+    );
+    expect(badTransition.valid).toBe(false);
+    expect(
+      badTransition.issues.some(
+        (i) =>
+          i.path === 'states.Pay.transitions[0].payloadSchema.properties.amountMinor' &&
+          i.message.includes('refundAmountMinor'),
+      ),
+    ).toBe(true);
+
+    const badOnEnter = validateDomainDocument(
+      'workflow',
+      buildWf({ refundAmount: { type: 'number' } }, true),
+    );
+    expect(badOnEnter.valid).toBe(false);
+    expect(
+      badOnEnter.issues.some(
+        (i) =>
+          i.path === 'states.Pay.transitions[0].payloadSchema.properties.refundAmount' &&
+          i.message.includes('refundAmountMinor'),
+      ),
+    ).toBe(true);
+
+    expect(
+      validateDomainDocument(
+        'workflow',
+        buildWf({ refundAmountMinor: { type: 'number' }, reason: { type: 'string' } }),
+      ).valid,
+    ).toBe(true);
+    expect(validateDomainDocument('workflow', buildWf({ reason: { type: 'string' } })).valid).toBe(
+      true,
+    );
+  });
 });

@@ -244,6 +244,27 @@ function transitionHasAssignOperator(
   return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
 }
 
+export const AMBIGUOUS_REFUND_PAYLOAD_KEYS = [
+  'amountMinor',
+  'amount',
+  'refundAmount',
+  'refundMinor',
+] as const;
+
+function transitionHasRefundPayment(
+  workflow: { states: Record<string, WorkflowStateNode> },
+  transition: WorkflowTransition,
+): boolean {
+  if (transition.effects?.some((effect) => effect.type === 'REFUND_PAYMENT')) {
+    return true;
+  }
+  if (!Object.hasOwn(workflow.states, transition.target)) {
+    return false;
+  }
+  const targetNode = workflow.states[transition.target];
+  return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'REFUND_PAYMENT'));
+}
+
 /**
  * Validates structural invariants of a checkout workflow state graph:
  * 1. initialState exists in states
@@ -256,6 +277,7 @@ function transitionHasAssignOperator(
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
  * 9. built-in effect params match their strict schemas across onEnterEffects, onExitEffects, and transitions
  * 10. APPLY_CANCELLATION_POLICY.params.referenceState (when provided) exists in states
+ * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) do not declare ambiguous amount keys without refundAmountMinor
  */
 export function validateWorkflowGraph(workflow: {
   initialState: string;
@@ -385,6 +407,20 @@ export function validateWorkflowGraph(workflow: {
         workflow.states,
         issues,
       );
+      if (transitionHasRefundPayment(workflow, transition)) {
+        const properties = transition.payloadSchema?.properties;
+        if (properties && !Object.hasOwn(properties, 'refundAmountMinor')) {
+          for (const badKey of AMBIGUOUS_REFUND_PAYLOAD_KEYS) {
+            if (Object.hasOwn(properties, badKey)) {
+              issues.push({
+                path: `states.${key}.transitions[${i}].payloadSchema.properties.${badKey}`,
+                code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+                message: `Transition "${transition.event}" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+              });
+            }
+          }
+        }
+      }
       if (!Object.hasOwn(workflow.states, transition.target)) {
         issues.push({
           path: `states.${key}.transitions.${i}.target`,

@@ -1965,4 +1965,103 @@ describe('checkout workflow state machine', () => {
       }),
     ).toThrow(KinetikValidationError);
   });
+
+  it('rejects ambiguous refund payloadSchema amount keys without refundAmountMinor', () => {
+    const buildRefundWorkflow = (options: {
+      transitionEffects?: CheckoutWorkflow['states'][string]['transitions'][number]['effects'];
+      targetOnEnterEffects?: CheckoutWorkflow['states'][string]['onEnterEffects'];
+      properties?: Record<string, { type: 'number' | 'string' }>;
+    }): CheckoutWorkflow => ({
+      id: 'wf_refund_keys',
+      tenantId: 'tnt',
+      name: 'Refund Keys',
+      version: 1,
+      initialState: 'Paid',
+      states: {
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: false,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'PARTIAL_REFUND',
+              target: 'Refunded',
+              allowedActors: ['admin'],
+              payloadSchema: options.properties
+                ? { type: 'object', properties: options.properties }
+                : undefined,
+              effects: options.transitionEffects,
+            },
+          ],
+        },
+        Refunded: {
+          id: 'Refunded',
+          label: 'Refunded',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          onEnterEffects: options.targetOnEnterEffects,
+          transitions: [],
+        },
+      },
+    });
+
+    for (const badKey of ['amountMinor', 'amount', 'refundAmount', 'refundMinor']) {
+      const wf = buildRefundWorkflow({
+        transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+        properties: { [badKey]: { type: 'number' }, reason: { type: 'string' } },
+      });
+      const issues = validateWorkflowGraph(wf);
+      expect(issues).toEqual([
+        {
+          path: `states.Paid.transitions[0].payloadSchema.properties.${badKey}`,
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          message: `Transition "PARTIAL_REFUND" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+        },
+      ]);
+      expect(safeValidateWorkflow(wf).success).toBe(false);
+    }
+
+    // Also catches REFUND_PAYMENT declared in target state's onEnterEffects
+    const onEnterWf = buildRefundWorkflow({
+      targetOnEnterEffects: [{ type: 'REFUND_PAYMENT' }],
+      properties: { amountMinor: { type: 'number' }, refundAmount: { type: 'number' } },
+    });
+    expect(validateWorkflowGraph(onEnterWf).map((i) => ({ code: i.code, path: i.path }))).toEqual([
+      {
+        code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        path: 'states.Paid.transitions[0].payloadSchema.properties.amountMinor',
+      },
+      {
+        code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        path: 'states.Paid.transitions[0].payloadSchema.properties.refundAmount',
+      },
+    ]);
+
+    // Accepts refundAmountMinor, reason-only, or refundAmountMinor alongside legacy keys
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { refundAmountMinor: { type: 'number' }, reason: { type: 'string' } },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { reason: { type: 'string' } },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          transitionEffects: [{ type: 'REFUND_PAYMENT' }],
+          properties: { refundAmountMinor: { type: 'number' }, amountMinor: { type: 'number' } },
+        }),
+      ),
+    ).toEqual([]);
+  });
 });

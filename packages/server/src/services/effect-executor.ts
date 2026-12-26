@@ -1,4 +1,5 @@
 import {
+  AMBIGUOUS_REFUND_PAYLOAD_KEYS,
   type CheckoutSession,
   type CurrencyCode,
   type Customer,
@@ -1700,6 +1701,18 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
       case 'REFUND_PAYMENT': {
         const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
+        if (trustedBackOffice && payloadRefundAmount === undefined) {
+          const matchedKey = AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
+            (key) => Object.hasOwn(payload, key) && payload[key] !== undefined,
+          );
+          if (matchedKey) {
+            throw new KinetikWorkflowError(
+              'INVALID_TRANSITION_PAYLOAD',
+              `REFUND_PAYMENT requires "refundAmountMinor" in the event payload for partial refunds; received "${matchedKey}" which would be ignored. Omit amount fields for a full refund or pass "refundAmountMinor".`,
+              { fromState: input.session.currentState, actorRole: input.actor?.role },
+            );
+          }
+        }
         const paramRefundAmount = effect.params?.amountMinor;
         let requestedAmountMinor: number | undefined;
         if (payloadRefundAmount !== undefined) {
