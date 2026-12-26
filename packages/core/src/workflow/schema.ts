@@ -754,7 +754,7 @@ export const CheckoutSessionSchema = z.object({
   /** Most recent operator/driver telemetry ping persisted for snapshot and reload hydration. */
   latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
   context: z.record(z.string(), z.unknown()),
-  /** Back-office-only primitive tags (e.g. `{ synthetic: true }`) for filtering and reporting. */
+  /** Back-office-writable primitive tags (`admin`/`system` only; `403 FORBIDDEN` for `customer`/`operator`) for filtering and reporting (e.g. `{ synthetic: true }`). Visible on session reads and snapshots to authorized viewers — MUST NOT be used to store secrets, fraud flags, or sensitive internal notes. */
   metadata: SessionMetadataSchema.optional(),
   history: z.array(TransitionHistoryEntrySchema),
   processedIdempotencyKeys: z.array(z.string()),

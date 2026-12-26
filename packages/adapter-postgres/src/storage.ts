@@ -27,6 +27,7 @@ import {
   decodeKeysetCursor,
   encodeKeysetCursor,
   isValidSessionMetadataKey,
+  mergeLatestTelemetry,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -122,27 +123,6 @@ function withBackfilledCreatedAt<T extends { createdAt?: string }>(
     return definition;
   }
   return { ...definition, createdAt: createdAt.toISOString() };
-}
-
-function mergeLatestTelemetry(
-  legacy: SessionTelemetrySnapshot | undefined,
-  isolated: SessionTelemetrySnapshot | null | undefined,
-): SessionTelemetrySnapshot | undefined {
-  if (!isolated) {
-    return legacy;
-  }
-  if (!legacy) {
-    return isolated;
-  }
-  const legacyMs = Date.parse(legacy.timestamp);
-  const isolatedMs = Date.parse(isolated.timestamp);
-  if (Number.isFinite(legacyMs) && Number.isFinite(isolatedMs)) {
-    return legacyMs > isolatedMs ? legacy : isolated;
-  }
-  if (Number.isFinite(legacyMs) && !Number.isFinite(isolatedMs)) {
-    return legacy;
-  }
-  return isolated;
 }
 
 function withMergedTelemetry(
@@ -871,6 +851,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       ON CONFLICT (tenant_id, session_id) DO UPDATE
         SET payload = EXCLUDED.payload,
             updated_at = EXCLUDED.updated_at
+        WHERE EXCLUDED.updated_at >= kinetik_session_telemetry.updated_at
     `);
   }
 

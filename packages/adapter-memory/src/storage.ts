@@ -29,6 +29,7 @@ import {
   encodeKeysetCursor,
   isReservationActive,
   isValidSessionMetadataKey,
+  mergeLatestTelemetry,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -138,27 +139,6 @@ function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummar
           ? session.context.operatorId
           : 'unassigned';
   }
-}
-
-function mergeLatestTelemetry(
-  legacy: SessionTelemetrySnapshot | undefined,
-  isolated: SessionTelemetrySnapshot | null | undefined,
-): SessionTelemetrySnapshot | undefined {
-  if (!isolated) {
-    return legacy;
-  }
-  if (!legacy) {
-    return isolated;
-  }
-  const legacyMs = Date.parse(legacy.timestamp);
-  const isolatedMs = Date.parse(isolated.timestamp);
-  if (Number.isFinite(legacyMs) && Number.isFinite(isolatedMs)) {
-    return legacyMs > isolatedMs ? legacy : isolated;
-  }
-  if (Number.isFinite(legacyMs) && !Number.isFinite(isolatedMs)) {
-    return legacy;
-  }
-  return isolated;
 }
 
 function addSessionToBucket(
@@ -405,20 +385,20 @@ export class MemoryStorageAdapter implements StorageAdapter {
     expectedRevision: number | null,
     options?: CompareAndSaveSessionOptions,
   ): Promise<boolean> {
+    const operatorClaim = options?.operatorClaim;
+    if (operatorClaim?.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'operatorClaim cannot specify both includeStates and excludeStates',
+      );
+    }
     const bucket = getOrCreateBucket(this.sessions, tenantId);
     const existing = bucket.get(session.id);
     const currentRevision = existing ? (existing.revision ?? 0) : null;
     if (currentRevision !== expectedRevision) {
       return false;
     }
-    const operatorClaim = options?.operatorClaim;
     if (operatorClaim !== undefined) {
-      if (operatorClaim.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
-        throw new KinetikError(
-          'INVALID_CONFIG',
-          'operatorClaim cannot specify both includeStates and excludeStates',
-        );
-      }
       const includeStates = operatorClaim.includeStates;
       const excludeStates = operatorClaim.excludeStates;
       const matchesState = (state: string): boolean => {
@@ -487,7 +467,10 @@ export class MemoryStorageAdapter implements StorageAdapter {
       return;
     }
     const bucket = getOrCreateBucket(this.sessionTelemetry, tenantId);
-    bucket.set(sessionId, deepClone(telemetry));
+    const existing = bucket.get(sessionId);
+    if (mergeLatestTelemetry(existing, telemetry) === telemetry) {
+      bucket.set(sessionId, deepClone(telemetry));
+    }
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {

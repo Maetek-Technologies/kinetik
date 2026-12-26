@@ -1333,6 +1333,18 @@ function runStorageContractSuite(
           }),
         ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
 
+        // Rejects mutually exclusive includeStates and excludeStates before revision check
+        await expect(
+          adapter.compareAndSaveSession('tnt_1', makeSession('sess_bad'), 99, {
+            operatorClaim: {
+              operatorId: 'drv_bad',
+              maxActiveSessions: 1,
+              includeStates: ['EnRoute'],
+              excludeStates: ['AwaitingTip'],
+            },
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
         // Committed session in excluded AwaitingTip allows another claim under maxActiveSessions: 1
         await adapter.saveSession(
           'tnt_1',
@@ -2173,6 +2185,29 @@ function runStorageContractSuite(
         const finalLoaded = await adapter.getSessionById('tnt_1', 'sess_tel');
         expect(finalLoaded?.revision).toBe(5);
         expect(finalLoaded?.latestTelemetry).toEqual(tel2);
+
+        // Out-of-order telemetry writes must not regress newer snapshots; equal timestamp overwrites
+        const tel1005 = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: { coordinates: { lat: 37.8, lng: -122.41 }, speedKmh: 65 },
+        };
+        const tel1002 = {
+          timestamp: '2026-12-25T10:02:00.000Z',
+          data: { coordinates: { lat: 37.795, lng: -122.405 }, speedKmh: 55 },
+        };
+        const tel1005Updated = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: { coordinates: { lat: 37.801, lng: -122.411 }, speedKmh: 70 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005);
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1002);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tel1005,
+        );
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005Updated);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tel1005Updated,
+        );
       } finally {
         await cleanup?.();
       }
