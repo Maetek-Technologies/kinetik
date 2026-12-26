@@ -606,7 +606,7 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
 
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/v1/health` | Public | Health check via `server.checkHealth()` / `StorageAdapter.checkHealth?()` returning `{ status: 'ok', timestamp }` or `503 STORAGE_UNHEALTHY` (`details.missingTables` when required tables are missing) |
+| `GET` | `/v1/health` | Public | Health check via `server.checkHealth()` / `StorageAdapter.checkHealth?()` returning `{ status: 'ok', timestamp }` or `503 STORAGE_UNHEALTHY` (`details.missingTables` when required tables are missing, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`) |
 | `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` (supports `If-Match` / `expectedVersion`, returns `ETag`, stamps `updatedAt`/`updatedBy`) |
 | `GET` | `/v1/admin/products?activeOnly=true` | `admin`/`auditor` | List tenant products |
 | `POST` | `/v1/admin/rulesets` | `admin` | Publish a `RuleSet` (supports `If-Match` / `expectedVersion`, returns `ETag`, stamps `createdAt`/`createdBy`) |
@@ -666,9 +666,9 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
   - `409` `DUPLICATE_SLUG` / `VERSION_CONFLICT` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT` / `OPERATOR_ALREADY_ASSIGNED` / `OPERATOR_AT_CAPACITY`
   - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` (including ambiguous `REFUND_PAYMENT` payload amount keys without `refundAmountMinor`) / `INVALID_INITIAL_CONTEXT` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING` / `NO_SHOW_WAIT_NOT_ELAPSED`
-  - `500` `INTERNAL_ERROR` (sanitized message; raw error forwarded to `onError`) / `MISSING_CUSTOM_EFFECT_HANDLER`
+  - `500` `INTERNAL_ERROR` (sanitized message; raw error forwarded to `onError`) / `MISSING_CUSTOM_EFFECT_HANDLER` / `INVALID_CONFIG`
   - `502` `PAYMENT_CONFIGURATION_ERROR`
-  - `503` `PAYMENT_INDETERMINATE` (retry the same event) / `STORAGE_UNHEALTHY` (returned by `GET /v1/health` with `details.missingTables` when required tables are missing or on storage health check failure)
+  - `503` `PAYMENT_INDETERMINATE` (retry the same event) / `STORAGE_UNHEALTHY` (returned by `GET /v1/health` with `details.missingTables` when required tables are missing, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`)
 
 ### Built-in & Custom Effect Execution
 
@@ -1518,7 +1518,7 @@ All tool arguments are validated with Zod before execution. Invalid arguments re
 | `kinetik_validate_screen` | `screen` \| `screenPath` | Validates a screen definition inline or from a JSON file against `@maetek/kinetik-ui/archetypes`. |
 | `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` \| `documentPath`, `registeredCustomEffects?` | Validates any Kinetik JSON document (including registered `CUSTOM` workflow effects) and returns structured error paths. |
 | `kinetik_simulate_pricing` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
-| `kinetik_simulate_workflow` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `workflow` \| `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?` | Runs pricing (validating inputs including `serviceTiers`) plus checkout workflow state machine transitions including `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` (`includeTraces` defaults to `false` on passing runs). |
+| `kinetik_simulate_workflow` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `workflow` \| `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?` | Runs pricing (validating inputs including `serviceTiers`) plus checkout workflow state machine transitions including `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` and early no-show wait window checks (`APPLY_CANCELLATION_POLICY` with `onEarlyNoShow: 'reject'`; `includeTraces` defaults to `false` on passing runs). |
 | `kinetik_replay_pricing` | `session` \| `sessionPath`, `quote` \| `quotePath`, `product` \| `productPath`, `pinnedRuleSet` \| `pinnedRuleSetPath`, `candidateRuleSet?` \| `candidateRuleSetPath?` | Re-evaluates a session's stored quote (and metered final quote) against its pinned ruleset to prove zero drift, and optionally diffs against a candidate ruleset. |
 | `kinetik_check_rule_invariants` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `scenarios` \| `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead). |
 | `kinetik_live_list_sessions` | `status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `includeFullDetails?`, `tenantId?` | Lists live checkout sessions as compact summaries by default (`limit` default `20`; pass `includeFullDetails: true` for full objects; strictly read-only). |
