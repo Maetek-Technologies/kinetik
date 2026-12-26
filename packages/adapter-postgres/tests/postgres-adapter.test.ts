@@ -2075,11 +2075,12 @@ function runStorageContractSuite(
           workflowId: 'wf_1',
           workflowVersion: 1,
           productId: 'prod_a',
+          operatorId: 'drv_1',
           currentState: 'Active',
           status: 'active',
           stateTimeoutAt: '2026-12-25T12:00:00.000Z',
           revision: 3,
-          context: {},
+          context: { operatorId: 'drv_1' },
           history: [],
           processedIdempotencyKeys: [],
           createdAt: '2026-12-25T10:00:00.000Z',
@@ -2207,6 +2208,135 @@ function runStorageContractSuite(
         await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005Updated);
         expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
           tel1005Updated,
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('clears isolated telemetry via clearSessionTelemetry and rejects stale operator telemetry writes', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(adapter.clearSessionTelemetry).toBeDefined();
+
+        // Clearing a missing session is a safe no-op
+        await adapter.clearSessionTelemetry?.('tnt_1', 'sess_missing');
+
+        const assignedSession: CheckoutSession = {
+          id: 'sess_clear',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          operatorId: 'drv_1',
+          currentState: 'Active',
+          status: 'active',
+          revision: 4,
+          context: { operatorId: 'drv_1' },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        };
+        await adapter.saveSession('tnt_1', assignedSession);
+
+        const drv1Tel = {
+          timestamp: '2026-12-25T10:01:00.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 35,
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', drv1Tel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Stale or different operator write must be ignored without overwriting drv_1
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', {
+          timestamp: '2026-12-25T10:02:00.000Z',
+          data: {
+            coordinates: { lat: 37.8, lng: -122.5 },
+            actorId: 'drv_2',
+            actorRole: 'operator',
+            speedKmh: 99,
+          },
+        });
+        // Operator telemetry missing actorId must also be ignored
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_clear', {
+          timestamp: '2026-12-25T10:03:00.000Z',
+          data: {
+            coordinates: { lat: 37.81, lng: -122.51 },
+            actorRole: 'operator',
+          },
+        });
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Cross-tenant clearSessionTelemetry must not affect tnt_1
+        await adapter.clearSessionTelemetry?.('tnt_2', 'sess_clear');
+        expect((await adapter.getSessionById('tnt_1', 'sess_clear'))?.latestTelemetry).toEqual(
+          drv1Tel,
+        );
+
+        // Tenant-scoped clear removes isolated telemetry without bumping revision
+        await adapter.clearSessionTelemetry?.('tnt_1', 'sess_clear');
+        const afterClear = await adapter.getSessionById('tnt_1', 'sess_clear');
+        expect(afterClear?.revision).toBe(4);
+        expect(afterClear?.latestTelemetry).toBeUndefined();
+        expect((await adapter.listSessions('tnt_1'))[0]?.latestTelemetry).toBeUndefined();
+        expect(
+          (await adapter.listSessionsPage('tnt_1')).sessions[0]?.latestTelemetry,
+        ).toBeUndefined();
+
+        // Context-only operatorId fallback still accepts the matching operator
+        const ctxAssignedSession: CheckoutSession = {
+          ...assignedSession,
+          id: 'sess_ctx_op',
+          operatorId: undefined,
+          context: { operatorId: 'drv_ctx' },
+        };
+        await adapter.saveSession('tnt_1', ctxAssignedSession);
+        const drvCtxTel = {
+          timestamp: '2026-12-25T10:04:00.000Z',
+          data: {
+            coordinates: { lat: 37.77, lng: -122.41 },
+            actorId: 'drv_ctx',
+            actorRole: 'operator',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_ctx_op', drvCtxTel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_ctx_op'))?.latestTelemetry).toEqual(
+          drvCtxTel,
+        );
+
+        // Unassigned session rejects operator telemetry but allows admin telemetry
+        const unassignedSession: CheckoutSession = {
+          ...assignedSession,
+          id: 'sess_unassigned',
+          operatorId: undefined,
+          context: {},
+        };
+        await adapter.saveSession('tnt_1', unassignedSession);
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', drv1Tel);
+        expect(
+          (await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry,
+        ).toBeUndefined();
+
+        const adminTel = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: {
+            coordinates: { lat: 37.76, lng: -122.43 },
+            actorId: 'adm_1',
+            actorRole: 'admin',
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_unassigned', adminTel);
+        expect((await adapter.getSessionById('tnt_1', 'sess_unassigned'))?.latestTelemetry).toEqual(
+          adminTel,
         );
       } finally {
         await cleanup?.();
@@ -3051,6 +3181,12 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
             uiStepSchema: { stepType: 'live_fulfillment' },
             transitions: [
               {
+                event: 'CLAIM',
+                target: 'Active',
+                allowedActors: ['operator'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+              {
                 event: 'STEP',
                 target: 'Active',
                 allowedActors: ['operator'],
@@ -3112,7 +3248,20 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         data: { session: { id: string; revision?: number } };
       };
       const sessionId = createData.data.session.id;
-      const initialRevision = createData.data.session.revision ?? 0;
+      const claimRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-role': 'operator',
+          'x-user': 'op_1',
+        },
+        body: JSON.stringify({ event: 'CLAIM', payload: {} }),
+      });
+      expect(claimRes.status).toBe(200);
+      const claimData = (await claimRes.json()) as {
+        data: { session: { revision?: number } };
+      };
+      const initialRevision = claimData.data.session.revision ?? 0;
 
       // Fire 20 telemetry pings interleaved with 5 sequential state transitions
       const telemetryTasks: Promise<Response>[] = [];

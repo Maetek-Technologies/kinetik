@@ -92,16 +92,26 @@ export function withoutPending(session: CheckoutSession): CheckoutSession {
   return rest;
 }
 
-/** Merges a pending transition's outcome onto a session, treating `operatorId: null` as deletion. */
+/** Merges a pending transition's outcome onto a session, treating `operatorId: null` and `latestTelemetry: null` as deletions. */
 function applyOutcome(
   base: CheckoutSession,
   outcome: PendingTransition['outcome'],
 ): CheckoutSession {
-  const { operatorId: outcomeOperatorId, ...restOutcome } = outcome;
-  const merged: CheckoutSession = {
+  const {
+    operatorId: outcomeOperatorId,
+    latestTelemetry: outcomeLatestTelemetry,
+    ...restOutcome
+  } = outcome;
+  let merged: CheckoutSession = {
     ...withoutPending(base),
     ...restOutcome,
   };
+  if (outcomeLatestTelemetry === null) {
+    const { latestTelemetry: _ignoredTelemetry, ...sessionWithoutTelemetry } = merged;
+    merged = sessionWithoutTelemetry;
+  } else if (outcomeLatestTelemetry !== undefined) {
+    merged.latestTelemetry = outcomeLatestTelemetry;
+  }
   if (outcomeOperatorId === null) {
     const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = merged;
     const { operatorId: _ignoredContextOperatorId, ...contextWithoutOperator } = merged.context;
@@ -460,6 +470,7 @@ export class TransitionRunner {
           outcome: {
             ...pending.outcome,
             ...(nextOperatorId !== undefined ? { operatorId: nextOperatorId } : {}),
+            ...(result.clearTelemetry ? { latestTelemetry: null } : {}),
             context: result.session.context,
           },
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
@@ -484,6 +495,9 @@ export class TransitionRunner {
         revision: (current.revision ?? 0) + 1,
       };
       await this.write(tenantId, committed, current.revision ?? 0);
+      if (pending.outcome.latestTelemetry === null) {
+        await this.config.storage.clearSessionTelemetry?.(tenantId, current.id).catch(() => {});
+      }
     } catch (error) {
       if (error instanceof CustomerActionRequiredError) {
         const existingAwaiting =

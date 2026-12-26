@@ -228,13 +228,19 @@ export interface StorageAdapter {
   /**
    * Optional out-of-band persistence for the session's latest telemetry snapshot without bumping
    * `session.revision` or interfering with `pendingTransition` leases. Must be a no-op if the
-   * session does not exist in `tenantId`.
+   * session does not exist in `tenantId`, or if `telemetry.data.actorRole === 'operator'` and
+   * `telemetry.data.actorId` does not match the session's currently assigned operator.
    */
   saveSessionTelemetry?(
     tenantId: string,
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
   ): Promise<void>;
+  /**
+   * Optional out-of-band removal of the session's latest telemetry snapshot (e.g. when an
+   * operator is unassigned or reassigned) without bumping `session.revision`.
+   */
+  clearSessionTelemetry?(tenantId: string, sessionId: string): Promise<void>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
   /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(${sortBy} DESC, id DESC)`. */

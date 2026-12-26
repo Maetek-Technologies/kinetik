@@ -648,7 +648,7 @@ export const PendingTransitionSchema = z.object({
     operatorId: z.string().min(1).nullable().optional(),
     stateEnteredAt: z.string().min(1).optional(),
     stateTimeoutAt: z.string().min(1).nullable().optional(),
-    latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
+    latestTelemetry: SessionTelemetrySnapshotSchema.nullable().optional(),
     context: z.record(z.string(), z.unknown()),
     history: z.array(TransitionHistoryEntrySchema),
     processedIdempotencyKeys: z.array(z.string()),

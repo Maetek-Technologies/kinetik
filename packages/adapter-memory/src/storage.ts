@@ -463,14 +463,30 @@ export class MemoryStorageAdapter implements StorageAdapter {
     sessionId: string,
     telemetry: SessionTelemetrySnapshot,
   ): Promise<void> {
-    if (!this.sessions.get(tenantId)?.has(sessionId)) {
+    const session = this.sessions.get(tenantId)?.get(sessionId);
+    if (!session) {
       return;
+    }
+    if (telemetry.data?.actorRole === 'operator') {
+      const currentOperatorId = session.operatorId ?? session.context.operatorId;
+      if (
+        typeof telemetry.data.actorId !== 'string' ||
+        typeof currentOperatorId !== 'string' ||
+        currentOperatorId.length === 0 ||
+        currentOperatorId !== telemetry.data.actorId
+      ) {
+        return;
+      }
     }
     const bucket = getOrCreateBucket(this.sessionTelemetry, tenantId);
     const existing = bucket.get(sessionId);
     if (mergeLatestTelemetry(existing, telemetry) === telemetry) {
       bucket.set(sessionId, deepClone(telemetry));
     }
+  }
+
+  async clearSessionTelemetry(tenantId: string, sessionId: string): Promise<void> {
+    this.sessionTelemetry.get(tenantId)?.delete(sessionId);
   }
 
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {

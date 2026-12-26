@@ -843,6 +843,24 @@ export class PostgresStorageAdapter implements StorageAdapter {
   ): Promise<void> {
     const parsedMs = Date.parse(telemetry.timestamp);
     const updatedAt = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
+    if (telemetry.data?.actorRole === 'operator') {
+      if (typeof telemetry.data.actorId !== 'string' || telemetry.data.actorId.length === 0) {
+        return;
+      }
+      await this.db.execute(sql`
+        INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
+        SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
+        FROM kinetik_sessions
+        WHERE tenant_id = ${tenantId}
+          AND id = ${sessionId}
+          AND coalesce(payload->>'operatorId', payload->'context'->>'operatorId') = ${telemetry.data.actorId}
+        ON CONFLICT (tenant_id, session_id) DO UPDATE
+          SET payload = EXCLUDED.payload,
+              updated_at = EXCLUDED.updated_at
+          WHERE EXCLUDED.updated_at >= kinetik_session_telemetry.updated_at
+      `);
+      return;
+    }
     await this.db.execute(sql`
       INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
       SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
@@ -852,6 +870,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
         SET payload = EXCLUDED.payload,
             updated_at = EXCLUDED.updated_at
         WHERE EXCLUDED.updated_at >= kinetik_session_telemetry.updated_at
+    `);
+  }
+
+  async clearSessionTelemetry(tenantId: string, sessionId: string): Promise<void> {
+    await this.db.execute(sql`
+      DELETE FROM kinetik_session_telemetry
+      WHERE tenant_id = ${tenantId} AND session_id = ${sessionId}
     `);
   }
 

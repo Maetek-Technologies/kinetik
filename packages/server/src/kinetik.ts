@@ -47,6 +47,7 @@ import {
   getAvailableTransitions,
   isValidSessionMetadataKey,
   replaySessionPricing,
+  sanitizeSessionTelemetry,
   transitionSession,
   validateAgainstJsonSchema,
   validateCustomer,
@@ -662,7 +663,7 @@ function stripClientSecret(value: unknown): unknown {
 }
 
 function toCompactSessionSummary(rawSession: CheckoutSession): Record<string, unknown> {
-  const session = withoutPending(rawSession);
+  const session = sanitizeSessionTelemetry(withoutPending(rawSession));
   const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
   if (isPlainRecord(compactContext.finalQuote)) {
     const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
@@ -1473,11 +1474,11 @@ export class Kinetik {
     sessionId: string,
     action: SessionAction,
   ): Promise<CheckoutSession> {
-    const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-    if (!session || !(await this.canAccessSession(auth, session, action))) {
+    const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+    if (!rawSession || !(await this.canAccessSession(auth, rawSession, action))) {
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
-    return session;
+    return sanitizeSessionTelemetry(rawSession);
   }
 
   private async loadWorkflow(tenantId: string, workflowId: string): Promise<CheckoutWorkflow> {
@@ -1859,7 +1860,7 @@ export class Kinetik {
   }
 
   private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
-    const session = withoutPending(stored);
+    const session = sanitizeSessionTelemetry(withoutPending(stored));
     const [workflow, pendingPayment, quoteSummary] = await Promise.all([
       this.loadSessionWorkflow(session),
       this.describePendingPayment(auth, stored),
@@ -2898,7 +2899,10 @@ export class Kinetik {
             const result =
               started.pendingTransition?.kind === 'create'
                 ? await this.runner.resume(tenantId, started, started.pendingTransition)
-                : { session: withoutPending(started), effectsExecuted: [] };
+                : {
+                    session: sanitizeSessionTelemetry(withoutPending(started)),
+                    effectsExecuted: [],
+                  };
             return c.json(
               await this.completeSessionCreation(
                 auth,
@@ -3179,7 +3183,7 @@ export class Kinetik {
         });
         const sessions = await this.hydrateSessionQuoteSummaries(
           auth.tenantId,
-          page.sessions.map((session) => withoutPending(session)),
+          page.sessions.map((session) => sanitizeSessionTelemetry(withoutPending(session))),
         );
         return c.json(
           success({
@@ -3208,7 +3212,7 @@ export class Kinetik {
         for (const session of page.sessions) {
           if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
             if (visible.length < limit) {
-              visible.push(withoutPending(session));
+              visible.push(sanitizeSessionTelemetry(withoutPending(session)));
             } else {
               foundExtraVisible = true;
               break;
@@ -3585,10 +3589,11 @@ export class Kinetik {
       const auth = c.get('auth');
       requireAdmin(auth);
       const sessionId = c.req.param('sessionId');
-      const session = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-      if (!session) {
+      const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+      if (!rawSession) {
         throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
       }
+      const session = sanitizeSessionTelemetry(rawSession);
       if (!session.quoteId) {
         throw new HttpError(
           404,

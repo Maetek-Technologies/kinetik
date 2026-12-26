@@ -70,6 +70,8 @@ export interface ExecuteEffectsResult {
   session: CheckoutSession;
   /** Explicitly `null` when an effect (e.g. UNASSIGN_OPERATOR) cleared operator assignment. */
   operatorId?: string | null;
+  /** True when operator assignment was cleared or changed so prior telemetry must be dropped. */
+  clearTelemetry?: boolean;
   effectsExecuted: ExecutedEffectRecord[];
   pendingEvents: KinetikStreamEvent[];
 }
@@ -703,12 +705,20 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   const payloadAmount = trustedBackOffice ? payload.amountMinor : undefined;
 
   let operatorId: string | null | undefined = input.session.operatorId;
+  let clearTelemetry = false;
   let context: Record<string, unknown> = { ...input.session.context };
   const buildSessionSnapshot = (updatedAt?: string): CheckoutSession => {
-    const { operatorId: _ignoredOperatorId, ...sessionWithoutOperator } = input.session;
+    const {
+      operatorId: _ignoredOperatorId,
+      latestTelemetry: _ignoredLatestTelemetry,
+      ...sessionWithoutOperatorOrTelemetry
+    } = input.session;
     return {
-      ...sessionWithoutOperator,
+      ...sessionWithoutOperatorOrTelemetry,
       ...(typeof operatorId === 'string' ? { operatorId } : {}),
+      ...(!clearTelemetry && _ignoredLatestTelemetry !== undefined
+        ? { latestTelemetry: _ignoredLatestTelemetry }
+        : {}),
       context,
       ...(updatedAt !== undefined ? { updatedAt } : {}),
     };
@@ -2111,6 +2121,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           );
         }
 
+        if (existingOperatorId !== assignee) {
+          clearTelemetry = true;
+        }
         operatorId = assignee;
         context.operatorId = assignee;
         effectsExecuted.push({
@@ -2129,6 +2142,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       case 'UNASSIGN_OPERATOR': {
         const previousOperatorId: string | undefined = operatorId ?? asString(context.operatorId);
         operatorId = null;
+        clearTelemetry = true;
         const { operatorId: _removedOperatorId, ...nextContext } = context;
         context = nextContext;
         effectsExecuted.push({
@@ -2182,6 +2196,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   return {
     session: buildSessionSnapshot(timestamp),
     ...(operatorId === null || typeof operatorId === 'string' ? { operatorId } : {}),
+    ...(clearTelemetry ? { clearTelemetry: true } : {}),
     effectsExecuted,
     pendingEvents,
   };

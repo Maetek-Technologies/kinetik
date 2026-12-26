@@ -263,7 +263,7 @@ export type {
   StoredQuote,
   SummarizeSessionsOptions,
 } from './adapters/contracts';
-export { mergeLatestTelemetry } from './adapters/helpers';
+export { mergeLatestTelemetry, sanitizeSessionTelemetry } from './adapters/helpers';
 export {
   type InventoryReservation,
   type ReservationStatus,

@@ -1733,4 +1733,50 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
       contextOperatorId: 'drv_B',
     });
   });
+
+  it('strips stale operator latestTelemetry from compact tenant.snapshot payloads', async () => {
+    const { server, storage, tenantId, reqJson, createSessionFor } =
+      await createLiveStreamFixture();
+
+    const sessId = await createSessionFor('Bearer rider1');
+    await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+      event: 'REQUEST_RIDE',
+      payload: { paymentMethodId: 'pm_1' },
+    });
+
+    const stored = await storage.getSessionById(tenantId, sessId);
+    if (!stored) {
+      throw new Error('Expected session');
+    }
+    await storage.saveSession(tenantId, {
+      ...stored,
+      latestTelemetry: {
+        timestamp: '2026-12-25T15:00:05Z',
+        data: {
+          coordinates: { lat: 37.77, lng: -122.42 },
+          actorId: 'drv_A',
+          actorRole: 'operator',
+        },
+      },
+    });
+
+    const ctrl = new AbortController();
+    const res = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverB' },
+        signal: ctrl.signal,
+      }),
+    );
+    const reader = await openStreamReader(res);
+    const [snap] = await reader.readUntil(1);
+    ctrl.abort();
+    await reader.close();
+
+    expect(snap?.event).toBe('tenant.snapshot');
+    const sessions = snap?.data.data.sessions as Array<{ id: string; latestTelemetry?: unknown }>;
+    const match = sessions.find((s) => s.id === sessId);
+    expect(match).toBeDefined();
+    expect(match?.latestTelemetry).toBeUndefined();
+    expect(JSON.stringify(match)).not.toContain('drv_A');
+  });
 });
