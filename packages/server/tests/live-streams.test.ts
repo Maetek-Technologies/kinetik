@@ -1457,6 +1457,116 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     expect(JSON.stringify(framesB)).not.toContain('drv_A');
   });
 
+  it('emits redacted session.unavailable when a non-transition effect event triggers session stream revocation', async () => {
+    const { server, storage, tenantId, reqJson, createSessionFor } =
+      await createLiveStreamFixture();
+
+    await storage.saveWorkflow(
+      tenantId,
+      validateWorkflow({
+        id: 'wf_ride',
+        tenantId,
+        name: 'Ride Workflow Notification Reassign',
+        version: 2,
+        initialState: 'Quote',
+        states: {
+          Quote: {
+            id: 'Quote',
+            label: 'Quote',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'REQUEST_RIDE',
+                target: 'OfferOpen',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          OfferOpen: {
+            id: 'OfferOpen',
+            label: 'Offer Open',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'CLAIM',
+                target: 'Assigned',
+                allowedActors: ['operator', 'system', 'admin'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          Assigned: {
+            id: 'Assigned',
+            label: 'Assigned',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'REASSIGN',
+                target: 'Reassigned',
+                allowedActors: ['admin', 'system'],
+                effects: [
+                  { type: 'ASSIGN_OPERATOR' },
+                  { type: 'SEND_NOTIFICATION', params: { channel: 'push' } },
+                ],
+              },
+            ],
+          },
+          Reassigned: {
+            id: 'Reassigned',
+            label: 'Reassigned',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer driverB', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    const resB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${sessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    expect(resB.status).toBe(200);
+    const readerB = await openStreamReader(resB);
+    expect((await readerB.readUntil(1))[0]?.event).toBe('session.snapshot');
+
+    expect(
+      (
+        await reqJson('Bearer admin', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REASSIGN',
+          payload: { operatorId: 'drv_A' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const framesB = await readerB.waitForClose();
+    expect(framesB.map((f) => f.event)).toEqual(['session.snapshot', 'session.unavailable']);
+    expect(framesB[1]?.data.data).toEqual({
+      sessionId: sessId,
+      fromState: 'Assigned',
+      toState: 'Reassigned',
+    });
+    expect(JSON.stringify(framesB)).not.toContain('drv_A');
+  });
+
   it('supports authorizeSession for session.unavailable allow/deny, dynamic revocation, and fail-closed errors', async () => {
     let mode: 'allow' | 'deny' | 'throw' = 'allow';
     const seenPreViews: Array<{

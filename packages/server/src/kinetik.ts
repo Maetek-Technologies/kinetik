@@ -4145,6 +4145,7 @@ export class Kinetik {
         const workflowCache = new Map<string, CheckoutWorkflow | null>();
         const eventQueue: KinetikStreamEvent[] = [];
         let draining = false;
+        let lastAuthorizedSession: CheckoutSession = session;
 
         const closeRevoked = async (event: KinetikStreamEvent, latest: CheckoutSession | null) => {
           if (closed) {
@@ -4161,6 +4162,42 @@ export class Kinetik {
               );
             } catch {
               unavailable = null;
+            }
+          }
+          if (closed) {
+            return;
+          }
+          if (
+            unavailable === null &&
+            auth.role === 'operator' &&
+            this.config.operatorSessionAccess !== 'tenant_wide' &&
+            event.type !== 'session.transitioned'
+          ) {
+            let authorized = true;
+            if (this.config.authorizeSession) {
+              try {
+                authorized = await this.config.authorizeSession({
+                  auth,
+                  session: lastAuthorizedSession,
+                  action: 'stream',
+                });
+              } catch {
+                authorized = false;
+              }
+            }
+            if (authorized) {
+              unavailable = {
+                id: event.id,
+                type: 'session.unavailable',
+                tenantId: auth.tenantId,
+                sessionId,
+                timestamp: event.timestamp,
+                data: {
+                  sessionId,
+                  fromState: lastAuthorizedSession.currentState,
+                  ...(latest ? { toState: latest.currentState } : {}),
+                },
+              };
             }
           }
           if (closed) {
@@ -4201,6 +4238,9 @@ export class Kinetik {
               if (!allowed) {
                 await closeRevoked(next, latest);
                 return;
+              }
+              if (latest) {
+                lastAuthorizedSession = withoutPending(latest);
               }
               if (
                 latest &&
