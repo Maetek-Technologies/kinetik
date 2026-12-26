@@ -28,6 +28,7 @@ import {
   cloneTemplateWorkspace,
   getStudioTemplate,
 } from './data/templates';
+import { type PublishConflictItem, detectPublishConflicts } from './utils/publish-diff';
 
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
 
@@ -258,9 +259,21 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [publishStatus, setPublishStatus] = useState<string | null>(null);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishConflict, setPublishConflict] = useState<string | null>(null);
+  const [publishConflicts, setPublishConflicts] = useState<PublishConflictItem[]>([]);
+  const [confirmAction, setConfirmAction] = useState<'discard' | 'force' | null>(null);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const [copyFallbackJson, setCopyFallbackJson] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [reloading, setReloading] = useState(false);
   const isBusy = publishing || reloading;
+
+  const clearConflictState = () => {
+    setPublishConflict(null);
+    setPublishConflicts([]);
+    setConfirmAction(null);
+    setCopyStatus(null);
+    setCopyFallbackJson(null);
+  };
 
   useEffect(() => {
     try {
@@ -290,7 +303,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setProducts((prev) => [...prev, nextProduct]);
     setActiveProductIndex(products.length);
     setPublishError(null);
-    setPublishConflict(null);
+    clearConflictState();
     setPublishStatus(`Added product ${nextProduct.slug}.`);
   };
 
@@ -318,7 +331,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
-    setPublishConflict(null);
+    clearConflictState();
     setPublishStatus(`Loaded ${tpl.name} template (${tpl.product.slug}).`);
     try {
       const basePath = globalThis.window?.location?.pathname ?? '/';
@@ -340,9 +353,35 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setPublishing(true);
     setPublishStatus(null);
     setPublishError(null);
-    setPublishConflict(null);
+    clearConflictState();
+    const client = getClient();
+    let savedProductsSnapshot = products;
+    let savedRuleSetSnapshot = ruleSet;
     try {
-      const client = getClient();
+      if (!force) {
+        const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
+          client.admin.listProducts(),
+          client.admin.listRuleSets(),
+          client.admin.listWorkflows(),
+        ]);
+        const preflightConflicts = detectPublishConflicts(
+          products,
+          ruleSet,
+          workflow,
+          remoteProducts,
+          remoteRuleSets,
+          remoteWorkflows,
+        );
+        if (preflightConflicts.length > 0) {
+          setPublishConflicts(preflightConflicts);
+          setPublishConflict(
+            `Version conflict detected on ${preflightConflicts
+              .map((item) => `${item.label} (${item.id})`)
+              .join(', ')}. No changes were published.`,
+          );
+          return;
+        }
+      }
 
       const nextProducts = [...products];
       for (let i = 0; i < products.length; i += 1) {
@@ -356,8 +395,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
             force,
           );
           nextProducts[i] = savedProduct;
+          savedProductsSnapshot = nextProducts;
         } catch (err) {
-          setProducts(nextProducts);
+          if (i > 0) {
+            setProducts(nextProducts);
+          }
           throw err;
         }
       }
@@ -369,6 +411,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         (opts) => client.admin.upsertRuleSet(ruleSet, opts),
         force,
       );
+      savedRuleSetSnapshot = savedRuleSet;
       setRuleSet(savedRuleSet);
 
       const savedWorkflow = await saveWithOptimisticConcurrency(
@@ -384,9 +427,29 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         `Published ${productSummary}, ${savedRuleSet.id} (v${savedRuleSet.version}), and ${savedWorkflow.id} (v${savedWorkflow.version}) cleanly.`,
       );
     } catch (err) {
-      if (err instanceof PublishConflictError) {
-        setPublishConflict(err.message);
-      } else if (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT') {
+      const isConflict =
+        err instanceof PublishConflictError ||
+        (err instanceof KinetikClientError && err.code === 'VERSION_CONFLICT');
+      if (isConflict) {
+        setConfirmAction(null);
+        try {
+          const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
+            client.admin.listProducts(),
+            client.admin.listRuleSets(),
+            client.admin.listWorkflows(),
+          ]);
+          const conflicts = detectPublishConflicts(
+            savedProductsSnapshot,
+            savedRuleSetSnapshot,
+            workflow,
+            remoteProducts,
+            remoteRuleSets,
+            remoteWorkflows,
+          );
+          setPublishConflicts(conflicts);
+        } catch {
+          setPublishConflicts([]);
+        }
         setPublishConflict(err.message);
       } else {
         setPublishError(err instanceof Error ? err.message : String(err));
@@ -397,6 +460,66 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   };
 
   const handlePublish = () => publishWorkspace(false);
+
+  const handleRebaseOntoLatest = () => {
+    if (publishConflicts.length === 0) return;
+
+    const productVersions = new Map<string, number>();
+    let nextRuleSetVersion: number | null = null;
+    let nextWorkflowVersion: number | null = null;
+    const summaryParts: string[] = [];
+
+    for (const conflict of publishConflicts) {
+      if (conflict.kind === 'product') {
+        productVersions.set(conflict.id, conflict.remoteVersion);
+      } else if (conflict.kind === 'ruleSet') {
+        nextRuleSetVersion = conflict.remoteVersion;
+      } else if (conflict.kind === 'workflow') {
+        nextWorkflowVersion = conflict.remoteVersion;
+      }
+      summaryParts.push(`${conflict.label} (${conflict.id} → v${conflict.remoteVersion})`);
+    }
+
+    if (productVersions.size > 0) {
+      setProducts((prev) =>
+        prev.map((item) => {
+          const remoteVersion = productVersions.get(item.id);
+          return remoteVersion !== undefined ? { ...item, version: remoteVersion } : item;
+        }),
+      );
+    }
+    if (nextRuleSetVersion !== null) {
+      setRuleSet((prev) => ({ ...prev, version: nextRuleSetVersion }));
+    }
+    if (nextWorkflowVersion !== null) {
+      setWorkflow((prev) => ({ ...prev, version: nextWorkflowVersion }));
+    }
+
+    clearConflictState();
+    setPublishStatus(
+      `Rebased local changes onto latest server versions: ${summaryParts.join(', ')}. Review and click Publish to Server.`,
+    );
+  };
+
+  const handleCopyChangesJson = async () => {
+    const json = JSON.stringify({ products, ruleSet, workflow }, null, 2);
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === 'function'
+      ) {
+        await navigator.clipboard.writeText(json);
+        setCopyFallbackJson(null);
+        setCopyStatus('Copied local changes JSON to clipboard.');
+        return;
+      }
+    } catch {
+      // Fall through to inline copyable textarea fallback
+    }
+    setCopyFallbackJson(json);
+    setCopyStatus('Clipboard unavailable — copy your changes JSON below.');
+  };
 
   const handleReloadFromServer = async () => {
     setReloading(true);
@@ -425,7 +548,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       const remoteWorkflow = workflows.find((item) => item.id === workflow.id);
 
       if (!matchedAnyProduct && !remoteRuleSet && !remoteWorkflow) {
-        setPublishConflict(null);
+        clearConflictState();
         setPublishError('No matching product, rule set, or workflow found on server.');
         return;
       }
@@ -437,7 +560,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       if (remoteRuleSet) setRuleSet(remoteRuleSet);
       if (remoteWorkflow) setWorkflow(remoteWorkflow);
 
-      setPublishConflict(null);
+      clearConflictState();
       const productSummary = nextProducts
         .map((item) => `${item.slug} (v${item.version})`)
         .join(', ');
@@ -445,6 +568,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
         `Reloaded latest from server: ${productSummary}, ${nextRuleSet.id} (v${nextRuleSet.version}), and ${nextWorkflow.id} (v${nextWorkflow.version}).`,
       );
     } catch (err) {
+      setConfirmAction(null);
       setPublishError(err instanceof Error ? err.message : String(err));
     } finally {
       setReloading(false);
@@ -453,7 +577,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
 
   const handleImportJson = () => {
     setPublishError(null);
-    setPublishConflict(null);
+    clearConflictState();
     setPublishStatus(null);
     try {
       const parsed = JSON.parse(importText) as unknown;
@@ -502,7 +626,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setRuleSet(next.ruleSet);
     setWorkflow(next.workflow);
     setPublishError(null);
-    setPublishConflict(null);
+    clearConflictState();
     setPublishStatus('Reset workspace to MetroRide defaults.');
     try {
       if (typeof localStorage !== 'undefined') {
@@ -655,26 +779,133 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
               data-testid="publish-conflict-banner"
               style={{ marginBottom: '0.75rem' }}
             >
-              <div>
+              <div className="conflict-header">
                 <strong>Publish conflict:</strong> {publishConflict}
               </div>
+
+              {publishConflicts.length > 0 ? (
+                <ul className="conflict-list">
+                  {publishConflicts.map((item) => (
+                    <li
+                      key={`${item.kind}-${item.id}`}
+                      className="conflict-item"
+                      data-testid={`conflict-item-${item.kind}-${item.id}`}
+                    >
+                      <div className="conflict-item-header">
+                        <strong>{item.label}:</strong> <code>{item.id}</code>{' '}
+                        <span className="muted">
+                          (local v{item.localVersion} vs remote v{item.remoteVersion})
+                        </span>
+                      </div>
+                      {item.diffLines.length > 0 ? (
+                        <ul className="conflict-diff-list">
+                          {item.diffLines.map((line) => (
+                            <li key={line}>{line}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      <details className="conflict-json-details">
+                        <summary>Compare JSON ({item.id})</summary>
+                        <div className="conflict-json-grid">
+                          <div>
+                            <span className="meta-label">Local (v{item.localVersion})</span>
+                            <pre>{JSON.stringify(item.local, null, 2)}</pre>
+                          </div>
+                          <div>
+                            <span className="meta-label">Remote (v{item.remoteVersion})</span>
+                            <pre>{JSON.stringify(item.remote, null, 2)}</pre>
+                          </div>
+                        </div>
+                      </details>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
               <div className="conflict-actions">
                 <button
                   type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleReloadFromServer()}
+                  className="primary"
+                  disabled={isBusy || publishConflicts.length === 0}
+                  onClick={handleRebaseOntoLatest}
                 >
-                  {reloading ? 'Reloading...' : 'Reload Latest from Server'}
+                  Rebase My Changes onto Latest Versions
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleCopyChangesJson()}
+                >
+                  Copy My Changes (JSON)
+                </button>
+                <button type="button" disabled={isBusy} onClick={() => setConfirmAction('discard')}>
+                  {reloading ? 'Reloading...' : 'Discard Local & Reload Latest'}
                 </button>
                 <button
                   type="button"
                   className="danger-btn"
                   disabled={isBusy}
-                  onClick={() => void publishWorkspace(true)}
+                  onClick={() => setConfirmAction('force')}
                 >
                   Force Publish Overwrite
                 </button>
               </div>
+
+              {confirmAction === 'discard' ? (
+                <div className="conflict-confirm-box" data-testid="conflict-confirm-prompt">
+                  <span>Discard all local edits and reload the latest server versions?</span>
+                  <div className="conflict-actions">
+                    <button
+                      type="button"
+                      className="danger-btn"
+                      disabled={isBusy}
+                      onClick={() => void handleReloadFromServer()}
+                    >
+                      Confirm Discard & Reload
+                    </button>
+                    <button type="button" disabled={isBusy} onClick={() => setConfirmAction(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {confirmAction === 'force' ? (
+                <div className="conflict-confirm-box" data-testid="conflict-confirm-prompt">
+                  <span>
+                    Overwrite remote server versions with your local workspace using auto-increment?
+                  </span>
+                  <div className="conflict-actions">
+                    <button
+                      type="button"
+                      className="danger-btn"
+                      disabled={isBusy}
+                      onClick={() => void publishWorkspace(true)}
+                    >
+                      Confirm Force Overwrite
+                    </button>
+                    <button type="button" disabled={isBusy} onClick={() => setConfirmAction(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {copyStatus ? (
+                <p className="conflict-copy-status" data-testid="conflict-copy-status">
+                  {copyStatus}
+                </p>
+              ) : null}
+              {copyFallbackJson !== null ? (
+                <textarea
+                  readOnly
+                  rows={8}
+                  aria-label="Local changes JSON"
+                  data-testid="conflict-copy-fallback"
+                  className="conflict-copy-fallback"
+                  value={copyFallbackJson}
+                />
+              ) : null}
             </div>
           ) : null}
           {publishError ? <p role="alert">{publishError}</p> : null}
