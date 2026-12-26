@@ -51,6 +51,7 @@ export interface CheckoutOrchestratorLabels {
   missingPaymentMethod?: string;
   amountPrefix?: string;
   statePrefix?: string;
+  totalPrefix?: string;
   totalChargedPrefix?: string;
   stepTitles?: Partial<Record<UiStepType, string>>;
   transitions?: Record<string, string>;
@@ -295,6 +296,11 @@ function DefaultStepView({
         ? session.context.capturedAmountMinor
         : null;
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
+  const isPaymentCaptured =
+    session.context.paymentStatus === 'captured' ||
+    session.context.paymentStatus === 'refunded' ||
+    (typeof session.context.capturedAmountMinor === 'number' &&
+      session.context.capturedAmountMinor > 0);
   const hasPendingPayment = Boolean(pendingPayment);
 
   return (
@@ -318,8 +324,10 @@ function DefaultStepView({
       ) : null}
       {finalCharge !== null ? (
         <p data-kinetik-final-charge="true">
-          {labels?.totalChargedPrefix ?? 'Total charged'}:{' '}
-          {formatMinorUnits(finalCharge, currency, locale)}
+          {isPaymentCaptured
+            ? (labels?.totalChargedPrefix ?? 'Total charged')
+            : (labels?.totalPrefix ?? 'Total')}
+          : {formatMinorUnits(finalCharge, currency, locale)}
         </p>
       ) : null}
       {availableTransitions.length > 0 ? (
