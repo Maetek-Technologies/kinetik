@@ -95,9 +95,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function parseOptionalClientTimestamp(raw: unknown): string | undefined {
+function parseOptionalClientTimestamp(
+  raw: unknown,
+  nowIso: string,
+  maxFutureSkewSeconds: number,
+  policy: 'flag' | 'reject',
+): { clientTimestamp?: string; clientTimestampSkewed?: boolean } {
   if (raw === undefined) {
-    return undefined;
+    return {};
   }
   const parsed = ClientTimestampSchema.safeParse(raw);
   if (!parsed.success) {
@@ -114,7 +119,28 @@ function parseOptionalClientTimestamp(raw: unknown): string | undefined {
       },
     );
   }
-  return parsed.data;
+  const clientMs = Date.parse(parsed.data);
+  const nowMs = Date.parse(nowIso);
+  if (
+    Number.isFinite(clientMs) &&
+    Number.isFinite(nowMs) &&
+    clientMs - nowMs > maxFutureSkewSeconds * 1000
+  ) {
+    if (policy === 'reject') {
+      const message = `clientTimestamp exceeds maximum allowed future skew of ${maxFutureSkewSeconds} seconds`;
+      throw new HttpError(400, 'VALIDATION_ERROR', message, {
+        issues: [
+          {
+            path: 'clientTimestamp',
+            message,
+            code: 'custom',
+          },
+        ],
+      });
+    }
+    return { clientTimestamp: parsed.data, clientTimestampSkewed: true };
+  }
+  return { clientTimestamp: parsed.data };
 }
 
 function parseOptionalIsoQueryBound(name: string, raw: string | undefined): string | undefined {
@@ -719,11 +745,34 @@ export class Kinetik {
   private readonly now: () => string;
   private readonly generateId: (prefix: string) => string;
   private readonly defaultQuoteTtlSeconds: number;
+  private readonly maxClientTimestampFutureSkewSeconds: number;
+  private readonly clientTimestampFuturePolicy: 'flag' | 'reject';
   private readonly runner: TransitionRunner;
   private sweeperTimer: ReturnType<typeof setInterval> | null = null;
   private sweeperInFlight = false;
 
   constructor(config: KinetikServerConfig) {
+    if (
+      config.maxClientTimestampFutureSkewSeconds !== undefined &&
+      (typeof config.maxClientTimestampFutureSkewSeconds !== 'number' ||
+        Number.isNaN(config.maxClientTimestampFutureSkewSeconds) ||
+        config.maxClientTimestampFutureSkewSeconds < 0)
+    ) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'maxClientTimestampFutureSkewSeconds must be a non-negative finite number or Infinity',
+      );
+    }
+    if (
+      config.clientTimestampFuturePolicy !== undefined &&
+      config.clientTimestampFuturePolicy !== 'flag' &&
+      config.clientTimestampFuturePolicy !== 'reject'
+    ) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'clientTimestampFuturePolicy must be "flag" or "reject"',
+      );
+    }
     if (
       config.maxActiveSessionsPerOperator !== undefined &&
       (!Number.isInteger(config.maxActiveSessionsPerOperator) ||
@@ -759,6 +808,8 @@ export class Kinetik {
     this.now = config.now ?? (() => new Date().toISOString());
     this.generateId = config.generateId ?? defaultGenerateId;
     this.defaultQuoteTtlSeconds = config.defaultQuoteTtlSeconds ?? 900;
+    this.maxClientTimestampFutureSkewSeconds = config.maxClientTimestampFutureSkewSeconds ?? 300;
+    this.clientTimestampFuturePolicy = config.clientTimestampFuturePolicy ?? 'flag';
     this.runner = new TransitionRunner({
       storage: config.storage,
       payments: config.payments,
@@ -1937,6 +1988,7 @@ export class Kinetik {
     eventName: string;
     payload: Record<string, unknown>;
     clientTimestamp?: string;
+    clientTimestampSkewed?: boolean;
     scopedEventKey?: string;
     requestHash: string;
   }): Promise<{
@@ -1946,8 +1998,16 @@ export class Kinetik {
     replayed: boolean;
     timestamp: string;
   }> {
-    const { auth, workflow, eventName, payload, clientTimestamp, scopedEventKey, requestHash } =
-      params;
+    const {
+      auth,
+      workflow,
+      eventName,
+      payload,
+      clientTimestamp,
+      clientTimestampSkewed,
+      scopedEventKey,
+      requestHash,
+    } = params;
     let session = params.session;
     const nowIso = this.now();
     const actor: WorkflowActor = { id: auth.userId, role: auth.role };
@@ -1972,6 +2032,9 @@ export class Kinetik {
           actor,
           payload,
           ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+          ...(clientTimestamp !== undefined && clientTimestampSkewed
+            ? { clientTimestampSkewed: true }
+            : {}),
           timestamp: nowIso,
         });
         session = await this.runner.abandon(
@@ -1998,6 +2061,9 @@ export class Kinetik {
         actor,
         payload,
         ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+        ...(clientTimestamp !== undefined && clientTimestampSkewed
+          ? { clientTimestampSkewed: true }
+          : {}),
         idempotencyKey: scopedEventKey,
         timestamp: nowIso,
       });
@@ -3528,7 +3594,12 @@ export class Kinetik {
 
       const session = await this.loadSession(auth, sessionId, 'event');
       const body = await readJsonBody(c);
-      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
+      const { clientTimestamp, clientTimestampSkewed } = parseOptionalClientTimestamp(
+        body.clientTimestamp,
+        this.now(),
+        this.maxClientTimestampFutureSkewSeconds,
+        this.clientTimestampFuturePolicy,
+      );
       const requestHash = await hashRequest(auth.userId, body);
 
       if (idempotencyKey) {
@@ -3577,6 +3648,7 @@ export class Kinetik {
         eventName,
         payload,
         ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+        ...(clientTimestampSkewed ? { clientTimestampSkewed: true } : {}),
         scopedEventKey,
         requestHash,
       });
@@ -3632,7 +3704,13 @@ export class Kinetik {
       const session = await this.loadSession(auth, sessionId, 'telemetry');
 
       const body = await readJsonBody(c);
-      const clientTimestamp = parseOptionalClientTimestamp(body.clientTimestamp);
+      const timestamp = this.now();
+      const { clientTimestamp, clientTimestampSkewed } = parseOptionalClientTimestamp(
+        body.clientTimestamp,
+        timestamp,
+        this.maxClientTimestampFutureSkewSeconds,
+        this.clientTimestampFuturePolicy,
+      );
       const coordinatesParsed = GeoPointSchema.safeParse(body.coordinates);
       if (!coordinatesParsed.success) {
         throw new KinetikValidationError(
@@ -3660,10 +3738,10 @@ export class Kinetik {
         telemetryData.etaSeconds = body.etaSeconds;
       }
 
-      const timestamp = this.now();
       const telemetrySnapshot = {
         timestamp,
         ...(clientTimestamp !== undefined ? { clientTimestamp } : {}),
+        ...(clientTimestampSkewed ? { clientTimestampSkewed: true } : {}),
         data: telemetryData,
       };
       if (this.config.storage.saveSessionTelemetry) {

@@ -243,6 +243,19 @@ export interface KinetikServerConfig {
    */
   sseKeepAliveMs?: number;
   /**
+   * Maximum allowed future clock skew in seconds for caller-supplied `clientTimestamp` values
+   * relative to server receipt time (`now()`). Accepts a non-negative finite number or `Infinity`.
+   * Default: `300`.
+   */
+  maxClientTimestampFutureSkewSeconds?: number;
+  /**
+   * Policy when a valid ISO-8601 `clientTimestamp` exceeds `maxClientTimestampFutureSkewSeconds`:
+   * - `'flag'` (default): preserve `clientTimestamp` and set `clientTimestampSkewed: true` on
+   *   recorded history entries and telemetry snapshots so queued offline steps are never dropped.
+   * - `'reject'`: reject the request with `400 VALIDATION_ERROR`.
+   */
+  clientTimestampFuturePolicy?: 'flag' | 'reject';
+  /**
    * Optional callback invoked when a request fails with an unhandled 500 error.
    * Receives the raw error and request context before a sanitized response is sent.
    */

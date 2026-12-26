@@ -1424,6 +1424,28 @@ describe('checkout workflow state machine', () => {
         data: { coordinates: { lat: 37.7, lng: -122.4 } },
       }).success,
     ).toBe(false);
+
+    // Preserves optional clientTimestampSkewed when true and omits it when not set
+    expect(step1.session.history[0]?.clientTimestampSkewed).toBeUndefined();
+    const skewedStep = transitionSession(linearRetailWorkflow, step1.session, {
+      event: 'SUBMIT_PAYMENT',
+      actor: customer,
+      payload: { paymentMethodId: 'pm_card_visa' },
+      timestamp: '2026-12-24T10:06:00.000Z',
+      clientTimestamp: '2099-01-01T00:00:00Z',
+      clientTimestampSkewed: true,
+    });
+    expect(skewedStep.session.history[1]?.clientTimestamp).toBe('2099-01-01T00:00:00Z');
+    expect(skewedStep.session.history[1]?.clientTimestampSkewed).toBe(true);
+    expect(CheckoutSessionSchema.safeParse(skewedStep.session).success).toBe(true);
+    expect(
+      SessionTelemetrySnapshotSchema.safeParse({
+        timestamp: '2026-12-24T10:06:00.000Z',
+        clientTimestamp: '2099-01-01T00:00:00Z',
+        clientTimestampSkewed: true,
+        data: { coordinates: { lat: 37.7, lng: -122.4 } },
+      }).success,
+    ).toBe(true);
   });
 
   it('validates strict built-in effect params and referenceState across onEnterEffects, onExitEffects, and transitions', () => {

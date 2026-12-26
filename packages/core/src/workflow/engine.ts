@@ -39,6 +39,7 @@ export interface TransitionRequest {
   idempotencyKey?: string;
   timestamp: string;
   clientTimestamp?: string;
+  clientTimestampSkewed?: boolean;
 }
 
 export interface TransitionResult {
@@ -488,6 +489,9 @@ export function transitionSession(
     actor: request.actor,
     timestamp: request.timestamp,
     ...(request.clientTimestamp !== undefined ? { clientTimestamp: request.clientTimestamp } : {}),
+    ...(request.clientTimestamp !== undefined && request.clientTimestampSkewed
+      ? { clientTimestampSkewed: true }
+      : {}),
     idempotencyKey: request.idempotencyKey,
     payload: Object.keys(payload).length > 0 ? payload : undefined,
     effectsEmitted: effectsToExecute,

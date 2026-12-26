@@ -1025,5 +1025,376 @@ describe('Telemetry snapshots & quote retrieval', () => {
     expect(lastHistory?.event).toBe('COMPLETE_RIDE');
     expect(lastHistory?.timestamp).toBe(serverReceiptTime);
     expect(lastHistory?.clientTimestamp).toBe('2026-12-24T15:01:10.000Z');
+    expect(lastHistory).not.toHaveProperty('clientTimestampSkewed');
+    expect(completeBody.data.session.latestTelemetry).not.toHaveProperty('clientTimestampSkewed');
+  });
+
+  it('flags future-skewed clientTimestamp by default (300s) without rejecting offline steps, and omits flag within tolerance', async () => {
+    const { server, advanceSeconds } = await createFixture();
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    // Past timestamp -> not skewed
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'REQUEST_RIDE',
+        payload: { paymentMethodId: 'pm_card' },
+        clientTimestamp: '2026-12-24T14:59:00.000Z',
+      }),
+    });
+
+    // Exactly +300s (boundary) -> within tolerance, not skewed
+    const acceptRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'ACCEPT_RIDE',
+        payload: {},
+        clientTimestamp: '2026-12-24T15:05:00.000Z',
+      }),
+    });
+    expect(acceptRes.status).toBe(200);
+    const acceptBody = (await acceptRes.json()) as {
+      data: {
+        session: {
+          history: Array<{
+            event: string;
+            clientTimestamp?: string;
+            clientTimestampSkewed?: boolean;
+          }>;
+        };
+      };
+    };
+    expect(acceptBody.data.session.history[0]?.clientTimestampSkewed).toBeUndefined();
+    expect(acceptBody.data.session.history[1]?.clientTimestamp).toBe('2026-12-24T15:05:00.000Z');
+    expect(acceptBody.data.session.history[1]?.clientTimestampSkewed).toBeUndefined();
+
+    // Telemetry with 2099-01-01T00:00:00Z -> accepted (202) and flagged
+    advanceSeconds(10);
+    const skewedTelRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.781, lng: -122.412 },
+        clientTimestamp: '2099-01-01T00:00:00Z',
+      }),
+    });
+    expect(skewedTelRes.status).toBe(202);
+
+    // Event with 2099-01-01T00:00:00Z -> accepted (200) and flagged
+    const skewedEventRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'COMPLETE_RIDE',
+        payload: {},
+        clientTimestamp: '2099-01-01T00:00:00Z',
+      }),
+    });
+    expect(skewedEventRes.status).toBe(200);
+
+    const getRes = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      data: {
+        session: {
+          latestTelemetry?: {
+            timestamp: string;
+            clientTimestamp?: string;
+            clientTimestampSkewed?: boolean;
+          };
+          history: Array<{
+            event: string;
+            timestamp: string;
+            clientTimestamp?: string;
+            clientTimestampSkewed?: boolean;
+          }>;
+        };
+      };
+    };
+    expect(getBody.data.session.latestTelemetry?.timestamp).toBe('2026-12-24T15:00:10.000Z');
+    expect(getBody.data.session.latestTelemetry?.clientTimestamp).toBe('2099-01-01T00:00:00Z');
+    expect(getBody.data.session.latestTelemetry?.clientTimestampSkewed).toBe(true);
+
+    const lastEntry = getBody.data.session.history[getBody.data.session.history.length - 1];
+    expect(lastEntry?.event).toBe('COMPLETE_RIDE');
+    expect(lastEntry?.timestamp).toBe('2026-12-24T15:00:10.000Z');
+    expect(lastEntry?.clientTimestamp).toBe('2099-01-01T00:00:00Z');
+    expect(lastEntry?.clientTimestampSkewed).toBe(true);
+  });
+
+  it('flags clientTimestampSkewed on telemetry fallback compareAndSaveSession when saveSessionTelemetry is absent', async () => {
+    const { server } = await createFixture(
+      {},
+      {
+        wrapStorage: (inner) =>
+          new Proxy(inner, {
+            get(target, prop, receiver) {
+              if (prop === 'saveSessionTelemetry') {
+                return undefined;
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          }),
+      },
+    );
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_card' } }),
+    });
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+
+    const telRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.781, lng: -122.412 },
+        clientTimestamp: '2099-01-01T00:00:00Z',
+      }),
+    });
+    expect(telRes.status).toBe(202);
+
+    const getRes = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+      headers: { Authorization: 'Bearer driver1' },
+    });
+    const getBody = (await getRes.json()) as {
+      data: {
+        session: {
+          latestTelemetry?: { clientTimestamp?: string; clientTimestampSkewed?: boolean };
+        };
+      };
+    };
+    expect(getBody.data.session.latestTelemetry?.clientTimestamp).toBe('2099-01-01T00:00:00Z');
+    expect(getBody.data.session.latestTelemetry?.clientTimestampSkewed).toBe(true);
+  });
+
+  it('rejects future-skewed clientTimestamp with 400 VALIDATION_ERROR under reject policy while accepting within skew and keeping createdBefore=2099 working', async () => {
+    const { server } = await createFixture({
+      maxClientTimestampFutureSkewSeconds: 60,
+      clientTimestampFuturePolicy: 'reject',
+    });
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    // 2099-01-01T00:00:00Z on /events -> 400 VALIDATION_ERROR
+    const rejectedFarFutureEvent = await server.app.request(
+      `/v1/checkout/sessions/${sessionId}/events`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_card' },
+          clientTimestamp: '2099-01-01T00:00:00Z',
+        }),
+      },
+    );
+    expect(rejectedFarFutureEvent.status).toBe(400);
+    expect(((await rejectedFarFutureEvent.json()) as { error: { code: string } }).error.code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    // +61s exceeds 60s skew -> 400 VALIDATION_ERROR
+    const rejectedSlightlyOverEvent = await server.app.request(
+      `/v1/checkout/sessions/${sessionId}/events`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_card' },
+          clientTimestamp: '2026-12-24T15:01:01.000Z',
+        }),
+      },
+    );
+    expect(rejectedSlightlyOverEvent.status).toBe(400);
+    expect(
+      ((await rejectedSlightlyOverEvent.json()) as { error: { code: string } }).error.code,
+    ).toBe('VALIDATION_ERROR');
+
+    // Exactly +60s is within tolerance -> accepted
+    const acceptedWithinSkew = await server.app.request(
+      `/v1/checkout/sessions/${sessionId}/events`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_card' },
+          clientTimestamp: '2026-12-24T15:01:00.000Z',
+        }),
+      },
+    );
+    expect(acceptedWithinSkew.status).toBe(200);
+    const acceptedBody = (await acceptedWithinSkew.json()) as {
+      data: {
+        session: {
+          history: Array<{ clientTimestamp?: string; clientTimestampSkewed?: boolean }>;
+        };
+      };
+    };
+    expect(acceptedBody.data.session.history[0]?.clientTimestamp).toBe('2026-12-24T15:01:00.000Z');
+    expect(acceptedBody.data.session.history[0]?.clientTimestampSkewed).toBeUndefined();
+
+    await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'ACCEPT_RIDE', payload: {} }),
+    });
+
+    // 2099-01-01T00:00:00Z on /telemetry -> 400 VALIDATION_ERROR
+    const rejectedTel = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.781, lng: -122.412 },
+        clientTimestamp: '2099-01-01T00:00:00Z',
+      }),
+    });
+    expect(rejectedTel.status).toBe(400);
+    expect(((await rejectedTel.json()) as { error: { code: string } }).error.code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    // Within skew on /telemetry -> 202
+    const acceptedTel = await server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer driver1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        coordinates: { lat: 37.781, lng: -122.412 },
+        clientTimestamp: '2026-12-24T15:01:00.000Z',
+      }),
+    });
+    expect(acceptedTel.status).toBe(202);
+
+    // createdBefore=2099-01-01T00:00:00Z query still succeeds even under 'reject' policy
+    const listRes = await server.app.request(
+      '/v1/checkout/sessions?createdBefore=2099-01-01T00:00:00Z',
+      {
+        headers: { Authorization: 'Bearer admin' },
+      },
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { data: { sessions: Array<{ id: string }> } };
+    expect(listBody.data.sessions.some((s) => s.id === sessionId)).toBe(true);
+  });
+
+  it('supports Infinity skew allowance and validates clientTimestamp skew config at startup', async () => {
+    const { server } = await createFixture({
+      maxClientTimestampFutureSkewSeconds: Number.POSITIVE_INFINITY,
+      clientTimestampFuturePolicy: 'reject',
+    });
+
+    const qRes = await server.app.request('/v1/quotes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productSlug: 'ride',
+        inputs: { origin: ORIGIN, destination: DESTINATION, vehicleTier: 'standard' },
+      }),
+    });
+    const quoteId = ((await qRes.json()) as { data: { quote: { id: string } } }).data.quote.id;
+
+    const sRes = await server.app.request('/v1/checkout/sessions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quoteId }),
+    });
+    const sessionId = ((await sRes.json()) as { data: { session: { id: string } } }).data.session
+      .id;
+
+    const farFutureRes = await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rider1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'REQUEST_RIDE',
+        payload: { paymentMethodId: 'pm_card' },
+        clientTimestamp: '2099-01-01T00:00:00Z',
+      }),
+    });
+    expect(farFutureRes.status).toBe(200);
+    const farFutureBody = (await farFutureRes.json()) as {
+      data: {
+        session: {
+          history: Array<{ clientTimestamp?: string; clientTimestampSkewed?: boolean }>;
+        };
+      };
+    };
+    expect(farFutureBody.data.session.history[0]?.clientTimestamp).toBe('2099-01-01T00:00:00Z');
+    expect(farFutureBody.data.session.history[0]?.clientTimestampSkewed).toBeUndefined();
+
+    // Invalid config throws INVALID_CONFIG at startup
+    for (const invalidOverrides of [
+      { maxClientTimestampFutureSkewSeconds: -1 },
+      { maxClientTimestampFutureSkewSeconds: Number.NaN },
+      { maxClientTimestampFutureSkewSeconds: Number.NEGATIVE_INFINITY },
+      {
+        clientTimestampFuturePolicy:
+          'drop' as unknown as KinetikServerConfig['clientTimestampFuturePolicy'],
+      },
+    ]) {
+      await expect(createFixture(invalidOverrides)).rejects.toMatchObject({
+        code: 'INVALID_CONFIG',
+      });
+    }
   });
 });
