@@ -73,7 +73,7 @@ export function sanitizeSessionTelemetry(
  * Performs zero IO and never reads the current clock.
  */
 export function isValidTimeZone(value: string): boolean {
-  if (value.length === 0 || value.length > 100) {
+  if (value.length === 0 || value.length > 100 || !/^[A-Za-z]/.test(value)) {
     return false;
   }
   for (let i = 0; i < value.length; i += 1) {

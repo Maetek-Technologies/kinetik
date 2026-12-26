@@ -2129,6 +2129,15 @@ function runStorageContractSuite(
             timeZone: 'A'.repeat(101),
           }),
         ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        for (const offset of ['+05:00', '-08:00', '+0500', '+05']) {
+          await expect(
+            adapter.summarizeSessions('tnt_tz', {
+              groupBy: 'day',
+              timeZone: offset,
+            }),
+          ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        }
       } finally {
         await cleanup?.();
       }
