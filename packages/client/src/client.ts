@@ -114,6 +114,20 @@ function appendSessionFilterParams(query: URLSearchParams, params?: ListSessions
   if (params.updatedBefore !== undefined) {
     query.set('updatedBefore', params.updatedBefore);
   }
+  if (params.metadata !== undefined) {
+    for (const [key, value] of Object.entries(params.metadata)) {
+      if (value !== undefined) {
+        query.set(`metadata.${key}`, String(value));
+      }
+    }
+  }
+  if (params.excludeMetadata !== undefined) {
+    for (const [key, value] of Object.entries(params.excludeMetadata)) {
+      if (value !== undefined) {
+        query.set(`excludeMetadata.${key}`, String(value));
+      }
+    }
+  }
   if (params.sortBy !== undefined) {
     query.set('sortBy', params.sortBy);
   }
@@ -123,6 +137,16 @@ function appendSessionFilterParams(query: URLSearchParams, params?: ListSessions
   if (params.cursor !== undefined) {
     query.set('cursor', params.cursor);
   }
+}
+
+function buildSessionReportPath(basePath: string, options?: SummarizeSessionsOptions): string {
+  const query = new URLSearchParams();
+  appendSessionFilterParams(query, options);
+  if (options?.groupBy !== undefined) {
+    query.set('groupBy', options.groupBy);
+  }
+  const qs = query.toString();
+  return `${basePath}${qs ? `?${qs}` : ''}`;
 }
 
 interface EnvelopeSuccess<T> {
@@ -439,15 +463,9 @@ export class KinetikClient {
         return res.report;
       },
       getSessionReport: async (options) => {
-        const query = new URLSearchParams();
-        appendSessionFilterParams(query, options);
-        if (options?.groupBy !== undefined) {
-          query.set('groupBy', options.groupBy);
-        }
-        const qs = query.toString();
         const res = await this.request<SessionReportResponse>(
           'GET',
-          `/v1/admin/reports/sessions${qs ? `?${qs}` : ''}`,
+          buildSessionReportPath('/v1/admin/reports/sessions', options),
           { options },
         );
         return res.report;
@@ -653,6 +671,17 @@ export class KinetikClient {
     return this.request<ListSessionsResponse>('GET', `/v1/checkout/sessions${qs ? `?${qs}` : ''}`, {
       options,
     });
+  }
+
+  async getOperatorSessionReport(
+    options?: SummarizeSessionsOptions & RequestOptions,
+  ): Promise<SessionSummaryReport> {
+    const res = await this.request<SessionReportResponse>(
+      'GET',
+      buildSessionReportPath('/v1/operator/reports/sessions', options),
+      { options },
+    );
+    return res.report;
   }
 
   async getSession(sessionId: string, options?: RequestOptions): Promise<GetSessionResponse> {

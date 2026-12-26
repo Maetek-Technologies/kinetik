@@ -5,7 +5,12 @@ import type { CartContext, EnvironmentContext, RuleSet } from '../pricing/schema
 import type { CurrencyCode } from '../primitives/money';
 import type { SaveDefinitionOptions } from '../primitives/versioning';
 import type { Product } from '../products/schema';
-import type { CheckoutSession, CheckoutWorkflow } from '../workflow/schema';
+import type {
+  CheckoutSession,
+  CheckoutWorkflow,
+  SessionMetadataValue,
+  SessionTelemetrySnapshot,
+} from '../workflow/schema';
 
 export interface StoredQuote {
   id: string;
@@ -40,7 +45,7 @@ export interface ListProductsOptions {
 
 export type SessionSortBy = 'updatedAt' | 'createdAt';
 
-export type SessionSummaryGroupBy = 'operatorId' | 'productId';
+export type SessionSummaryGroupBy = 'operatorId' | 'productId' | 'status' | 'state' | 'day';
 
 export interface ListSessionsOptions {
   state?: string;
@@ -62,6 +67,10 @@ export interface ListSessionsOptions {
   updatedBefore?: string;
   /** Return sessions whose `stateTimeoutAt` is non-null and `<= dueTimeoutBefore`. */
   dueTimeoutBefore?: string;
+  /** Match sessions whose `metadata[key]` equals `String(value)` for every entry. */
+  metadata?: Record<string, SessionMetadataValue>;
+  /** Exclude sessions whose `metadata[key]` equals `String(value)`. Missing `metadata` or missing keys match. */
+  excludeMetadata?: Record<string, SessionMetadataValue>;
   /** Keyset sort column. Default: `'updatedAt'`. */
   sortBy?: SessionSortBy;
   limit?: number;
@@ -91,6 +100,8 @@ export interface SessionCurrencyTotals {
   refundedMinor: number;
   /** Sum of `context.paymentShortfallMinor`. */
   shortfallMinor: number;
+  /** Sum of non-negative `context.tipMinor`. */
+  tipMinor: number;
   /** `capturedMinor - refundedMinor`. */
   netCapturedMinor: number;
 }
@@ -106,7 +117,7 @@ export interface SessionSummaryBucket {
 
 export interface SessionSummaryReport extends SessionSummaryBucket {
   groupBy?: SessionSummaryGroupBy;
-  /** Present when `groupBy` is requested. Missing `operatorId` values are grouped under `'unassigned'`. */
+  /** Present when `groupBy` is requested. Missing `operatorId` values group under `'unassigned'`; `day` uses UTC `YYYY-MM-DD`. */
   groups?: Record<string, SessionSummaryBucket>;
 }
 
@@ -127,13 +138,22 @@ export interface CustomerPage {
 export interface CompareAndSaveSessionOptions {
   /**
    * When present, atomically verifies that the operator has fewer than `maxActiveSessions` other
-   * active sessions (counting committed `operatorId`, `context.operatorId`, and pending
-   * `pendingTransition.claimingOperatorId`, excluding `session.id`) before writing.
-   * Throws `KinetikError('OPERATOR_AT_CAPACITY')` without writing if the operator is at capacity.
+   * active sessions (counting committed `operatorId`/`context.operatorId` against
+   * `session.currentState` and pending `pendingTransition.claimingOperatorId` against
+   * `pendingTransition.outcome.currentState ?? session.currentState`, excluding `session.id`)
+   * before writing. Throws `KinetikError('OPERATOR_AT_CAPACITY')` without writing if the operator
+   * is at capacity.
+   *
+   * Optional state filters narrow which sessions count toward capacity:
+   * - `includeStates`: only sessions in one of these states count (an empty array matches none).
+   * - `excludeStates`: sessions in any of these states are excluded from the count.
+   * Cannot specify both `includeStates` and `excludeStates`.
    */
   operatorClaim?: {
     operatorId: string;
     maxActiveSessions: number;
+    excludeStates?: readonly string[];
+    includeStates?: readonly string[];
   };
 }
 
@@ -205,6 +225,16 @@ export interface StorageAdapter {
     options?: CompareAndSaveSessionOptions,
   ): Promise<boolean>;
   getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null>;
+  /**
+   * Optional out-of-band persistence for the session's latest telemetry snapshot without bumping
+   * `session.revision` or interfering with `pendingTransition` leases. Must be a no-op if the
+   * session does not exist in `tenantId`.
+   */
+  saveSessionTelemetry?(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void>;
   /** Lists tenant-scoped checkout sessions ordered by most recently updated first. */
   listSessions(tenantId: string, options?: ListSessionsOptions): Promise<CheckoutSession[]>;
   /** Lists a keyset-paginated page of tenant-scoped checkout sessions ordered by `(${sortBy} DESC, id DESC)`. */

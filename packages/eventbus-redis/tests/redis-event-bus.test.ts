@@ -6,6 +6,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { createKinetikServer } from '@maetek/kinetik-server';
+import type Redis from 'ioredis';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type NodeRedisSubscriberLike,
@@ -785,5 +786,14 @@ describe('@maetek/kinetik-eventbus-redis', () => {
     });
 
     await bus.close();
+  });
+
+  it('accepts real ioredis client instances at compile time', () => {
+    const construct = (redis: Redis) =>
+      new RedisEventBusAdapter({
+        publisher: redis,
+        subscriber: redis.duplicate(),
+      });
+    expect(typeof construct).toBe('function');
   });
 });

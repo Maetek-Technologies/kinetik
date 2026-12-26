@@ -2,6 +2,7 @@ import { MemoryEventBusAdapter } from '@maetek/kinetik-adapter-memory';
 import {
   KinetikError,
   type KinetikStreamEvent,
+  KinetikValidationError,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   type WorkflowEffect,
@@ -746,22 +747,40 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
         .filter((op) => op.operation === 'refund' && op.sessionId === sessionId),
     ).toHaveLength(0);
 
-    // Also verify invalid effect.params.amountMinor is rejected
-    const tBadParam = await setupRideFlow({
-      refundEffects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: -25 } }],
+    // Also verify invalid effect.params.amountMinor is rejected in both validateWorkflow and executeEffects
+    await expect(
+      setupRideFlow({
+        refundEffects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: -25 } }],
+      }),
+    ).rejects.toThrow(KinetikValidationError);
+
+    const completedSession = await t.storage.getSessionById(TENANT, sessionId);
+    expect(completedSession).not.toBeNull();
+    if (!completedSession) {
+      return;
+    }
+    await expect(
+      executeEffects({
+        tenantId: TENANT,
+        session: completedSession,
+        effects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: -25 } }],
+        payload: {},
+        actor: { id: 'admin', role: 'admin' },
+        timestamp: '2026-12-22T08:05:00.000Z',
+        now: () => '2026-12-22T08:05:00.000Z',
+        inventoryTtlSeconds: 900,
+        storage: t.storage,
+        payments: t.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_1`,
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_EFFECT_PARAMS',
     });
-    const { sessionId: sBad } = await tBadParam.createAuthorizedRide(1414);
     expect(
-      (await tBadParam.send(sBad, 'COMPLETE', { actualMetrics: { fareMinor: 1414 } }, 'driver'))
-        .status,
-    ).toBe(200);
-    const badParamRes = await tBadParam.send(sBad, 'REFUND', {}, 'admin');
-    expect(badParamRes.status).toBe(400);
-    expect(badParamRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
-    expect(
-      tBadParam.payments
+      t.payments
         .getOperationLog()
-        .filter((op) => op.operation === 'refund' && op.sessionId === sBad),
+        .filter((op) => op.operation === 'refund' && op.sessionId === sessionId),
     ).toHaveLength(0);
   });
 
@@ -1030,46 +1049,94 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
         .filter((op) => op.operation === 'capture' && op.sessionId === sStripeRace),
     ).toHaveLength(2);
 
-    // Invalid params rejected cleanly
-    const tBadAction = await setupRideFlow({
-      completeEffects: [
-        { type: 'RECALCULATE_FINAL_QUOTE' },
-        { type: 'CAPTURE_PAYMENT' },
-        {
-          type: 'COLLECT_PAYMENT_SHORTFALL',
-          params: { onRequiresAction: 'ignore' },
-        },
-      ],
-    });
-    const { sessionId: sBadAction } = await tBadAction.createAuthorizedRide(1414);
-    const badActionRes = await tBadAction.send(
-      sBadAction,
-      'COMPLETE',
-      { actualMetrics: { fareMinor: 3627 } },
-      'driver',
-    );
-    expect(badActionRes.status).toBe(400);
-    expect(badActionRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+    // Invalid params rejected cleanly in both validateWorkflow and executeEffects
+    await expect(
+      setupRideFlow({
+        completeEffects: [
+          { type: 'RECALCULATE_FINAL_QUOTE' },
+          { type: 'CAPTURE_PAYMENT' },
+          {
+            type: 'COLLECT_PAYMENT_SHORTFALL',
+            params: { onRequiresAction: 'ignore' },
+          },
+        ],
+      }),
+    ).rejects.toThrow(KinetikValidationError);
 
-    const tBadTimeout = await setupRideFlow({
-      completeEffects: [
-        { type: 'RECALCULATE_FINAL_QUOTE' },
-        { type: 'CAPTURE_PAYMENT' },
-        {
-          type: 'COLLECT_PAYMENT_SHORTFALL',
-          params: { onFailure: 'record_shortfall', requiresActionTimeoutSeconds: 0 },
+    await expect(
+      setupRideFlow({
+        completeEffects: [
+          { type: 'RECALCULATE_FINAL_QUOTE' },
+          { type: 'CAPTURE_PAYMENT' },
+          {
+            type: 'COLLECT_PAYMENT_SHORTFALL',
+            params: { onFailure: 'record_shortfall', requiresActionTimeoutSeconds: 0 },
+          },
+        ],
+      }),
+    ).rejects.toThrow(KinetikValidationError);
+
+    const tBadParams = await setupRideFlow();
+    const { sessionId: sBadParams } = await tBadParams.createAuthorizedRide(1414);
+    const badParamsSession = await tBadParams.storage.getSessionById(TENANT, sBadParams);
+    expect(badParamsSession).not.toBeNull();
+    if (!badParamsSession) {
+      return;
+    }
+
+    await expect(
+      executeEffects({
+        tenantId: TENANT,
+        session: {
+          ...badParamsSession,
+          context: { ...badParamsSession.context, paymentShortfallMinor: 2213 },
         },
-      ],
+        effects: [
+          {
+            type: 'COLLECT_PAYMENT_SHORTFALL',
+            params: { onRequiresAction: 'ignore' },
+          },
+        ],
+        payload: {},
+        actor: { id: 'driver', role: 'operator' },
+        timestamp: '2026-12-22T08:05:00.000Z',
+        now: () => '2026-12-22T08:05:00.000Z',
+        inventoryTtlSeconds: 900,
+        storage: tBadParams.storage,
+        payments: tBadParams.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_1`,
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_EFFECT_PARAMS',
     });
-    const { sessionId: sBadTimeout } = await tBadTimeout.createAuthorizedRide(1414);
-    const badTimeoutRes = await tBadTimeout.send(
-      sBadTimeout,
-      'COMPLETE',
-      { actualMetrics: { fareMinor: 3627 } },
-      'driver',
-    );
-    expect(badTimeoutRes.status).toBe(400);
-    expect(badTimeoutRes.body.error.code).toBe('INVALID_EFFECT_PARAMS');
+
+    await expect(
+      executeEffects({
+        tenantId: TENANT,
+        session: {
+          ...badParamsSession,
+          context: { ...badParamsSession.context, paymentShortfallMinor: 2213 },
+        },
+        effects: [
+          {
+            type: 'COLLECT_PAYMENT_SHORTFALL',
+            params: { onFailure: 'record_shortfall', requiresActionTimeoutSeconds: 0 },
+          },
+        ],
+        payload: {},
+        actor: { id: 'driver', role: 'operator' },
+        timestamp: '2026-12-22T08:05:00.000Z',
+        now: () => '2026-12-22T08:05:00.000Z',
+        inventoryTtlSeconds: 900,
+        storage: tBadParams.storage,
+        payments: tBadParams.payments,
+        eventBus: new MemoryEventBusAdapter(),
+        generateId: (prefix) => `${prefix}_2`,
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_EFFECT_PARAMS',
+    });
   });
 
   it('sets default 900s expiresAt and fallbackToShortfall with onFailure: record_shortfall and resolves after timeout via sweep/reconcile', async () => {

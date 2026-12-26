@@ -6,6 +6,7 @@ import type {
   Product,
   ReservationStatus,
   RuleSet,
+  SessionTelemetrySnapshot,
   StoredQuote,
 } from '@maetek/kinetik-core';
 import { sql } from 'drizzle-orm';
@@ -146,6 +147,17 @@ export const kinetikSessions = pgTable(
   ],
 );
 
+export const kinetikSessionTelemetry = pgTable(
+  'kinetik_session_telemetry',
+  {
+    tenantId: text('tenant_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    payload: jsonb('payload').$type<SessionTelemetrySnapshot>().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.sessionId] })],
+);
+
 export const kinetikIdempotencyKeys = pgTable(
   'kinetik_idempotency_keys',
   {
@@ -247,6 +259,7 @@ export const kinetikSchema = {
   kinetikWorkflowVersions,
   kinetikQuotes,
   kinetikSessions,
+  kinetikSessionTelemetry,
   kinetikIdempotencyKeys,
   kinetikStock,
   kinetikReservations,

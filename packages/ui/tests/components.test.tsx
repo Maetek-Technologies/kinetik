@@ -472,6 +472,7 @@ describe('@maetek/kinetik-ui components', () => {
       <KinetikProvider client={client} tenantId="tnt_ui">
         <CheckoutOrchestrator
           sessionId={session.id}
+          defaultPaymentMethodId="pm_test_card"
           onPaymentAction={async ({ paymentIntentId }) => {
             payments.completeCustomerAction('tnt_ui', paymentIntentId, 'succeeded');
           }}
@@ -534,7 +535,10 @@ describe('@maetek/kinetik-ui components', () => {
     const labeled = await createCheckout(false, 'Pay & Request Driver');
     const { unmount: unmountLabeled } = render(
       <KinetikProvider client={labeled.client} tenantId="tnt_ui">
-        <CheckoutOrchestrator sessionId={labeled.session.id} />
+        <CheckoutOrchestrator
+          sessionId={labeled.session.id}
+          defaultPaymentMethodId="pm_test_card"
+        />
       </KinetikProvider>,
     );
     expect(await screen.findByRole('button', { name: 'Pay & Request Driver' })).toBeTruthy();
@@ -566,6 +570,7 @@ describe('@maetek/kinetik-ui components', () => {
       <KinetikProvider client={client} tenantId="tnt_ui">
         <CheckoutOrchestrator
           sessionId={session.id}
+          defaultPaymentMethodId="pm_test_card"
           customStepComponents={{
             awaiting_assignment: ({ session: s, dispatchEvent }) => (
               <div data-testid="custom-radar">
@@ -606,6 +611,7 @@ describe('@maetek/kinetik-ui components', () => {
       <KinetikProvider client={client} tenantId="tnt_ui">
         <CheckoutOrchestrator
           sessionId={session.id}
+          defaultPaymentMethodId="pm_test_card"
           onPaymentAction={async ({ clientSecret, paymentIntentId }) => {
             secrets.push(clientSecret);
             payments.completeCustomerAction('tnt_ui', paymentIntentId, result);
@@ -986,6 +992,200 @@ describe('@maetek/kinetik-ui components', () => {
       const tel = document.querySelector('[data-kinetik-telemetry="true"]');
       expect(tel?.textContent).toContain('37.7812');
     });
+    unmount();
+  });
+
+  it('CheckoutOrchestrator has no pm_default_card fallback, disables non-CANCEL payment actions without a payment method, and syncs defaultPaymentMethodId changes', async () => {
+    const storage = new MemoryStorageAdapter();
+    const payments = new MemoryPaymentAdapter({ now: () => '2026-12-22T08:00:00Z' });
+    const eventBus = new MemoryEventBusAdapter();
+    const receivedPayloads: Array<Record<string, unknown>> = [];
+
+    const cancelableWorkflow: CheckoutWorkflow = {
+      id: 'wf_cancelable_quote',
+      tenantId: 'tnt_ui',
+      name: 'Cancelable Quote Flow',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          terminal: false,
+          uiStepSchema: { stepType: 'payment_authorization', title: 'Confirm Payment' },
+          transitions: [
+            {
+              event: 'AUTHORIZE_PAYMENT',
+              target: 'PreAuthHold',
+              allowedActors: ['customer'],
+              payloadSchema: {
+                type: 'object',
+                required: ['paymentMethodId'],
+                properties: { paymentMethodId: { type: 'string', minLength: 1 } },
+              },
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+            {
+              event: 'CANCEL',
+              target: 'Cancelled',
+              allowedActors: ['customer'],
+              effects: [],
+            },
+          ],
+        },
+        PreAuthHold: {
+          id: 'PreAuthHold',
+          label: 'Matching Driver',
+          terminal: false,
+          uiStepSchema: { stepType: 'awaiting_assignment', title: 'Finding a driver' },
+          transitions: [
+            {
+              event: 'CANCEL',
+              target: 'Cancelled',
+              allowedActors: ['customer'],
+              effects: [{ type: 'RELEASE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        Cancelled: {
+          id: 'Cancelled',
+          label: 'Cancelled',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled', title: 'Ride cancelled' },
+          transitions: [],
+        },
+      },
+    };
+
+    await storage.saveProduct('tnt_ui', {
+      ...rideProduct,
+      defaultWorkflowId: 'wf_cancelable_quote',
+    });
+    await storage.saveRuleSet('tnt_ui', rideRuleSet);
+    await storage.saveWorkflow('tnt_ui', cancelableWorkflow);
+
+    const server = createKinetikServer({
+      storage,
+      payments,
+      eventBus,
+      now: () => '2026-12-22T08:00:00Z',
+      auth: { verifyRequest: () => ({ userId: 'u_1', role: 'customer', tenantId: 'tnt_ui' }) },
+    });
+    const serverFetch: FetchLike = async (input, init) => {
+      const { signal: _signal, ...rest } = init ?? {};
+      if (
+        init?.method === 'POST' &&
+        typeof init.body === 'string' &&
+        input.toString().includes('/events')
+      ) {
+        receivedPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return server.fetch(new Request(input, rest));
+    };
+    const client = createKinetikClient({
+      baseUrl: 'http://kinetik.local',
+      tenantId: 'tnt_ui',
+      fetch: serverFetch,
+    });
+    const createQuoteSession = async () => {
+      const { quote } = await client.createQuote({
+        productSlug: 'metroride-standard',
+        inputs: {
+          origin: { lat: 37.7749, lng: -122.4194 },
+          destination: { lat: 37.7897, lng: -122.4014 },
+          vehicleTier: 'standard',
+          passengerCount: 2,
+        },
+      });
+      const { session } = await client.createSession({ quoteId: quote.id });
+      return session;
+    };
+
+    const session1 = await createQuoteSession();
+    const { rerender, unmount } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session1.id} />
+      </KinetikProvider>,
+    );
+
+    const authorizeBtn = (await screen.findByRole('button', {
+      name: 'Authorize payment',
+    })) as HTMLButtonElement;
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    const missingStatus = screen.getByRole('status');
+
+    expect(missingStatus.getAttribute('data-kinetik-payment-method-missing')).toBe('true');
+    expect(missingStatus.textContent).toBe('No payment method selected.');
+    expect(document.querySelector('[data-kinetik-payment-method-summary="true"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('pm_default_card');
+    expect(authorizeBtn.disabled).toBe(true);
+    expect(cancelBtn.disabled).toBe(false);
+
+    // Clicking disabled Authorize does not dispatch any event
+    fireEvent.click(authorizeBtn);
+    expect(receivedPayloads).toHaveLength(0);
+
+    // Custom missingPaymentMethod label is respected
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator
+          sessionId={session1.id}
+          labels={{ missingPaymentMethod: 'Add a card to continue.' }}
+        />
+      </KinetikProvider>,
+    );
+    expect(screen.getByRole('status').textContent).toBe('Add a card to continue.');
+
+    // Supplying defaultPaymentMethodId enables Authorize and renders summary
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session1.id} defaultPaymentMethodId="pm_card_4242" />
+      </KinetikProvider>,
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(document.querySelector('[data-kinetik-payment-method-missing="true"]')).toBeNull();
+    expect(document.querySelector('[data-kinetik-payment-method-summary="true"]')).not.toBeNull();
+
+    // Clearing defaultPaymentMethodId back to undefined clears state and disables Authorize again
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session1.id} defaultPaymentMethodId={undefined} />
+      </KinetikProvider>,
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(document.querySelector('[data-kinetik-payment-method-missing="true"]')).not.toBeNull();
+
+    // showPaymentMethodInput starts empty, keeps Authorize disabled for whitespace, and enables when filled
+    rerender(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session1.id} showPaymentMethodInput />
+      </KinetikProvider>,
+    );
+    const pmInput = screen.getByLabelText(/Payment Method ID/) as HTMLInputElement;
+    expect(pmInput.value).toBe('');
+    fireEvent.change(pmInput, { target: { value: '   ' } });
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.change(pmInput, { target: { value: 'pm_entered' } });
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // CANCEL remains enabled without a payment method and completes cancellation
+    fireEvent.change(pmInput, { target: { value: '' } });
+    expect(
+      (screen.getByRole('button', { name: 'Authorize payment' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => {
+      expect(screen.getByText('Ride cancelled')).toBeTruthy();
+    });
+    expect(receivedPayloads).toEqual([{ event: 'CANCEL' }]);
     unmount();
   });
 });

@@ -48,6 +48,7 @@ export interface CheckoutOrchestratorLabels {
   verifyPayment?: string;
   paymentMethodLabel?: string;
   paymentMethodSummary?: string;
+  missingPaymentMethod?: string;
   amountPrefix?: string;
   statePrefix?: string;
   totalChargedPrefix?: string;
@@ -175,14 +176,12 @@ function DefaultPaymentAuthorizationStep({
   showPaymentMethodInput?: boolean;
   renderPaymentMethod?: CheckoutOrchestratorProps['renderPaymentMethod'];
 }) {
-  const [paymentMethodId, setPaymentMethodId] = useState(
-    defaultPaymentMethodId ?? 'pm_default_card',
-  );
+  const [paymentMethodId, setPaymentMethodId] = useState(defaultPaymentMethodId ?? '');
   useEffect(() => {
-    if (defaultPaymentMethodId !== undefined) {
-      setPaymentMethodId(defaultPaymentMethodId);
-    }
+    setPaymentMethodId(defaultPaymentMethodId ?? '');
   }, [defaultPaymentMethodId]);
+  const trimmedPaymentMethodId = paymentMethodId.trim();
+  const hasPaymentMethod = trimmedPaymentMethodId.length > 0;
   const quotedTotal =
     typeof session.context.quotedTotalMinor === 'number' ? session.context.quotedTotalMinor : null;
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
@@ -220,9 +219,14 @@ function DefaultPaymentAuthorizationStep({
             onChange={(e) => setPaymentMethodId(e.target.value)}
           />
         </>
-      ) : (
+      ) : hasPaymentMethod ? (
         <p data-kinetik-payment-method-summary="true">
           {labels?.paymentMethodSummary ?? 'Payment method on file'}
+        </p>
+      ) : (
+        /* biome-ignore lint/a11y/useSemanticElements: preserves CheckoutOrchestrator paragraph styling with role="status" live region */
+        <p role="status" data-kinetik-payment-method-missing="true">
+          {labels?.missingPaymentMethod ?? 'No payment method selected.'}
         </p>
       )}
       <div>
@@ -232,12 +236,16 @@ function DefaultPaymentAuthorizationStep({
             <button
               key={transition.event}
               type="button"
-              disabled={isTransitioning || (!isCancel && hasPendingPayment)}
+              disabled={isTransitioning || (!isCancel && (hasPendingPayment || !hasPaymentMethod))}
               onClick={() => {
+                if (!isCancel && !hasPaymentMethod) {
+                  return;
+                }
                 // Failures are shown by the orchestrator.
-                dispatchEvent(transition.event, isCancel ? undefined : { paymentMethodId }).catch(
-                  () => {},
-                );
+                dispatchEvent(
+                  transition.event,
+                  isCancel ? undefined : { paymentMethodId: trimmedPaymentMethodId },
+                ).catch(() => {});
               }}
             >
               {resolveTransitionLabel(transition, labels)}

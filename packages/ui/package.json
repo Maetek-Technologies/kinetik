@@ -65,6 +65,7 @@
     "@maetek/kinetik-adapter-memory": "workspace:*",
     "@maetek/kinetik-server": "workspace:*",
     "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.10.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "jsdom": "^26.1.0",

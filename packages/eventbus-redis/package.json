@@ -44,6 +44,7 @@
   },
   "devDependencies": {
     "@maetek/kinetik-adapter-memory": "workspace:*",
-    "@maetek/kinetik-server": "workspace:*"
+    "@maetek/kinetik-server": "workspace:*",
+    "ioredis": "^5.6.1"
   }
 }

@@ -153,10 +153,18 @@ export {
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
   ClientTimestampSchema,
+  FORBIDDEN_SESSION_METADATA_KEYS,
   findReservedContextKeys,
+  isValidSessionMetadataKey,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type PendingTransition,
   PendingTransitionSchema,
   RESERVED_CONTEXT_KEYS,
+  SESSION_METADATA_KEY_REGEX,
+  type SessionMetadata,
+  SessionMetadataSchema,
+  type SessionMetadataValue,
+  SessionMetadataValueSchema,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   type SessionPaymentKind,
@@ -255,6 +263,7 @@ export type {
   StoredQuote,
   SummarizeSessionsOptions,
 } from './adapters/contracts';
+export { mergeLatestTelemetry } from './adapters/helpers';
 export {
   type InventoryReservation,
   type ReservationStatus,

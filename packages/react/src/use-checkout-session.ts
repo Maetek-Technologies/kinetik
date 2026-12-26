@@ -258,6 +258,9 @@ export function useCheckoutSession(
         if (event.type === 'session.snapshot' && event.data.session) {
           const snapshotSession = event.data.session as CheckoutSession;
           setSession(snapshotSession);
+          if (snapshotSession.quoteSummary !== undefined) {
+            setQuoteSummary(snapshotSession.quoteSummary);
+          }
           setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, snapshotSession, event.id));
 
           const incoming = {

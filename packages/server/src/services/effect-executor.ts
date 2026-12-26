@@ -1428,20 +1428,19 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           'noShowWaitSeconds',
         );
 
-        const paymentIntentId = asString(context.paymentIntentId);
-        if (!paymentIntentId) {
-          context.cancellationFeeMinor = 0;
-          effectsExecuted.push({
-            type: effect.type,
-            status: 'skipped',
-            details: {
-              reason: 'No paymentIntentId on session context',
-              mode,
-              cancellationFeeMinor: 0,
-            },
-          });
-          break;
+        const onEarlyNoShowRaw = effect.params?.onEarlyNoShow;
+        if (
+          onEarlyNoShowRaw !== undefined &&
+          onEarlyNoShowRaw !== 'release' &&
+          onEarlyNoShowRaw !== 'reject'
+        ) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'APPLY_CANCELLATION_POLICY onEarlyNoShow must be "release" or "reject"',
+            { onEarlyNoShow: onEarlyNoShowRaw },
+          );
         }
+        const onEarlyNoShow: 'release' | 'reject' = onEarlyNoShowRaw ?? 'release';
 
         const product = await storage.getProductById(tenantId, input.session.productId);
         const productPolicy =
@@ -1502,15 +1501,49 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             ? Math.max(0, (nowMs - anchorMs) / 1000)
             : 0;
 
+        const withinGraceWindow =
+          mode === 'no_show'
+            ? noShowWaitSeconds !== undefined && elapsedSeconds < noShowWaitSeconds
+            : elapsedSeconds <= freeWindowSeconds;
+
+        if (
+          mode === 'no_show' &&
+          withinGraceWindow &&
+          onEarlyNoShow === 'reject' &&
+          noShowWaitSeconds !== undefined
+        ) {
+          const remainingSeconds = Math.ceil(noShowWaitSeconds - elapsedSeconds);
+          throw new KinetikError(
+            'NO_SHOW_WAIT_NOT_ELAPSED',
+            `No-show wait window has not elapsed (${remainingSeconds}s remaining)`,
+            {
+              elapsedSeconds,
+              noShowWaitSeconds,
+              remainingSeconds,
+            },
+          );
+        }
+
+        const paymentIntentId = asString(context.paymentIntentId);
+        if (!paymentIntentId) {
+          context.cancellationFeeMinor = 0;
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: {
+              reason: 'No paymentIntentId on session context',
+              mode,
+              cancellationFeeMinor: 0,
+            },
+          });
+          break;
+        }
+
         const actorRole: WorkflowActorRole =
           input.actor?.role ?? lastHistoryEntry?.actor.role ?? 'customer';
         const actorIsChargeable = chargeActors.includes(actorRole);
 
         const applicableFeeMinor = mode === 'no_show' ? (noShowFeeMinor ?? feeMinor) : feeMinor;
-        const withinGraceWindow =
-          mode === 'no_show'
-            ? noShowWaitSeconds !== undefined && elapsedSeconds < noShowWaitSeconds
-            : elapsedSeconds <= freeWindowSeconds;
 
         const existingEntry = findPaymentEntry(context, paymentIntentId);
         const authorizedAmountMinor =

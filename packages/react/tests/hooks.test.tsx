@@ -7,12 +7,14 @@ import {
   type FetchLike,
   KinetikClientError,
   type StreamSessionOptions,
+  type StreamTenantEventsOptions,
   createKinetikClient,
 } from '@maetek/kinetik-client';
 import type {
   CheckoutWorkflow,
   GeoPoint,
   GeoPolygon,
+  KinetikStreamEvent,
   OnDemandService,
   RuleSet,
 } from '@maetek/kinetik-core';
@@ -20,7 +22,14 @@ import { type KinetikAuthContext, createKinetikServer } from '@maetek/kinetik-se
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { KinetikProvider, useCheckoutSession, useProduct, useQuote } from '../src/index';
+import {
+  KinetikProvider,
+  useCheckoutSession,
+  useOperatorEvents,
+  useProduct,
+  useQuote,
+  useTenantEvents,
+} from '../src/index';
 
 afterEach(() => {
   cleanup();
@@ -170,6 +179,7 @@ async function createTestEnv() {
   const users: Record<string, KinetikAuthContext> = {
     cust: { userId: 'u_cust', role: 'customer', tenantId: TENANT_ID },
     op: { userId: 'u_op', role: 'operator', tenantId: TENANT_ID },
+    admin: { userId: 'u_admin', role: 'admin', tenantId: TENANT_ID },
   };
 
   const server = createKinetikServer({
@@ -203,6 +213,12 @@ async function createTestEnv() {
     getAuthToken: () => 'op',
     fetch: serverFetch,
   });
+  const adminClient = createKinetikClient({
+    baseUrl: 'http://kinetik.local',
+    tenantId: TENANT_ID,
+    getAuthToken: () => 'admin',
+    fetch: serverFetch,
+  });
   const anonymousClient = createKinetikClient({
     baseUrl: 'http://kinetik.local',
     tenantId: TENANT_ID,
@@ -215,7 +231,15 @@ async function createTestEnv() {
     </KinetikProvider>
   );
 
-  return { anonymousClient, customerClient, operatorClient, payments, storage, wrapper };
+  return {
+    adminClient,
+    anonymousClient,
+    customerClient,
+    operatorClient,
+    payments,
+    storage,
+    wrapper,
+  };
 }
 
 describe('@maetek/kinetik-react hooks', () => {
@@ -393,6 +417,7 @@ describe('@maetek/kinetik-react hooks', () => {
     const { quote } = await customerClient.createQuote({
       productSlug: 'metroride-standard',
       inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4.2 },
       environment: { geofences: { downtown: GEOFENCE } },
     });
     const { session } = await customerClient.createSession({ quoteId: quote.id });
@@ -445,6 +470,12 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(streamResult.current.latestTelemetry?.type).toBe('session.telemetry');
     });
     expect(streamResult.current.isLoading).toBe(true);
+    expect(streamResult.current.quoteSummary).toMatchObject({
+      id: quote.id,
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4.2 },
+    });
     expect(streamResult.current.latestTelemetry?.data).toMatchObject({
       coordinates: PICKUP,
       heading: 135,
@@ -460,6 +491,7 @@ describe('@maetek/kinetik-react hooks', () => {
       destination: DROPOFF,
       vehicleTier: 'standard',
     });
+    expect(streamResult.current.quoteSummary?.metrics).toEqual({ distanceMiles: 4.2 });
   });
 
   it('reloads step, transitions, and pendingPayment when reconnect snapshot has a newer state or revision', async () => {
@@ -658,5 +690,151 @@ describe('@maetek/kinetik-react hooks', () => {
     expect(result.current.connectionState).toBe('open');
     expect(result.current.error).toBeInstanceOf(KinetikClientError);
     expect((result.current.error as KinetikClientError).code).toBe('PAYMENT_FAILED');
+  });
+
+  it('streams operator events with useOperatorEvents and stays connected across inline array/callback re-renders', async () => {
+    const { customerClient, operatorClient } = await createTestEnv();
+    const subscribeSpy = vi.spyOn(operatorClient, 'subscribeOperatorEvents');
+    const opWrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={operatorClient} tenantId={TENANT_ID}>
+        {children}
+      </KinetikProvider>
+    );
+
+    const seenEvents: KinetikStreamEvent[] = [];
+    const { result, rerender, unmount } = renderHook(
+      ({ tick }: { tick: number }) =>
+        useOperatorEvents({
+          types: ['session.created', 'session.transitioned'],
+          onEvent: (event) => {
+            void tick;
+            seenEvents.push(event);
+          },
+          onError: () => {},
+        }),
+      { initialProps: { tick: 0 }, wrapper: opWrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.connectionState).toBe('open');
+      expect(result.current.latestEvent?.type).toBe('tenant.snapshot');
+    });
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+    // Inline types array and inline callbacks on re-render must NOT tear down or reconnect SSE
+    rerender({ tick: 1 });
+    rerender({ tick: 2 });
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    await customerClient.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+
+    await waitFor(() => {
+      expect(
+        seenEvents.some((e) => e.type === 'session.transitioned' && e.sessionId === session.id),
+      ).toBe(true);
+    });
+    expect(result.current.latestEvent?.sessionId).toBe(session.id);
+
+    unmount();
+    const subResult = subscribeSpy.mock.results[0]?.value as { close: () => void } | undefined;
+    expect(subResult).toBeDefined();
+  });
+
+  it('supports useTenantEvents, enabled toggle, reconnect(), error recovery, and unmount cleanup', async () => {
+    const { adminClient } = await createTestEnv();
+    const closeFns: Array<ReturnType<typeof vi.fn>> = [];
+    const handlersList: StreamTenantEventsOptions[] = [];
+
+    const subscribeSpy = vi
+      .spyOn(adminClient, 'subscribeTenantEvents')
+      .mockImplementation((opts) => {
+        handlersList.push(opts);
+        const close = vi.fn();
+        closeFns.push(close);
+        return { close, done: Promise.resolve() };
+      });
+
+    const adminWrapper = ({ children }: { children: ReactNode }) => (
+      <KinetikProvider client={adminClient} tenantId={TENANT_ID}>
+        {children}
+      </KinetikProvider>
+    );
+
+    const onEventCalls: KinetikStreamEvent[] = [];
+    const onErrorCalls: Error[] = [];
+
+    const { result, rerender, unmount } = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        useTenantEvents({
+          enabled,
+          types: ['session.created', 'session.unavailable'],
+          onEvent: (event) => onEventCalls.push(event),
+          onError: (err) => onErrorCalls.push(err),
+        }),
+      { initialProps: { enabled: false }, wrapper: adminWrapper },
+    );
+
+    expect(result.current.connectionState).toBe('closed');
+    expect(subscribeSpy).not.toHaveBeenCalled();
+
+    // Enable -> opens subscription
+    rerender({ enabled: true });
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(handlersList[0]?.types).toEqual(['session.created', 'session.unavailable']);
+
+    act(() => {
+      handlersList[0]?.onStateChange?.('open');
+      handlersList[0]?.onEvent({
+        id: 'evt_t1',
+        type: 'session.created',
+        tenantId: TENANT_ID,
+        sessionId: 'sess_1',
+        timestamp: '2026-12-22T08:00:01Z',
+        data: {},
+      });
+    });
+
+    expect(result.current.connectionState).toBe('open');
+    expect(result.current.latestEvent?.id).toBe('evt_t1');
+    expect(onEventCalls).toHaveLength(1);
+
+    // Stream error propagates and clears on recovery to open
+    act(() => {
+      handlersList[0]?.onError?.(new Error('Network blip'));
+    });
+    expect(result.current.error?.message).toBe('Network blip');
+    expect(onErrorCalls.map((e) => e.message)).toEqual(['Network blip']);
+
+    act(() => {
+      handlersList[0]?.onStateChange?.('open');
+    });
+    expect(result.current.error).toBeNull();
+
+    // Manual reconnect() closes old subscription and starts a new one
+    act(() => {
+      result.current.reconnect();
+    });
+    expect(closeFns[0]).toHaveBeenCalledTimes(1);
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+
+    // Disabling closes active subscription and resets connectionState to closed
+    rerender({ enabled: false });
+    expect(closeFns[1]).toHaveBeenCalledTimes(1);
+    expect(result.current.connectionState).toBe('closed');
+
+    // Re-enable and unmount -> cleans up on unmount
+    rerender({ enabled: true });
+    expect(subscribeSpy).toHaveBeenCalledTimes(3);
+    unmount();
+    expect(closeFns[2]).toHaveBeenCalledTimes(1);
   });
 });

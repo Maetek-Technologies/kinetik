@@ -87,17 +87,6 @@ function formatSnippetModule(snippet: ExtractedDocSnippet): { body: string; line
 
 function buildExternalModuleDeclarations(): string {
   return `
-declare module 'ioredis' {
-  export default class Redis {
-    constructor(url: string);
-    publish(channel: string, message: string): Promise<number>;
-    subscribe(channel: string): Promise<unknown>;
-    unsubscribe(channel: string): Promise<unknown>;
-    on(event: 'message', listener: (channel: string, message: string) => void): this;
-    duplicate(): Redis;
-  }
-}
-
 declare module '@stripe/stripe-js' {
   export interface StripeNextActionError {
     message: string;
@@ -232,7 +221,7 @@ function typecheckSnippets(
         '@hono/node-server': [
           path.join(
             repoRoot,
-            'examples/rideshare-reference/node_modules/@hono/node-server/dist/index.d.ts',
+            'examples/rideshare-reference/node_modules/@hono/node-server/dist/index.d.mts',
           ),
         ],
         'drizzle-orm/node-postgres': [
@@ -240,6 +229,9 @@ function typecheckSnippets(
             repoRoot,
             'packages/adapter-postgres/node_modules/drizzle-orm/node-postgres/index.d.ts',
           ),
+        ],
+        ioredis: [
+          path.join(repoRoot, 'packages/eventbus-redis/node_modules/ioredis/built/index.d.ts'),
         ],
         react: [path.join(repoRoot, 'packages/ui/node_modules/@types/react/index.d.ts')],
         'react/jsx-runtime': [

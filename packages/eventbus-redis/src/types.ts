@@ -7,12 +7,7 @@ export interface RedisPublisherLike {
   /** Optional Redis Streams command used to persist tenant events for `Last-Event-ID` replay. */
   xadd?(key: string, ...args: Array<string | number>): Promise<string | null | unknown>;
   /** Optional Redis Streams command used to replay tenant events after `Last-Event-ID`. */
-  xrange?(
-    key: string,
-    start: string,
-    end: string,
-    ...args: Array<string | number>
-  ): Promise<RedisStreamEntry[]>;
+  xrange?(key: string, start: string, end: string): Promise<RedisStreamEntry[]>;
   quit?(): Promise<unknown>;
   disconnect?(): void;
 }

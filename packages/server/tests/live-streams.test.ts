@@ -10,7 +10,7 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
 
 interface ParsedFrame {
@@ -78,6 +78,26 @@ async function openStreamReader(response: Response) {
       return parseSseFrames(buffer);
     },
     getFrames(): ParsedFrame[] {
+      return parseSseFrames(buffer);
+    },
+    async waitForClose(timeoutMs = 1500): Promise<ParsedFrame[]> {
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for SSE stream to close; received: ${buffer}`);
+        }
+        const chunk = await Promise.race([
+          reader?.read(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('SSE close timeout')), remaining),
+          ),
+        ]);
+        if (!chunk || chunk.done) {
+          break;
+        }
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
       return parseSseFrames(buffer);
     },
     async close() {
@@ -747,6 +767,153 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     expect(fbSnap?.data.data.truncated).toBe(true);
   });
 
+  it('includes quoteSummary with metrics in tenant.snapshot and session.snapshot and batch-hydrates legacy sessions', async () => {
+    const { server, storage, tenantId, reqJson } = await createLiveStreamFixture({
+      allowClientPricingContext: true,
+    });
+
+    const makeQuotedSession = async (distanceMiles: number, pickupLabel: string) => {
+      const qRes = await reqJson<{ data: { quote: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/quotes',
+        {
+          productSlug: 'ride',
+          inputs: { pickupLabel },
+          metrics: { distanceMiles },
+        },
+      );
+      expect(qRes.status).toBe(201);
+      const quoteId = qRes.body.data.quote.id;
+      const sRes = await reqJson<{ data: { session: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/checkout/sessions',
+        { quoteId },
+      );
+      expect(sRes.status).toBe(201);
+      const sessionId = sRes.body.data.session.id;
+      const reqRes = await reqJson(
+        'Bearer rider1',
+        'POST',
+        `/v1/checkout/sessions/${sessionId}/events`,
+        { event: 'REQUEST_RIDE', payload: { paymentMethodId: 'pm_1' } },
+      );
+      expect(reqRes.status).toBe(200);
+      return { sessionId, quoteId };
+    };
+
+    const fresh = await makeQuotedSession(4.5, 'Airport');
+    const legacy = await makeQuotedSession(7.2, 'Harbor');
+
+    // Strip persisted quoteSummary from the legacy session to simulate pre-quoteSummary records.
+    const storedLegacy = await storage.getSessionById(tenantId, legacy.sessionId);
+    expect(storedLegacy).not.toBeNull();
+    if (storedLegacy) {
+      const { quoteSummary: _omitted, ...withoutQuoteSummary } = storedLegacy;
+      await storage.saveSession(tenantId, withoutQuoteSummary);
+    }
+
+    const batchSpy = vi.spyOn(storage, 'getQuotesByIds');
+    const singleSpy = vi.spyOn(storage, 'getQuoteById');
+
+    // 1. Admin tenant.snapshot includes quoteSummary.metrics and batch-hydrates legacy session
+    const adminCtrl = new AbortController();
+    const adminRes = await server.fetch(
+      new Request('http://localhost/v1/admin/events/stream', {
+        headers: { Authorization: 'Bearer admin' },
+        signal: adminCtrl.signal,
+      }),
+    );
+    const adminReader = await openStreamReader(adminRes);
+    const [adminSnap] = await adminReader.readUntil(1);
+    adminCtrl.abort();
+    await adminReader.close();
+
+    expect(adminSnap?.event).toBe('tenant.snapshot');
+    const adminSessions = adminSnap?.data.data.sessions as Array<Record<string, unknown>>;
+    const adminById = new Map(adminSessions.map((s) => [s.id as string, s]));
+    expect(adminById.get(fresh.sessionId)?.quoteSummary).toEqual({
+      id: fresh.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Airport' },
+      metrics: { distanceMiles: 4.5 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(adminById.get(legacy.sessionId)?.quoteSummary).toEqual({
+      id: legacy.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Harbor' },
+      metrics: { distanceMiles: 7.2 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(batchSpy).toHaveBeenCalledWith(tenantId, [legacy.quoteId]);
+    expect(singleSpy).not.toHaveBeenCalled();
+
+    // 2. Operator tenant.snapshot also batch-hydrates legacy quoteSummary.metrics
+    batchSpy.mockClear();
+    const opCtrl = new AbortController();
+    const opRes = await server.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverA' },
+        signal: opCtrl.signal,
+      }),
+    );
+    const opReader = await openStreamReader(opRes);
+    const [opSnap] = await opReader.readUntil(1);
+    opCtrl.abort();
+    await opReader.close();
+
+    expect(opSnap?.event).toBe('tenant.snapshot');
+    const opSessions = opSnap?.data.data.sessions as Array<Record<string, unknown>>;
+    const opById = new Map(opSessions.map((s) => [s.id as string, s]));
+    expect(opById.get(legacy.sessionId)?.quoteSummary).toEqual({
+      id: legacy.quoteId,
+      productSlug: 'ride',
+      inputs: { pickupLabel: 'Harbor' },
+      metrics: { distanceMiles: 7.2 },
+      subtotalMinor: 2000,
+      totalMinor: 2000,
+      currency: 'USD',
+    });
+    expect(batchSpy).toHaveBeenCalledWith(tenantId, [legacy.quoteId]);
+
+    // 3. Session stream snapshot hydrates legacy session.quoteSummary for both customer and operator
+    for (const bearer of ['Bearer rider1', 'Bearer driverA']) {
+      const sessCtrl = new AbortController();
+      const sessRes = await server.fetch(
+        new Request(`http://localhost/v1/checkout/sessions/${legacy.sessionId}/stream`, {
+          headers: { Authorization: bearer },
+          signal: sessCtrl.signal,
+        }),
+      );
+      const sessReader = await openStreamReader(sessRes);
+      const [sessSnap] = await sessReader.readUntil(1);
+      sessCtrl.abort();
+      await sessReader.close();
+
+      expect(sessSnap?.event).toBe('session.snapshot');
+      const snapSession = sessSnap?.data.data.session as Record<string, unknown>;
+      expect(snapSession.quoteSummary).toEqual({
+        id: legacy.quoteId,
+        productSlug: 'ride',
+        inputs: { pickupLabel: 'Harbor' },
+        metrics: { distanceMiles: 7.2 },
+        subtotalMinor: 2000,
+        totalMinor: 2000,
+        currency: 'USD',
+      });
+    }
+
+    batchSpy.mockRestore();
+    singleSpy.mockRestore();
+  });
+
   it('serializes async operator auth checks and stops processing queued events after disconnect', async () => {
     let authCalls = 0;
     let releaseFirstAuth = (): void => {};
@@ -825,5 +992,745 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
 
     // None of the 3 queued events may trigger authorizeSession after disconnect
     expect(authCalls).toBe(1);
+  });
+
+  it('revokes open session SSE and emits redacted session.unavailable on reassignment without leaking rival events or telemetry', async () => {
+    const baseStorage = new MemoryStorageAdapter();
+    const baseBus = new MemoryEventBusAdapter();
+    const tenantId = 'tnt_live';
+
+    let armSseFetchDelay = false;
+    let delayedSessionId: string | null = null;
+    let releaseDelayedFetch = (): void => {};
+    const delayedFetchGate = new Promise<void>((resolve) => {
+      releaseDelayedFetch = resolve;
+    });
+    let delayedFetchStartedResolve = (): void => {};
+    const delayedFetchStarted = new Promise<void>((resolve) => {
+      delayedFetchStartedResolve = resolve;
+    });
+
+    const storage: typeof baseStorage = Object.create(baseStorage);
+    storage.getSessionById = async (t, sessionId) => {
+      if (delayedSessionId !== null && sessionId === delayedSessionId) {
+        delayedFetchStartedResolve();
+        await delayedFetchGate;
+      }
+      return baseStorage.getSessionById(t, sessionId);
+    };
+
+    const eventBus: EventBusAdapter = {
+      publish: async (event) => {
+        if (armSseFetchDelay && event.type === 'session.transitioned') {
+          armSseFetchDelay = false;
+          delayedSessionId = event.sessionId;
+        }
+        await baseBus.publish(event);
+      },
+      subscribe: (t, s, h) => baseBus.subscribe(t, s, h),
+      subscribeTenant: (t, h) => baseBus.subscribeTenant(t, h),
+      listTenantEventsAfter: (t, id, opts) => baseBus.listTenantEventsAfter(t, id, opts),
+    };
+
+    await storage.saveRuleSet(
+      tenantId,
+      validateRuleSet({
+        id: 'rs_ride',
+        tenantId,
+        name: 'Ride Pricing',
+        version: 1,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'base',
+            name: 'Base',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions: {},
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 2000 }],
+          },
+        ],
+      }),
+    );
+    await storage.saveProduct(
+      tenantId,
+      validateProduct({
+        id: 'prod_ride',
+        tenantId,
+        slug: 'ride',
+        name: 'Ride',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_ride',
+        defaultWorkflowId: 'wf_ride',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: { deliveryMethod: 'download' },
+      }),
+    );
+    await storage.saveWorkflow(
+      tenantId,
+      validateWorkflow({
+        id: 'wf_ride',
+        tenantId,
+        name: 'Ride Workflow Reassign',
+        version: 1,
+        initialState: 'Quote',
+        states: {
+          Quote: {
+            id: 'Quote',
+            label: 'Quote',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'REQUEST_RIDE',
+                target: 'OfferOpen',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          OfferOpen: {
+            id: 'OfferOpen',
+            label: 'Offer Open',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'CLAIM',
+                target: 'Assigned',
+                allowedActors: ['operator', 'admin', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+              {
+                event: 'RECLAIM',
+                target: 'OfferOpen',
+                allowedActors: ['operator', 'admin', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR', params: { allowReassign: true } }],
+              },
+            ],
+          },
+          Assigned: {
+            id: 'Assigned',
+            label: 'Assigned',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'REASSIGN',
+                target: 'Assigned',
+                allowedActors: ['admin', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR', params: { allowReassign: true } }],
+              },
+              {
+                event: 'UNASSIGN_AND_REASSIGN',
+                target: 'Assigned',
+                allowedActors: ['admin', 'system'],
+                effects: [{ type: 'UNASSIGN_OPERATOR' }, { type: 'ASSIGN_OPERATOR' }],
+              },
+              {
+                event: 'COMPLETE',
+                target: 'Done',
+                allowedActors: ['operator', 'admin', 'system'],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      }),
+    );
+
+    const tokens: Record<string, KinetikAuthContext> = {
+      'Bearer admin': { userId: 'u_admin', role: 'admin', tenantId },
+      'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId },
+      'Bearer driverA': { userId: 'drv_A', role: 'operator', tenantId },
+      'Bearer driverB': { userId: 'drv_B', role: 'operator', tenantId },
+      'Bearer driverC': { userId: 'drv_C', role: 'operator', tenantId },
+    };
+    let seq = 0;
+    const appServer = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus,
+      sseKeepAliveMs: 0,
+      now: () => '2026-12-25T16:00:00Z',
+      generateId: (prefix) => `${prefix}_${++seq}`,
+      auth: {
+        verifyRequest: (req) => tokens[req.headers.get('Authorization') ?? ''] ?? null,
+      },
+    });
+    const callJson = async <T>(bearer: string, method: string, path: string, body?: unknown) => {
+      const res = await appServer.app.request(path, {
+        method,
+        headers: {
+          Authorization: bearer,
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, body: (await res.json()) as T };
+    };
+    const makeSess = async () => {
+      const qRes = await callJson<{ data: { quote: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/quotes',
+        { productSlug: 'ride' },
+      );
+      const sRes = await callJson<{ data: { session: { id: string } } }>(
+        'Bearer rider1',
+        'POST',
+        '/v1/checkout/sessions',
+        { quoteId: qRes.body.data.quote.id },
+      );
+      const sessId = sRes.body.data.session.id;
+      expect(
+        (
+          await callJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+            event: 'REQUEST_RIDE',
+            payload: { paymentMethodId: 'pm_1' },
+          })
+        ).status,
+      ).toBe(200);
+      return sessId;
+    };
+
+    // Case 1: ASSIGN_OPERATOR (allowReassign) in Assigned, with rival telemetry racing behind transition
+    const reassignSess = await makeSess();
+    expect(
+      (
+        await callJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${reassignSess}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+
+    // Case 2: [UNASSIGN_OPERATOR, ASSIGN_OPERATOR] in Assigned
+    const unassignReassignSess = await makeSess();
+    expect(
+      (
+        await callJson(
+          'Bearer driverA',
+          'POST',
+          `/v1/checkout/sessions/${unassignReassignSess}/events`,
+          { event: 'CLAIM' },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Case 3: Reassign an already-assigned session in a claimable state (OfferOpen via RECLAIM)
+    const offerReassignSess = await makeSess();
+    expect(
+      (
+        await callJson(
+          'Bearer admin',
+          'POST',
+          `/v1/checkout/sessions/${offerReassignSess}/events`,
+          { event: 'RECLAIM', payload: { operatorId: 'drv_A' } },
+        )
+      ).status,
+    ).toBe(200);
+
+    const opCtrlA = new AbortController();
+    const opCtrlC = new AbortController();
+    const opResA = await appServer.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverA' },
+        signal: opCtrlA.signal,
+      }),
+    );
+    const opResC = await appServer.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: { Authorization: 'Bearer driverC' },
+        signal: opCtrlC.signal,
+      }),
+    );
+    const opReaderA = await openStreamReader(opResA);
+    const opReaderC = await openStreamReader(opResC);
+    const [opSnapA] = await opReaderA.readUntil(1);
+    const [opSnapC] = await opReaderC.readUntil(1);
+    expect(opSnapA?.event).toBe('tenant.snapshot');
+    expect(opSnapC?.event).toBe('tenant.snapshot');
+
+    const sessResA1 = await appServer.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${reassignSess}/stream`, {
+        headers: { Authorization: 'Bearer driverA' },
+      }),
+    );
+    const sessReaderA1 = await openStreamReader(sessResA1);
+    const [sessSnapA1] = await sessReaderA1.readUntil(1);
+    expect(sessSnapA1?.event).toBe('session.snapshot');
+
+    const sessResA2 = await appServer.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${unassignReassignSess}/stream`, {
+        headers: { Authorization: 'Bearer driverA' },
+      }),
+    );
+    const sessReaderA2 = await openStreamReader(sessResA2);
+    const [sessSnapA2] = await sessReaderA2.readUntil(1);
+    expect(sessSnapA2?.event).toBe('session.snapshot');
+
+    const anchorEventId = baseBus.getPublishedEvents(tenantId).at(-1)?.id ?? '';
+    expect(anchorEventId.length).toBeGreaterThan(0);
+
+    // Arm delay so the SSE auth re-check for session.transitioned pauses while driverB telemetry queues right behind it
+    armSseFetchDelay = true;
+    const reassignPromise = callJson(
+      'Bearer admin',
+      'POST',
+      `/v1/checkout/sessions/${reassignSess}/events`,
+      { event: 'REASSIGN', payload: { operatorId: 'drv_B' } },
+    );
+    await delayedFetchStarted;
+    // Queue driverB telemetry BEFORE releasing the revoking transition's auth check
+    await baseBus.publish({
+      id: 'evt_rival_tel_race',
+      type: 'session.telemetry',
+      tenantId,
+      sessionId: reassignSess,
+      timestamp: '2026-12-25T16:00:01Z',
+      data: { actorId: 'drv_B', coordinates: { lat: 37.78, lng: -122.4 }, speedKmh: 55 },
+    });
+    delayedSessionId = null;
+    releaseDelayedFetch();
+    expect((await reassignPromise).status).toBe(200);
+    expect(
+      (
+        await callJson('Bearer driverB', 'POST', `/v1/checkout/sessions/${reassignSess}/events`, {
+          event: 'COMPLETE',
+        })
+      ).status,
+    ).toBe(200);
+
+    // Trigger [UNASSIGN_OPERATOR, ASSIGN_OPERATOR]
+    expect(
+      (
+        await callJson(
+          'Bearer admin',
+          'POST',
+          `/v1/checkout/sessions/${unassignReassignSess}/events`,
+          { event: 'UNASSIGN_AND_REASSIGN', payload: { operatorId: 'drv_B' } },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await callJson(
+          'Bearer driverB',
+          'POST',
+          `/v1/checkout/sessions/${unassignReassignSess}/telemetry`,
+          { coordinates: { lat: 37.79, lng: -122.41 }, speedKmh: 33 },
+        )
+      ).status,
+    ).toBe(202);
+
+    // Reassign OfferOpen session from drv_A to drv_B -> drv_A gets unavailable, unrelated drv_C gets nothing
+    expect(
+      (
+        await callJson(
+          'Bearer admin',
+          'POST',
+          `/v1/checkout/sessions/${offerReassignSess}/events`,
+          { event: 'RECLAIM', payload: { operatorId: 'drv_B' } },
+        )
+      ).status,
+    ).toBe(200);
+
+    const closedFramesA1 = await sessReaderA1.waitForClose();
+    const closedFramesA2 = await sessReaderA2.waitForClose();
+    const opFramesA = await opReaderA.readUntil(4);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(opReaderA.getFrames()).toHaveLength(4);
+    expect(opReaderC.getFrames()).toHaveLength(1);
+
+    opCtrlA.abort();
+    opCtrlC.abort();
+    await Promise.all([opReaderA.close(), opReaderC.close()]);
+
+    // Open session streams received ONLY initial snapshot + single redacted session.unavailable before closing
+    expect(closedFramesA1.map((f) => f.event)).toEqual(['session.snapshot', 'session.unavailable']);
+    expect(closedFramesA1[1]?.data.data).toEqual({
+      sessionId: reassignSess,
+      fromState: 'Assigned',
+      toState: 'Assigned',
+    });
+    expect(JSON.stringify(closedFramesA1)).not.toContain('drv_B');
+    expect(JSON.stringify(closedFramesA1)).not.toContain('evt_rival_tel_race');
+
+    expect(closedFramesA2.map((f) => f.event)).toEqual(['session.snapshot', 'session.unavailable']);
+    expect(closedFramesA2[1]?.data.data).toEqual({
+      sessionId: unassignReassignSess,
+      fromState: 'Assigned',
+      toState: 'Assigned',
+    });
+    expect(JSON.stringify(closedFramesA2)).not.toContain('drv_B');
+
+    // Operator feed for replaced driverA received redacted session.unavailable for all 3 reassignments
+    const unavailA = opFramesA.filter((f) => f.event === 'session.unavailable');
+    expect(unavailA).toHaveLength(3);
+    expect(unavailA.map((f) => f.data.data)).toEqual([
+      { sessionId: reassignSess, fromState: 'Assigned', toState: 'Assigned' },
+      { sessionId: unassignReassignSess, fromState: 'Assigned', toState: 'Assigned' },
+      { sessionId: offerReassignSess, fromState: 'OfferOpen', toState: 'OfferOpen' },
+    ]);
+    expect(JSON.stringify(opFramesA)).not.toContain('drv_B');
+
+    // Last-Event-ID replay delivers redacted session.unavailable to replaced driverA
+    const replayCtrlA = new AbortController();
+    const replayResA = await appServer.fetch(
+      new Request('http://localhost/v1/operator/events/stream', {
+        headers: {
+          Authorization: 'Bearer driverA',
+          'Last-Event-ID': anchorEventId,
+        },
+        signal: replayCtrlA.signal,
+      }),
+    );
+    const replayReaderA = await openStreamReader(replayResA);
+    const replayFramesA = await replayReaderA.readUntil(3);
+    replayCtrlA.abort();
+    await replayReaderA.close();
+    expect(replayFramesA.map((f) => f.event)).toEqual([
+      'session.unavailable',
+      'session.unavailable',
+      'session.unavailable',
+    ]);
+    expect(replayFramesA.map((f) => f.data.data)).toEqual([
+      { sessionId: reassignSess, fromState: 'Assigned', toState: 'Assigned' },
+      { sessionId: unassignReassignSess, fromState: 'Assigned', toState: 'Assigned' },
+      { sessionId: offerReassignSess, fromState: 'OfferOpen', toState: 'OfferOpen' },
+    ]);
+    expect(JSON.stringify(replayFramesA)).not.toContain('drv_B');
+  });
+
+  it('closes an unassigned operator session SSE stream on rival claim with zero rival telemetry leaked', async () => {
+    const { server, reqJson, createSessionFor } = await createLiveStreamFixture();
+    const sessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const streamResB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${sessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    expect(streamResB.status).toBe(200);
+    const readerB = await openStreamReader(streamResB);
+    const [snapB] = await readerB.readUntil(1);
+    expect(snapB?.event).toBe('session.snapshot');
+
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessId}/telemetry`, {
+          coordinates: { lat: 37.77, lng: -122.41 },
+          speedKmh: 48,
+        })
+      ).status,
+    ).toBe(202);
+
+    const framesB = await readerB.waitForClose();
+    expect(framesB.map((f) => f.event)).toEqual(['session.snapshot', 'session.unavailable']);
+    expect(framesB[1]?.data.data).toEqual({
+      sessionId: sessId,
+      fromState: 'OfferOpen',
+      toState: 'Assigned',
+    });
+    expect(JSON.stringify(framesB)).not.toContain('drv_A');
+  });
+
+  it('supports authorizeSession for session.unavailable allow/deny, dynamic revocation, and fail-closed errors', async () => {
+    let mode: 'allow' | 'deny' | 'throw' = 'allow';
+    const seenPreViews: Array<{
+      currentState: string;
+      status: string;
+      operatorId: string | undefined;
+      contextOperatorId: unknown;
+    }> = [];
+
+    const { server, storage, tenantId, reqJson, createSessionFor } = await createLiveStreamFixture({
+      authorizeSession: ({ auth, session, action }) => {
+        if (action === 'stream' && auth.userId === 'drv_B') {
+          seenPreViews.push({
+            currentState: session.currentState,
+            status: session.status,
+            operatorId: session.operatorId,
+            contextOperatorId: session.context.operatorId,
+          });
+          if (mode === 'throw') {
+            throw new Error('authz backend down');
+          }
+          return mode === 'allow';
+        }
+        return true;
+      },
+    });
+
+    // Helper: create an open offer session and claim with driverA while driverB watches
+    const runOpenOffer = async () => {
+      const sessId = await createSessionFor('Bearer rider1');
+      expect(
+        (
+          await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+            event: 'REQUEST_RIDE',
+            payload: { paymentMethodId: 'pm_1' },
+          })
+        ).status,
+      ).toBe(200);
+      const resB = await server.fetch(
+        new Request(`http://localhost/v1/checkout/sessions/${sessId}/stream`, {
+          headers: { Authorization: 'Bearer driverB' },
+        }),
+      );
+      expect(resB.status).toBe(200);
+      const readerB = await openStreamReader(resB);
+      expect((await readerB.readUntil(1))[0]?.event).toBe('session.snapshot');
+      expect(
+        (
+          await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessId}/events`, {
+            event: 'CLAIM',
+          })
+        ).status,
+      ).toBe(200);
+      return { sessId, frames: await readerB.waitForClose() };
+    };
+
+    // 1. authorizeSession returns true -> allows redacted session.unavailable with reconstructed pre-transition view
+    mode = 'allow';
+    const allowResult = await runOpenOffer();
+    expect(allowResult.frames.map((f) => f.event)).toEqual([
+      'session.snapshot',
+      'session.unavailable',
+    ]);
+    expect(allowResult.frames[1]?.data.data).toEqual({
+      sessionId: allowResult.sessId,
+      fromState: 'OfferOpen',
+      toState: 'Assigned',
+    });
+    expect(seenPreViews.at(-1)).toEqual({
+      currentState: 'OfferOpen',
+      status: 'active',
+      operatorId: undefined,
+      contextOperatorId: undefined,
+    });
+
+    // 2. authorizeSession denies pre-transition view (allow initial connect, deny on post-claim check) -> suppresses session.unavailable and closes
+    const denySessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${denySessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    const denyResB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${denySessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    const denyReaderB = await openStreamReader(denyResB);
+    expect((await denyReaderB.readUntil(1))[0]?.event).toBe('session.snapshot');
+    mode = 'deny';
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${denySessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    const denyFramesB = await denyReaderB.waitForClose();
+    expect(denyFramesB.map((f) => f.event)).toEqual(['session.snapshot']);
+
+    // 3. Dynamic revocation on an already-open assigned session stream closes without leaking subsequent events
+    mode = 'allow';
+    const assignedSessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${assignedSessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer driverB', 'POST', `/v1/checkout/sessions/${assignedSessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    const liveResB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${assignedSessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    const liveReaderB = await openStreamReader(liveResB);
+    expect((await liveReaderB.readUntil(1))[0]?.event).toBe('session.snapshot');
+
+    mode = 'deny';
+    // Inject an event for assignedSessId -> dynamic re-check fails and closes stream without emitting telemetry
+    const stored = await storage.getSessionById(tenantId, assignedSessId);
+    expect(stored).not.toBeNull();
+    await reqJson('Bearer driverB', 'POST', `/v1/checkout/sessions/${assignedSessId}/telemetry`, {
+      coordinates: { lat: 37.77, lng: -122.41 },
+    });
+    const revokedFrames = await liveReaderB.waitForClose();
+    expect(revokedFrames.map((f) => f.event)).toEqual(['session.snapshot']);
+
+    // 4. authorizeSession throwing fails closed (suppresses session.unavailable and closes stream)
+    mode = 'allow';
+    const throwSessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${throwSessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    const throwResB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${throwSessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    const throwReaderB = await openStreamReader(throwResB);
+    expect((await throwReaderB.readUntil(1))[0]?.event).toBe('session.snapshot');
+    mode = 'throw';
+    expect(
+      (
+        await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${throwSessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    const throwFramesB = await throwReaderB.waitForClose();
+    expect(throwFramesB.map((f) => f.event)).toEqual(['session.snapshot']);
+
+    // 5. Reassignment pre-transition view restores previousOperatorId and rejects non-existent own property on open offers
+    await storage.saveWorkflow(
+      tenantId,
+      validateWorkflow({
+        id: 'wf_ride',
+        tenantId,
+        name: 'Ride Workflow v2',
+        version: 2,
+        initialState: 'Quote',
+        states: {
+          Quote: {
+            id: 'Quote',
+            label: 'Quote',
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              {
+                event: 'REQUEST_RIDE',
+                target: 'OfferOpen',
+                allowedActors: ['customer'],
+                effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+              },
+            ],
+          },
+          OfferOpen: {
+            id: 'OfferOpen',
+            label: 'Offer Open',
+            uiStepSchema: { stepType: 'awaiting_assignment' },
+            transitions: [
+              {
+                event: 'CLAIM',
+                target: 'Assigned',
+                allowedActors: ['operator', 'admin', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR' }],
+              },
+            ],
+          },
+          Assigned: {
+            id: 'Assigned',
+            label: 'Assigned',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'REASSIGN',
+                target: 'Cancelled',
+                allowedActors: ['admin', 'system'],
+                effects: [{ type: 'ASSIGN_OPERATOR', params: { allowReassign: true } }],
+              },
+            ],
+          },
+          Cancelled: {
+            id: 'Cancelled',
+            label: 'Cancelled',
+            terminal: true,
+            uiStepSchema: { stepType: 'cancelled' },
+          },
+        },
+      }),
+    );
+    mode = 'allow';
+    const reassignSessId = await createSessionFor('Bearer rider1');
+    expect(
+      (
+        await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${reassignSessId}/events`, {
+          event: 'REQUEST_RIDE',
+          payload: { paymentMethodId: 'pm_1' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await reqJson('Bearer driverB', 'POST', `/v1/checkout/sessions/${reassignSessId}/events`, {
+          event: 'CLAIM',
+        })
+      ).status,
+    ).toBe(200);
+    const reassignResB = await server.fetch(
+      new Request(`http://localhost/v1/checkout/sessions/${reassignSessId}/stream`, {
+        headers: { Authorization: 'Bearer driverB' },
+      }),
+    );
+    const reassignReaderB = await openStreamReader(reassignResB);
+    expect((await reassignReaderB.readUntil(1))[0]?.event).toBe('session.snapshot');
+    seenPreViews.length = 0;
+    expect(
+      (
+        await reqJson('Bearer admin', 'POST', `/v1/checkout/sessions/${reassignSessId}/events`, {
+          event: 'REASSIGN',
+          payload: { operatorId: 'drv_A' },
+        })
+      ).status,
+    ).toBe(200);
+    const reassignFramesB = await reassignReaderB.waitForClose();
+    expect(reassignFramesB.map((f) => f.event)).toEqual([
+      'session.snapshot',
+      'session.unavailable',
+    ]);
+    expect(reassignFramesB[1]?.data.data).toEqual({
+      sessionId: reassignSessId,
+      fromState: 'Assigned',
+      toState: 'Cancelled',
+    });
+    expect(seenPreViews.at(-1)).toEqual({
+      currentState: 'Assigned',
+      status: 'active',
+      operatorId: 'drv_B',
+      contextOperatorId: 'drv_B',
+    });
   });
 });

@@ -21,6 +21,12 @@ export {
   type UseCustomerResult,
 } from './use-customer';
 export {
+  useOperatorEvents,
+  useTenantEvents,
+  type UseEventStreamOptions,
+  type UseEventStreamResult,
+} from './use-event-stream';
+export {
   useProduct,
   type UseProductOptions,
   type UseProductResult,

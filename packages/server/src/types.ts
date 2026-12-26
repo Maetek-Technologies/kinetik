@@ -194,8 +194,25 @@ export interface KinetikServerConfig {
    */
   maxActiveSessionsPerOperator?: number;
   /**
-   * Further restricts session access, e.g. to the assigned operator. Runs after the built-in check
-   * that customers own the session, and cannot widen it.
+   * Optional workflow states excluded from `maxActiveSessionsPerOperator` capacity checks.
+   * Sessions in these states do not count toward capacity, and `ASSIGN_OPERATOR` transitions
+   * targeting one of these states skip the check. Cannot be combined with
+   * `operatorCapacityIncludeStates`.
+   */
+  operatorCapacityExcludeStates?: readonly string[];
+  /**
+   * Optional allowlist of workflow states counted toward `maxActiveSessionsPerOperator` capacity
+   * checks. Only sessions in these states count, and `ASSIGN_OPERATOR` transitions targeting a
+   * state outside this list skip the check. Cannot be combined with
+   * `operatorCapacityExcludeStates`.
+   */
+  operatorCapacityIncludeStates?: readonly string[];
+  /**
+   * Further restricts session access, e.g. to the assigned operator. Runs after built-in customer
+   * ownership and `operatorSessionAccess` checks, and cannot widen them. Also re-checked on live
+   * session and operator SSE streams (failing closed on error, closing open session streams on
+   * revocation, and checked against a reconstructed pre-transition view before emitting
+   * `session.unavailable` notices).
    */
   authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
   /**
@@ -225,6 +242,19 @@ export interface KinetikServerConfig {
    * session and admin SSE streams. Pass `0` to disable. Default: `15_000`.
    */
   sseKeepAliveMs?: number;
+  /**
+   * Maximum allowed future clock skew in seconds for caller-supplied `clientTimestamp` values
+   * relative to server receipt time (`now()`). Accepts a non-negative finite number or `Infinity`.
+   * Default: `300`.
+   */
+  maxClientTimestampFutureSkewSeconds?: number;
+  /**
+   * Policy when a valid ISO-8601 `clientTimestamp` exceeds `maxClientTimestampFutureSkewSeconds`:
+   * - `'flag'` (default): preserve `clientTimestamp` and set `clientTimestampSkewed: true` on
+   *   recorded history entries and telemetry snapshots so queued offline steps are never dropped.
+   * - `'reject'`: reject the request with `400 VALIDATION_ERROR`.
+   */
+  clientTimestampFuturePolicy?: 'flag' | 'reject';
   /**
    * Optional callback invoked when a request fails with an unhandled 500 error.
    * Receives the raw error and request context before a sanitized response is sent.

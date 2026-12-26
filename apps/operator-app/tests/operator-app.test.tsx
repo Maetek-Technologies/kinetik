@@ -289,4 +289,53 @@ describe('@maetek/kinetik-operator-app', () => {
       expect(screen.getByTestId('operator-cancelled').textContent).toContain('Hold released');
     });
   });
+
+  it('refreshes Live Server dispatch queue via operator SSE stream when pollIntervalMs is 0', async () => {
+    const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T08:00:00Z' });
+    const inProcessFetch: FetchLike = async (input, init) => {
+      const { signal: _signal, ...rest } = init ?? {};
+      return kinetik.fetch(new Request(input, rest));
+    };
+    const riderClient = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.rider,
+      fetch: inProcessFetch,
+    });
+    const driverClient = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.driver,
+      fetch: inProcessFetch,
+    });
+
+    const queue = createOfflineCommandQueue('web');
+    render(<App queue={queue} initialMode="live" liveClient={driverClient} pollIntervalMs={0} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('dispatch-queue-panel').textContent).toContain(
+        'Dispatch Queue (0)',
+      );
+    });
+
+    // Rider authorizes a ride AFTER operator app mounted with polling disabled -> SSE refreshes queue
+    const { quote } = await riderClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: {
+        origin: DOWNTOWN_PICKUP,
+        destination: DOWNTOWN_DROPOFF,
+        vehicleTier: 'standard',
+        passengerCount: 2,
+      },
+    });
+    const created = await riderClient.createSession({ quoteId: quote.id });
+    await riderClient.dispatchEvent(created.session.id, {
+      event: 'AUTHORIZE_PAYMENT',
+      payload: { paymentMethodId: 'pm_sse_live' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`offer-${created.session.id}`)).toBeTruthy();
+    });
+  });
 });

@@ -44,6 +44,7 @@
     "hono": "^4.7.0"
   },
   "devDependencies": {
-    "@maetek/kinetik-adapter-memory": "workspace:*"
+    "@maetek/kinetik-adapter-memory": "workspace:*",
+    "@types/node": "^22.10.0"
   }
 }

@@ -527,6 +527,7 @@ describe('GET /v1/checkout/sessions', () => {
           finalTotalMinor: 2200,
           capturedAmountMinor: 2200,
           refundedAmountMinor: 200,
+          tipMinor: 350,
           paymentStatus: 'captured',
         },
       }),
@@ -626,7 +627,10 @@ describe('GET /v1/checkout/sessions', () => {
           byStatus: Record<string, number>;
           byState: Record<string, number>;
           byPaymentStatus: Record<string, number>;
-          byCurrency: Record<string, { capturedMinor: number; netCapturedMinor: number }>;
+          byCurrency: Record<
+            string,
+            { capturedMinor: number; tipMinor: number; netCapturedMinor: number }
+          >;
           groupBy?: string;
           groups?: Record<string, { count: number; byCurrency: Record<string, unknown> }>;
         };
@@ -638,8 +642,11 @@ describe('GET /v1/checkout/sessions', () => {
     expect(fullJson.data.report.byPaymentStatus).toEqual({ captured: 2, released: 1 });
     expect(Object.keys(fullJson.data.report.byCurrency).sort()).toEqual(['EUR', 'JPY', 'USD']);
     expect(fullJson.data.report.byCurrency.USD?.netCapturedMinor).toBe(2000);
+    expect(fullJson.data.report.byCurrency.USD?.tipMinor).toBe(350);
     expect(fullJson.data.report.byCurrency.EUR?.netCapturedMinor).toBe(1500);
+    expect(fullJson.data.report.byCurrency.EUR?.tipMinor).toBe(0);
     expect(fullJson.data.report.byCurrency.JPY?.netCapturedMinor).toBe(0);
+    expect(fullJson.data.report.byCurrency.JPY?.tipMinor).toBe(0);
     expect(fullJson.data.report.groupBy).toBe('operatorId');
     expect(fullJson.data.report.groups?.op_a?.count).toBe(1);
     expect(fullJson.data.report.groups?.unassigned?.count).toBe(1);
@@ -665,6 +672,171 @@ describe('GET /v1/checkout/sessions', () => {
     expect(filteredJson.data.report.count).toBe(2);
     expect(Object.keys(filteredJson.data.report.byCurrency).sort()).toEqual(['EUR', 'USD']);
     expect(filteredJson.data.report.groups?.prod_ride?.count).toBe(2);
+  });
+
+  it('serves GET /v1/operator/reports/sessions with strict operator scoping, back-office override, and role gating', async () => {
+    const storage = new MemoryStorageAdapter();
+    const tokens: Record<string, KinetikAuthContext> = {
+      ...authMap,
+      opA: { userId: 'op_a', role: 'operator', tenantId: TENANT },
+      opB: { userId: 'op_b', role: 'operator', tenantId: TENANT },
+      auditor: { userId: 'usr_auditor', role: 'auditor', tenantId: TENANT },
+      admin: { userId: 'usr_admin', role: 'admin', tenantId: TENANT },
+      system: { userId: 'usr_system', role: 'system', tenantId: TENANT },
+    };
+
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s1',
+        productId: 'prod_ride',
+        customerId: 'usr_cust_1',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 2000,
+          finalTotalMinor: 2300,
+          capturedAmountMinor: 2300,
+          refundedAmountMinor: 0,
+          tipMinor: 300,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s2',
+        productId: 'prod_delivery',
+        customerId: 'usr_cust_2',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 1000,
+          finalTotalMinor: 1000,
+          capturedAmountMinor: 1000,
+          refundedAmountMinor: 100,
+          tipMinor: -50,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'op_s3_other',
+        productId: 'prod_ride',
+        customerId: 'usr_cust_1',
+        operatorId: 'op_b',
+        currentState: 'Completed',
+        status: 'completed',
+        context: {
+          currency: 'USD',
+          quotedTotalMinor: 5000,
+          finalTotalMinor: 5500,
+          capturedAmountMinor: 5500,
+          refundedAmountMinor: 0,
+          tipMinor: 500,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      auth: {
+        verifyRequest: (req) => {
+          const tok = req.headers.get('Authorization')?.replace('Bearer ', '');
+          return tok ? (tokens[tok] ?? null) : null;
+        },
+      },
+    });
+
+    const req = (tok: string, path: string) =>
+      server.fetch(
+        new Request(`http://local${path}`, {
+          headers: { Authorization: `Bearer ${tok}`, 'X-Kinetik-Tenant': TENANT },
+        }),
+      );
+
+    // Customer and auditor rejected with 403 OPERATOR_REQUIRED
+    for (const tok of ['cust1', 'auditor']) {
+      const denied = await req(tok, '/v1/operator/reports/sessions');
+      expect(denied.status).toBe(403);
+      expect(((await denied.json()) as { error: { code: string } }).error.code).toBe(
+        'OPERATOR_REQUIRED',
+      );
+    }
+
+    // Operator gets only their own sessions & tips (pinned to auth.userId)
+    const opARes = await req('opA', '/v1/operator/reports/sessions?groupBy=productId');
+    expect(opARes.status).toBe(200);
+    const opAJson = (await opARes.json()) as {
+      data: {
+        report: {
+          count: number;
+          byCurrency: Record<string, { tipMinor: number; netCapturedMinor: number }>;
+          groups?: Record<string, { count: number }>;
+        };
+      };
+    };
+    expect(opAJson.data.report.count).toBe(2);
+    expect(opAJson.data.report.byCurrency.USD).toMatchObject({
+      tipMinor: 300,
+      netCapturedMinor: 3200,
+    });
+    expect(opAJson.data.report.groups?.prod_ride?.count).toBe(1);
+    expect(opAJson.data.report.groups?.prod_delivery?.count).toBe(1);
+
+    // Operator passing matching operatorId succeeds
+    const opASelfParam = await req('opA', '/v1/operator/reports/sessions?operatorId=op_a');
+    expect(opASelfParam.status).toBe(200);
+
+    // Operator passing mismatched operatorId or any customerId gets 403 FORBIDDEN
+    const opAMismatch = await req('opA', '/v1/operator/reports/sessions?operatorId=op_b');
+    expect(opAMismatch.status).toBe(403);
+    expect(((await opAMismatch.json()) as { error: { code: string } }).error.code).toBe(
+      'FORBIDDEN',
+    );
+
+    const opACustomer = await req('opA', '/v1/operator/reports/sessions?customerId=usr_cust_1');
+    expect(opACustomer.status).toBe(403);
+    expect(((await opACustomer.json()) as { error: { code: string } }).error.code).toBe(
+      'FORBIDDEN',
+    );
+
+    // Invalid groupBy returns 400 INVALID_QUERY
+    const badGroup = await req('opA', '/v1/operator/reports/sessions?groupBy=currency');
+    expect(badGroup.status).toBe(400);
+    expect(((await badGroup.json()) as { error: { code: string } }).error.code).toBe(
+      'INVALID_QUERY',
+    );
+
+    // Admin and system are allowed and can inspect tenant-wide or filter by operatorId/customerId
+    const adminAll = await req('admin', '/v1/operator/reports/sessions');
+    expect(adminAll.status).toBe(200);
+    const adminAllJson = (await adminAll.json()) as {
+      data: { report: { count: number; byCurrency: Record<string, { tipMinor: number }> } };
+    };
+    expect(adminAllJson.data.report.count).toBe(3);
+    expect(adminAllJson.data.report.byCurrency.USD?.tipMinor).toBe(800);
+
+    const sysFiltered = await req(
+      'system',
+      '/v1/operator/reports/sessions?operatorId=op_b&customerId=usr_cust_1',
+    );
+    expect(sysFiltered.status).toBe(200);
+    const sysJson = (await sysFiltered.json()) as {
+      data: { report: { count: number; byCurrency: Record<string, { tipMinor: number }> } };
+    };
+    expect(sysJson.data.report.count).toBe(1);
+    expect(sysJson.data.report.byCurrency.USD?.tipMinor).toBe(500);
   });
 
   it('returns compact quoteSummary on GET /v1/checkout/sessions for both created and legacy batch-hydrated sessions', async () => {
@@ -841,5 +1013,421 @@ describe('GET /v1/checkout/sessions', () => {
     const fbById = new Map(fallbackJson.data.sessions.map((s) => [s.id, s]));
     expect(fbById.get('s_legacy_1')?.quoteSummary?.inputs).toEqual({ pickupLabel: 'Dock A' });
     expect(fbById.get('s_legacy_2')?.quoteSummary?.inputs).toEqual({ pickupLabel: 'Dock B' });
+  });
+
+  it('includes quote metrics in quoteSummary on session creation and list hydration', async () => {
+    const storage = new MemoryStorageAdapter();
+    const adminAuth: KinetikAuthContext = { userId: 'usr_admin', role: 'admin', tenantId: TENANT };
+
+    await storage.saveRuleSet(
+      TENANT,
+      validateRuleSet({
+        id: 'rs_metrics',
+        tenantId: TENANT,
+        name: 'Pricing',
+        version: 1,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'base',
+            name: 'Base',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions: {},
+            actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 1500 }],
+          },
+        ],
+      }),
+    );
+    await storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_metrics',
+        tenantId: TENANT,
+        name: 'Flow',
+        version: 1,
+        initialState: 'Open',
+        states: {
+          Open: {
+            id: 'Open',
+            label: 'Open',
+            terminal: true,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [],
+          },
+        },
+      }),
+    );
+    await storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_metrics',
+        tenantId: TENANT,
+        slug: 'ride-metrics',
+        name: 'Ride Metrics',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultRuleSetId: 'rs_metrics',
+        defaultWorkflowId: 'wf_metrics',
+        active: true,
+        inputSchema: { type: 'object', properties: { pickupLabel: { type: 'string' } } },
+        fulfillmentConfig: { deliveryMethod: 'api_entitlement' },
+      }),
+    );
+
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      now: () => '2026-12-25T12:00:00.000Z',
+      auth: { verifyRequest: () => adminAuth },
+    });
+
+    const qRes = await server.fetch(
+      new Request('http://local/v1/quotes', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productSlug: 'ride-metrics',
+          inputs: { pickupLabel: 'Airport' },
+          metrics: { distanceMiles: 8.4, durationMinutes: 19 },
+        }),
+      }),
+    );
+    expect(qRes.status).toBe(201);
+    const quote = ((await qRes.json()) as { data: { quote: StoredQuote } }).data.quote;
+
+    const sRes = await server.fetch(
+      new Request('http://local/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quoteId: quote.id }),
+      }),
+    );
+    expect(sRes.status).toBe(201);
+    const created = (await sRes.json()) as {
+      data: { session: CheckoutSession; quoteSummary: unknown };
+    };
+    const expectedSummary = {
+      id: quote.id,
+      productSlug: 'ride-metrics',
+      inputs: { pickupLabel: 'Airport' },
+      metrics: { distanceMiles: 8.4, durationMinutes: 19 },
+      subtotalMinor: 1500,
+      totalMinor: 1500,
+      currency: 'USD',
+    };
+    expect(created.data.quoteSummary).toEqual(expectedSummary);
+    expect(created.data.session.quoteSummary).toEqual(expectedSummary);
+
+    // Legacy session without persisted quoteSummary also receives metrics via list hydration
+    const { quoteSummary: _omitted, ...legacySession } = created.data.session;
+    await storage.saveSession(TENANT, {
+      ...legacySession,
+      id: 'sess_legacy_metrics',
+      updatedAt: '2026-12-25T11:00:00.000Z',
+    });
+
+    const listRes = await server.fetch(
+      new Request('http://local/v1/checkout/sessions', {
+        headers: { Authorization: 'Bearer admin', 'X-Kinetik-Tenant': TENANT },
+      }),
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { data: { sessions: CheckoutSession[] } };
+    const byId = new Map(listJson.data.sessions.map((s) => [s.id, s]));
+    expect(byId.get(created.data.session.id)?.quoteSummary).toEqual(expectedSummary);
+    expect(byId.get('sess_legacy_metrics')?.quoteSummary).toEqual(expectedSummary);
+  });
+
+  it('restricts session metadata to back-office roles, validates keys, filters include/exclude, and groups reports by day/status/state', async () => {
+    const storage = new MemoryStorageAdapter();
+    const tokens: Record<string, KinetikAuthContext> = {
+      ...authMap,
+      admin: { userId: 'usr_admin', role: 'admin', tenantId: TENANT },
+      system: { userId: 'usr_system', role: 'system', tenantId: TENANT },
+      opA: { userId: 'op_a', role: 'operator', tenantId: TENANT },
+    };
+
+    await storage.saveWorkflow(
+      TENANT,
+      validateWorkflow({
+        id: 'wf_meta',
+        tenantId: TENANT,
+        name: 'Meta Flow',
+        version: 1,
+        initialState: 'Open',
+        states: {
+          Open: {
+            id: 'Open',
+            label: 'Open',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      }),
+    );
+    await storage.saveProduct(
+      TENANT,
+      validateProduct({
+        id: 'prod_meta',
+        tenantId: TENANT,
+        slug: 'ride-meta',
+        name: 'Ride Meta',
+        archetype: 'digital',
+        baseCurrency: 'USD',
+        defaultWorkflowId: 'wf_meta',
+        active: true,
+        inputSchema: { type: 'object', properties: {} },
+        fulfillmentConfig: { deliveryMethod: 'api_entitlement' },
+      }),
+    );
+
+    let nowValue = '2026-12-25T23:30:00-05:00'; // 2026-12-26T04:30:00Z
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus: new MemoryEventBusAdapter(),
+      now: () => nowValue,
+      auth: {
+        verifyRequest: (req) => {
+          const tok = req.headers.get('Authorization')?.replace('Bearer ', '');
+          return tok ? (tokens[tok] ?? null) : null;
+        },
+      },
+    });
+
+    const postCreate = (tok: string, rawBody: string) =>
+      server.fetch(
+        new Request('http://local/v1/checkout/sessions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+            'X-Kinetik-Tenant': TENANT,
+          },
+          body: rawBody,
+        }),
+      );
+
+    // Customer and operator cannot set metadata
+    for (const tok of ['cust1', 'op1']) {
+      const denied = await postCreate(
+        tok,
+        JSON.stringify({ productId: 'prod_meta', metadata: { synthetic: true } }),
+      );
+      expect(denied.status).toBe(403);
+      expect(((await denied.json()) as { error: { code: string } }).error.code).toBe('FORBIDDEN');
+    }
+
+    // Admin and system succeed and persist metadata
+    const adminCreatedRes = await postCreate(
+      'admin',
+      JSON.stringify({
+        productId: 'prod_meta',
+        metadata: { synthetic: true, batch: 3, tag: 'seed' },
+      }),
+    );
+    expect(adminCreatedRes.status).toBe(201);
+    const adminCreated = ((await adminCreatedRes.json()) as { data: { session: CheckoutSession } })
+      .data.session;
+    expect(adminCreated.metadata).toEqual({ synthetic: true, batch: 3, tag: 'seed' });
+
+    nowValue = '2026-12-25T18:00:00.000Z';
+    const sysCreatedRes = await postCreate(
+      'system',
+      JSON.stringify({
+        productId: 'prod_meta',
+        metadata: { synthetic: false, batch: 3 },
+      }),
+    );
+    expect(sysCreatedRes.status).toBe(201);
+    const sysCreated = ((await sysCreatedRes.json()) as { data: { session: CheckoutSession } }).data
+      .session;
+    expect(sysCreated.metadata).toEqual({ synthetic: false, batch: 3 });
+
+    // Invalid metadata keys & values on create -> 400 VALIDATION_ERROR
+    const badCreateBodies = [
+      '{"productId":"prod_meta","metadata":{"__proto__":true}}',
+      '{"productId":"prod_meta","metadata":{"constructor":"x"}}',
+      '{"productId":"prod_meta","metadata":{"prototype":true}}',
+      '{"productId":"prod_meta","metadata":{"bad key":true}}',
+      '{"productId":"prod_meta","metadata":{"nested":{"a":1}}}',
+      '{"productId":"prod_meta","metadata":null}',
+    ];
+    for (const raw of badCreateBodies) {
+      const bad = await postCreate('admin', raw);
+      expect(bad.status).toBe(400);
+      expect(((await bad.json()) as { error: { code: string } }).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+    }
+
+    // Seed two real rides (one with no metadata, one without synthetic key) with tips & currency
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'real_no_meta',
+        productId: 'prod_meta',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        createdAt: '2026-12-25T23:30:00-05:00', // UTC 2026-12-26
+        updatedAt: '2026-12-26T04:30:00.000Z',
+        context: {
+          currency: 'USD',
+          capturedAmountMinor: 2000,
+          tipMinor: 300,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'real_no_synth_key',
+        productId: 'prod_meta',
+        operatorId: 'op_a',
+        currentState: 'Cancelled',
+        status: 'completed',
+        createdAt: '2026-12-25T15:00:00.000Z', // UTC 2026-12-25
+        updatedAt: '2026-12-25T15:00:00.000Z',
+        metadata: { channel: 'mobile' },
+        context: {
+          currency: 'USD',
+          capturedAmountMinor: 500,
+          refundedAmountMinor: 500,
+          tipMinor: 0,
+          paymentStatus: 'refunded',
+        },
+      }),
+    );
+    await storage.saveSession(
+      TENANT,
+      makeSession({
+        id: 'synth_op_a',
+        productId: 'prod_meta',
+        operatorId: 'op_a',
+        currentState: 'Completed',
+        status: 'completed',
+        createdAt: '2026-12-26T10:00:00.000Z',
+        updatedAt: '2026-12-26T10:00:00.000Z',
+        metadata: { synthetic: true, batch: 3 },
+        context: {
+          currency: 'USD',
+          capturedAmountMinor: 8000,
+          tipMinor: 900,
+          paymentStatus: 'captured',
+        },
+      }),
+    );
+
+    const get = (tok: string, path: string) =>
+      server.fetch(
+        new Request(`http://local${path}`, {
+          headers: { Authorization: `Bearer ${tok}`, 'X-Kinetik-Tenant': TENANT },
+        }),
+      );
+
+    // Invalid filter keys & > 20 entries rejected with 400 INVALID_QUERY on list and report routes
+    const badFilterQueries = [
+      'metadata.__proto__=true',
+      'excludeMetadata.constructor=x',
+      'metadata.bad$key=1',
+      'metadata.=true',
+      Array.from({ length: 21 }, (_, i) => `metadata.k${i}=1`).join('&'),
+    ];
+    for (const qs of badFilterQueries) {
+      for (const path of [
+        '/v1/checkout/sessions',
+        '/v1/admin/reports/sessions',
+        '/v1/operator/reports/sessions',
+      ]) {
+        const res = await get('admin', `${path}?${qs}`);
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+          'INVALID_QUERY',
+        );
+      }
+    }
+
+    // List sessions with metadata & excludeMetadata
+    const listSynth = (await (
+      await get('admin', '/v1/checkout/sessions?metadata.synthetic=true')
+    ).json()) as { data: { sessions: CheckoutSession[] } };
+    expect(listSynth.data.sessions.map((s) => s.id).sort()).toEqual(
+      [adminCreated.id, 'synth_op_a'].sort(),
+    );
+
+    const listReal = (await (
+      await get('admin', '/v1/checkout/sessions?excludeMetadata.synthetic=true')
+    ).json()) as { data: { sessions: CheckoutSession[] } };
+    expect(listReal.data.sessions.map((s) => s.id).sort()).toEqual(
+      [sysCreated.id, 'real_no_meta', 'real_no_synth_key'].sort(),
+    );
+
+    // Admin report grouped by day excludes synthetic rides and rolls 23:30-05:00 into 2026-12-26 UTC
+    const adminDayJson = (await (
+      await get('admin', '/v1/admin/reports/sessions?excludeMetadata.synthetic=true&groupBy=day')
+    ).json()) as {
+      data: {
+        report: {
+          count: number;
+          groupBy: string;
+          groups: Record<
+            string,
+            {
+              count: number;
+              byCurrency: Record<string, { tipMinor: number; netCapturedMinor: number }>;
+            }
+          >;
+        };
+      };
+    };
+    expect(adminDayJson.data.report.count).toBe(3);
+    expect(adminDayJson.data.report.groupBy).toBe('day');
+    expect(Object.keys(adminDayJson.data.report.groups).sort()).toEqual([
+      '2026-12-25',
+      '2026-12-26',
+    ]);
+    expect(adminDayJson.data.report.groups['2026-12-25']?.count).toBe(2);
+    expect(adminDayJson.data.report.groups['2026-12-26']?.count).toBe(1);
+    expect(adminDayJson.data.report.groups['2026-12-26']?.byCurrency.USD).toMatchObject({
+      tipMinor: 300,
+      netCapturedMinor: 2000,
+    });
+
+    // Operator report supports status, state, day, and excludeMetadata while scoped to op_a
+    const opStateJson = (await (
+      await get('opA', '/v1/operator/reports/sessions?excludeMetadata.synthetic=true&groupBy=state')
+    ).json()) as {
+      data: {
+        report: { count: number; groupBy: string; groups: Record<string, { count: number }> };
+      };
+    };
+    expect(opStateJson.data.report.count).toBe(2);
+    expect(opStateJson.data.report.groupBy).toBe('state');
+    expect(opStateJson.data.report.groups.Completed?.count).toBe(1);
+    expect(opStateJson.data.report.groups.Cancelled?.count).toBe(1);
+
+    const opStatusJson = (await (
+      await get('opA', '/v1/operator/reports/sessions?metadata.synthetic=true&groupBy=status')
+    ).json()) as {
+      data: {
+        report: {
+          count: number;
+          groupBy: string;
+          byCurrency: Record<string, { tipMinor: number }>;
+          groups: Record<string, { count: number }>;
+        };
+      };
+    };
+    expect(opStatusJson.data.report.count).toBe(1);
+    expect(opStatusJson.data.report.groupBy).toBe('status');
+    expect(opStatusJson.data.report.byCurrency.USD?.tipMinor).toBe(900);
+    expect(opStatusJson.data.report.groups.completed?.count).toBe(1);
   });
 });

@@ -360,4 +360,163 @@ describe('MetroRide reference app', () => {
       }),
     ).toThrow(/Guard condition failed/);
   });
+
+  it('supports OPERATOR_UNASSIGNED back to PreAuthHold and enforces maxActiveSessionsPerOperator: 1 by default', async () => {
+    const now = '2026-12-22T18:00:00Z';
+    const otherDriverVerifier = createStaticTokenVerifier({
+      provider: 'demo-extra',
+      tokens: {
+        metroride_driver_99: {
+          tenantId: METRORIDE_TENANT_ID,
+          role: 'operator',
+          subject: 'drv_99',
+        },
+      },
+    });
+    const { kinetik } = await createMetroRideApp({
+      now: () => now,
+      extraAuthProviders: [otherDriverVerifier],
+    });
+    const inProcessFetch: FetchLike = async (input, init) =>
+      kinetik.fetch(new Request(input, init));
+
+    const rider = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.rider,
+      fetch: inProcessFetch,
+    });
+    const driver42 = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.driver,
+      fetch: inProcessFetch,
+    });
+    const driver99 = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => 'metroride_driver_99',
+      fetch: inProcessFetch,
+    });
+    const admin = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.admin,
+      fetch: inProcessFetch,
+    });
+
+    const createHeldRide = async (pmId: string) => {
+      const { quote } = await rider.createQuote({
+        productSlug: 'metroride-standard',
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+          passengerCount: 1,
+        },
+      });
+      const { session } = await rider.createSession({ quoteId: quote.id });
+      await rider.dispatchEvent(session.id, {
+        event: 'AUTHORIZE_PAYMENT',
+        payload: { paymentMethodId: pmId },
+      });
+      return session.id;
+    };
+
+    const ride1Id = await createHeldRide('pm_ride_1');
+    const ride2Id = await createHeldRide('pm_ride_2');
+
+    // Driver 42 claims ride 1
+    const claimed1 = await driver42.dispatchEvent(ride1Id, { event: 'OPERATOR_ASSIGNED' });
+    expect(claimed1.toState).toBe('DispatchMatch');
+    expect(claimed1.session.operatorId).toBe(DEMO_DRIVER_ID);
+
+    // Default maxActiveSessionsPerOperator: 1 rejects second concurrent claim by driver 42 with 409 OPERATOR_AT_CAPACITY
+    await expect(
+      driver42.dispatchEvent(ride2Id, { event: 'OPERATOR_ASSIGNED' }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 409,
+      code: 'OPERATOR_AT_CAPACITY',
+    } satisfies Partial<KinetikClientError>);
+
+    // Wrong driver (drv_99) cannot unassign drv_42's ride on server (404) or in pure workflow engine (guard failure)
+    await expect(
+      driver99.dispatchEvent(ride1Id, { event: 'OPERATOR_UNASSIGNED' }),
+    ).rejects.toMatchObject({
+      name: 'KinetikClientError',
+      status: 404,
+    } satisfies Partial<KinetikClientError>);
+    expect(() =>
+      transitionSession(metrorideWorkflow, claimed1.session, {
+        event: 'OPERATOR_UNASSIGNED',
+        actor: { id: 'drv_99', role: 'operator' },
+        timestamp: now,
+      }),
+    ).toThrow(/Guard condition failed/);
+
+    // Assigned driver 42 releases ride 1 via OPERATOR_UNASSIGNED -> back to PreAuthHold
+    const unassigned = await driver42.dispatchEvent(ride1Id, { event: 'OPERATOR_UNASSIGNED' });
+    expect(unassigned.toState).toBe('PreAuthHold');
+    expect(unassigned.session.operatorId).toBeUndefined();
+    expect(unassigned.session.context.operatorId).toBeUndefined();
+    expect(unassigned.session.stateTimeoutAt).toBe('2026-12-22T18:05:00.000Z');
+
+    // Driver 99 can now claim ride 1, and Driver 42 is free to claim ride 2
+    const claimed1By99 = await driver99.dispatchEvent(ride1Id, { event: 'OPERATOR_ASSIGNED' });
+    expect(claimed1By99.session.operatorId).toBe('drv_99');
+
+    const claimed2By42 = await driver42.dispatchEvent(ride2Id, { event: 'OPERATOR_ASSIGNED' });
+    expect(claimed2By42.session.operatorId).toBe(DEMO_DRIVER_ID);
+
+    // Admin can also unassign a matched ride
+    const adminUnassigned = await admin.dispatchEvent(ride1Id, { event: 'OPERATOR_UNASSIGNED' });
+    expect(adminUnassigned.toState).toBe('PreAuthHold');
+    expect(adminUnassigned.session.operatorId).toBeUndefined();
+  });
+
+  it('allows configuring a higher maxActiveSessionsPerOperator on createMetroRideApp', async () => {
+    const { kinetik } = await createMetroRideApp({
+      now: () => '2026-12-22T18:00:00Z',
+      maxActiveSessionsPerOperator: 2,
+    });
+    const inProcessFetch: FetchLike = async (input, init) =>
+      kinetik.fetch(new Request(input, init));
+
+    const rider = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.rider,
+      fetch: inProcessFetch,
+    });
+    const driver = createKinetikClient({
+      baseUrl: 'http://metroride.local',
+      tenantId: METRORIDE_TENANT_ID,
+      getAuthToken: () => DEMO_TOKENS.driver,
+      fetch: inProcessFetch,
+    });
+
+    const claimNewRide = async (pmId: string) => {
+      const { quote } = await rider.createQuote({
+        productSlug: 'metroride-standard',
+        inputs: {
+          origin: DOWNTOWN_PICKUP,
+          destination: DOWNTOWN_DROPOFF,
+          vehicleTier: 'standard',
+          passengerCount: 1,
+        },
+      });
+      const { session } = await rider.createSession({ quoteId: quote.id });
+      await rider.dispatchEvent(session.id, {
+        event: 'AUTHORIZE_PAYMENT',
+        payload: { paymentMethodId: pmId },
+      });
+      return driver.dispatchEvent(session.id, { event: 'OPERATOR_ASSIGNED' });
+    };
+
+    const first = await claimNewRide('pm_multi_1');
+    const second = await claimNewRide('pm_multi_2');
+    expect(first.session.operatorId).toBe(DEMO_DRIVER_ID);
+    expect(second.session.operatorId).toBe(DEMO_DRIVER_ID);
+  });
 });

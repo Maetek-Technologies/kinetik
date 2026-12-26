@@ -70,6 +70,7 @@ export interface DroppedOfflineCommand {
 
 export interface FlushResult {
   flushed: number;
+  flushedCommands: QueuedOperatorCommand[];
   remaining: number;
   dropped: DroppedOfflineCommand[];
   error?: string;
@@ -186,6 +187,7 @@ export async function flushOfflineQueue(
 ): Promise<FlushResult> {
   const dropSessionOnPermanentError = options?.dropSessionOnPermanentError ?? true;
   const pending = await queue.list();
+  const flushedCommands: QueuedOperatorCommand[] = [];
   const dropped: DroppedOfflineCommand[] = [];
   const droppedSessions = new Map<string, { code: string; message: string }>();
   let flushed = 0;
@@ -234,6 +236,7 @@ export async function flushOfflineQueue(
       }
       await queue.ack(command.idempotencyKey);
       flushed += 1;
+      flushedCommands.push(cloneCommand(command));
     } catch (err) {
       const classification = classifyOfflineSyncError(err);
       const message = err instanceof Error ? err.message : String(err);
@@ -254,6 +257,7 @@ export async function flushOfflineQueue(
       const remaining = (await queue.list()).length;
       return {
         flushed,
+        flushedCommands,
         remaining,
         dropped,
         error: message,
@@ -263,6 +267,7 @@ export async function flushOfflineQueue(
 
   return {
     flushed,
+    flushedCommands,
     remaining: (await queue.list()).length,
     dropped,
   };

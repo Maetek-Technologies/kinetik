@@ -1241,4 +1241,178 @@ describe('kinetik mcp server', () => {
     );
     expect(byName.get('CheckoutOrchestrator')).toContain('labels');
   });
+
+  it('blocks workflow simulation on ineligible quotes while keeping pricing simulation ok: true, and omits trace on workflow failures unless includeTraces: true', () => {
+    const eligibilityRuleSet = {
+      ...sampleRuleSet,
+      rules: [
+        {
+          id: 'min_qty',
+          name: 'Minimum Quantity',
+          phase: 'eligibility',
+          priority: 1,
+          enabled: true,
+          conditions: { all: [{ fact: 'inputs.qty', operator: 'lt', value: 2 }] },
+          actions: [{ type: 'reject', code: 'MIN_QTY', message: 'Minimum quantity is 2' }],
+        },
+        ...sampleRuleSet.rules,
+      ],
+    };
+
+    const guardedWorkflow = {
+      ...sampleWorkflow,
+      states: {
+        ...sampleWorkflow.states,
+        Open: {
+          ...sampleWorkflow.states.Open,
+          transitions: [
+            {
+              event: 'FINISH',
+              target: 'Done',
+              allowedActors: ['customer'],
+              guard: { all: [{ fact: 'payload.approved', operator: 'eq', value: true }] },
+              effects: [],
+            },
+          ],
+        },
+      },
+    };
+
+    const ineligibleCart = { inputs: { qty: 1 } };
+
+    // (a) Ineligible cart + workflow returns ok: false / isError: true without creating a session and retains quote.trace
+    const wfIneligibleRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 90,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: eligibilityRuleSet,
+          workflow: guardedWorkflow,
+          cart: ineligibleCart,
+          events: [
+            {
+              event: 'FINISH',
+              actor: { id: 'u1', role: 'customer' },
+              payload: { approved: true },
+            },
+          ],
+        },
+      },
+    });
+    expect((wfIneligibleRes?.result as { isError?: boolean }).isError).toBe(true);
+    const wfIneligiblePayload = parseToolText(wfIneligibleRes);
+    expect(wfIneligiblePayload.ok).toBe(false);
+    expect(wfIneligiblePayload.workflowRun).toBeUndefined();
+    expect((wfIneligiblePayload.error as { message?: string }).message).toContain(
+      'Cannot simulate workflow: quote is ineligible',
+    );
+    expect((wfIneligiblePayload.error as { message?: string }).message).toContain('MIN_QTY');
+    const ineligibleQuote = wfIneligiblePayload.quote as {
+      eligible: boolean;
+      rejections: Array<{ code: string }>;
+      trace?: unknown[];
+    };
+    expect(ineligibleQuote.eligible).toBe(false);
+    expect(ineligibleQuote.rejections[0]?.code).toBe('MIN_QTY');
+    expect(Array.isArray(ineligibleQuote.trace)).toBe(true);
+    expect(ineligibleQuote.trace?.length).toBeGreaterThan(0);
+
+    // (b) kinetik_simulate_pricing on same ineligible cart still returns ok: true, quote.eligible: false
+    const pricingIneligibleRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 91,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_pricing',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: eligibilityRuleSet,
+          cart: ineligibleCart,
+        },
+      },
+    });
+    expect((pricingIneligibleRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    const pricingIneligiblePayload = parseToolText(pricingIneligibleRes);
+    expect(pricingIneligiblePayload.ok).toBe(true);
+    const pricingQuote = pricingIneligiblePayload.quote as {
+      eligible: boolean;
+      rejections: Array<{ code: string }>;
+    };
+    expect(pricingQuote.eligible).toBe(false);
+    expect(pricingQuote.rejections[0]?.code).toBe('MIN_QTY');
+
+    // (c) Workflow guard failure omits quote.trace by default and orders error / workflowRun BEFORE quote
+    const guardFailDefaultRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 92,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: eligibilityRuleSet,
+          workflow: guardedWorkflow,
+          cart: { inputs: { qty: 2 } },
+          events: [
+            {
+              event: 'FINISH',
+              actor: { id: 'u1', role: 'customer' },
+              payload: { approved: false },
+            },
+          ],
+        },
+      },
+    });
+    expect((guardFailDefaultRes?.result as { isError?: boolean }).isError).toBe(true);
+    const guardFailPayload = parseToolText(guardFailDefaultRes);
+    expect(guardFailPayload.ok).toBe(false);
+    expect((guardFailPayload.error as { event?: string; message?: string }).event).toBe('FINISH');
+    expect((guardFailPayload.error as { event?: string; message?: string }).message).toContain(
+      'Guard condition failed',
+    );
+    expect((guardFailPayload.quote as Record<string, unknown>).eligible).toBe(true);
+    expect((guardFailPayload.quote as Record<string, unknown>).trace).toBeUndefined();
+    const keys = Object.keys(guardFailPayload);
+    expect(keys.indexOf('error')).toBeGreaterThan(-1);
+    expect(keys.indexOf('workflowRun')).toBeGreaterThan(-1);
+    expect(keys.indexOf('quote')).toBeGreaterThan(-1);
+    expect(keys.indexOf('error')).toBeLessThan(keys.indexOf('quote'));
+    expect(keys.indexOf('workflowRun')).toBeLessThan(keys.indexOf('quote'));
+
+    // (d) includeTraces: true still includes quote.trace on workflow refusal
+    const guardFailWithTracesRes = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 93,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_simulate_workflow',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: eligibilityRuleSet,
+          workflow: guardedWorkflow,
+          cart: { inputs: { qty: 2 } },
+          events: [
+            {
+              event: 'FINISH',
+              actor: { id: 'u1', role: 'customer' },
+              payload: { approved: false },
+            },
+          ],
+          includeTraces: true,
+        },
+      },
+    });
+    expect((guardFailWithTracesRes?.result as { isError?: boolean }).isError).toBe(true);
+    const guardFailWithTracesPayload = parseToolText(guardFailWithTracesRes);
+    expect(guardFailWithTracesPayload.ok).toBe(false);
+    const withTracesQuote = guardFailWithTracesPayload.quote as { trace?: unknown[] };
+    expect(Array.isArray(withTracesQuote.trace)).toBe(true);
+    expect(withTracesQuote.trace?.length).toBeGreaterThan(0);
+    const traceKeys = Object.keys(guardFailWithTracesPayload);
+    expect(traceKeys.indexOf('error')).toBeLessThan(traceKeys.indexOf('quote'));
+    expect(traceKeys.indexOf('workflowRun')).toBeLessThan(traceKeys.indexOf('quote'));
+  });
 });

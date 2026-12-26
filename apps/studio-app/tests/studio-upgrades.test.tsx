@@ -397,7 +397,7 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
       expect(within(switcher).getByRole('button', { name: 'MetroRide XL' })).toBeTruthy();
     });
 
-    // Publish hits real partial save: metroride-standard saves to v2, metroride-xl conflicts (v1 vs v2)
+    // Publish aborts pre-flight: metroride-standard is NOT partially saved (stays v1), metroride-xl conflicts (v1 vs v2)
     fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
     await waitFor(() => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
@@ -409,16 +409,23 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
       within(switcher)
         .getByRole('button', { name: 'MetroRide Standard Edited' })
         .getAttribute('title'),
-    ).toBe('metroride-standard (v2)');
+    ).toBe('metroride-standard (v1)');
+    const afterConflictProducts = await adminClient.admin.listProducts();
+    expect(afterConflictProducts.find((p) => p.id === metrorideStandardProduct.id)?.version).toBe(
+      1,
+    );
 
-    // Reload Latest from Server pulls Remote XL v2 and clears conflict banner
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest from Server' }));
+    // Discard Local & Reload Latest requires confirmation before replacing local edits
+    fireEvent.click(screen.getByRole('button', { name: 'Discard Local & Reload Latest' }));
+    expect(screen.getByTestId('conflict-confirm-prompt')).toBeTruthy();
+    expect(within(switcher).getByRole('button', { name: 'MetroRide XL' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Discard & Reload' }));
     await waitFor(() => {
       expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
       expect(within(switcher).getByRole('button', { name: 'Remote XL v2' })).toBeTruthy();
     });
 
-    // Bump metroride-xl to v3 remotely, edit locally, trigger conflict, then Force Publish Overwrite -> v4
+    // Bump metroride-xl to v3 remotely, edit locally, trigger conflict, then confirm Force Publish Overwrite -> v4
     await adminClient.admin.upsertProduct(
       { ...remoteXl, version: 2, name: 'Remote XL v3' },
       { expectedVersion: 2 },
@@ -434,6 +441,8 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Force Publish Overwrite' }));
+    expect(screen.getByTestId('conflict-confirm-prompt')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Force Overwrite' }));
     await waitFor(() => {
       expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
       expect(screen.getByTestId('publish-status').textContent).toContain('Published');

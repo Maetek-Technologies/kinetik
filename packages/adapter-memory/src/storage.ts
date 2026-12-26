@@ -11,13 +11,16 @@ import {
   type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
   type SessionCurrencyTotals,
   type SessionPage,
   type SessionSummaryBucket,
+  type SessionSummaryGroupBy,
   type SessionSummaryReport,
+  type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
@@ -25,6 +28,8 @@ import {
   decodeKeysetCursor,
   encodeKeysetCursor,
   isReservationActive,
+  isValidSessionMetadataKey,
+  mergeLatestTelemetry,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
@@ -58,6 +63,84 @@ function asFiniteNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+function asNonNegativeFiniteNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+interface CompiledMetadataFilters {
+  includeEntries: Array<[string, string]>;
+  excludeEntries: Array<[string, string]>;
+}
+
+function compileMetadataFilters(options: ListSessionsOptions): CompiledMetadataFilters {
+  const includeEntries: Array<[string, string]> = [];
+  const excludeEntries: Array<[string, string]> = [];
+  let total = 0;
+
+  if (options.metadata !== undefined) {
+    for (const key of Object.keys(options.metadata)) {
+      if (!isValidSessionMetadataKey(key)) {
+        throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+      }
+      const value = options.metadata[key];
+      if (value === undefined) {
+        continue;
+      }
+      total += 1;
+      if (total > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+        throw new KinetikError(
+          'INVALID_QUERY',
+          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+        );
+      }
+      includeEntries.push([key, String(value)]);
+    }
+  }
+
+  if (options.excludeMetadata !== undefined) {
+    for (const key of Object.keys(options.excludeMetadata)) {
+      if (!isValidSessionMetadataKey(key)) {
+        throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+      }
+      const value = options.excludeMetadata[key];
+      if (value === undefined) {
+        continue;
+      }
+      total += 1;
+      if (total > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+        throw new KinetikError(
+          'INVALID_QUERY',
+          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+        );
+      }
+      excludeEntries.push([key, String(value)]);
+    }
+  }
+
+  return { includeEntries, excludeEntries };
+}
+
+function resolveSessionGroupKey(session: CheckoutSession, groupBy: SessionSummaryGroupBy): string {
+  switch (groupBy) {
+    case 'productId':
+      return session.productId;
+    case 'status':
+      return session.status;
+    case 'state':
+      return session.currentState;
+    case 'day': {
+      const parsedMs = Date.parse(session.createdAt);
+      return Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString().slice(0, 10) : 'unknown';
+    }
+    case 'operatorId':
+      return typeof session.operatorId === 'string' && session.operatorId.length > 0
+        ? session.operatorId
+        : typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
+          ? session.context.operatorId
+          : 'unassigned';
+  }
+}
+
 function addSessionToBucket(
   bucket: SessionSummaryBucket,
   status: string,
@@ -80,6 +163,7 @@ function addSessionToBucket(
         capturedMinor: 0,
         refundedMinor: 0,
         shortfallMinor: 0,
+        tipMinor: 0,
         netCapturedMinor: 0,
       };
       bucket.byCurrency[currency] = totals;
@@ -90,6 +174,7 @@ function addSessionToBucket(
     totals.capturedMinor += amounts.capturedMinor;
     totals.refundedMinor += amounts.refundedMinor;
     totals.shortfallMinor += amounts.shortfallMinor;
+    totals.tipMinor += amounts.tipMinor;
     totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
   }
 }
@@ -103,6 +188,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
   private readonly workflows = new Map<string, Map<string, CheckoutWorkflow[]>>();
   private readonly quotes = new Map<string, Map<string, StoredQuote>>();
   private readonly sessions = new Map<string, Map<string, CheckoutSession>>();
+  private readonly sessionTelemetry = new Map<string, Map<string, SessionTelemetrySnapshot>>();
   private readonly idempotencyRecords = new Map<string, Map<string, IdempotencyRecord>>();
   private readonly stock = new Map<string, Map<string, number>>();
   private readonly reservations = new Map<string, Map<string, InventoryReservation>>();
@@ -299,52 +385,103 @@ export class MemoryStorageAdapter implements StorageAdapter {
     expectedRevision: number | null,
     options?: CompareAndSaveSessionOptions,
   ): Promise<boolean> {
+    const operatorClaim = options?.operatorClaim;
+    if (operatorClaim?.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'operatorClaim cannot specify both includeStates and excludeStates',
+      );
+    }
     const bucket = getOrCreateBucket(this.sessions, tenantId);
     const existing = bucket.get(session.id);
     const currentRevision = existing ? (existing.revision ?? 0) : null;
     if (currentRevision !== expectedRevision) {
       return false;
     }
-    const operatorClaim = options?.operatorClaim;
     if (operatorClaim !== undefined) {
-      let activeCount = 0;
-      for (const candidate of bucket.values()) {
-        if (candidate.id === session.id || candidate.status !== 'active') {
-          continue;
+      const includeStates = operatorClaim.includeStates;
+      const excludeStates = operatorClaim.excludeStates;
+      const matchesState = (state: string): boolean => {
+        if (includeStates !== undefined) {
+          return includeStates.includes(state);
         }
-        const assignedOperatorId = candidate.operatorId ?? candidate.context.operatorId;
-        const claimingOperatorId = candidate.pendingTransition?.claimingOperatorId;
-        if (
-          assignedOperatorId === operatorClaim.operatorId ||
-          claimingOperatorId === operatorClaim.operatorId
-        ) {
-          activeCount += 1;
+        if (excludeStates !== undefined) {
+          return !excludeStates.includes(state);
         }
-      }
-      if (activeCount >= operatorClaim.maxActiveSessions) {
-        throw new KinetikError(
-          'OPERATOR_AT_CAPACITY',
-          `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
-          {
-            operatorId: operatorClaim.operatorId,
-            maxActiveSessions: operatorClaim.maxActiveSessions,
-            activeSessionCount: activeCount,
-          },
-        );
+        return true;
+      };
+      if (includeStates === undefined || includeStates.length > 0) {
+        let activeCount = 0;
+        for (const candidate of bucket.values()) {
+          if (candidate.id === session.id || candidate.status !== 'active') {
+            continue;
+          }
+          const assignedOperatorId = candidate.operatorId ?? candidate.context.operatorId;
+          const committedMatches =
+            assignedOperatorId === operatorClaim.operatorId && matchesState(candidate.currentState);
+          const claimingOperatorId = candidate.pendingTransition?.claimingOperatorId;
+          const claimingState =
+            candidate.pendingTransition?.outcome?.currentState ?? candidate.currentState;
+          const claimingMatches =
+            claimingOperatorId === operatorClaim.operatorId && matchesState(claimingState);
+          if (committedMatches || claimingMatches) {
+            activeCount += 1;
+          }
+        }
+        if (activeCount >= operatorClaim.maxActiveSessions) {
+          throw new KinetikError(
+            'OPERATOR_AT_CAPACITY',
+            `Operator "${operatorClaim.operatorId}" has reached the maximum of ${operatorClaim.maxActiveSessions} active sessions`,
+            {
+              operatorId: operatorClaim.operatorId,
+              maxActiveSessions: operatorClaim.maxActiveSessions,
+              activeSessionCount: activeCount,
+            },
+          );
+        }
       }
     }
     bucket.set(session.id, deepClone(session));
     return true;
   }
 
+  private withMergedTelemetry(tenantId: string, session: CheckoutSession): CheckoutSession {
+    const cloned = deepClone(session);
+    const isolated = this.sessionTelemetry.get(tenantId)?.get(session.id);
+    const merged = mergeLatestTelemetry(cloned.latestTelemetry, isolated);
+    if (merged === undefined) {
+      return cloned;
+    }
+    return {
+      ...cloned,
+      latestTelemetry: merged === isolated ? deepClone(merged) : merged,
+    };
+  }
+
+  async saveSessionTelemetry(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void> {
+    if (!this.sessions.get(tenantId)?.has(sessionId)) {
+      return;
+    }
+    const bucket = getOrCreateBucket(this.sessionTelemetry, tenantId);
+    const existing = bucket.get(sessionId);
+    if (mergeLatestTelemetry(existing, telemetry) === telemetry) {
+      bucket.set(sessionId, deepClone(telemetry));
+    }
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const found = this.sessions.get(tenantId)?.get(sessionId);
-    return found ? deepClone(found) : null;
+    return found ? this.withMergedTelemetry(tenantId, found) : null;
   }
 
   private matchesSessionFilters(
     session: CheckoutSession,
     options: ListSessionsOptions,
+    metadataFilters: CompiledMetadataFilters,
     dueBeforeMs?: number,
   ): boolean {
     if (options.state !== undefined && session.currentState !== options.state) {
@@ -407,6 +544,35 @@ export class MemoryStorageAdapter implements StorageAdapter {
         return false;
       }
     }
+    if (metadataFilters.includeEntries.length > 0) {
+      const metadata = session.metadata;
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        return false;
+      }
+      for (const [key, expected] of metadataFilters.includeEntries) {
+        if (!Object.hasOwn(metadata, key)) {
+          return false;
+        }
+        const actual = metadata[key];
+        if (actual === undefined || actual === null || String(actual) !== expected) {
+          return false;
+        }
+      }
+    }
+    if (metadataFilters.excludeEntries.length > 0) {
+      const metadata = session.metadata;
+      if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+        for (const [key, excluded] of metadataFilters.excludeEntries) {
+          if (!Object.hasOwn(metadata, key)) {
+            continue;
+          }
+          const actual = metadata[key];
+          if (actual !== undefined && actual !== null && String(actual) === excluded) {
+            return false;
+          }
+        }
+      }
+    }
     return true;
   }
 
@@ -415,6 +581,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     options: ListSessionsOptions = {},
   ): Promise<SessionPage> {
     const cursor = options.cursor !== undefined ? decodeKeysetCursor(options.cursor) : undefined;
+    const metadataFilters = compileMetadataFilters(options);
     if (options.dueTimeoutBefore !== undefined) {
       if (cursor !== undefined) {
         throw new KinetikError(
@@ -434,7 +601,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       sortBy === 'createdAt' ? session.createdAt : session.updatedAt;
     const cursorMs = cursor !== undefined ? Date.parse(cursor.updatedAt) : undefined;
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) => {
-      if (!this.matchesSessionFilters(session, options)) {
+      if (!this.matchesSessionFilters(session, options, metadataFilters)) {
         return false;
       }
       if (cursor !== undefined && cursorMs !== undefined) {
@@ -455,7 +622,9 @@ export class MemoryStorageAdapter implements StorageAdapter {
     });
 
     const hasMore = sessions.length > limit;
-    const pageItems = sessions.slice(0, limit).map((session) => deepClone(session));
+    const pageItems = sessions
+      .slice(0, limit)
+      .map((session) => this.withMergedTelemetry(tenantId, session));
     const lastItem = pageItems[pageItems.length - 1];
     const nextCursor =
       hasMore && lastItem
@@ -469,6 +638,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     tenantId: string,
     options: SummarizeSessionsOptions = {},
   ): Promise<SessionSummaryReport> {
+    const metadataFilters = compileMetadataFilters(options);
     const dueBeforeMs =
       options.dueTimeoutBefore !== undefined ? Date.parse(options.dueTimeoutBefore) : undefined;
     const overall = createEmptySummaryBucket();
@@ -476,7 +646,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       options.groupBy !== undefined ? {} : undefined;
 
     for (const session of this.sessions.get(tenantId)?.values() ?? []) {
-      if (!this.matchesSessionFilters(session, options, dueBeforeMs)) {
+      if (!this.matchesSessionFilters(session, options, metadataFilters, dueBeforeMs)) {
         continue;
       }
       const paymentStatus =
@@ -506,6 +676,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
         capturedMinor: asFiniteNumber(session.context.capturedAmountMinor),
         refundedMinor: asFiniteNumber(session.context.refundedAmountMinor),
         shortfallMinor: asFiniteNumber(session.context.paymentShortfallMinor),
+        tipMinor: asNonNegativeFiniteNumber(session.context.tipMinor),
       };
 
       addSessionToBucket(
@@ -518,15 +689,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       );
 
       if (groups !== undefined && options.groupBy !== undefined) {
-        const rawGroupKey =
-          options.groupBy === 'productId'
-            ? session.productId
-            : typeof session.operatorId === 'string' && session.operatorId.length > 0
-              ? session.operatorId
-              : typeof session.context.operatorId === 'string' &&
-                  session.context.operatorId.length > 0
-                ? session.context.operatorId
-                : 'unassigned';
+        const rawGroupKey = resolveSessionGroupKey(session, options.groupBy);
         let groupBucket = groups[rawGroupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();
@@ -557,10 +720,11 @@ export class MemoryStorageAdapter implements StorageAdapter {
       return (await this.listSessionsPage(tenantId, options)).sessions;
     }
 
+    const metadataFilters = compileMetadataFilters(options);
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const dueBeforeMs = Date.parse(options.dueTimeoutBefore);
     const sessions = Array.from(this.sessions.get(tenantId)?.values() ?? []).filter((session) =>
-      this.matchesSessionFilters(session, options, dueBeforeMs),
+      this.matchesSessionFilters(session, options, metadataFilters, dueBeforeMs),
     );
 
     sessions.sort((a, b) => {
@@ -571,7 +735,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
       return a.id.localeCompare(b.id);
     });
 
-    return sessions.slice(0, limit).map((session) => deepClone(session));
+    return sessions.slice(0, limit).map((session) => this.withMergedTelemetry(tenantId, session));
   }
 
   async getIdempotencyRecord(
@@ -905,6 +1069,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
     this.workflows.clear();
     this.quotes.clear();
     this.sessions.clear();
+    this.sessionTelemetry.clear();
     this.idempotencyRecords.clear();
     this.stock.clear();
     this.reservations.clear();

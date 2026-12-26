@@ -1265,6 +1265,250 @@ function runStorageContractSuite(
       }
     });
 
+    it('enforces includeStates and excludeStates on operatorClaim across committed and pending claimingOperatorId sessions', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const ts = '2026-12-25T12:00:00.000Z';
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Searching',
+          status: 'active',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: ts,
+          updatedAt: ts,
+          ...overrides,
+        });
+        const pendingClaim = (
+          id: string,
+          operatorId: string,
+          fromState: string,
+          outcomeState: string,
+        ): CheckoutSession =>
+          makeSession(id, {
+            currentState: fromState,
+            revision: 1,
+            pendingTransition: {
+              id: `${id}:1`,
+              kind: 'event',
+              event: 'ACCEPT',
+              payload: {},
+              actor: { id: operatorId, role: 'operator' },
+              claimingOperatorId: operatorId,
+              startedAt: ts,
+              leaseExpiresAt: '2026-12-25T12:02:00.000Z',
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+              nextEffectIndex: 0,
+              attempt: 1,
+              effectsExecuted: [],
+              outcome: {
+                currentState: outcomeState,
+                status: 'active',
+                operatorId,
+                context: { operatorId },
+                history: [],
+                processedIdempotencyKeys: [],
+                updatedAt: ts,
+              },
+            },
+          });
+
+        // Rejects mutually exclusive includeStates and excludeStates
+        await expect(
+          adapter.compareAndSaveSession('tnt_1', makeSession('sess_bad'), null, {
+            operatorClaim: {
+              operatorId: 'drv_bad',
+              maxActiveSessions: 1,
+              includeStates: ['EnRoute'],
+              excludeStates: ['AwaitingTip'],
+            },
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+        // Rejects mutually exclusive includeStates and excludeStates before revision check
+        await expect(
+          adapter.compareAndSaveSession('tnt_1', makeSession('sess_bad'), 99, {
+            operatorClaim: {
+              operatorId: 'drv_bad',
+              maxActiveSessions: 1,
+              includeStates: ['EnRoute'],
+              excludeStates: ['AwaitingTip'],
+            },
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+        // Committed session in excluded AwaitingTip allows another claim under maxActiveSessions: 1
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_tip', { currentState: 'AwaitingTip', operatorId: 'drv_ex' }),
+        );
+        await adapter.saveSession('tnt_1', makeSession('sess_next'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_next', 'drv_ex', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                excludeStates: ['AwaitingTip'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Now drv_ex has an in-flight claim targeting EnRoute (currentState is still Searching) -> blocks next EnRoute claim
+        await adapter.saveSession('tnt_1', makeSession('sess_blocked'));
+        await expect(
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_blocked', 'drv_ex', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                excludeStates: ['AwaitingTip'],
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'OPERATOR_AT_CAPACITY' });
+
+        // Empty excludeStates excludes nothing, so AwaitingTip alone still counts
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_only_tip', { currentState: 'AwaitingTip', operatorId: 'drv_only_tip' }),
+        );
+        await expect(
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_blocked', 'drv_only_tip', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_only_tip',
+                maxActiveSessions: 1,
+                excludeStates: [],
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'OPERATOR_AT_CAPACITY' });
+
+        // Concurrent pending claims starting from Searching with includeStates: ['EnRoute', 'InProgress']
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_1'));
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_2'));
+        const incRaces = await Promise.allSettled([
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_1', 'drv_inc', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute', 'InProgress'],
+              },
+            },
+          ),
+          adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_2', 'drv_inc', 'Searching', 'EnRoute'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute', 'InProgress'],
+              },
+            },
+          ),
+        ]);
+        expect(incRaces.filter((r) => r.status === 'fulfilled' && r.value)).toHaveLength(1);
+        const incRejected = incRaces.filter((r) => r.status === 'rejected');
+        expect(incRejected).toHaveLength(1);
+        expect(incRejected[0]?.status === 'rejected' && incRejected[0].reason).toMatchObject({
+          code: 'OPERATOR_AT_CAPACITY',
+        });
+
+        // Claiming operator is evaluated against outcome.currentState (EnRoute), not session.currentState (Searching)
+        await adapter.saveSession('tnt_1', makeSession('sess_inc_check_search'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            pendingClaim('sess_inc_check_search', 'drv_inc', 'Searching', 'Searching'),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_inc',
+                maxActiveSessions: 1,
+                includeStates: ['Searching'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Legacy context.operatorId also respects includeStates / excludeStates
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('sess_ctx_tip', {
+            currentState: 'AwaitingTip',
+            context: { operatorId: 'drv_ctx_f' },
+          }),
+        );
+        await adapter.saveSession('tnt_1', makeSession('sess_ctx_next'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_ctx_next', {
+              revision: 1,
+              currentState: 'EnRoute',
+              operatorId: 'drv_ctx_f',
+            }),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ctx_f',
+                maxActiveSessions: 1,
+                includeStates: ['EnRoute'],
+              },
+            },
+          ),
+        ).toBe(true);
+
+        // Empty includeStates matches zero rows safely (no invalid SQL IN ())
+        await adapter.saveSession('tnt_1', makeSession('sess_empty_inc'));
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            makeSession('sess_empty_inc', {
+              revision: 1,
+              currentState: 'EnRoute',
+              operatorId: 'drv_ex',
+            }),
+            0,
+            {
+              operatorClaim: {
+                operatorId: 'drv_ex',
+                maxActiveSessions: 1,
+                includeStates: [],
+              },
+            },
+          ),
+        ).toBe(true);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
     it('supports states, date bounds, productId, stable sortBy createdAt paging, getQuotesByIds, and multi-currency summarizeSessions', async () => {
       const { adapter, cleanup } = await createAdapter();
       try {
@@ -1506,6 +1750,7 @@ function runStorageContractSuite(
             capturedMinor: 2300,
             refundedMinor: 1300,
             shortfallMinor: 500,
+            tipMinor: 0,
             netCapturedMinor: 1000,
           },
           EUR: {
@@ -1515,6 +1760,7 @@ function runStorageContractSuite(
             capturedMinor: 1400,
             refundedMinor: 0,
             shortfallMinor: 0,
+            tipMinor: 0,
             netCapturedMinor: 1400,
           },
           JPY: {
@@ -1524,6 +1770,7 @@ function runStorageContractSuite(
             capturedMinor: 0,
             refundedMinor: 0,
             shortfallMinor: 0,
+            tipMinor: 0,
             netCapturedMinor: 0,
           },
         });
@@ -1539,6 +1786,428 @@ function runStorageContractSuite(
         });
         expect(byProduct.count).toBe(2);
         expect(Object.keys(byProduct.groups ?? {}).sort()).toEqual(['prod_delivery', 'prod_ride']);
+
+        // Ungrouped summarizeSessions (matching rows + empty filter result)
+        const ungrouped = await adapter.summarizeSessions('tnt_1');
+        expect(ungrouped.count).toBe(4);
+        expect(ungrouped.byStatus).toEqual({ completed: 3, active: 1 });
+        expect(ungrouped.byState).toEqual({ Completed: 2, Cancelled: 1, Active: 1 });
+        expect(ungrouped.byPaymentStatus).toEqual({ captured: 2, refunded: 1, authorized: 1 });
+        expect(ungrouped.byCurrency).toEqual(summary.byCurrency);
+        expect(ungrouped.groupBy).toBeUndefined();
+        expect(ungrouped.groups).toBeUndefined();
+
+        const emptyUngrouped = await adapter.summarizeSessions('tnt_1', {
+          states: ['NonExistentState'],
+        });
+        expect(emptyUngrouped).toEqual({
+          count: 0,
+          byStatus: {},
+          byState: {},
+          byPaymentStatus: {},
+          byCurrency: {},
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('filters by metadata/excludeMetadata and groups summaries by day, status, and state with UTC rollover', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const makeSession = (
+          id: string,
+          overrides: Partial<CheckoutSession> = {},
+        ): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+          ...overrides,
+        });
+
+        // No metadata (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_none', {
+            createdAt: '2026-12-25T18:00:00.000Z',
+            updatedAt: '2026-12-25T18:00:00.000Z',
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 1000,
+              capturedAmountMinor: 1000,
+              tipMinor: 100,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        // Metadata without `synthetic` key (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_other_key', {
+            createdAt: '2026-12-25T23:30:00-05:00', // UTC 2026-12-26T04:30:00Z
+            updatedAt: '2026-12-26T04:30:00.000Z',
+            metadata: { channel: 'web', batch: 3 },
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 2000,
+              capturedAmountMinor: 2000,
+              tipMinor: 250,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+        // Metadata with synthetic: false (real ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_real_false', {
+            currentState: 'Cancelled',
+            createdAt: '2026-12-26T12:00:00.000Z',
+            updatedAt: '2026-12-26T12:00:00.000Z',
+            metadata: { synthetic: false, tag: 'prod' },
+            context: {
+              currency: 'EUR',
+              quotedTotalMinor: 1500,
+              capturedAmountMinor: 500,
+              refundedAmountMinor: 500,
+              paymentStatus: 'refunded',
+            },
+          }),
+        );
+        // Metadata with synthetic: true (seeded ride)
+        await adapter.saveSession(
+          'tnt_1',
+          makeSession('m_synth_true', {
+            status: 'active',
+            currentState: 'InProgress',
+            createdAt: '2026-12-26T15:00:00.000Z',
+            updatedAt: '2026-12-26T15:00:00.000Z',
+            metadata: { synthetic: true, batch: 3, tag: 'seed' },
+            context: {
+              currency: 'USD',
+              quotedTotalMinor: 9999,
+              capturedAmountMinor: 9999,
+              tipMinor: 999,
+              paymentStatus: 'captured',
+            },
+          }),
+        );
+
+        // Include filter matches boolean, number, and string values identically via string coercion
+        const synthOnly = await adapter.listSessions('tnt_1', { metadata: { synthetic: true } });
+        expect(synthOnly.map((s) => s.id)).toEqual(['m_synth_true']);
+
+        const batch3 = await adapter.listSessions('tnt_1', { metadata: { batch: '3' } });
+        expect(batch3.map((s) => s.id).sort()).toEqual(['m_real_other_key', 'm_synth_true']);
+
+        const seedTag = await adapter.listSessions('tnt_1', {
+          metadata: { tag: 'seed', batch: 3 },
+        });
+        expect(seedTag.map((s) => s.id)).toEqual(['m_synth_true']);
+
+        // Exclude filter preserves missing metadata, missing key, and different value
+        const realOnly = await adapter.listSessions('tnt_1', {
+          excludeMetadata: { synthetic: true },
+        });
+        expect(realOnly.map((s) => s.id).sort()).toEqual([
+          'm_real_false',
+          'm_real_none',
+          'm_real_other_key',
+        ]);
+
+        // Combined include + exclude
+        const batch3Real = await adapter.listSessions('tnt_1', {
+          metadata: { batch: 3 },
+          excludeMetadata: { synthetic: true },
+        });
+        expect(batch3Real.map((s) => s.id)).toEqual(['m_real_other_key']);
+
+        // Summary with excludeMetadata excludes synthetic ride and matches UTC day rollover
+        const byDay = await adapter.summarizeSessions('tnt_1', {
+          excludeMetadata: { synthetic: true },
+          groupBy: 'day',
+        });
+        expect(byDay.count).toBe(3);
+        expect(byDay.groupBy).toBe('day');
+        expect(Object.keys(byDay.groups ?? {}).sort()).toEqual(['2026-12-25', '2026-12-26']);
+        expect(byDay.groups?.['2026-12-25']?.count).toBe(1);
+        expect(byDay.groups?.['2026-12-25']?.byCurrency.USD).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 1000,
+          tipMinor: 100,
+          netCapturedMinor: 1000,
+        });
+        expect(byDay.groups?.['2026-12-26']?.count).toBe(2);
+        expect(byDay.groups?.['2026-12-26']?.byCurrency.USD).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 2000,
+          tipMinor: 250,
+          netCapturedMinor: 2000,
+        });
+        expect(byDay.groups?.['2026-12-26']?.byCurrency.EUR).toMatchObject({
+          sessionCount: 1,
+          capturedMinor: 500,
+          refundedMinor: 500,
+          netCapturedMinor: 0,
+        });
+
+        // Summary with groupBy: 'status' and groupBy: 'state'
+        const byStatus = await adapter.summarizeSessions('tnt_1', { groupBy: 'status' });
+        expect(byStatus.groupBy).toBe('status');
+        expect(byStatus.groups?.completed?.count).toBe(3);
+        expect(byStatus.groups?.active?.count).toBe(1);
+        expect(byStatus.groups?.active?.byCurrency.USD?.tipMinor).toBe(999);
+
+        const byState = await adapter.summarizeSessions('tnt_1', { groupBy: 'state' });
+        expect(byState.groupBy).toBe('state');
+        expect(byState.groups?.Completed?.count).toBe(2);
+        expect(byState.groups?.Completed?.byCurrency.USD?.tipMinor).toBe(350);
+        expect(byState.groups?.Cancelled?.count).toBe(1);
+        expect(byState.groups?.InProgress?.count).toBe(1);
+
+        // Invalid metadata filter keys and > 20 entries throw INVALID_QUERY
+        const protoFilter = JSON.parse('{"__proto__": "true"}') as Record<string, string>;
+        await expect(
+          adapter.listSessions('tnt_1', { metadata: protoFilter }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        await expect(
+          adapter.summarizeSessions('tnt_1', { excludeMetadata: { constructor: 'x' } }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+        await expect(
+          adapter.listSessions('tnt_1', { metadata: { "bad'key": '1' } }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+        const tooManyInclude: Record<string, string> = {};
+        for (let i = 0; i < 11; i += 1) {
+          tooManyInclude[`k${i}`] = 'v';
+        }
+        const tooManyExclude: Record<string, string> = {};
+        for (let i = 0; i < 10; i += 1) {
+          tooManyExclude[`x${i}`] = 'v';
+        }
+        await expect(
+          adapter.listSessions('tnt_1', {
+            metadata: tooManyInclude,
+            excludeMetadata: tooManyExclude,
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('aggregates non-negative finite context.tipMinor in summarizeSessions and ignores negative or non-numeric values', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        const makeTipSession = (id: string, tipMinor: unknown): CheckoutSession => ({
+          id,
+          tenantId: 'tnt_tip',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_ride',
+          operatorId: 'op_tip',
+          currentState: 'Completed',
+          status: 'completed',
+          context: {
+            currency: 'USD',
+            quotedTotalMinor: 1000,
+            finalTotalMinor: 1000,
+            capturedAmountMinor: 1000,
+            refundedAmountMinor: 0,
+            paymentStatus: 'captured',
+            ...(tipMinor !== undefined ? { tipMinor } : {}),
+          },
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        });
+
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_pos_1', 250));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_pos_2', 150));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_zero', 0));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_missing', undefined));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_neg', -300));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_str', '500'));
+        await adapter.saveSession('tnt_tip', makeTipSession('tip_null', null));
+
+        const summary = await adapter.summarizeSessions('tnt_tip', { groupBy: 'operatorId' });
+        expect(summary.count).toBe(7);
+        expect(summary.byCurrency.USD).toEqual({
+          sessionCount: 7,
+          quotedTotalMinor: 7000,
+          finalTotalMinor: 7000,
+          capturedMinor: 7000,
+          refundedMinor: 0,
+          shortfallMinor: 0,
+          tipMinor: 400,
+          netCapturedMinor: 7000,
+        });
+        expect(summary.groups?.op_tip?.byCurrency.USD?.tipMinor).toBe(400);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('isolates saveSessionTelemetry from session revision and merges newer telemetry on read', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      try {
+        expect(adapter.saveSessionTelemetry).toBeDefined();
+
+        const missingTel = {
+          timestamp: '2026-12-25T10:00:00.000Z',
+          data: { coordinates: { lat: 0, lng: 0 }, actorId: 'drv_1', actorRole: 'operator' },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_missing', missingTel);
+        expect(await adapter.getSessionById('tnt_1', 'sess_missing')).toBeNull();
+
+        const baseSession: CheckoutSession = {
+          id: 'sess_tel',
+          tenantId: 'tnt_1',
+          workflowId: 'wf_1',
+          workflowVersion: 1,
+          productId: 'prod_a',
+          currentState: 'Active',
+          status: 'active',
+          stateTimeoutAt: '2026-12-25T12:00:00.000Z',
+          revision: 3,
+          context: {},
+          history: [],
+          processedIdempotencyKeys: [],
+          createdAt: '2026-12-25T10:00:00.000Z',
+          updatedAt: '2026-12-25T10:00:00.000Z',
+        };
+        await adapter.saveSession('tnt_1', baseSession);
+
+        // Cross-tenant telemetry write must not affect tnt_1's session
+        await adapter.saveSessionTelemetry?.('tnt_2', 'sess_tel', {
+          timestamp: '2026-12-25T11:00:00.000Z',
+          data: { coordinates: { lat: 99, lng: 99 }, actorId: 'evil', actorRole: 'operator' },
+        });
+
+        const tel1 = {
+          timestamp: '2026-12-25T10:00:10.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 30,
+          },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1);
+        tel1.data.speedKmh = 999; // Caller mutation after save must not leak
+
+        const expectedTel1 = {
+          timestamp: '2026-12-25T10:00:10.000Z',
+          data: {
+            coordinates: { lat: 37.775, lng: -122.419 },
+            actorId: 'drv_1',
+            actorRole: 'operator',
+            speedKmh: 30,
+          },
+        };
+
+        const loaded = await adapter.getSessionById('tnt_1', 'sess_tel');
+        expect(loaded?.revision).toBe(3);
+        expect(loaded?.latestTelemetry).toEqual(expectedTel1);
+        if (loaded?.latestTelemetry) {
+          loaded.latestTelemetry.data.speedKmh = 777; // Caller mutation on read must not leak
+        }
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          expectedTel1,
+        );
+
+        const listed = await adapter.listSessions('tnt_1');
+        expect(listed[0]?.latestTelemetry).toEqual(expectedTel1);
+        const paged = await adapter.listSessionsPage('tnt_1');
+        expect(paged.sessions[0]?.latestTelemetry).toEqual(expectedTel1);
+        const due = await adapter.listSessions('tnt_1', {
+          dueTimeoutBefore: '2026-12-25T12:30:00.000Z',
+        });
+        expect(due[0]?.latestTelemetry).toEqual(expectedTel1);
+
+        // CAS at original revision 3 succeeds (telemetry never bumped revision), and older legacy telemetry loses to isolated
+        const olderLegacy = {
+          timestamp: '2026-12-25T10:00:05.000Z',
+          data: { coordinates: { lat: 1, lng: 1 }, speedKmh: 5 },
+        };
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            { ...baseSession, revision: 4, latestTelemetry: olderLegacy },
+            3,
+          ),
+        ).toBe(true);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          expectedTel1,
+        );
+
+        // Newer legacy telemetry wins over older isolated telemetry
+        const newerLegacy = {
+          timestamp: '2026-12-25T10:00:20.000Z',
+          data: { coordinates: { lat: 37.78, lng: -122.41 }, speedKmh: 45 },
+        };
+        expect(
+          await adapter.compareAndSaveSession(
+            'tnt_1',
+            { ...baseSession, revision: 5, latestTelemetry: newerLegacy },
+            4,
+          ),
+        ).toBe(true);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          newerLegacy,
+        );
+
+        // Tied timestamp favors isolated telemetry over legacy
+        const tiedIsolated = {
+          timestamp: '2026-12-25T10:00:20.000Z',
+          data: { coordinates: { lat: 37.781, lng: -122.409 }, speedKmh: 50 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tiedIsolated);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tiedIsolated,
+        );
+
+        // Newer isolated telemetry overwrites and wins cleanly
+        const tel2 = {
+          timestamp: '2026-12-25T10:00:30.000Z',
+          data: { coordinates: { lat: 37.79, lng: -122.4 }, speedKmh: 60 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel2);
+        const finalLoaded = await adapter.getSessionById('tnt_1', 'sess_tel');
+        expect(finalLoaded?.revision).toBe(5);
+        expect(finalLoaded?.latestTelemetry).toEqual(tel2);
+
+        // Out-of-order telemetry writes must not regress newer snapshots; equal timestamp overwrites
+        const tel1005 = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: { coordinates: { lat: 37.8, lng: -122.41 }, speedKmh: 65 },
+        };
+        const tel1002 = {
+          timestamp: '2026-12-25T10:02:00.000Z',
+          data: { coordinates: { lat: 37.795, lng: -122.405 }, speedKmh: 55 },
+        };
+        const tel1005Updated = {
+          timestamp: '2026-12-25T10:05:00.000Z',
+          data: { coordinates: { lat: 37.801, lng: -122.411 }, speedKmh: 70 },
+        };
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005);
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1002);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tel1005,
+        );
+        await adapter.saveSessionTelemetry?.('tnt_1', 'sess_tel', tel1005Updated);
+        expect((await adapter.getSessionById('tnt_1', 'sess_tel'))?.latestTelemetry).toEqual(
+          tel1005Updated,
+        );
       } finally {
         await cleanup?.();
       }
@@ -2353,6 +3022,186 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         'kinetik_sessions_active_claiming_operator_idx',
         'kinetik_sessions_active_operator_idx',
       ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('handles concurrent telemetry pings and state transitions with zero SESSION_CONFLICT errors in PostgreSQL (PGlite)', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter();
+      const eventBus = new MemoryEventBusAdapter();
+
+      await storage.saveRuleSet('tnt_1', sampleRuleSet);
+      await storage.saveWorkflow('tnt_1', {
+        id: 'wf_tel_stress',
+        tenantId: 'tnt_1',
+        name: 'Telemetry Stress Flow',
+        version: 1,
+        initialState: 'Active',
+        states: {
+          Active: {
+            id: 'Active',
+            label: 'Active',
+            terminal: false,
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'STEP',
+                target: 'Active',
+                allowedActors: ['operator'],
+                effects: [{ type: 'CUSTOM', params: { name: 'tick' } }],
+              },
+              {
+                event: 'COMPLETE',
+                target: 'Done',
+                allowedActors: ['operator'],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      });
+      await storage.saveProduct('tnt_1', {
+        ...sampleProductA,
+        defaultWorkflowId: 'wf_tel_stress',
+      });
+
+      let clockMs = Date.parse('2026-12-25T15:00:00.000Z');
+      const server = createKinetikServer({
+        storage,
+        payments,
+        eventBus,
+        operatorSessionAccess: 'tenant_wide',
+        now: () => {
+          clockMs += 1000;
+          return new Date(clockMs).toISOString();
+        },
+        customEffectHandlers: {
+          tick: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return { ok: true };
+          },
+        },
+        auth: {
+          verifyRequest: (request) => ({
+            userId: request.headers.get('x-user') ?? 'op_1',
+            role: (request.headers.get('x-role') as 'operator' | 'admin') ?? 'operator',
+            tenantId: 'tnt_1',
+          }),
+        },
+      });
+
+      const createRes = await server.app.request('/v1/checkout/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-role': 'admin', 'x-user': 'adm_1' },
+        body: JSON.stringify({ productId: 'prod_a' }),
+      });
+      expect(createRes.status).toBe(201);
+      const createData = (await createRes.json()) as {
+        data: { session: { id: string; revision?: number } };
+      };
+      const sessionId = createData.data.session.id;
+      const initialRevision = createData.data.session.revision ?? 0;
+
+      // Fire 20 telemetry pings interleaved with 5 sequential state transitions
+      const telemetryTasks: Promise<Response>[] = [];
+      const transitionResponses: Response[] = [];
+      const runTransitions = async () => {
+        for (let i = 0; i < 4; i += 1) {
+          transitionResponses.push(
+            await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-role': 'operator',
+                'x-user': 'op_1',
+              },
+              body: JSON.stringify({ event: 'STEP', payload: { step: i } }),
+            }),
+          );
+        }
+        transitionResponses.push(
+          await server.app.request(`/v1/checkout/sessions/${sessionId}/events`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-role': 'operator', 'x-user': 'op_1' },
+            body: JSON.stringify({ event: 'COMPLETE', payload: {} }),
+          }),
+        );
+      };
+
+      for (let i = 1; i <= 20; i += 1) {
+        telemetryTasks.push(
+          Promise.resolve(
+            server.app.request(`/v1/checkout/sessions/${sessionId}/telemetry`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-role': 'operator',
+                'x-user': 'op_1',
+              },
+              body: JSON.stringify({
+                coordinates: { lat: 37.77 + i * 0.001, lng: -122.41 },
+                speedKmh: i,
+              }),
+            }),
+          ),
+        );
+      }
+
+      const [telemetryResponses] = await Promise.all([
+        Promise.all(telemetryTasks),
+        runTransitions(),
+      ]);
+
+      for (const res of telemetryResponses) {
+        expect(res.status).toBe(202);
+      }
+      for (const res of transitionResponses) {
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { ok: boolean; error?: { code: string } };
+        expect(body.ok).toBe(true);
+        expect(body.error?.code).not.toBe('SESSION_CONFLICT');
+      }
+
+      // Raw kinetik_sessions payload must have no telemetry-induced revision bumps
+      const rawRow = await db.execute<{
+        revision: number;
+      }>(
+        sql`SELECT (payload->>'revision')::integer AS revision FROM kinetik_sessions WHERE tenant_id = 'tnt_1' AND id = ${sessionId}`,
+      );
+      // 4 STEP transitions (each 2 CAS writes: pendingTransition lease + commit) + 1 COMPLETE (1 CAS write) = +9
+      expect(rawRow.rows[0]?.revision).toBe(initialRevision + 9);
+
+      const finalGet = await server.app.request(`/v1/checkout/sessions/${sessionId}`, {
+        headers: { 'x-role': 'admin', 'x-user': 'adm_1' },
+      });
+      const finalBody = (await finalGet.json()) as {
+        data: {
+          session: {
+            currentState: string;
+            latestTelemetry?: { timestamp: string; data: { speedKmh?: number } };
+          };
+        };
+      };
+      expect(finalBody.data.session.currentState).toBe('Done');
+      const telRow = await db.execute<{ speed: string }>(
+        sql`SELECT payload->'data'->>'speedKmh' AS speed FROM kinetik_session_telemetry WHERE tenant_id = 'tnt_1' AND session_id = ${sessionId}`,
+      );
+      expect(finalBody.data.session.latestTelemetry?.data.speedKmh).toBe(
+        Number(telRow.rows[0]?.speed),
+      );
+      expect(finalBody.data.session.latestTelemetry?.data.speedKmh).toBe(20);
     } finally {
       await client.close();
     }

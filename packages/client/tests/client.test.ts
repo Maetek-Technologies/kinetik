@@ -728,6 +728,7 @@ describe('@maetek/kinetik-client', () => {
       id: quote.id,
       productSlug: 'city-ride',
       inputs: quoteInputs,
+      metrics: { distanceMiles: 3 },
       subtotalMinor: 1000,
       totalMinor: 1000,
       currency: 'USD',
@@ -916,5 +917,271 @@ describe('@maetek/kinetik-client', () => {
       status: 403,
       code: 'ADMIN_REQUIRED',
     });
+  });
+
+  it('supports client.getOperatorSessionReport with operator scoping and tipMinor totals', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    const { quote } = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customer.createSession({ quoteId: quote.id });
+    await customer.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operator.dispatchEvent(session.id, { event: 'CLAIM' });
+    await operator.dispatchEvent(session.id, {
+      event: 'COMPLETE',
+      payload: { actualDistanceMiles: 5, tipMinor: 250 },
+    });
+
+    const opReport = await operator.getOperatorSessionReport({ groupBy: 'productId' });
+    expect(opReport.count).toBe(1);
+    expect(opReport.byCurrency.USD).toMatchObject({
+      sessionCount: 1,
+      tipMinor: 250,
+      capturedMinor: 1650,
+      netCapturedMinor: 1650,
+    });
+    expect(opReport.groupBy).toBe('productId');
+    expect(opReport.groups?.[product.id]?.count).toBe(1);
+
+    await expect(
+      operator.getOperatorSessionReport({ operatorId: 'other_op' }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'FORBIDDEN',
+    });
+    await expect(operator.getOperatorSessionReport({ customerId: 'cust_1' })).rejects.toMatchObject(
+      {
+        status: 403,
+        code: 'FORBIDDEN',
+      },
+    );
+    await expect(customer.getOperatorSessionReport()).rejects.toMatchObject({
+      status: 403,
+      code: 'OPERATOR_REQUIRED',
+    });
+
+    const adminOpReport = await admin.getOperatorSessionReport({ operatorId: 'u_op' });
+    expect(adminOpReport.count).toBe(1);
+    expect(adminOpReport.byCurrency.USD?.tipMinor).toBe(250);
+  });
+
+  it('stops reconnecting SSE on genuine Kinetik 403/404 envelopes while retrying proxy HTML 404 and transient errors', async () => {
+    const encoder = new TextEncoder();
+
+    // 1. Genuine Kinetik 404 SESSION_NOT_FOUND stops immediately without retrying
+    let notFoundAttempts = 0;
+    const notFoundErrors: unknown[] = [];
+    const notFoundStates: StreamConnectionState[] = [];
+    const notFoundSub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/checkout/sessions/sess_missing/stream',
+      fetchImpl: async () => {
+        notFoundAttempts += 1;
+        return Response.json(
+          { ok: false, error: { code: 'SESSION_NOT_FOUND', message: 'Not found' } },
+          { status: 404 },
+        );
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_op' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: () => {},
+        onError: (err) => notFoundErrors.push(err),
+        onStateChange: (state) => notFoundStates.push(state),
+      },
+    });
+    await notFoundSub.done;
+    expect(notFoundAttempts).toBe(1);
+    expect(notFoundErrors).toHaveLength(1);
+    expect(notFoundErrors[0]).toMatchObject({
+      name: 'KinetikClientError',
+      status: 404,
+      code: 'SESSION_NOT_FOUND',
+    });
+    expect(notFoundStates).not.toContain('reconnecting');
+    expect(notFoundStates.at(-1)).toBe('closed');
+
+    // 2. Genuine Kinetik 403 stops immediately without retrying
+    let forbiddenAttempts = 0;
+    const forbiddenStates: StreamConnectionState[] = [];
+    const forbiddenSub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/operator/events/stream',
+      fetchImpl: async () => {
+        forbiddenAttempts += 1;
+        return Response.json(
+          { ok: false, error: { code: 'OPERATOR_REQUIRED', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_cust' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: () => {},
+        onStateChange: (state) => forbiddenStates.push(state),
+      },
+    });
+    await forbiddenSub.done;
+    expect(forbiddenAttempts).toBe(1);
+    expect(forbiddenStates).not.toContain('reconnecting');
+    expect(forbiddenStates.at(-1)).toBe('closed');
+
+    // 3. Proxy HTML 404 (code: STREAM_ERROR) still retries and recovers
+    let proxyAttempts = 0;
+    const receivedIds: string[] = [];
+    const proxyStates: StreamConnectionState[] = [];
+    const proxySub = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/checkout/sessions/sess_1/stream',
+      fetchImpl: async () => {
+        proxyAttempts += 1;
+        if (proxyAttempts === 1) {
+          return new Response('<html><body>404 Bad Gateway</body></html>', {
+            status: 404,
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }
+        if (proxyAttempts === 2) {
+          throw new KinetikClientError({
+            status: 404,
+            code: 'INVALID_RESPONSE',
+            message: 'proxy error',
+          });
+        }
+        if (proxyAttempts === 3) {
+          throw new KinetikClientError({
+            status: 404,
+            code: 'REQUEST_FAILED',
+            message: 'transient error',
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `id: evt_recovered\nevent: session.snapshot\ndata: ${JSON.stringify({
+                  id: 'evt_recovered',
+                  type: 'session.snapshot',
+                  tenantId: 'tnt',
+                  sessionId: 'sess_1',
+                  timestamp: '2026-12-22T08:00:00Z',
+                  data: {},
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+      buildHeaders: async () => ({ Authorization: 'Bearer tok_op' }),
+      options: {
+        initialRetryDelayMs: 5,
+        maxRetryDelayMs: 10,
+        maxRetries: 3,
+        onEvent: (event) => receivedIds.push(event.id),
+        onStateChange: (state) => proxyStates.push(state),
+      },
+    });
+    await proxySub.done;
+    expect(proxyAttempts).toBe(4);
+    expect(receivedIds).toEqual(['evt_recovered']);
+    expect(proxyStates).toContain('reconnecting');
+    expect(proxyStates.at(-1)).toBe('closed');
+  });
+
+  it('sends session metadata and serializes metadata/excludeMetadata filters and expanded groupBy', async () => {
+    const harness = createHarness();
+    const admin = harness.makeClient('tok_admin');
+    const customer = harness.makeClient('tok_cust');
+    const operator = harness.makeClient('tok_op');
+
+    await admin.admin.upsertProduct(product);
+    await admin.admin.upsertRuleSet(ruleSet);
+    await admin.admin.upsertWorkflow(workflow);
+
+    // Customer cannot set metadata
+    await expect(
+      customer.createSession({
+        productId: product.id,
+        metadata: { synthetic: true },
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // Admin creates a seeded ride with metadata
+    const qSynth = await admin.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 4 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const synth = await admin.createSession({
+      quoteId: qSynth.quote.id,
+      metadata: { synthetic: true, batch: 3, tag: 'seed' },
+    });
+    expect(synth.session.metadata).toEqual({ synthetic: true, batch: 3, tag: 'seed' });
+
+    // Customer creates a real ride with no metadata and completes it with a tip
+    const qReal = await customer.createQuote({
+      productSlug: 'city-ride',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      metrics: { distanceMiles: 3 },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const real = await customer.createSession({ quoteId: qReal.quote.id });
+    expect(real.session.metadata).toBeUndefined();
+    await customer.dispatchEvent(real.session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operator.dispatchEvent(real.session.id, { event: 'CLAIM' });
+    await operator.dispatchEvent(real.session.id, {
+      event: 'COMPLETE',
+      payload: { actualDistanceMiles: 5, tipMinor: 150 },
+    });
+
+    const onlySynth = await admin.listSessions({ metadata: { synthetic: true, batch: 3 } });
+    expect(onlySynth.sessions.map((s) => s.id)).toEqual([synth.session.id]);
+
+    const onlyReal = await admin.listSessions({ excludeMetadata: { synthetic: true } });
+    expect(onlyReal.sessions.map((s) => s.id)).toEqual([real.session.id]);
+
+    const dayReport = await admin.admin.getSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'day',
+    });
+    expect(dayReport.count).toBe(1);
+    expect(dayReport.groupBy).toBe('day');
+    expect(dayReport.groups?.['2026-12-22']?.byCurrency.USD?.tipMinor).toBe(150);
+
+    const statusReport = await admin.admin.getSessionReport({ groupBy: 'status' });
+    expect(statusReport.groupBy).toBe('status');
+    expect(statusReport.groups?.active?.count).toBe(1);
+    expect(statusReport.groups?.completed?.count).toBe(1);
+
+    const opStateReport = await operator.getOperatorSessionReport({
+      excludeMetadata: { synthetic: true },
+      groupBy: 'state',
+    });
+    expect(opStateReport.groupBy).toBe('state');
+    expect(opStateReport.groups?.Done?.count).toBe(1);
   });
 });

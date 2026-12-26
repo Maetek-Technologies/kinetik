@@ -295,6 +295,15 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
         if (!idleTimedOut) {
           options.onError?.(err);
         }
+        if (
+          err instanceof KinetikClientError &&
+          (err.status === 403 || err.status === 404) &&
+          err.code !== 'STREAM_ERROR' &&
+          err.code !== 'INVALID_RESPONSE' &&
+          err.code !== 'REQUEST_FAILED'
+        ) {
+          break;
+        }
       } finally {
         clearWatchdog();
         controller.signal.removeEventListener('abort', onOuterAbort);

@@ -148,7 +148,8 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       err.code === 'MISSING_PAYMENT_AMOUNT' ||
       err.code === 'INVALID_SLOT_BOOKING' ||
       err.code === 'INVALID_INITIAL_CONTEXT' ||
-      err.code === 'INVALID_TRANSITION_PAYLOAD'
+      err.code === 'INVALID_TRANSITION_PAYLOAD' ||
+      err.code === 'NO_SHOW_WAIT_NOT_ELAPSED'
     ) {
       status = 422;
     } else if (

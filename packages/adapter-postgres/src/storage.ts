@@ -11,6 +11,7 @@ import {
   type ListCustomersOptions,
   type ListProductsOptions,
   type ListSessionsOptions,
+  MAX_SESSION_METADATA_FILTER_ENTRIES,
   type Product,
   type RuleSet,
   type SaveDefinitionOptions,
@@ -18,18 +19,35 @@ import {
   type SessionPage,
   type SessionSummaryBucket,
   type SessionSummaryReport,
+  type SessionTelemetrySnapshot,
   type StockLevel,
   type StorageAdapter,
   type StoredQuote,
   type SummarizeSessionsOptions,
   decodeKeysetCursor,
   encodeKeysetCursor,
+  isValidSessionMetadataKey,
+  mergeLatestTelemetry,
   planProductVersion,
   planReservation,
   planRuleSetVersion,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
-import { and, asc, desc, eq, gte, inArray, isNotNull, lte, ne, sql } from 'drizzle-orm';
+import {
+  type SQL,
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  lte,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
@@ -40,6 +58,7 @@ import {
   kinetikReservations,
   kinetikRuleSetVersions,
   kinetikRuleSets,
+  kinetikSessionTelemetry,
   kinetikSessions,
   kinetikStock,
   kinetikWorkflowVersions,
@@ -106,6 +125,17 @@ function withBackfilledCreatedAt<T extends { createdAt?: string }>(
   return { ...definition, createdAt: createdAt.toISOString() };
 }
 
+function withMergedTelemetry(
+  session: CheckoutSession,
+  telemetryPayload: SessionTelemetrySnapshot | null,
+): CheckoutSession {
+  const merged = mergeLatestTelemetry(session.latestTelemetry, telemetryPayload);
+  if (merged === undefined || merged === session.latestTelemetry) {
+    return session;
+  }
+  return { ...session, latestTelemetry: merged };
+}
+
 function createEmptySummaryBucket(): SessionSummaryBucket {
   return {
     count: 0,
@@ -129,6 +159,7 @@ function addAggRowToBucket(
     capturedMinor: string;
     refundedMinor: string;
     shortfallMinor: string;
+    tipMinor: string;
   },
 ): void {
   const count = Number(row.sessionCount);
@@ -147,6 +178,7 @@ function addAggRowToBucket(
         capturedMinor: 0,
         refundedMinor: 0,
         shortfallMinor: 0,
+        tipMinor: 0,
         netCapturedMinor: 0,
       };
       bucket.byCurrency[row.currency] = totals;
@@ -157,6 +189,7 @@ function addAggRowToBucket(
     totals.capturedMinor += Number(row.capturedMinor);
     totals.refundedMinor += Number(row.refundedMinor);
     totals.shortfallMinor += Number(row.shortfallMinor);
+    totals.tipMinor += Number(row.tipMinor);
     totals.netCapturedMinor = totals.capturedMinor - totals.refundedMinor;
   }
 }
@@ -666,7 +699,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
     };
 
     const operatorClaim = options?.operatorClaim;
-    if (operatorClaim === undefined) {
+    if (operatorClaim?.includeStates !== undefined && operatorClaim.excludeStates !== undefined) {
+      throw new KinetikError(
+        'INVALID_CONFIG',
+        'operatorClaim cannot specify both includeStates and excludeStates',
+      );
+    }
+    const shouldCheckCapacity =
+      operatorClaim !== undefined &&
+      (operatorClaim.includeStates === undefined || operatorClaim.includeStates.length > 0);
+    if (!shouldCheckCapacity) {
       if (expectedRevision === null) {
         const inserted = await this.db
           .insert(kinetikSessions)
@@ -688,6 +730,30 @@ export class PostgresStorageAdapter implements StorageAdapter {
         )
         .returning({ id: kinetikSessions.id });
       return updated.length > 0;
+    }
+
+    const committedOperatorMatch = sql`coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}`;
+    const claimingOperatorMatch = sql`${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}`;
+    const claimingStateExpr = sql<string>`coalesce(${kinetikSessions.payload}->'pendingTransition'->'outcome'->>'currentState', ${kinetikSessions.currentState})`;
+    let committedMatch: SQL | undefined = committedOperatorMatch;
+    let claimingMatch: SQL | undefined = claimingOperatorMatch;
+    if (operatorClaim.includeStates !== undefined) {
+      const includeStates = [...operatorClaim.includeStates];
+      committedMatch = and(
+        committedOperatorMatch,
+        inArray(kinetikSessions.currentState, includeStates),
+      );
+      claimingMatch = and(claimingOperatorMatch, inArray(claimingStateExpr, includeStates));
+    } else if (
+      operatorClaim.excludeStates !== undefined &&
+      operatorClaim.excludeStates.length > 0
+    ) {
+      const excludeStates = [...operatorClaim.excludeStates];
+      committedMatch = and(
+        committedOperatorMatch,
+        notInArray(kinetikSessions.currentState, excludeStates),
+      );
+      claimingMatch = and(claimingOperatorMatch, notInArray(claimingStateExpr, excludeStates));
     }
 
     return this.db.transaction(
@@ -728,10 +794,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
               eq(kinetikSessions.tenantId, tenantId),
               eq(kinetikSessions.status, 'active'),
               ne(kinetikSessions.id, session.id),
-              sql`(
-                coalesce(${kinetikSessions.payload}->>'operatorId', ${kinetikSessions.payload}->'context'->>'operatorId') = ${operatorClaim.operatorId}
-                OR ${kinetikSessions.payload}->'pendingTransition'->>'claimingOperatorId' = ${operatorClaim.operatorId}
-              )`,
+              or(committedMatch, claimingMatch),
             ),
           );
         const activeCount = countRows[0]?.count ?? 0;
@@ -773,13 +836,43 @@ export class PostgresStorageAdapter implements StorageAdapter {
     );
   }
 
+  async saveSessionTelemetry(
+    tenantId: string,
+    sessionId: string,
+    telemetry: SessionTelemetrySnapshot,
+  ): Promise<void> {
+    const parsedMs = Date.parse(telemetry.timestamp);
+    const updatedAt = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
+    await this.db.execute(sql`
+      INSERT INTO kinetik_session_telemetry (tenant_id, session_id, payload, updated_at)
+      SELECT ${tenantId}, ${sessionId}, ${JSON.stringify(telemetry)}::jsonb, ${updatedAt.toISOString()}::timestamptz
+      FROM kinetik_sessions
+      WHERE tenant_id = ${tenantId} AND id = ${sessionId}
+      ON CONFLICT (tenant_id, session_id) DO UPDATE
+        SET payload = EXCLUDED.payload,
+            updated_at = EXCLUDED.updated_at
+        WHERE EXCLUDED.updated_at >= kinetik_session_telemetry.updated_at
+    `);
+  }
+
   async getSessionById(tenantId: string, sessionId: string): Promise<CheckoutSession | null> {
     const rows = await this.db
-      .select({ payload: kinetikSessions.payload })
+      .select({
+        payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
+      })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(eq(kinetikSessions.tenantId, tenantId), eq(kinetikSessions.id, sessionId)))
       .limit(1);
-    return rows[0]?.payload ?? null;
+    const row = rows[0];
+    return row ? withMergedTelemetry(row.payload, row.telemetryPayload) : null;
   }
 
   private buildSessionFilterConditions(tenantId: string, options: ListSessionsOptions) {
@@ -836,6 +929,47 @@ export class PostgresStorageAdapter implements StorageAdapter {
       conditions.push(isNotNull(kinetikSessions.stateTimeoutAt));
       conditions.push(lte(kinetikSessions.stateTimeoutAt, new Date(options.dueTimeoutBefore)));
     }
+    let metadataFilterCount = 0;
+    if (options.metadata !== undefined) {
+      for (const key of Object.keys(options.metadata)) {
+        if (!isValidSessionMetadataKey(key)) {
+          throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+        }
+        const value = options.metadata[key];
+        if (value === undefined) {
+          continue;
+        }
+        metadataFilterCount += 1;
+        if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+          throw new KinetikError(
+            'INVALID_QUERY',
+            `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+          );
+        }
+        conditions.push(sql`${kinetikSessions.payload}->'metadata'->>${key} = ${String(value)}`);
+      }
+    }
+    if (options.excludeMetadata !== undefined) {
+      for (const key of Object.keys(options.excludeMetadata)) {
+        if (!isValidSessionMetadataKey(key)) {
+          throw new KinetikError('INVALID_QUERY', `Invalid metadata filter key "${key}"`);
+        }
+        const value = options.excludeMetadata[key];
+        if (value === undefined) {
+          continue;
+        }
+        metadataFilterCount += 1;
+        if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
+          throw new KinetikError(
+            'INVALID_QUERY',
+            `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
+          );
+        }
+        conditions.push(
+          sql`(${kinetikSessions.payload}->'metadata'->>${key}) IS DISTINCT FROM ${String(value)}`,
+        );
+      }
+    }
 
     return conditions;
   }
@@ -874,8 +1008,16 @@ export class PostgresStorageAdapter implements StorageAdapter {
         id: kinetikSessions.id,
         sortAt: sortColumn,
         payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
       })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(...conditions))
       .orderBy(desc(sortColumn), desc(kinetikSessions.id))
       .limit(limit + 1);
@@ -887,7 +1029,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
       hasMore && lastRow ? encodeKeysetCursor(lastRow.sortAt.toISOString(), lastRow.id) : null;
 
     return {
-      sessions: pageRows.map((row) => row.payload),
+      sessions: pageRows.map((row) => withMergedTelemetry(row.payload, row.telemetryPayload)),
       nextCursor,
     };
   }
@@ -904,33 +1046,43 @@ export class PostgresStorageAdapter implements StorageAdapter {
     const groupKeySql =
       options.groupBy === 'productId'
         ? sql<string>`${kinetikSessions.productId}`
-        : options.groupBy === 'operatorId'
-          ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
-          : sql<string>`''`;
+        : options.groupBy === 'status'
+          ? sql<string>`${kinetikSessions.status}`
+          : options.groupBy === 'state'
+            ? sql<string>`${kinetikSessions.currentState}`
+            : options.groupBy === 'day'
+              ? sql<string>`to_char((${kinetikSessions.createdAt} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')`
+              : options.groupBy === 'operatorId'
+                ? sql<string>`coalesce(nullif(${kinetikSessions.payload}->>'operatorId', ''), nullif(${kinetikSessions.payload}->'context'->>'operatorId', ''), 'unassigned')`
+                : undefined;
+
+    const baseSelect = {
+      status: kinetikSessions.status,
+      currentState: kinetikSessions.currentState,
+      paymentStatus: paymentStatusSql,
+      currency: currencySql,
+      sessionCount: sql<string>`count(*)::text`,
+      quotedTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'quotedTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'quotedTotalMinor')::numeric WHEN jsonb_typeof(${kinetikSessions.payload}->'quoteSummary'->'totalMinor') = 'number' THEN (${kinetikSessions.payload}->'quoteSummary'->>'totalMinor')::numeric ELSE 0 END), 0)::text`,
+      finalTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'finalTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'finalTotalMinor')::numeric ELSE 0 END), 0)::text`,
+      capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+      refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
+      shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
+      tipMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'tipMinor') = 'number' AND (${kinetikSessions.payload}->'context'->>'tipMinor')::numeric >= 0 THEN (${kinetikSessions.payload}->'context'->>'tipMinor')::numeric ELSE 0 END), 0)::text`,
+    };
+
+    const groupByExprs = [
+      ...(groupKeySql !== undefined ? [groupKeySql] : []),
+      kinetikSessions.status,
+      kinetikSessions.currentState,
+      paymentStatusSql,
+      currencySql,
+    ];
 
     const rows = await this.db
-      .select({
-        groupKey: groupKeySql,
-        status: kinetikSessions.status,
-        currentState: kinetikSessions.currentState,
-        paymentStatus: paymentStatusSql,
-        currency: currencySql,
-        sessionCount: sql<string>`count(*)::text`,
-        quotedTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'quotedTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'quotedTotalMinor')::numeric WHEN jsonb_typeof(${kinetikSessions.payload}->'quoteSummary'->'totalMinor') = 'number' THEN (${kinetikSessions.payload}->'quoteSummary'->>'totalMinor')::numeric ELSE 0 END), 0)::text`,
-        finalTotalMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'finalTotalMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'finalTotalMinor')::numeric ELSE 0 END), 0)::text`,
-        capturedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'capturedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'capturedAmountMinor')::numeric ELSE 0 END), 0)::text`,
-        refundedMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'refundedAmountMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'refundedAmountMinor')::numeric ELSE 0 END), 0)::text`,
-        shortfallMinor: sql<string>`coalesce(sum(CASE WHEN jsonb_typeof(${kinetikSessions.payload}->'context'->'paymentShortfallMinor') = 'number' THEN (${kinetikSessions.payload}->'context'->>'paymentShortfallMinor')::numeric ELSE 0 END), 0)::text`,
-      })
+      .select(groupKeySql !== undefined ? { ...baseSelect, groupKey: groupKeySql } : baseSelect)
       .from(kinetikSessions)
       .where(and(...conditions))
-      .groupBy(
-        groupKeySql,
-        kinetikSessions.status,
-        kinetikSessions.currentState,
-        paymentStatusSql,
-        currencySql,
-      );
+      .groupBy(...groupByExprs);
 
     const overall = createEmptySummaryBucket();
     const groups: Record<string, SessionSummaryBucket> | undefined =
@@ -938,7 +1090,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
     for (const row of rows) {
       addAggRowToBucket(overall, row);
-      if (groups !== undefined) {
+      if (groups !== undefined && 'groupKey' in row) {
         let groupBucket = groups[row.groupKey];
         if (!groupBucket) {
           groupBucket = createEmptySummaryBucket();
@@ -965,13 +1117,23 @@ export class PostgresStorageAdapter implements StorageAdapter {
     const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
     const conditions = this.buildSessionFilterConditions(tenantId, options);
     const rows = await this.db
-      .select({ payload: kinetikSessions.payload })
+      .select({
+        payload: kinetikSessions.payload,
+        telemetryPayload: kinetikSessionTelemetry.payload,
+      })
       .from(kinetikSessions)
+      .leftJoin(
+        kinetikSessionTelemetry,
+        and(
+          eq(kinetikSessionTelemetry.tenantId, kinetikSessions.tenantId),
+          eq(kinetikSessionTelemetry.sessionId, kinetikSessions.id),
+        ),
+      )
       .where(and(...conditions))
       .orderBy(asc(kinetikSessions.stateTimeoutAt), asc(kinetikSessions.id))
       .limit(limit);
 
-    return rows.map((row) => row.payload);
+    return rows.map((row) => withMergedTelemetry(row.payload, row.telemetryPayload));
   }
 
   async getIdempotencyRecord(

@@ -34,6 +34,142 @@ export const WorkflowEffectSchema = z.object({
 
 export type WorkflowEffect = z.infer<typeof WorkflowEffectSchema>;
 
+const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodType>> = {
+  CREATE_PAYMENT_HOLD: z
+    .object({
+      holdBufferPercent: z.number().finite().min(0).max(500).optional(),
+      autoProvisionCustomer: z.boolean().optional(),
+    })
+    .strict(),
+  CAPTURE_PAYMENT: z
+    .object({
+      autoProvisionCustomer: z.boolean().optional(),
+    })
+    .strict(),
+  COLLECT_PAYMENT_SHORTFALL: z
+    .object({
+      onFailure: z.enum(['fail', 'record_shortfall']).optional(),
+      onRequiresAction: z.enum(['wait', 'record_shortfall']).optional(),
+      requiresActionTimeoutSeconds: z.number().finite().positive().optional(),
+      autoProvisionCustomer: z.boolean().optional(),
+    })
+    .strict(),
+  RELEASE_PAYMENT_HOLD: z
+    .object({
+      reason: z.string().min(1).optional(),
+    })
+    .strict(),
+  APPLY_CANCELLATION_POLICY: z
+    .object({
+      mode: z.enum(['cancel', 'no_show']).optional(),
+      chargeActors: z.array(WorkflowActorRoleSchema).optional(),
+      referenceState: z.string().min(1).optional(),
+      freeWindowSeconds: z.number().int().min(0).optional(),
+      feeMinor: z.number().int().min(0).optional(),
+      noShowFeeMinor: z.number().int().min(0).optional(),
+      noShowWaitSeconds: z.number().int().min(0).optional(),
+      onEarlyNoShow: z.enum(['release', 'reject']).optional(),
+      reason: z.string().min(1).optional(),
+    })
+    .strict(),
+  REFUND_PAYMENT: z
+    .object({
+      amountMinor: z.number().int().positive().optional(),
+      reason: z.string().min(1).optional(),
+    })
+    .strict(),
+  ASSIGN_OPERATOR: z
+    .object({
+      operatorId: z.string().min(1).optional(),
+      allowReassign: z.boolean().optional(),
+    })
+    .strict(),
+  UNASSIGN_OPERATOR: z.object({}).strict(),
+  RECALCULATE_FINAL_QUOTE: z
+    .object({
+      allowOperatorMetrics: z.boolean().optional(),
+      enforceEligibility: z.boolean().optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+  RESERVE_INVENTORY: z
+    .object({
+      ttlSeconds: z.number().int().min(0).optional(),
+      slotStart: z.string().min(1).optional(),
+    })
+    .strict(),
+  RELEASE_INVENTORY: z.object({}).strict(),
+  COMMIT_INVENTORY: z.object({}).strict(),
+};
+
+function validateWorkflowEffects(
+  effects: WorkflowEffect[] | undefined,
+  basePath: string,
+  states: Record<string, WorkflowStateNode>,
+  issues: WorkflowGraphIssue[],
+): void {
+  if (!effects) {
+    return;
+  }
+
+  for (let i = 0; i < effects.length; i += 1) {
+    const effect = effects[i];
+    if (!effect) {
+      continue;
+    }
+
+    const effectPath = `${basePath}[${i}]`;
+    const paramsSchema = Object.hasOwn(BuiltInEffectParamsSchemas, effect.type)
+      ? BuiltInEffectParamsSchemas[effect.type]
+      : undefined;
+
+    if (paramsSchema) {
+      const paramsToValidate = effect.params === undefined ? {} : effect.params;
+      const parsed = paramsSchema.safeParse(paramsToValidate);
+      if (!parsed.success) {
+        for (const zodIssue of parsed.error.issues) {
+          if (
+            zodIssue.code === 'unrecognized_keys' &&
+            'keys' in zodIssue &&
+            Array.isArray(zodIssue.keys) &&
+            zodIssue.keys.length > 0
+          ) {
+            for (const key of zodIssue.keys) {
+              issues.push({
+                path: `${effectPath}.params.${String(key)}`,
+                code: 'INVALID_EFFECT_PARAMS',
+                message: `Effect "${effect.type}" has unrecognized param "${String(key)}"`,
+              });
+            }
+          } else {
+            const subPath =
+              zodIssue.path.length > 0 ? `.${zodIssue.path.map(String).join('.')}` : '';
+            issues.push({
+              path: `${effectPath}.params${subPath}`,
+              code: 'INVALID_EFFECT_PARAMS',
+              message: `Effect "${effect.type}" has invalid params: ${zodIssue.message}`,
+            });
+          }
+        }
+      }
+    }
+
+    if (
+      effect.type === 'APPLY_CANCELLATION_POLICY' &&
+      effect.params !== undefined &&
+      typeof effect.params.referenceState === 'string' &&
+      effect.params.referenceState.length > 0 &&
+      !Object.hasOwn(states, effect.params.referenceState)
+    ) {
+      issues.push({
+        path: `${effectPath}.params.referenceState`,
+        code: 'UNKNOWN_EFFECT_REFERENCE_STATE',
+        message: `Effect "APPLY_CANCELLATION_POLICY" referenceState "${effect.params.referenceState}" does not exist in states`,
+      });
+    }
+  }
+}
+
 export const UiStepTypeSchema = z.enum([
   'collect_inputs',
   'payment_authorization',
@@ -118,6 +254,8 @@ function transitionHasAssignOperator(
  * 6. non-terminal states have at least one outgoing transition
  * 7. all states are reachable from initialState (forward BFS)
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
+ * 9. built-in effect params match their strict schemas across onEnterEffects, onExitEffects, and transitions
+ * 10. APPLY_CANCELLATION_POLICY.params.referenceState (when provided) exists in states
  */
 export function validateWorkflowGraph(workflow: {
   initialState: string;
@@ -153,6 +291,19 @@ export function validateWorkflowGraph(workflow: {
         message: `State key "${key}" does not match node id "${node.id}"`,
       });
     }
+
+    validateWorkflowEffects(
+      node.onEnterEffects,
+      `states.${key}.onEnterEffects`,
+      workflow.states,
+      issues,
+    );
+    validateWorkflowEffects(
+      node.onExitEffects,
+      `states.${key}.onExitEffects`,
+      workflow.states,
+      issues,
+    );
 
     if (node.terminal) {
       terminalStates.push(key);
@@ -228,6 +379,12 @@ export function validateWorkflowGraph(workflow: {
       if (!transition) {
         continue;
       }
+      validateWorkflowEffects(
+        transition.effects,
+        `states.${key}.transitions[${i}].effects`,
+        workflow.states,
+        issues,
+      );
       if (!Object.hasOwn(workflow.states, transition.target)) {
         issues.push({
           path: `states.${key}.transitions.${i}.target`,
@@ -369,6 +526,7 @@ export const TransitionHistoryEntrySchema = z.object({
   actor: WorkflowActorSchema,
   timestamp: z.string().min(1),
   clientTimestamp: ClientTimestampSchema.optional(),
+  clientTimestampSkewed: z.boolean().optional(),
   idempotencyKey: z.string().min(1).optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
   effectsEmitted: z.array(WorkflowEffectSchema),
@@ -440,6 +598,7 @@ export type SessionPaymentEntry = z.infer<typeof SessionPaymentEntrySchema>;
 export const SessionTelemetrySnapshotSchema = z.object({
   timestamp: z.string().min(1),
   clientTimestamp: ClientTimestampSchema.optional(),
+  clientTimestampSkewed: z.boolean().optional(),
   data: z.record(z.string(), z.unknown()),
 });
 
@@ -503,12 +662,72 @@ export const SessionQuoteSummarySchema = z.object({
   id: z.string().min(1),
   productSlug: z.string().min(1),
   inputs: z.record(z.string(), z.unknown()),
+  metrics: z.record(z.string(), z.unknown()).optional(),
   subtotalMinor: z.number().int(),
   totalMinor: z.number().int(),
   currency: CurrencyCodeSchema,
 });
 
 export type SessionQuoteSummary = z.infer<typeof SessionQuoteSummarySchema>;
+
+export const SESSION_METADATA_KEY_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
+
+export const FORBIDDEN_SESSION_METADATA_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+export const MAX_SESSION_METADATA_FILTER_ENTRIES = 20;
+
+export function isValidSessionMetadataKey(key: string): boolean {
+  return SESSION_METADATA_KEY_REGEX.test(key) && !FORBIDDEN_SESSION_METADATA_KEYS.has(key);
+}
+
+export const SessionMetadataValueSchema = z.union([z.string(), z.number().finite(), z.boolean()]);
+
+export type SessionMetadataValue = z.infer<typeof SessionMetadataValueSchema>;
+
+export const SessionMetadataSchema = z
+  .custom<Record<string, SessionMetadataValue>>(
+    (val) => {
+      if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+        return false;
+      }
+      const proto = Object.getPrototypeOf(val);
+      return proto === Object.prototype || proto === null;
+    },
+    { message: 'metadata must be a plain object' },
+  )
+  .superRefine((val, ctx) => {
+    for (const key of Object.keys(val)) {
+      if (FORBIDDEN_SESSION_METADATA_KEYS.has(key)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Metadata key "${key}" is forbidden`,
+        });
+      } else if (!SESSION_METADATA_KEY_REGEX.test(key)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Metadata key "${key}" must match ${SESSION_METADATA_KEY_REGEX.source}`,
+        });
+      }
+      const parsedVal = SessionMetadataValueSchema.safeParse(val[key]);
+      if (!parsedVal.success) {
+        for (const issue of parsedVal.error.issues) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key, ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    }
+  });
+
+export type SessionMetadata = Record<string, SessionMetadataValue>;
 
 export const CheckoutSessionSchema = z.object({
   id: z.string().min(1),
@@ -535,6 +754,8 @@ export const CheckoutSessionSchema = z.object({
   /** Most recent operator/driver telemetry ping persisted for snapshot and reload hydration. */
   latestTelemetry: SessionTelemetrySnapshotSchema.optional(),
   context: z.record(z.string(), z.unknown()),
+  /** Back-office-writable primitive tags (`admin`/`system` only; `403 FORBIDDEN` for `customer`/`operator`) for filtering and reporting (e.g. `{ synthetic: true }`). Visible on session reads and snapshots to authorized viewers — MUST NOT be used to store secrets, fraud flags, or sensitive internal notes. */
+  metadata: SessionMetadataSchema.optional(),
   history: z.array(TransitionHistoryEntrySchema),
   processedIdempotencyKeys: z.array(z.string()),
   createdAt: z.string().min(1),
