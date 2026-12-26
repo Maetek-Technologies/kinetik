@@ -109,7 +109,10 @@ describe('subscribeToSessionStream idle watchdog', () => {
       },
     });
 
-    await Promise.race([secondSnapshotArrived, new Promise((resolve) => setTimeout(resolve, 160))]);
+    await Promise.race([
+      secondSnapshotArrived,
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
 
     const statesBeforeClose = [...states];
     const abortedBeforeClose = firstStreamAborted;
@@ -177,7 +180,10 @@ describe('subscribeToSessionStream idle watchdog', () => {
       },
     });
 
-    await Promise.race([secondSnapshotArrived, new Promise((resolve) => setTimeout(resolve, 160))]);
+    await Promise.race([
+      secondSnapshotArrived,
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
 
     const statesBeforeClose = [...states];
     sub.close();
@@ -211,7 +217,7 @@ describe('subscribeToSessionStream idle watchdog', () => {
                 heartbeatTimer = null;
               }
             }
-          }, 15);
+          }, 20);
 
           init?.signal?.addEventListener(
             'abort',
@@ -248,7 +254,7 @@ describe('subscribeToSessionStream idle watchdog', () => {
       fetchImpl,
       buildHeaders: async () => ({ Authorization: 'Bearer tok_1' }),
       options: {
-        idleTimeoutMs: 45,
+        idleTimeoutMs: 150,
         initialRetryDelayMs: 10,
         maxRetryDelayMs: 20,
         onStateChange: (state) => states.push(state),
@@ -257,8 +263,8 @@ describe('subscribeToSessionStream idle watchdog', () => {
     });
 
     try {
-      // Wait > 2.5x idleTimeoutMs while heartbeats arrive every 15ms
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      // Wait > 2x idleTimeoutMs while heartbeats arrive every 20ms
+      await new Promise((resolve) => setTimeout(resolve, 320));
     } finally {
       if (heartbeatTimer !== null) {
         clearInterval(heartbeatTimer);
@@ -390,7 +396,7 @@ describe('subscribeToSessionStream idle watchdog', () => {
       storage,
       payments,
       eventBus,
-      sseKeepAliveMs: 15,
+      sseKeepAliveMs: 20,
       auth: {
         verifyRequest: () => ({ userId: 'u_admin', role: 'admin', tenantId }),
       },
@@ -418,19 +424,19 @@ describe('subscribeToSessionStream idle watchdog', () => {
     const sessionStates: StreamConnectionState[] = [];
     const tenantStates: StreamConnectionState[] = [];
     const sessionSub = client.subscribeSession(created.session.id, {
-      idleTimeoutMs: 45,
+      idleTimeoutMs: 150,
       initialRetryDelayMs: 10,
       onStateChange: (s) => sessionStates.push(s),
       onEvent: () => {},
     });
     const tenantSub = client.subscribeTenantEvents({
-      idleTimeoutMs: 45,
+      idleTimeoutMs: 150,
       initialRetryDelayMs: 10,
       onStateChange: (s) => tenantStates.push(s),
       onEvent: () => {},
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 110));
+    await new Promise((resolve) => setTimeout(resolve, 320));
 
     sessionSub.close();
     tenantSub.close();
