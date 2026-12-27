@@ -33,6 +33,18 @@ export class HttpError extends Error {
   }
 }
 
+/**
+ * An error in application code that callers must not see. It answers a plain 500, and `onError`
+ * receives `cause`, the original error.
+ */
+export class HookFaultError extends Error {
+  constructor(public override readonly cause: unknown) {
+    super('An application hook failed');
+    this.name = 'HookFaultError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 export interface MappedHttpError {
   status: number;
   body: ApiErrorEnvelope;

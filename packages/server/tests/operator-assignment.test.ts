@@ -1265,4 +1265,43 @@ describe('authorizeSession sees the event and payload (rideshare-test-5 #143)', 
     expect(fault.status).toBe(500);
     expect(JSON.stringify(fault.body)).not.toContain('database is down');
   });
+
+  it('162: a 5xx error thrown by the hook answers a plain 500, and onError gets the original', async () => {
+    let failure: Error | null = null;
+    const reported: unknown[] = [];
+    const h = await createHarness({
+      authorizeSession: () => {
+        if (failure) {
+          throw failure;
+        }
+        return true;
+      },
+      onError: (error) => {
+        reported.push(error);
+      },
+    });
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    const url = `/v1/checkout/sessions/${created.body.data.session?.id}`;
+
+    for (const error of [
+      new HttpError(503, 'DRIVERS_DOWN', 'driver service at 10.0.0.7 is down'),
+      new KinetikError('PAYMENT_INDETERMINATE', 'secret detail'),
+      new Error('database is down'),
+    ]) {
+      failure = error;
+      for (const user of ['drv_A', 'alice', 'admin']) {
+        reported.length = 0;
+        const reply = await h.req(user, 'GET', url);
+        expect(reply.status).toBe(500);
+        expect(reply.body.error).toEqual({
+          code: 'INTERNAL_ERROR',
+          message: 'An unexpected internal error occurred',
+        });
+        expect(reported).toEqual([error]);
+        expect(reported[0]).toBe(error);
+      }
+    }
+  });
 });

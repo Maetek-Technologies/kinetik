@@ -1632,6 +1632,8 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
       { refundCents: '$1.00' },
       { refundCents: '100 cents' },
       { refundCents: '(1.00)' },
+      { refundCents: 'USD $1.00' },
+      { note: 'refund about 100 cents' },
       { refund: { cents: 100 } },
       { refunds: [100] },
       { fullRefund: false },

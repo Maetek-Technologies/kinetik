@@ -301,30 +301,65 @@ const AMBIGUOUS_REFUND_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(
   AMBIGUOUS_REFUND_PAYLOAD_KEYS,
 );
 
-/** Text that starts with a number: "100", "100 cents", "$1.00", "US$5", "(1.00)", "-1,00 €". */
-const LEADING_AMOUNT_REGEX = /^[([]?\s*[+-]?\s*(?:[A-Za-z]{0,3}\p{Sc}\s*)?[+-]?[.,]?\p{Nd}/u;
+const HAS_DIGIT_REGEX = /\p{N}/u;
 
-/** A currency code before the number: "USD 100", "usd 100", "EUR1.00". */
-const CODE_BEFORE_AMOUNT_REGEX =
-  /^(?:[A-Z]{3}(?:\s+[+-]?)?|[a-z]{3}\s+[+-]?)[.,]?\p{Nd}[\p{Nd}\s.,'_]*$/u;
-
-/** Dates and UUIDs start with a digit but are never amounts. */
+/** An ISO date or date-time, or a UUID, and nothing else. */
 const DATE_OR_UUID_REGEX =
-  /^(?:\d{4}-\d{2}-\d{2}(?:[T ].*)?|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+  /^(?:\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-][\d:]+)?)?|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+
+/** One word made of parts, starting with a letter: "TKT-48213", "pm_1Nab", "ORD/2026/118". */
+const REFERENCE_REGEX = /^[a-z][a-z\d]*(?:[-_:/#][a-z\d]+)+$/i;
+
+function isCurrencyCode(text: string): boolean {
+  if (text.length !== 3) {
+    return false;
+  }
+  // Without currency data any three letters may be one, which only costs a `fullRefund: true`.
+  return typeof Intl === 'undefined' || typeof Intl.supportedValuesOf !== 'function'
+    ? /^[a-z]{3}$/i.test(text)
+    : Intl.supportedValuesOf('currency').includes(text.toUpperCase());
+}
+
+/** A reference such as "TKT-48213", but not "USD-100". */
+function isReference(text: string): boolean {
+  return REFERENCE_REGEX.test(text) && !text.split(/[-_:/#]/).some(isCurrencyCode);
+}
+
+/** `reason` that starts with a number: "100", "1 dollar", "$1.00", "US$5", "(1.00)", "-1,00 €". */
+const LEADING_AMOUNT_REGEX = /^[(["'“‘]*\s*[+-]?\s*(?:[A-Za-z]{0,3}\p{Sc}\s*)?[+-]?[.,]?\p{N}/u;
+
+/** `reason` that is only an amount after a currency code: "USD 100", "usd 100", "EUR 1.00 €". */
+const CODE_BEFORE_AMOUNT_REGEX =
+  /^(?:[A-Z]{3}(?:\s+[+-]?)?|[a-z]{3}\s+[+-]?)(?:\p{Sc}\s*)?[.,]?\p{N}[\p{N}\s.,'_]*(?:\p{Sc}|[A-Z]{3})?$/u;
+
+/** `reason` that starts with a real currency code in capitals and a number: "USD-1.00 refund". */
+const LEADING_CODE_REGEX = /^([A-Z]{3})\P{L}*?\p{N}/u;
+
+const LEADING_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(?!\d)/;
 
 /**
  * Errs on the side of "yes": the cost of a wrong yes is sending `fullRefund: true`, the cost of a
- * wrong no is refunding the whole charge.
+ * wrong no is refunding the whole charge. People write amounts in too many ways to list, so any
+ * text with a digit counts unless it is a date, a UUID or a reference. `reason` is read by the
+ * refund and holds sentences, so there only an amount at the start counts.
  */
-function mayBeAmount(value: unknown): boolean {
-  if (typeof value === 'string') {
-    const text = value.trim();
+function mayBeAmount(key: string, value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return typeof value === 'number' || (typeof value === 'object' && value !== null);
+  }
+  const text = value.trim();
+  if (!HAS_DIGIT_REGEX.test(text) || DATE_OR_UUID_REGEX.test(text)) {
+    return false;
+  }
+  if (key === 'reason') {
     return (
-      !DATE_OR_UUID_REGEX.test(text) &&
-      (LEADING_AMOUNT_REGEX.test(text) || CODE_BEFORE_AMOUNT_REGEX.test(text))
+      !LEADING_DATE_REGEX.test(text) &&
+      (LEADING_AMOUNT_REGEX.test(text) ||
+        CODE_BEFORE_AMOUNT_REGEX.test(text) ||
+        isCurrencyCode(LEADING_CODE_REGEX.exec(text)?.[1] ?? ''))
     );
   }
-  return typeof value === 'number' || (typeof value === 'object' && value !== null);
+  return !isReference(text);
 }
 
 export interface RefundPayloadProblem {
@@ -336,8 +371,9 @@ export interface RefundPayloadProblem {
 /**
  * Checks the payload of a back-office event that runs `REFUND_PAYMENT`. Without
  * `refundAmountMinor` the whole charge is refunded, so any value that may be meant as an amount
- * (a number, a text that starts with one, an object, a list) is a problem unless the payload says
- * `fullRefund: true`. Returns null when the intent is clear.
+ * (a number, a text with a digit, an object, a list) is a problem unless the payload says
+ * `fullRefund: true`. In `reason` only a text that starts with an amount counts, and dates, UUIDs
+ * and references such as "TKT-48213" never do. Returns null when the intent is clear.
  */
 export function findRefundPayloadProblem(
   payload: Record<string, unknown>,
@@ -364,7 +400,7 @@ export function findRefundPayloadProblem(
   const key =
     AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
       (name) => Object.hasOwn(payload, name) && payload[name] !== undefined,
-    ) ?? Object.keys(payload).find((name) => mayBeAmount(payload[name]));
+    ) ?? Object.keys(payload).find((name) => mayBeAmount(name, payload[name]));
   return key === undefined
     ? null
     : {
@@ -441,13 +477,13 @@ export function auditWorkflowPublishRules(workflow: {
 }
 
 /** True for a text property that could be filled with an amount. */
-function declaresFreeText(property: unknown): boolean {
+function declaresFreeText(name: string, property: unknown): boolean {
   if (typeof property !== 'object' || property === null) {
     return false;
   }
   const { type, enum: values, format } = property as Record<string, unknown>;
   if (Array.isArray(values)) {
-    return values.some(mayBeAmount);
+    return values.some((value) => mayBeAmount(name, value));
   }
   const types = Array.isArray(type) ? type : [type];
   return types.includes('string') && format === undefined;
@@ -492,7 +528,7 @@ export function findRefundPayloadWarnings(workflow: {
         if (
           name !== 'reason' &&
           !AMBIGUOUS_REFUND_PAYLOAD_KEY_SET.has(name) &&
-          declaresFreeText(schema?.properties[name])
+          declaresFreeText(name, schema?.properties[name])
         ) {
           warnings.push({
             path: `${path}.properties.${name}`,

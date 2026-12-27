@@ -69,7 +69,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { type Context, Hono } from 'hono';
-import { HttpError, mapErrorToHttp } from './errors';
+import { HookFaultError, HttpError, mapErrorToHttp } from './errors';
 import {
   assertRefundPayload,
   ensureStoredPaymentCustomer,
@@ -2175,8 +2175,9 @@ export class Kinetik {
         });
       } catch (error) {
         // A thrown client error is a refusal with a reason; anything else is a fault in the hook.
+        // The fault's code and message are for `onError`, not for the caller.
         if (!isRefusal(error)) {
-          throw error;
+          throw new HookFaultError(error);
         }
         onRefusal?.(error);
         allowed = false;
@@ -3049,7 +3050,7 @@ export class Kinetik {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
       if (this.shouldReportError(err, mapped.status)) {
-        this.notifyOnError(err, {
+        this.notifyOnError(err instanceof HookFaultError ? err.cause : err, {
           method: c.req.method,
           path: c.req.path,
           tenantId: c.get('auth')?.tenantId,
