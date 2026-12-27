@@ -1,14 +1,10 @@
 import {
-  type CartContext,
-  CartContextSchema,
   type CheckoutSession,
   type CheckoutWorkflow,
   type Customer,
   CustomerIdentitySchema,
   CustomerProfileSchema,
   CustomerStatusSchema,
-  type EnvironmentContext,
-  EnvironmentContextSchema,
   GeoPointSchema,
   KinetikError,
   type KinetikStreamEvent,
@@ -27,9 +23,7 @@ import {
   SavedAddressSchema,
   type SessionMetadata,
   SessionMetadataSchema,
-  type SessionQuoteSummary,
   type SessionSortBy,
-  type StockLevel,
   type StorageHealthResult,
   type StoredQuote,
   type SweepOptions,
@@ -43,7 +37,6 @@ import {
   createCheckoutSession,
   decodeKeysetCursor,
   encodeKeysetCursor,
-  evaluatePricing,
   findReservedContextKeys,
   formatSlotSku,
   getAvailableTransitions,
@@ -53,11 +46,11 @@ import {
   validateAgainstJsonSchema,
   validateCustomer,
   validateProduct,
-  validateProductInputs,
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { Hono } from 'hono';
+import { type ServerDependencies, createServerDependencies } from './dependencies';
 import { HookFaultError, HttpError, mapErrorToHttp } from './errors';
 import type { AppVariables } from './http/app-types';
 import { requireAdmin, requireAdminRead, requireNotAuditor } from './http/guards';
@@ -79,57 +72,31 @@ import {
   stripClientAuditMetadata,
   success,
 } from './http/request-parsing';
-import {
-  assertRefundPayload,
-  ensureStoredPaymentCustomer,
-  findExistingPaymentCustomer,
-} from './services/effect-executor';
+import { assertRefundPayload } from './services/effect-executor';
 import { trackedSku } from './services/inventory';
-import {
-  getAssignedOperatorId,
-  isStaleOperatorTelemetryEvent,
-  isStateClaimableByOperator,
-} from './services/operator-assignment';
-import { resolveQuoteContext } from './services/quote-context';
+import { isStaleOperatorTelemetryEvent } from './services/operator-assignment';
+import { toQuoteSummary } from './services/quote-service';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
 import { stripClientSecret } from './services/session-summary';
 import { sweepTenant } from './services/sweeper';
 import {
-  TransitionRunner,
+  type TransitionRunner,
   isClaimTimeSessionConflict,
   withoutPending,
 } from './services/transition-runner';
-import { type SharedTenantEventEnvelope, StreamService } from './streams/stream-service';
+import type { SharedTenantEventEnvelope } from './streams/stream-service';
 import {
   type ExecutedEffectRecord,
   type KinetikAuthContext,
   type KinetikServerConfig,
   type KinetikSweeperConfig,
-  type PendingPayment,
-  type SessionAction,
   isAuditReadRole,
   isBackOfficeRole,
 } from './types';
 import { isPlainRecord, nonEmptyTrimmed } from './util';
 
 const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
-
-function defaultGenerateId(prefix: string): string {
-  const globalCrypto = globalThis.crypto;
-  if (globalCrypto && typeof globalCrypto.randomUUID === 'function') {
-    return `${prefix}_${globalCrypto.randomUUID().replace(/-/g, '')}`;
-  }
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-/** True for a client error (4xx) thrown on purpose by `authorizeSession`. */
-function isRefusal(error: unknown): boolean {
-  return (
-    (error instanceof HttpError || error instanceof KinetikError) &&
-    mapErrorToHttp(error).status < 500
-  );
-}
 
 /** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
 const PAYMENT_WEBHOOK_PATH = '/v1/webhooks/payments';
@@ -139,7 +106,6 @@ const PUBLIC_ESTIMATE_PATH = '/v1/quotes/estimate';
 const HEALTH_PATH = '/v1/health';
 const HEALTH_LIVE_PATH = '/v1/health/live';
 const PUBLIC_CATALOG_PRODUCT_PREFIX = '/v1/catalog/products/';
-const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 2000;
 /** How often a transition whose claim lost to a harmless write (a tag, a position) is re-claimed. */
 const MAX_CLAIM_RETRIES = 2;
 /**
@@ -169,26 +135,6 @@ const DEFAULT_CORS_HEADERS = [
 ] as const;
 const DEFAULT_CORS_EXPOSE_HEADERS = ['ETag', 'X-Idempotency-Replayed'] as const;
 
-function wrapPublishArtifactError(
-  error: unknown,
-  artifactKind: 'product' | 'ruleSet' | 'workflow',
-  artifactId: string,
-  label: string,
-  alreadyPublished: string[],
-): never {
-  if (error instanceof KinetikError) {
-    const suffix =
-      alreadyPublished.length > 0 ? ` Already published: ${alreadyPublished.join(', ')}.` : '';
-    throw new KinetikError(error.code, `${label} "${artifactId}": ${error.message}${suffix}`, {
-      ...(error.details ?? {}),
-      artifactKind,
-      artifactId,
-      ...(alreadyPublished.length > 0 ? { alreadyPublished } : {}),
-    });
-  }
-  throw error;
-}
-
 /** The session fields a transition changes. */
 function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
   const {
@@ -217,25 +163,12 @@ function toOutcome(session: CheckoutSession): PendingTransition['outcome'] {
   };
 }
 
-function toQuoteSummary(quote: StoredQuote): SessionQuoteSummary {
-  return {
-    id: quote.id,
-    productSlug: quote.productSlug,
-    inputs: quote.cartContext.inputs,
-    ...(quote.cartContext.metrics !== undefined ? { metrics: quote.cartContext.metrics } : {}),
-    subtotalMinor: quote.result.subtotalMinor,
-    totalMinor: quote.result.totalMinor,
-    currency: quote.result.currency,
-  };
-}
-
 const HEALTH_TIMED_OUT = Symbol('HEALTH_TIMED_OUT');
-const MAX_TENANT_WORKFLOW_CACHE_ENTRIES = 500;
-
 export class Kinetik {
   public readonly app: Hono<{ Variables: AppVariables }>;
   public readonly fetch: (request: Request) => Response | Promise<Response>;
 
+  private readonly deps: ServerDependencies;
   private readonly config: KinetikServerConfig;
   private readonly now: () => string;
   private readonly generateId: (prefix: string) => string;
@@ -243,134 +176,21 @@ export class Kinetik {
   private readonly maxClientTimestampFutureSkewSeconds: number;
   private readonly clientTimestampFuturePolicy: 'flag' | 'reject';
   private readonly runner: TransitionRunner;
-  private readonly streams: StreamService;
   private readonly healthCheckTimeoutMs: number;
   private sweeperTimer: ReturnType<typeof setInterval> | null = null;
   private sweeperInFlight = false;
 
   constructor(config: KinetikServerConfig) {
-    if (
-      config.maxClientTimestampFutureSkewSeconds !== undefined &&
-      (typeof config.maxClientTimestampFutureSkewSeconds !== 'number' ||
-        Number.isNaN(config.maxClientTimestampFutureSkewSeconds) ||
-        config.maxClientTimestampFutureSkewSeconds < 0)
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'maxClientTimestampFutureSkewSeconds must be a non-negative finite number or Infinity',
-      );
-    }
-    if (
-      config.clientTimestampFuturePolicy !== undefined &&
-      config.clientTimestampFuturePolicy !== 'flag' &&
-      config.clientTimestampFuturePolicy !== 'reject'
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'clientTimestampFuturePolicy must be "flag" or "reject"',
-      );
-    }
-    if (
-      config.maxActiveSessionsPerOperator !== undefined &&
-      (!Number.isInteger(config.maxActiveSessionsPerOperator) ||
-        config.maxActiveSessionsPerOperator < 1)
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'maxActiveSessionsPerOperator must be a positive integer',
-      );
-    }
-    if (
-      config.operatorCapacityExcludeStates !== undefined &&
-      config.operatorCapacityIncludeStates !== undefined
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'Cannot specify both operatorCapacityExcludeStates and operatorCapacityIncludeStates',
-      );
-    }
-    for (const [key, states] of [
-      ['operatorCapacityExcludeStates', config.operatorCapacityExcludeStates],
-      ['operatorCapacityIncludeStates', config.operatorCapacityIncludeStates],
-    ] as const) {
-      if (
-        states !== undefined &&
-        (!Array.isArray(states) ||
-          states.some((state) => typeof state !== 'string' || state.trim().length === 0))
-      ) {
-        throw new KinetikError('INVALID_CONFIG', `${key} must contain only non-empty strings`);
-      }
-    }
-    if (
-      config.healthCheckTimeoutMs !== undefined &&
-      (typeof config.healthCheckTimeoutMs !== 'number' ||
-        Number.isNaN(config.healthCheckTimeoutMs) ||
-        config.healthCheckTimeoutMs < 0)
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'healthCheckTimeoutMs must be a non-negative number (0 disables the limit)',
-      );
-    }
-    if (
-      config.streamAuthRecheckSeconds !== undefined &&
-      (typeof config.streamAuthRecheckSeconds !== 'number' ||
-        !Number.isFinite(config.streamAuthRecheckSeconds) ||
-        config.streamAuthRecheckSeconds <= 0)
-    ) {
-      throw new KinetikError(
-        'INVALID_CONFIG',
-        'streamAuthRecheckSeconds must be a positive finite number',
-      );
-    }
-    this.config = config;
-    this.healthCheckTimeoutMs = config.healthCheckTimeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS;
-    this.now = config.now ?? (() => new Date().toISOString());
-    this.generateId = config.generateId ?? defaultGenerateId;
-    this.defaultQuoteTtlSeconds = config.defaultQuoteTtlSeconds ?? 900;
-    this.maxClientTimestampFutureSkewSeconds = config.maxClientTimestampFutureSkewSeconds ?? 300;
-    this.clientTimestampFuturePolicy = config.clientTimestampFuturePolicy ?? 'flag';
-    this.runner = new TransitionRunner({
-      storage: config.storage,
-      payments: config.payments,
-      eventBus: config.eventBus,
-      customEffectHandlers: config.customEffectHandlers,
-      resolveFinalMetrics: config.resolveFinalMetrics,
-      maxActiveSessionsPerOperator: config.maxActiveSessionsPerOperator,
-      operatorCapacityExcludeStates:
-        config.operatorCapacityExcludeStates !== undefined
-          ? [...config.operatorCapacityExcludeStates]
-          : undefined,
-      operatorCapacityIncludeStates:
-        config.operatorCapacityIncludeStates !== undefined
-          ? [...config.operatorCapacityIncludeStates]
-          : undefined,
-      now: this.now,
-      generateId: this.generateId,
-      leaseSeconds: config.transitionLeaseSeconds ?? 120,
-      inventoryTtlSeconds: config.inventoryReservationTtlSeconds ?? 900,
-      allowClientPricingContext: config.allowClientPricingContext ?? false,
-    });
-
-    this.streams = new StreamService({
-      config,
-      now: this.now,
-      generateId: this.generateId,
-      settings: {
-        get allowUnassignedOperatorTelemetry() {
-          return config.operatorSessionAccess === 'tenant_wide';
-        },
-      },
-      workflows: {
-        resolveWorkflowCached: (...args) => this.resolveWorkflowCached(...args),
-      },
-      quotes: {
-        hydrateSessionQuoteSummaries: (...args) => this.hydrateSessionQuoteSummaries(...args),
-      },
-      access: {
-        canAccessSession: (...args) => this.canAccessSession(...args),
-      },
-    });
+    this.deps = createServerDependencies(config);
+    this.config = this.deps.config;
+    this.now = this.deps.now;
+    this.generateId = this.deps.generateId;
+    this.runner = this.deps.runner;
+    this.healthCheckTimeoutMs = this.deps.settings.healthCheckTimeoutMs;
+    this.defaultQuoteTtlSeconds = this.deps.settings.defaultQuoteTtlSeconds;
+    this.maxClientTimestampFutureSkewSeconds =
+      this.deps.settings.maxClientTimestampFutureSkewSeconds;
+    this.clientTimestampFuturePolicy = this.deps.settings.clientTimestampFuturePolicy;
 
     this.app = new Hono<{ Variables: AppVariables }>();
     this.registerErrorHandling();
@@ -437,7 +257,7 @@ export class Kinetik {
         storage: this.config.storage,
         now: this.now,
         isLeased: (pending) => this.runner.isLeased(pending),
-        loadSessionWorkflow: (session) => this.loadSessionWorkflow(session),
+        loadSessionWorkflow: (session) => this.deps.workflows.loadSessionWorkflow(session),
         dispatchSystemEvent: async ({
           tenantId: targetTenantId,
           session,
@@ -507,7 +327,7 @@ export class Kinetik {
             if (sweeperConfig.onSweepError) {
               sweeperConfig.onSweepError(error, tenantId);
             } else {
-              this.notifyOnError(error, { method: 'SWEEP', path: 'sweeper', tenantId });
+              this.deps.notifyOnError(error, { method: 'SWEEP', path: 'sweeper', tenantId });
             }
           }
         }
@@ -593,571 +413,6 @@ export class Kinetik {
     }
   }
 
-  private notifyOnError(
-    error: unknown,
-    context: { method: string; path: string; tenantId?: string },
-  ): void {
-    try {
-      Promise.resolve(this.config.onError?.(error, context)).catch(() => {});
-    } catch {
-      // Ignore errors thrown synchronously by user-provided onError callbacks.
-    }
-  }
-
-  private get allowUnassignedOperatorTelemetry(): boolean {
-    return this.config.operatorSessionAccess === 'tenant_wide';
-  }
-
-  private canOperatorAccessSession(
-    workflow: CheckoutWorkflow | null,
-    session: CheckoutSession,
-    auth: KinetikAuthContext,
-    action: SessionAction,
-  ): boolean {
-    if (this.config.operatorSessionAccess === 'tenant_wide') {
-      return true;
-    }
-    const assignedOperatorId = getAssignedOperatorId(session);
-    if (action === 'telemetry') {
-      return assignedOperatorId !== undefined && assignedOperatorId === auth.userId;
-    }
-    if (assignedOperatorId !== undefined) {
-      return assignedOperatorId === auth.userId;
-    }
-    if (session.status === 'completed') {
-      return false;
-    }
-    return isStateClaimableByOperator(workflow, session.currentState);
-  }
-
-  private async resolveWorkflowCached(
-    session: CheckoutSession,
-    workflowCache: Map<string, CheckoutWorkflow | null>,
-  ): Promise<CheckoutWorkflow | null> {
-    const cacheKey = JSON.stringify([
-      session.tenantId,
-      session.workflowId,
-      session.workflowVersion,
-    ]);
-    if (workflowCache.has(cacheKey)) {
-      const cached = workflowCache.get(cacheKey) ?? null;
-      workflowCache.delete(cacheKey);
-      workflowCache.set(cacheKey, cached);
-      return cached;
-    }
-    const { workflow, cacheable } = await this.findSessionWorkflowWithCacheability(session);
-    if (cacheable && workflow !== null) {
-      if (workflowCache.has(cacheKey)) {
-        workflowCache.delete(cacheKey);
-      } else if (workflowCache.size >= MAX_TENANT_WORKFLOW_CACHE_ENTRIES) {
-        const oldestKey = workflowCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          workflowCache.delete(oldestKey);
-        }
-      }
-      workflowCache.set(cacheKey, workflow);
-    }
-    return workflow;
-  }
-
-  private async findSessionWorkflowWithCacheability(
-    session: CheckoutSession,
-  ): Promise<{ workflow: CheckoutWorkflow | null; cacheable: boolean }> {
-    const { tenantId, workflowId, workflowVersion } = session;
-    const versioned = await this.config.storage.getWorkflowVersion(
-      tenantId,
-      workflowId,
-      workflowVersion,
-    );
-    if (versioned !== null) {
-      return { workflow: versioned, cacheable: true };
-    }
-    const fallback = await this.config.storage.getWorkflowById(tenantId, workflowId);
-    return { workflow: fallback, cacheable: false };
-  }
-
-  private async findSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow | null> {
-    const { workflow } = await this.findSessionWorkflowWithCacheability(session);
-    return workflow;
-  }
-
-  private async canAccessSession(
-    auth: KinetikAuthContext,
-    rawSession: CheckoutSession,
-    action: SessionAction,
-    workflowCache?: Map<string, CheckoutWorkflow | null>,
-    dispatched?: { event?: string; payload: Record<string, unknown> },
-    /** Receives the error when `authorizeSession` refuses by throwing one. */
-    onRefusal?: (error: unknown) => void,
-  ): Promise<boolean> {
-    const clean = withoutPending(rawSession);
-    let allowed = true;
-    if (auth.role === 'auditor') {
-      allowed = action === 'read' || action === 'stream';
-    } else if (auth.role === 'customer') {
-      allowed = clean.customerId === auth.userId;
-    } else if (auth.role === 'operator') {
-      const assignedOperatorId =
-        clean.operatorId ??
-        (typeof clean.context.operatorId === 'string' && clean.context.operatorId.length > 0
-          ? clean.context.operatorId
-          : undefined);
-      let workflow: CheckoutWorkflow | null = null;
-      if (
-        this.config.operatorSessionAccess !== 'tenant_wide' &&
-        action !== 'telemetry' &&
-        assignedOperatorId === undefined
-      ) {
-        workflow = workflowCache
-          ? await this.resolveWorkflowCached(clean, workflowCache)
-          : await this.findSessionWorkflow(clean);
-      }
-      allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
-    }
-    if (allowed && this.config.authorizeSession) {
-      try {
-        allowed = await this.config.authorizeSession({
-          auth,
-          session: clean,
-          action,
-          ...(dispatched
-            ? {
-                ...(dispatched.event !== undefined ? { event: dispatched.event } : {}),
-                payload: dispatched.payload,
-              }
-            : {}),
-        });
-      } catch (error) {
-        // A thrown client error is a refusal with a reason; anything else is a fault in the hook.
-        // The fault's code and message are for `onError`, not for the caller.
-        if (!isRefusal(error)) {
-          throw new HookFaultError(error);
-        }
-        onRefusal?.(error);
-        allowed = false;
-      }
-    }
-    return allowed;
-  }
-
-  /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
-  private async loadSession(
-    auth: KinetikAuthContext,
-    sessionId: string,
-    action: SessionAction,
-    dispatched?: { event?: string; payload: Record<string, unknown> },
-  ): Promise<CheckoutSession> {
-    const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
-    let refusal: unknown;
-    if (
-      !rawSession ||
-      !(await this.canAccessSession(auth, rawSession, action, undefined, dispatched, (error) => {
-        refusal = error;
-      }))
-    ) {
-      // Only the back office learns the reason: it would tell others that the session exists.
-      if (refusal !== undefined && isBackOfficeRole(auth.role)) {
-        throw refusal;
-      }
-      throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
-    }
-    return sanitizeSessionTelemetry(rawSession, {
-      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
-    });
-  }
-
-  private async loadWorkflow(tenantId: string, workflowId: string): Promise<CheckoutWorkflow> {
-    const workflow = await this.config.storage.getWorkflowById(tenantId, workflowId);
-    if (!workflow) {
-      throw new HttpError(404, 'WORKFLOW_NOT_FOUND', `Workflow "${workflowId}" not found`);
-    }
-    return workflow;
-  }
-
-  /** The workflow version the session started with, whatever was published since. */
-  private async loadSessionWorkflow(session: CheckoutSession): Promise<CheckoutWorkflow> {
-    const { tenantId, workflowId, workflowVersion } = session;
-    return (
-      (await this.config.storage.getWorkflowVersion(tenantId, workflowId, workflowVersion)) ??
-      // Sessions from before versions were kept can only continue on the current one.
-      (await this.loadWorkflow(tenantId, workflowId))
-    );
-  }
-
-  private async evaluateQuoteRequest(
-    auth: KinetikAuthContext,
-    body: Record<string, unknown>,
-    options: { lookupStoredCustomer: boolean },
-  ) {
-    const productSlug = typeof body.productSlug === 'string' ? body.productSlug : undefined;
-    const productId = typeof body.productId === 'string' ? body.productId : undefined;
-    if (!productSlug && !productId) {
-      throw new HttpError(400, 'MISSING_PRODUCT', 'Either productSlug or productId is required');
-    }
-
-    const product = productId
-      ? await this.config.storage.getProductById(auth.tenantId, productId)
-      : await this.config.storage.getProductBySlug(auth.tenantId, productSlug as string);
-
-    if (!product || !product.active) {
-      throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Active product not found');
-    }
-
-    const ruleSetId =
-      typeof body.ruleSetId === 'string' ? body.ruleSetId : product.defaultRuleSetId;
-    if (!ruleSetId) {
-      throw new HttpError(
-        400,
-        'MISSING_RULESET',
-        `No ruleSetId supplied and product "${product.slug}" has no defaultRuleSetId`,
-      );
-    }
-
-    if (!isBackOfficeRole(auth.role) && ruleSetId !== product.defaultRuleSetId) {
-      throw new HttpError(
-        403,
-        'RULESET_NOT_ALLOWED',
-        "Customers and operators can only be quoted with the product's default ruleset",
-      );
-    }
-
-    const ruleSet = await this.config.storage.getRuleSetById(auth.tenantId, ruleSetId);
-    if (!ruleSet) {
-      throw new HttpError(404, 'RULESET_NOT_FOUND', `RuleSet "${ruleSetId}" not found`);
-    }
-
-    const inputs = isPlainRecord(body.inputs) ? body.inputs : {};
-    const inputCheck = validateProductInputs(product, inputs);
-    if (!inputCheck.success) {
-      throw inputCheck.error;
-    }
-
-    const timestamp = this.now();
-    let storedCustomer: Customer | null = null;
-    if (options.lookupStoredCustomer) {
-      const requestedCustomerId =
-        isPlainRecord(body.customer) && typeof body.customer.id === 'string'
-          ? body.customer.id
-          : undefined;
-      const targetCustomerId = isBackOfficeRole(auth.role)
-        ? (requestedCustomerId ?? auth.customerId)
-        : (auth.customerId ?? auth.userId);
-      storedCustomer = targetCustomerId
-        ? await this.config.storage.getCustomerById(auth.tenantId, targetCustomerId)
-        : null;
-    }
-
-    const quoteContext = await resolveQuoteContext({
-      auth,
-      body,
-      product,
-      inputs,
-      timestamp,
-      config: this.config,
-      storedCustomer,
-    });
-
-    const cartParsed = CartContextSchema.safeParse({
-      quantity: body.quantity ?? 1,
-      inputs,
-      metrics: quoteContext.metrics,
-      promoCodes: Array.isArray(body.promoCodes) ? body.promoCodes : undefined,
-      customer: quoteContext.customer,
-      metadata: isPlainRecord(body.metadata) ? body.metadata : undefined,
-    });
-    if (!cartParsed.success) {
-      throw new KinetikValidationError(
-        'Invalid cart context',
-        cartParsed.error.issues.map((i) => ({
-          path: i.path.join('.'),
-          message: i.message,
-          code: i.code,
-        })),
-      );
-    }
-    const cartContext: CartContext = cartParsed.data;
-
-    const envParsed = EnvironmentContextSchema.safeParse(quoteContext.environment);
-    if (!envParsed.success) {
-      throw new KinetikValidationError(
-        'Invalid environment context',
-        envParsed.error.issues.map((i) => ({
-          path: i.path.join('.'),
-          message: i.message,
-          code: i.code,
-        })),
-      );
-    }
-    const environmentContext: EnvironmentContext = envParsed.data;
-
-    const result = evaluatePricing(product, cartContext, environmentContext, ruleSet);
-    if (!result.eligible) {
-      throw new HttpError(422, 'QUOTE_INELIGIBLE', 'Requested quote is ineligible', {
-        details: {
-          rejections: result.rejections,
-          trace: result.trace,
-        },
-      });
-    }
-
-    if (result.totalMinor < 0) {
-      throw new HttpError(
-        422,
-        'INVALID_QUOTE_TOTAL',
-        `Quote total cannot be negative (${result.totalMinor})`,
-      );
-    }
-
-    return {
-      product,
-      ruleSet,
-      cartContext,
-      environmentContext,
-      result,
-      timestamp,
-    };
-  }
-
-  private async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
-    const stock = await this.config.storage.getStockLevel(tenantId, sku, this.now());
-    if (!stock) {
-      throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
-    }
-    return stock;
-  }
-
-  private async ensureCustomerPaymentProfile(
-    tenantId: string,
-    customerId: string,
-    existing: Customer | null,
-    options: {
-      createIfMissing: boolean;
-      defaultIdentities?: Customer['identities'];
-      idempotencyKey?: string;
-    },
-  ): Promise<{ customer: Customer; provider: string; paymentCustomerId: string }> {
-    if (existing) {
-      const found = findExistingPaymentCustomer(existing.paymentCustomers);
-      if (found) {
-        return {
-          customer: existing,
-          provider: found.provider,
-          paymentCustomerId: found.paymentCustomerId,
-        };
-      }
-    }
-    if (!this.config.payments.ensureCustomer) {
-      throw new HttpError(
-        501,
-        'PAYMENT_CUSTOMER_UNSUPPORTED',
-        'The payment adapter does not support customer provisioning',
-      );
-    }
-    return ensureStoredPaymentCustomer({
-      tenantId,
-      customerId,
-      existingCustomer: existing,
-      createCustomerIfMissing: options.createIfMissing,
-      defaultIdentities: options.defaultIdentities,
-      idempotencyKey: options.idempotencyKey,
-      nowIso: this.now(),
-      storage: this.config.storage,
-      payments: this.config.payments,
-    });
-  }
-
-  private requireUnlocked(session: CheckoutSession): void {
-    if (session.pendingTransition && this.runner.isLeased(session.pendingTransition)) {
-      throw new HttpError(
-        409,
-        'TRANSITION_IN_PROGRESS',
-        `Another transition is in progress for checkout session "${session.id}"`,
-      );
-    }
-  }
-
-  private async loadQuoteSummary(
-    tenantId: string,
-    session: CheckoutSession,
-    preloadedQuote?: StoredQuote | null,
-  ): Promise<SessionQuoteSummary | null> {
-    if (session.quoteSummary) {
-      return session.quoteSummary;
-    }
-    if (!session.quoteId) {
-      return null;
-    }
-    const quote =
-      preloadedQuote?.id === session.quoteId
-        ? preloadedQuote
-        : await this.config.storage.getQuoteById(tenantId, session.quoteId);
-    return quote ? toQuoteSummary(quote) : null;
-  }
-
-  private async hydrateSessionQuoteSummaries(
-    tenantId: string,
-    sessions: CheckoutSession[],
-  ): Promise<CheckoutSession[]> {
-    const missingQuoteIds = Array.from(
-      new Set(
-        sessions
-          .filter(
-            (session): session is CheckoutSession & { quoteId: string } =>
-              session.quoteSummary === undefined && typeof session.quoteId === 'string',
-          )
-          .map((session) => session.quoteId),
-      ),
-    );
-    if (missingQuoteIds.length === 0) {
-      return sessions;
-    }
-
-    const fetchedQuotes =
-      typeof this.config.storage.getQuotesByIds === 'function'
-        ? await this.config.storage.getQuotesByIds(tenantId, missingQuoteIds)
-        : (
-            await Promise.all(
-              missingQuoteIds.map((quoteId) => this.config.storage.getQuoteById(tenantId, quoteId)),
-            )
-          ).filter((quote): quote is StoredQuote => quote !== null);
-
-    if (fetchedQuotes.length === 0) {
-      return sessions;
-    }
-
-    const summaryByQuoteId = new Map<string, SessionQuoteSummary>();
-    for (const quote of fetchedQuotes) {
-      summaryByQuoteId.set(quote.id, toQuoteSummary(quote));
-    }
-
-    return sessions.map((session) => {
-      if (session.quoteSummary !== undefined || !session.quoteId) {
-        return session;
-      }
-      const summary = summaryByQuoteId.get(session.quoteId);
-      return summary ? { ...session, quoteSummary: summary } : session;
-    });
-  }
-
-  private async completeSessionCreation(
-    auth: KinetikAuthContext & { role: WorkflowActorRole },
-    session: CheckoutSession,
-    workflow: CheckoutWorkflow,
-    effectsExecuted: ExecutedEffectRecord[],
-    idempotency: { key: string; scope: string; requestHash: string } | undefined,
-    preloadedQuote?: StoredQuote | null,
-  ) {
-    const timestamp = this.now();
-    await this.config.eventBus.publish({
-      id: this.generateId('evt'),
-      type: 'session.created',
-      tenantId: auth.tenantId,
-      sessionId: session.id,
-      timestamp,
-      data: {
-        currentState: session.currentState,
-        status: session.status,
-        productId: session.productId,
-        quoteId: session.quoteId,
-      },
-    });
-
-    const quoteSummary = await this.loadQuoteSummary(auth.tenantId, session, preloadedQuote);
-    const responseBody = success({
-      session,
-      currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-      availableTransitions: getAvailableTransitions(
-        workflow,
-        session,
-        {
-          id: auth.userId,
-          role: auth.role,
-        },
-        undefined,
-        timestamp,
-      ),
-      effectsExecuted,
-      quoteSummary,
-    });
-
-    if (idempotency) {
-      await this.config.storage.saveIdempotencyRecord(auth.tenantId, {
-        ...idempotency,
-        tenantId: auth.tenantId,
-        statusCode: 201,
-        responseBody,
-        createdAt: timestamp,
-      });
-    }
-    return responseBody;
-  }
-
-  private async publishDefinitionsSequentially(
-    tenantId: string,
-    input: PublishDefinitionsInput,
-  ): Promise<PublishDefinitionsResult> {
-    const alreadyPublished: string[] = [];
-    const savedProducts: Product[] = [];
-    for (const entry of input.products ?? []) {
-      try {
-        const savedProduct = await this.config.storage.saveProduct(
-          tenantId,
-          entry.product,
-          entry.options,
-        );
-        savedProducts.push(savedProduct);
-        alreadyPublished.push(`Product (${savedProduct.slug} v${savedProduct.version})`);
-      } catch (error) {
-        wrapPublishArtifactError(error, 'product', entry.product.id, 'Product', alreadyPublished);
-      }
-    }
-
-    let savedRuleSet: RuleSet | undefined;
-    if (input.ruleSet) {
-      try {
-        savedRuleSet = await this.config.storage.saveRuleSet(
-          tenantId,
-          input.ruleSet.ruleSet,
-          input.ruleSet.options,
-        );
-        alreadyPublished.push(`RuleSet (${savedRuleSet.id} v${savedRuleSet.version})`);
-      } catch (error) {
-        wrapPublishArtifactError(
-          error,
-          'ruleSet',
-          input.ruleSet.ruleSet.id,
-          'RuleSet',
-          alreadyPublished,
-        );
-      }
-    }
-
-    let savedWorkflow: CheckoutWorkflow | undefined;
-    if (input.workflow) {
-      try {
-        savedWorkflow = await this.config.storage.saveWorkflow(
-          tenantId,
-          input.workflow.workflow,
-          input.workflow.options,
-        );
-      } catch (error) {
-        wrapPublishArtifactError(
-          error,
-          'workflow',
-          input.workflow.workflow.id,
-          'Workflow',
-          alreadyPublished,
-        );
-      }
-    }
-
-    return {
-      products: savedProducts,
-      ...(savedRuleSet !== undefined ? { ruleSet: savedRuleSet } : {}),
-      ...(savedWorkflow !== undefined ? { workflow: savedWorkflow } : {}),
-    };
-  }
-
   private async publishTransition(
     session: CheckoutSession,
     event: string | undefined,
@@ -1183,63 +438,6 @@ export class Kinetik {
     });
   }
 
-  /** The payment the customer has to authenticate. Only the session's owner gets its secret. */
-  private async describePendingPayment(
-    auth: KinetikAuthContext,
-    session: CheckoutSession,
-  ): Promise<PendingPayment | null> {
-    const pending = session.pendingTransition;
-    if (!pending?.awaitingPayment) {
-      return null;
-    }
-    const { paymentIntentId } = pending.awaitingPayment;
-    const base = { event: pending.event, paymentIntentId };
-    if (auth.role !== 'customer') {
-      return { ...base, status: 'requires_action' };
-    }
-    try {
-      const intent = await this.config.payments.getPaymentIntent(auth.tenantId, paymentIntentId);
-      return {
-        ...base,
-        status: intent?.status ?? 'requires_action',
-        ...(intent?.clientSecret ? { clientSecret: intent.clientSecret } : {}),
-      };
-    } catch {
-      // The session stays readable while the payment provider is down.
-      return { ...base, status: 'requires_action' };
-    }
-  }
-
-  private async describeSession(auth: KinetikAuthContext, stored: CheckoutSession) {
-    const session = sanitizeSessionTelemetry(withoutPending(stored), {
-      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
-    });
-    const [workflow, pendingPayment, quoteSummary] = await Promise.all([
-      this.loadSessionWorkflow(session),
-      this.describePendingPayment(auth, stored),
-      this.loadQuoteSummary(auth.tenantId, session),
-    ]);
-    return {
-      session,
-      currentStep: workflow.states[session.currentState]?.uiStepSchema ?? null,
-      availableTransitions:
-        auth.role === 'auditor'
-          ? []
-          : getAvailableTransitions(
-              workflow,
-              session,
-              {
-                id: auth.userId,
-                role: auth.role,
-              },
-              undefined,
-              this.now(),
-            ),
-      pendingPayment,
-      quoteSummary,
-    };
-  }
-
   /** Continues an unfinished transition on behalf of the actor who started it. */
   private async finishPending(
     session: CheckoutSession,
@@ -1247,8 +445,8 @@ export class Kinetik {
   ): Promise<CheckoutSession> {
     const { tenantId } = session;
     const { actor } = pending;
-    this.requireUnlocked(session);
-    const workflow = await this.loadSessionWorkflow(session);
+    this.deps.sessions.requireUnlocked(session);
+    const workflow = await this.deps.workflows.loadSessionWorkflow(session);
     const result = await this.runner.resume(tenantId, session, pending);
 
     if (pending.kind === 'create') {
@@ -1260,7 +458,7 @@ export class Kinetik {
               requestHash: pending.requestHash,
             }
           : undefined;
-      await this.completeSessionCreation(
+      await this.deps.sessions.completeSessionCreation(
         { tenantId, userId: actor.id, role: actor.role },
         result.session,
         workflow,
@@ -1427,7 +625,7 @@ export class Kinetik {
       return null;
     }
     if (
-      !(await this.canAccessSession(auth, latest, 'event', undefined, {
+      !(await this.deps.access.canAccessSession(auth, latest, 'event', undefined, {
         event: eventName,
         payload,
       }))
@@ -1435,7 +633,7 @@ export class Kinetik {
       return null;
     }
     return sanitizeSessionTelemetry(latest, {
-      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+      allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
     });
   }
 
@@ -1472,7 +670,7 @@ export class Kinetik {
     const actor: WorkflowActor = { id: auth.userId, role: auth.role };
     const fromState = session.currentState;
 
-    this.requireUnlocked(session);
+    this.deps.sessions.requireUnlocked(session);
 
     let finalSession: CheckoutSession;
     let effectsExecuted: ExecutedEffectRecord[] = [];
@@ -1604,7 +802,7 @@ export class Kinetik {
     this.app.onError((err, c) => {
       const mapped = mapErrorToHttp(err);
       if (this.shouldReportError(err, mapped.status)) {
-        this.notifyOnError(err instanceof HookFaultError ? err.cause : err, {
+        this.deps.notifyOnError(err instanceof HookFaultError ? err.cause : err, {
           method: c.req.method,
           path: c.req.path,
           tenantId: c.get('auth')?.tenantId,
@@ -1725,7 +923,7 @@ export class Kinetik {
           Array.isArray(health.missingColumns) && health.missingColumns.length > 0;
         const hasSchemaDetails = hasMissingTables || hasMissingColumns;
         const internalMessage = health.message ?? 'Storage health check failed';
-        this.notifyOnError(rawError ?? new Error(internalMessage), {
+        this.deps.notifyOnError(rawError ?? new Error(internalMessage), {
           method: c.req.method,
           path: c.req.path,
         });
@@ -2077,7 +1275,7 @@ export class Kinetik {
 
       const result: PublishDefinitionsResult = this.config.storage.publishDefinitions
         ? await this.config.storage.publishDefinitions(auth.tenantId, publishInput)
-        : await this.publishDefinitionsSequentially(auth.tenantId, publishInput);
+        : await this.deps.catalog.publishDefinitionsSequentially(auth.tenantId, publishInput);
 
       return c.json(success(result), 200);
     });
@@ -2093,7 +1291,9 @@ export class Kinetik {
     this.app.get('/v1/admin/inventory/:sku', async (c) => {
       const auth = c.get('auth');
       requireAdminRead(auth);
-      return c.json(success({ stock: await this.loadStock(auth.tenantId, c.req.param('sku')) }));
+      return c.json(
+        success({ stock: await this.deps.catalog.loadStock(auth.tenantId, c.req.param('sku')) }),
+      );
     });
 
     this.app.put('/v1/admin/inventory/:sku', async (c) => {
@@ -2102,7 +1302,7 @@ export class Kinetik {
       const sku = c.req.param('sku');
       const onHand = requireStockInteger(await readJsonBody(c), 'onHand', 0);
       await this.config.storage.setStockOnHand(auth.tenantId, sku, onHand);
-      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+      return c.json(success({ stock: await this.deps.catalog.loadStock(auth.tenantId, sku) }));
     });
 
     this.app.post('/v1/admin/inventory/:sku/adjust', async (c) => {
@@ -2117,7 +1317,7 @@ export class Kinetik {
           `Stock of "${sku}" is too low to remove ${-delta}`,
         );
       }
-      return c.json(success({ stock: await this.loadStock(auth.tenantId, sku) }));
+      return c.json(success({ stock: await this.deps.catalog.loadStock(auth.tenantId, sku) }));
     });
 
     // Reconciliation
@@ -2340,7 +1540,7 @@ export class Kinetik {
       };
       c.set('auth', auth);
 
-      const { product, ruleSet, result } = await this.evaluateQuoteRequest(auth, body, {
+      const { product, ruleSet, result } = await this.deps.quotes.evaluateQuoteRequest(auth, body, {
         lookupStoredCustomer: false,
       });
 
@@ -2362,7 +1562,7 @@ export class Kinetik {
       const body = await readJsonBody(c);
 
       const { product, ruleSet, cartContext, environmentContext, result, timestamp } =
-        await this.evaluateQuoteRequest(auth, body, { lookupStoredCustomer: true });
+        await this.deps.quotes.evaluateQuoteRequest(auth, body, { lookupStoredCustomer: true });
 
       const requestedTtlSeconds =
         typeof body.ttlSeconds === 'number' &&
@@ -2418,7 +1618,7 @@ export class Kinetik {
           checkedIds.add(session.id);
           if (
             session.quoteId === quoteId &&
-            (await this.canAccessSession(auth, session, 'read', workflowCache))
+            (await this.deps.access.canAccessSession(auth, session, 'read', workflowCache))
           ) {
             allowed = true;
             break;
@@ -2432,7 +1632,7 @@ export class Kinetik {
             if (checkedIds.has(session.id) || session.quoteId !== quoteId) {
               continue;
             }
-            if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
+            if (await this.deps.access.canAccessSession(auth, session, 'read', workflowCache)) {
               allowed = true;
               break;
             }
@@ -2481,19 +1681,19 @@ export class Kinetik {
           sessionId = (existing.responseBody as { sessionId: string }).sessionId;
           const started = await this.config.storage.getSessionById(tenantId, sessionId);
           if (started) {
-            this.requireUnlocked(started);
-            const workflow = await this.loadSessionWorkflow(started);
+            this.deps.sessions.requireUnlocked(started);
+            const workflow = await this.deps.workflows.loadSessionWorkflow(started);
             const result =
               started.pendingTransition?.kind === 'create'
                 ? await this.runner.resume(tenantId, started, started.pendingTransition)
                 : {
                     session: sanitizeSessionTelemetry(withoutPending(started), {
-                      allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                      allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
                     }),
                     effectsExecuted: [],
                   };
             return c.json(
-              await this.completeSessionCreation(
+              await this.deps.sessions.completeSessionCreation(
                 auth,
                 result.session,
                 workflow,
@@ -2614,7 +1814,7 @@ export class Kinetik {
           "Customers and operators can only check out with the product's default workflow",
         );
       }
-      const workflow = await this.loadWorkflow(tenantId, workflowId);
+      const workflow = await this.deps.workflows.loadWorkflow(tenantId, workflowId);
 
       const initialContext: Record<string, unknown> = {};
       if (isBackOfficeRole(auth.role)) {
@@ -2743,7 +1943,7 @@ export class Kinetik {
       );
 
       return c.json(
-        await this.completeSessionCreation(
+        await this.deps.sessions.completeSessionCreation(
           auth,
           result.session,
           workflow,
@@ -2809,11 +2009,11 @@ export class Kinetik {
           limit,
           cursor,
         });
-        const sessions = await this.hydrateSessionQuoteSummaries(
+        const sessions = await this.deps.quotes.hydrateSessionQuoteSummaries(
           auth.tenantId,
           page.sessions.map((session) =>
             sanitizeSessionTelemetry(withoutPending(session), {
-              allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+              allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
             }),
           ),
         );
@@ -2842,11 +2042,11 @@ export class Kinetik {
         lastStorageNextCursor = page.nextCursor;
 
         for (const session of page.sessions) {
-          if (await this.canAccessSession(auth, session, 'read', workflowCache)) {
+          if (await this.deps.access.canAccessSession(auth, session, 'read', workflowCache)) {
             if (visible.length < limit) {
               visible.push(
                 sanitizeSessionTelemetry(withoutPending(session), {
-                  allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                  allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
                 }),
               );
             } else {
@@ -2871,7 +2071,7 @@ export class Kinetik {
         nextCursor = lastStorageNextCursor;
       }
 
-      const sessions = await this.hydrateSessionQuoteSummaries(auth.tenantId, visible);
+      const sessions = await this.deps.quotes.hydrateSessionQuoteSummaries(auth.tenantId, visible);
       return c.json(success({ sessions, nextCursor }));
     });
 
@@ -3004,19 +2204,24 @@ export class Kinetik {
       if (existing?.status === 'suspended') {
         throw new HttpError(403, 'CUSTOMER_SUSPENDED', `Customer "${customerId}" is suspended`);
       }
-      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
-        createIfMissing: auth.role === 'customer',
-        defaultIdentities: auth.identity
-          ? [
-              {
-                provider: auth.identity.provider,
-                subject: auth.identity.subject,
-                linkedAt: this.now(),
-              },
-            ]
-          : [],
-        idempotencyKey: c.req.header('Idempotency-Key'),
-      });
+      const ensured = await this.deps.catalog.ensureCustomerPaymentProfile(
+        auth.tenantId,
+        customerId,
+        existing,
+        {
+          createIfMissing: auth.role === 'customer',
+          defaultIdentities: auth.identity
+            ? [
+                {
+                  provider: auth.identity.provider,
+                  subject: auth.identity.subject,
+                  linkedAt: this.now(),
+                },
+              ]
+            : [],
+          idempotencyKey: c.req.header('Idempotency-Key'),
+        },
+      );
       return c.json(success(ensured));
     });
 
@@ -3179,10 +2384,15 @@ export class Kinetik {
       if (!existing) {
         throw new HttpError(404, 'CUSTOMER_NOT_FOUND', `Customer "${customerId}" not found`);
       }
-      const ensured = await this.ensureCustomerPaymentProfile(auth.tenantId, customerId, existing, {
-        createIfMissing: false,
-        idempotencyKey: c.req.header('Idempotency-Key'),
-      });
+      const ensured = await this.deps.catalog.ensureCustomerPaymentProfile(
+        auth.tenantId,
+        customerId,
+        existing,
+        {
+          createIfMissing: false,
+          idempotencyKey: c.req.header('Idempotency-Key'),
+        },
+      );
       return c.json(success(ensured));
     });
 
@@ -3190,15 +2400,15 @@ export class Kinetik {
     this.app.get('/v1/checkout/sessions/:sessionId', async (c) => {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
-      const session = await this.loadSession(auth, sessionId, 'read');
-      return c.json(success(await this.describeSession(auth, session)));
+      const session = await this.deps.access.loadSession(auth, sessionId, 'read');
+      return c.json(success(await this.deps.sessions.describeSession(auth, session)));
     });
 
     // Exportable quote-vs-charge pricing audit record (canonical SHA-256 digest + optional HMAC)
     this.app.get('/v1/checkout/sessions/:sessionId/audit', async (c) => {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
-      const session = withoutPending(await this.loadSession(auth, sessionId, 'read'));
+      const session = withoutPending(await this.deps.access.loadSession(auth, sessionId, 'read'));
       if (!session.quoteId) {
         throw new HttpError(
           404,
@@ -3230,7 +2440,7 @@ export class Kinetik {
         throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
       }
       const session = sanitizeSessionTelemetry(rawSession, {
-        allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+        allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
       });
       if (!session.quoteId) {
         throw new HttpError(
@@ -3397,7 +2607,7 @@ export class Kinetik {
           return c.json(
             success({
               session: sanitizeSessionTelemetry(withoutPending(updated), {
-                allowUnassignedOperator: this.allowUnassignedOperatorTelemetry,
+                allowUnassignedOperator: this.deps.settings.allowUnassignedOperatorTelemetry,
               }),
             }),
           );
@@ -3415,11 +2625,11 @@ export class Kinetik {
     this.app.post('/v1/checkout/sessions/:sessionId/payment/confirm', async (c) => {
       const auth = c.get('auth');
       requireNotAuditor(auth);
-      const session = await this.loadSession(auth, c.req.param('sessionId'), 'event');
+      const session = await this.deps.access.loadSession(auth, c.req.param('sessionId'), 'event');
       const pending = session.pendingTransition;
       if (!pending) {
         // Nothing to do, or a webhook got here first.
-        return c.json(success(await this.describeSession(auth, session)));
+        return c.json(success(await this.deps.sessions.describeSession(auth, session)));
       }
       if (pending.lastFailure === 'definitive') {
         throw new HttpError(
@@ -3430,7 +2640,7 @@ export class Kinetik {
         );
       }
       const finished = await this.finishPending(session, pending);
-      return c.json(success(await this.describeSession(auth, finished)));
+      return c.json(success(await this.deps.sessions.describeSession(auth, finished)));
     });
 
     // Session transition event dispatch
@@ -3446,7 +2656,7 @@ export class Kinetik {
       const body = await readJsonBody(c);
       const eventName = typeof body.event === 'string' && body.event.length > 0 ? body.event : null;
       const payload = isPlainRecord(body.payload) ? body.payload : {};
-      const session = await this.loadSession(auth, sessionId, 'event', {
+      const session = await this.deps.access.loadSession(auth, sessionId, 'event', {
         ...(eventName !== null ? { event: eventName } : {}),
         payload,
       });
@@ -3478,7 +2688,7 @@ export class Kinetik {
         }
       }
 
-      const workflow = await this.loadSessionWorkflow(session);
+      const workflow = await this.deps.workflows.loadSessionWorkflow(session);
 
       if (!eventName) {
         throw new HttpError(
@@ -3555,7 +2765,7 @@ export class Kinetik {
       }
 
       const sessionId = c.req.param('sessionId');
-      const session = await this.loadSession(auth, sessionId, 'telemetry');
+      const session = await this.deps.access.loadSession(auth, sessionId, 'telemetry');
 
       const body = await readJsonBody(c);
       const timestamp = this.now();
@@ -3599,7 +2809,7 @@ export class Kinetik {
         data: telemetryData,
       };
       const reportTelemetryPersistenceError = (err: unknown): void => {
-        this.notifyOnError(err, {
+        this.deps.notifyOnError(err, {
           method: c.req.method,
           path: c.req.path,
           tenantId: auth.tenantId,
@@ -3608,7 +2818,7 @@ export class Kinetik {
       if (this.config.storage.saveSessionTelemetry) {
         await this.config.storage
           .saveSessionTelemetry(auth.tenantId, session.id, telemetrySnapshot, {
-            requireAssignedOperator: !this.allowUnassignedOperatorTelemetry,
+            requireAssignedOperator: !this.deps.settings.allowUnassignedOperatorTelemetry,
           })
           .catch(reportTelemetryPersistenceError);
       } else if (!session.pendingTransition) {
@@ -3646,10 +2856,13 @@ export class Kinetik {
     this.app.get('/v1/checkout/sessions/:sessionId/stream', async (c) => {
       const auth = c.get('auth');
       const sessionId = c.req.param('sessionId');
-      const loadedSession = withoutPending(await this.loadSession(auth, sessionId, 'stream'));
-      const [session = loadedSession] = await this.hydrateSessionQuoteSummaries(auth.tenantId, [
-        loadedSession,
-      ]);
+      const loadedSession = withoutPending(
+        await this.deps.access.loadSession(auth, sessionId, 'stream'),
+      );
+      const [session = loadedSession] = await this.deps.quotes.hydrateSessionQuoteSummaries(
+        auth.tenantId,
+        [loadedSession],
+      );
       const needsLiveAuthCheck =
         Boolean(this.config.authorizeSession) ||
         (auth.role === 'operator' && this.config.operatorSessionAccess !== 'tenant_wide');
@@ -3665,7 +2878,7 @@ export class Kinetik {
           ? { session }
           : { session: stripClientSecret(session) as CheckoutSession };
 
-      return this.streams.openAuthBoundSseStream(c, auth, sessionId, (writer) => {
+      return this.deps.streams.openAuthBoundSseStream(c, auth, sessionId, (writer) => {
         if (!needsLiveAuthCheck) {
           let closed = false;
           const pendingQueue: SharedTenantEventEnvelope[] = [];
@@ -3700,7 +2913,7 @@ export class Kinetik {
                     isStaleOperatorTelemetryEvent(
                       next,
                       latest,
-                      this.allowUnassignedOperatorTelemetry,
+                      this.deps.settings.allowUnassignedOperatorTelemetry,
                     )
                   ) {
                     continue;
@@ -3717,7 +2930,7 @@ export class Kinetik {
           };
 
           // Subscribe before sending snapshot so no in-flight transition is missed.
-          const unsub = this.streams.subscribeSessionShared(
+          const unsub = this.deps.streams.subscribeSessionShared(
             auth.tenantId,
             sessionId,
             (envelope) => {
@@ -3767,7 +2980,7 @@ export class Kinetik {
           let unavailable: KinetikStreamEvent | null = null;
           if (latest) {
             try {
-              unavailable = await this.streams.buildOperatorUnavailableEvent(
+              unavailable = await this.deps.streams.buildOperatorUnavailableEvent(
                 auth,
                 event,
                 latest,
@@ -3842,7 +3055,12 @@ export class Kinetik {
                 // One read per event shared by all viewers; each viewer applies its own check.
                 latest = await envelope.getSession();
                 if (latest) {
-                  allowed = await this.canAccessSession(auth, latest, 'stream', workflowCache);
+                  allowed = await this.deps.access.canAccessSession(
+                    auth,
+                    latest,
+                    'stream',
+                    workflowCache,
+                  );
                 }
               } catch {
                 allowed = false;
@@ -3859,7 +3077,11 @@ export class Kinetik {
               }
               if (
                 latest &&
-                isStaleOperatorTelemetryEvent(next, latest, this.allowUnassignedOperatorTelemetry)
+                isStaleOperatorTelemetryEvent(
+                  next,
+                  latest,
+                  this.deps.settings.allowUnassignedOperatorTelemetry,
+                )
               ) {
                 continue;
               }
@@ -3874,13 +3096,17 @@ export class Kinetik {
         };
 
         // Subscribe before sending snapshot so no in-flight transition is missed.
-        const unsub = this.streams.subscribeSessionShared(auth.tenantId, sessionId, (envelope) => {
-          if (closed) {
-            return;
-          }
-          eventQueue.push(envelope);
-          void processQueue();
-        });
+        const unsub = this.deps.streams.subscribeSessionShared(
+          auth.tenantId,
+          sessionId,
+          (envelope) => {
+            if (closed) {
+              return;
+            }
+            eventQueue.push(envelope);
+            void processQueue();
+          },
+        );
 
         writer.sendEvent({
           id: this.generateId('evt'),
@@ -3910,7 +3136,7 @@ export class Kinetik {
         );
       }
 
-      return this.streams.createTenantSseStream(c, auth, 'admin');
+      return this.deps.streams.createTenantSseStream(c, auth, 'admin');
     });
 
     // Real-time isolated Server-Sent Events stream for operators (and back-office roles)
@@ -3924,7 +3150,7 @@ export class Kinetik {
         );
       }
 
-      return this.streams.createTenantSseStream(c, auth, 'operator');
+      return this.deps.streams.createTenantSseStream(c, auth, 'operator');
     });
   }
 }

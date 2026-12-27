@@ -1,4 +1,5 @@
 import type { CheckoutSession, CheckoutWorkflow, KinetikStreamEvent } from '@maetek/kinetik-core';
+import type { ServerBase } from '../dependencies';
 import type { AppContext } from '../http/app-types';
 import { parseEventTypesQuery } from '../http/request-parsing';
 import {
@@ -7,9 +8,12 @@ import {
   isStaleOperatorTelemetryEvent,
   isStateClaimableByOperator,
 } from '../services/operator-assignment';
+import type { QuoteService } from '../services/quote-service';
+import type { SessionAccess } from '../services/session-access';
 import { stripClientSecret, toCompactSessionSummary } from '../services/session-summary';
 import { withoutPending } from '../services/transition-runner';
-import type { KinetikAuthContext, KinetikServerConfig, SessionAction } from '../types';
+import type { WorkflowLookup } from '../services/workflow-lookup';
+import type { KinetikAuthContext } from '../types';
 import { type SseStreamWriter, createSseResponse } from './sse';
 
 /** Longest delay `setTimeout` accepts. */
@@ -33,34 +37,14 @@ const SNAPSHOT_SESSION_LIMIT = 200;
 const SNAPSHOT_MAX_PAGE_SCANS = 10;
 
 /** What the stream machinery needs from the rest of the server. */
-export interface StreamServiceDependencies {
-  config: KinetikServerConfig;
-  now: () => string;
-  generateId: (prefix: string) => string;
-  settings: { readonly allowUnassignedOperatorTelemetry: boolean };
-  workflows: {
-    resolveWorkflowCached: (
-      session: CheckoutSession,
-      workflowCache: Map<string, CheckoutWorkflow | null>,
-    ) => Promise<CheckoutWorkflow | null>;
-  };
-  quotes: {
-    hydrateSessionQuoteSummaries: (
-      tenantId: string,
-      sessions: CheckoutSession[],
-    ) => Promise<CheckoutSession[]>;
-  };
-  access: {
-    canAccessSession: (
-      auth: KinetikAuthContext,
-      rawSession: CheckoutSession,
-      action: SessionAction,
-      workflowCache?: Map<string, CheckoutWorkflow | null>,
-      dispatched?: { event?: string; payload: Record<string, unknown> },
-      onRefusal?: (error: unknown) => void,
-    ) => Promise<boolean>;
-  };
-}
+export type StreamServiceDependencies = Pick<
+  ServerBase,
+  'config' | 'now' | 'generateId' | 'settings'
+> & {
+  workflows: Pick<WorkflowLookup, 'resolveWorkflowCached'>;
+  quotes: Pick<QuoteService, 'hydrateSessionQuoteSummaries'>;
+  access: Pick<SessionAccess, 'canAccessSession'>;
+};
 
 /** Shared event-bus hubs, credential-bound SSE streams, and the tenant and operator feeds. */
 export class StreamService {
