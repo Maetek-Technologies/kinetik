@@ -1,5 +1,21 @@
 # @maetek/kinetik-cli
 
+## 0.8.0
+
+### Minor Changes
+
+- 9c0d6d5: `kinetik validate` and `kinetik_validate_domain` warn with `REFUND_PAYLOAD_TEXT_KEY` when a back-office refund transition takes a free text other than `reason` but does not declare `refundAmountMinor`. As a warning it fails `--strict` (`#160`).
+
+### Patch Changes
+
+- Updated dependencies [9c0d6d5]
+- Updated dependencies [9c0d6d5]
+  - @maetek/kinetik-core@0.11.0
+  - @maetek/kinetik-server@0.11.0
+  - @maetek/kinetik-adapter-memory@0.8.3
+  - @maetek/kinetik-client@0.9.2
+  - @maetek/kinetik-ui@0.8.2
+
 ## 0.7.0
 
 ### Minor Changes
