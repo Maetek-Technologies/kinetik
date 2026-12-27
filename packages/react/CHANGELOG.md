@@ -1,5 +1,17 @@
 # @maetek/kinetik-react
 
+## 0.9.0
+
+### Minor Changes
+
+- 2aaa152: `useCheckoutSessions` returns `reset()`, which goes back to page one. `refresh()` and polling keep every page added by `loadMore()` (`#157`).
+
+### Patch Changes
+
+- Updated dependencies [2aaa152]
+  - @maetek/kinetik-core@0.10.0
+  - @maetek/kinetik-client@0.9.1
+
 ## 0.8.0
 
 ### Minor Changes
