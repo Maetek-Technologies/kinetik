@@ -1,5 +1,14 @@
 # @maetek/kinetik-ui
 
+## 0.8.3
+
+### Patch Changes
+
+- Updated dependencies [d0e9288]
+  - @maetek/kinetik-core@0.12.0
+  - @maetek/kinetik-client@0.9.3
+  - @maetek/kinetik-react@0.9.2
+
 ## 0.8.2
 
 ### Patch Changes

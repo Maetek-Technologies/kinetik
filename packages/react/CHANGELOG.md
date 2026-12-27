@@ -1,5 +1,13 @@
 # @maetek/kinetik-react
 
+## 0.9.2
+
+### Patch Changes
+
+- Updated dependencies [d0e9288]
+  - @maetek/kinetik-core@0.12.0
+  - @maetek/kinetik-client@0.9.3
+
 ## 0.9.1
 
 ### Patch Changes
