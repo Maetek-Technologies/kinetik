@@ -33,9 +33,10 @@ import {
   type RebaseArtifactPlan,
   type StudioBaseSnapshot,
   buildRebasePlan,
-  describeRuleSetMergeConflict,
+  describeMergeConflict,
   detectPublishConflicts,
-  mergeRuleSet,
+  findArtifactProblem,
+  mergeArtifact,
 } from './utils/publish-diff';
 
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
@@ -71,6 +72,12 @@ function cloneBaseSnapshot(snapshot: StudioBaseSnapshot): StudioBaseSnapshot {
 function rebaseItemKey(item: Pick<RebaseArtifactPlan, 'kind' | 'id'>): string {
   return `${item.kind}:${item.id}`;
 }
+
+const MERGE_UNIT: Record<RebaseArtifactPlan['kind'], string> = {
+  product: 'field',
+  ruleSet: 'rule',
+  workflow: 'state',
+};
 
 function mergeChoiceKey(
   item: Pick<RebaseArtifactPlan, 'kind' | 'id'>,
@@ -335,6 +342,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const [publishConflict, setPublishConflict] = useState<string | null>(null);
   const [publishConflicts, setPublishConflicts] = useState<PublishConflictItem[]>([]);
   const [manualChoices, setManualChoices] = useState<Record<string, 'local' | 'remote'>>({});
+  const [mergeProblems, setMergeProblems] = useState<Record<string, string>>({});
   const [confirmAction, setConfirmAction] = useState<'discard' | 'force' | null>(null);
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [copyFallbackJson, setCopyFallbackJson] = useState<string | null>(null);
@@ -358,12 +366,13 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       { products: remoteProducts, ruleSets: remoteRuleSets, workflows: remoteWorkflows },
       baseWorkspace,
       publishConflicts,
+      mergeProblems,
     );
-  }, [products, ruleSet, workflow, baseWorkspace, publishConflicts]);
+  }, [products, ruleSet, workflow, baseWorkspace, publishConflicts, mergeProblems]);
 
   const hasUnresolvedManualChoices = rebasePlan.some((item) =>
-    item.resolution === 'merge_rules'
-      ? (item.ruleSetMerge?.conflicts ?? []).some(
+    item.resolution === 'merge_parts'
+      ? (item.merge?.conflicts ?? []).some(
           (conflict) => !manualChoices[mergeChoiceKey(item, conflict.key)],
         )
       : item.resolution === 'manual_required' && !manualChoices[rebaseItemKey(item)],
@@ -373,6 +382,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     setPublishConflict(null);
     setPublishConflicts([]);
     setManualChoices({});
+    setMergeProblems({});
     setConfirmAction(null);
     setCopyStatus(null);
     setCopyFallbackJson(null);
@@ -637,6 +647,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       if (isConflict) {
         setConfirmAction(null);
         setManualChoices({});
+        setMergeProblems({});
         try {
           const [remoteProducts, remoteRuleSets, remoteWorkflows] = await Promise.all([
             client.admin.listProducts(),
@@ -671,97 +682,93 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
   const handleRebaseOntoLatest = () => {
     if (rebasePlan.length === 0 || hasUnresolvedManualChoices) return;
 
-    const productResolutions = new Map<string, { choice: 'local' | 'remote'; remote: Product }>();
-    let ruleSetResolution: {
-      choice: 'local' | 'remote' | 'merged';
-      remote: RuleSet;
-      merged?: RuleSet;
-    } | null = null;
-    let workflowResolution: { choice: 'local' | 'remote'; remote: CheckoutWorkflow } | null = null;
+    // What each artifact becomes, and the server version that is its new baseline.
+    const productResolutions = new Map<string, { next: Product; remote: Product }>();
+    let ruleSetResolution: { next: RuleSet; remote: RuleSet } | null = null;
+    let workflowResolution: { next: CheckoutWorkflow; remote: CheckoutWorkflow } | null = null;
     const adoptedSummaries: string[] = [];
     const keptSummaries: string[] = [];
     const mergedSummaries: string[] = [];
+    const problems: Record<string, string> = {};
 
     for (const item of rebasePlan) {
-      if (item.resolution === 'merge_rules' && item.kind === 'ruleSet' && baseWorkspace) {
+      let next: Product | RuleSet | CheckoutWorkflow;
+      if (item.resolution === 'merge_parts' && item.base) {
         const conflictChoices: Record<string, 'local' | 'remote'> = {};
-        for (const conflict of item.ruleSetMerge?.conflicts ?? []) {
+        for (const conflict of item.merge?.conflicts ?? []) {
           const picked = manualChoices[mergeChoiceKey(item, conflict.key)];
           if (picked) {
             conflictChoices[conflict.key] = picked;
           }
         }
-        const result = mergeRuleSet(
-          baseWorkspace.ruleSet,
-          item.local as RuleSet,
-          item.remote as RuleSet,
+        const result = mergeArtifact(
+          item.kind,
+          item.base,
+          item.local,
+          item.remote,
           conflictChoices,
         );
         if (!result || result.unresolved.length > 0) {
           return;
         }
-        ruleSetResolution = {
-          choice: 'merged',
-          remote: item.remote as RuleSet,
-          merged: result.merged,
-        };
+        const problem = findArtifactProblem(item.kind, result.merged);
+        if (problem !== null) {
+          problems[rebaseItemKey(item)] = problem;
+          continue;
+        }
+        next = result.merged;
         const picks = result.conflicts.length;
         mergedSummaries.push(
           `${item.label} (${item.id} → v${item.remote.version}, ${result.autoMerged.length} automatic${picks > 0 ? `, ${picks} chosen` : ''})`,
         );
-        continue;
-      }
-
-      const choice: 'local' | 'remote' =
-        item.resolution === 'auto_take_remote'
-          ? 'remote'
-          : item.resolution === 'auto_keep_local'
-            ? 'local'
-            : (manualChoices[rebaseItemKey(item)] as 'local' | 'remote');
-
-      if (choice === 'remote') {
-        adoptedSummaries.push(`${item.label} (${item.id} v${item.remote.version})`);
       } else {
-        keptSummaries.push(`${item.label} (${item.id} → v${item.remote.version})`);
+        const choice =
+          item.resolution === 'auto_take_remote'
+            ? 'remote'
+            : item.resolution === 'auto_keep_local'
+              ? 'local'
+              : manualChoices[rebaseItemKey(item)];
+        if (choice === 'remote') {
+          next = item.remote;
+          adoptedSummaries.push(`${item.label} (${item.id} v${item.remote.version})`);
+        } else {
+          next = { ...item.local, version: item.remote.version };
+          keptSummaries.push(`${item.label} (${item.id} → v${item.remote.version})`);
+        }
       }
 
       if (item.kind === 'product') {
-        productResolutions.set(item.id, { choice, remote: item.remote as Product });
+        productResolutions.set(item.id, {
+          next: cloneArtifact(next as Product),
+          remote: item.remote as Product,
+        });
       } else if (item.kind === 'ruleSet') {
-        ruleSetResolution = { choice, remote: item.remote as RuleSet };
+        ruleSetResolution = {
+          next: cloneArtifact(next as RuleSet),
+          remote: item.remote as RuleSet,
+        };
       } else {
-        workflowResolution = { choice, remote: item.remote as CheckoutWorkflow };
+        workflowResolution = {
+          next: cloneArtifact(next as CheckoutWorkflow),
+          remote: item.remote as CheckoutWorkflow,
+        };
       }
     }
 
+    // Change nothing until every artifact is settled; the plan now asks for a whole side instead.
+    if (Object.keys(problems).length > 0) {
+      setMergeProblems((prev) => ({ ...prev, ...problems }));
+      return;
+    }
+
     if (productResolutions.size > 0) {
-      setProducts((prev) =>
-        prev.map((item) => {
-          const resolution = productResolutions.get(item.id);
-          if (!resolution) return item;
-          return resolution.choice === 'remote'
-            ? cloneArtifact(resolution.remote)
-            : { ...item, version: resolution.remote.version };
-        }),
-      );
+      setProducts((prev) => prev.map((item) => productResolutions.get(item.id)?.next ?? item));
     }
     if (ruleSetResolution) {
-      const nextRuleSetResolution = ruleSetResolution;
-      setRuleSet((prev) =>
-        nextRuleSetResolution.choice === 'merged' && nextRuleSetResolution.merged
-          ? cloneArtifact(nextRuleSetResolution.merged)
-          : nextRuleSetResolution.choice === 'remote'
-            ? cloneArtifact(nextRuleSetResolution.remote)
-            : { ...prev, version: nextRuleSetResolution.remote.version },
-      );
+      setRuleSet(ruleSetResolution.next);
     }
     if (workflowResolution) {
-      const nextWorkflowResolution = workflowResolution;
-      setWorkflow((prev) =>
-        nextWorkflowResolution.choice === 'remote'
-          ? cloneArtifact(nextWorkflowResolution.remote)
-          : { ...prev, version: nextWorkflowResolution.remote.version },
-      );
+      setWorkflow(workflowResolution.next);
     }
 
     setBaseWorkspace((prev) => {
@@ -792,7 +799,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
       summaryParts.push(`kept local ${keptSummaries.join(', ')}`);
     }
     if (mergedSummaries.length > 0) {
-      summaryParts.push(`merged by rule ${mergedSummaries.join(', ')}`);
+      summaryParts.push(`merged both edits of ${mergedSummaries.join(', ')}`);
     }
 
     clearConflictState();
@@ -1151,27 +1158,27 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                             Changed locally only — will keep local changes on server v
                             {item.remote.version}
                           </p>
-                        ) : item.resolution === 'merge_rules' && item.ruleSetMerge ? (
+                        ) : item.resolution === 'merge_parts' && item.merge ? (
                           <div data-testid={`rebase-merge-${item.kind}-${item.id}`}>
                             <p
                               className="conflict-resolution-note auto-keep"
                               data-testid={`rebase-resolution-${item.kind}-${item.id}`}
                             >
-                              {item.ruleSetMerge.conflicts.length === 0
-                                ? `Changed locally and on the server in different places — will merge by rule onto server v${item.remote.version}, nothing to choose`
-                                : `Changed locally and on the server — will merge by rule onto server v${item.remote.version}; choose for ${item.ruleSetMerge.conflicts.length} overlapping change(s) below`}
+                              {item.merge.conflicts.length === 0
+                                ? `Changed locally and on the server in different places — will merge by ${MERGE_UNIT[item.kind]} onto server v${item.remote.version}, nothing to choose`
+                                : `Changed locally and on the server — will merge by ${MERGE_UNIT[item.kind]} onto server v${item.remote.version}; choose for ${item.merge.conflicts.length} overlapping change(s) below`}
                             </p>
-                            {item.ruleSetMerge.autoMerged.length > 0 ? (
+                            {item.merge.autoMerged.length > 0 ? (
                               <ul
                                 className="conflict-diff-list"
                                 data-testid={`rebase-merge-auto-${item.kind}-${item.id}`}
                               >
-                                {item.ruleSetMerge.autoMerged.map((line) => (
+                                {item.merge.autoMerged.map((line) => (
                                   <li key={line}>{line}</li>
                                 ))}
                               </ul>
                             ) : null}
-                            {item.ruleSetMerge.conflicts.map((conflict) => {
+                            {item.merge.conflicts.map((conflict) => {
                               const choiceKey = mergeChoiceKey(item, conflict.key);
                               const picked = manualChoices[choiceKey];
                               const localGone = conflict.local === undefined;
@@ -1182,9 +1189,7 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                                   className="conflict-choice-group"
                                   data-testid={`rebase-merge-choice-${conflict.key}`}
                                 >
-                                  <legend>
-                                    {describeRuleSetMergeConflict(conflict)} — choose:
-                                  </legend>
+                                  <legend>{describeMergeConflict(conflict)} — choose:</legend>
                                   <label className="inline-check">
                                     <input
                                       type="radio"
@@ -1231,9 +1236,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                             data-testid={`rebase-choice-${item.kind}-${item.id}`}
                           >
                             <legend>
-                              {baseWorkspace === null
-                                ? 'No local baseline available — choose which version to keep:'
-                                : 'Both local and server changed — choose which version to keep:'}
+                              {item.mergeProblem !== undefined
+                                ? `The two edits do not work together (${item.mergeProblem}) — choose which version to keep:`
+                                : baseWorkspace === null
+                                  ? 'No local baseline available — choose which version to keep:'
+                                  : 'Both local and server changed — choose which version to keep:'}
                             </legend>
                             <label className="inline-check">
                               <input

@@ -14,7 +14,12 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { describe, expect, it } from 'vitest';
-import { type KinetikAuthContext, type KinetikServerConfig, createKinetikServer } from '../src';
+import {
+  HttpError,
+  type KinetikAuthContext,
+  type KinetikServerConfig,
+  createKinetikServer,
+} from '../src';
 
 const TENANT = 'tnt_assign';
 
@@ -1184,5 +1189,80 @@ describe('authorizeSession sees the event and payload (rideshare-test-5 #143)', 
       { event: undefined, payload: { a: 1 } },
       { event: 'CLAIM', payload: {} },
     ]);
+  });
+
+  it('143: a thrown reason reaches the back office only; others still get 404', async () => {
+    const h = await createHarness({
+      authorizeSession: ({ action, event, payload }) => {
+        if (action === 'event' && event === 'CLAIM' && payload?.operatorId !== 'drv_B') {
+          throw new HttpError(422, 'DRIVER_NOT_APPROVED', 'This driver is not approved', {
+            details: { operatorId: payload?.operatorId },
+          });
+        }
+        return true;
+      },
+    });
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    const url = `/v1/checkout/sessions/${created.body.data.session?.id}/events`;
+
+    const staff = await h.req('admin', 'POST', url, {
+      event: 'CLAIM',
+      payload: { operatorId: 'drv_X' },
+    });
+    expect(staff.status).toBe(422);
+    expect(staff.body.error).toMatchObject({
+      code: 'DRIVER_NOT_APPROVED',
+      message: 'This driver is not approved',
+      details: { operatorId: 'drv_X' },
+    });
+
+    const driver = await h.req('drv_A', 'POST', url, { event: 'CLAIM' });
+    expect(driver.status).toBe(404);
+    expect(driver.body.error?.code).toBe('SESSION_NOT_FOUND');
+    expect(JSON.stringify(driver.body)).not.toContain('DRIVER_NOT_APPROVED');
+
+    // A session that does not exist never reaches the hook.
+    const missing = await h.req('admin', 'POST', '/v1/checkout/sessions/ses_nope/events', {
+      event: 'CLAIM',
+      payload: { operatorId: 'drv_X' },
+    });
+    expect(missing.status).toBe(404);
+
+    const allowed = await h.req('admin', 'POST', url, {
+      event: 'CLAIM',
+      payload: { operatorId: 'drv_B' },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  it('143: a refusal thrown while listing hides the session; a fault in the hook answers 500', async () => {
+    let failure: Error | null = null;
+    const h = await createHarness({
+      authorizeSession: () => {
+        if (failure) {
+          throw failure;
+        }
+        return true;
+      },
+    });
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    const sessionId = created.body.data.session?.id as string;
+
+    failure = new HttpError(403, 'OTHER_REGION', 'Not your region');
+    const list = await h.req('admin', 'GET', '/v1/checkout/sessions');
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(list.body)).not.toContain(sessionId);
+    const read = await h.req('admin', 'GET', `/v1/checkout/sessions/${sessionId}`);
+    expect(read.status).toBe(403);
+    expect(read.body.error?.code).toBe('OTHER_REGION');
+
+    failure = new Error('database is down');
+    const fault = await h.req('admin', 'GET', `/v1/checkout/sessions/${sessionId}`);
+    expect(fault.status).toBe(500);
+    expect(JSON.stringify(fault.body)).not.toContain('database is down');
   });
 });

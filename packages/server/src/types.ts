@@ -270,6 +270,11 @@ export interface KinetikServerConfig {
    * session and operator SSE streams (failing closed on error, closing open session streams on
    * revocation, and checked against a reconstructed pre-transition view before emitting
    * `session.unavailable` notices).
+   *
+   * Return `false` to refuse: the caller gets `404 SESSION_NOT_FOUND`. To give a reason, throw an
+   * `HttpError` (4xx) or a `KinetikError`: `admin` and `system` callers receive it as is, everyone
+   * else still gets the 404. Lists and streams treat it like `false`. Any other error is a fault
+   * and answers 500.
    */
   authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
   /**

@@ -1630,6 +1630,8 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
     for (const payload of [
       { refundCents: '100' },
       { refundCents: '$1.00' },
+      { refundCents: '100 cents' },
+      { refundCents: '(1.00)' },
       { refund: { cents: 100 } },
       { refunds: [100] },
       { fullRefund: false },

@@ -119,6 +119,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** True for a client error (4xx) thrown on purpose by `authorizeSession`. */
+function isRefusal(error: unknown): boolean {
+  return (
+    (error instanceof HttpError || error instanceof KinetikError) &&
+    mapErrorToHttp(error).status < 500
+  );
+}
+
 function parseOptionalClientTimestamp(
   raw: unknown,
   nowIso: string,
@@ -2125,6 +2133,8 @@ export class Kinetik {
     action: SessionAction,
     workflowCache?: Map<string, CheckoutWorkflow | null>,
     dispatched?: { event?: string; payload: Record<string, unknown> },
+    /** Receives the error when `authorizeSession` refuses by throwing one. */
+    onRefusal?: (error: unknown) => void,
   ): Promise<boolean> {
     const clean = withoutPending(rawSession);
     let allowed = true;
@@ -2151,17 +2161,26 @@ export class Kinetik {
       allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
     }
     if (allowed && this.config.authorizeSession) {
-      allowed = await this.config.authorizeSession({
-        auth,
-        session: clean,
-        action,
-        ...(dispatched
-          ? {
-              ...(dispatched.event !== undefined ? { event: dispatched.event } : {}),
-              payload: dispatched.payload,
-            }
-          : {}),
-      });
+      try {
+        allowed = await this.config.authorizeSession({
+          auth,
+          session: clean,
+          action,
+          ...(dispatched
+            ? {
+                ...(dispatched.event !== undefined ? { event: dispatched.event } : {}),
+                payload: dispatched.payload,
+              }
+            : {}),
+        });
+      } catch (error) {
+        // A thrown client error is a refusal with a reason; anything else is a fault in the hook.
+        if (!isRefusal(error)) {
+          throw error;
+        }
+        onRefusal?.(error);
+        allowed = false;
+      }
     }
     return allowed;
   }
@@ -2174,10 +2193,17 @@ export class Kinetik {
     dispatched?: { event?: string; payload: Record<string, unknown> },
   ): Promise<CheckoutSession> {
     const rawSession = await this.config.storage.getSessionById(auth.tenantId, sessionId);
+    let refusal: unknown;
     if (
       !rawSession ||
-      !(await this.canAccessSession(auth, rawSession, action, undefined, dispatched))
+      !(await this.canAccessSession(auth, rawSession, action, undefined, dispatched, (error) => {
+        refusal = error;
+      }))
     ) {
+      // Only the back office learns the reason: it would tell others that the session exists.
+      if (refusal !== undefined && isBackOfficeRole(auth.role)) {
+        throw refusal;
+      }
       throw new HttpError(404, 'SESSION_NOT_FOUND', `Checkout session "${sessionId}" not found`);
     }
     return sanitizeSessionTelemetry(rawSession, {
