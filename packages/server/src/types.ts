@@ -273,8 +273,8 @@ export interface KinetikServerConfig {
    *
    * Return `false` to refuse: the caller gets `404 SESSION_NOT_FOUND`. To give a reason, throw an
    * `HttpError` (4xx) or a `KinetikError`: `admin` and `system` callers receive it as is, everyone
-   * else still gets the 404. Lists and streams treat it like `false`. Any other error is a fault
-   * and answers 500.
+   * else still gets the 404. Lists and streams treat it like `false`. Any other error is a fault:
+   * the caller gets a plain 500 without its code or message, and `onError` gets the error.
    */
   authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
   /**

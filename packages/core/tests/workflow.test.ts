@@ -2285,7 +2285,7 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
       { reason: '', urgent: true, note: null },
       { at: '2026-12-26T10:00:00.000Z', paymentMethodId: 'pm_123', day: '2026-12-26' },
       { rideId: '3f2504e0-4f89-11d3-9a0c-0305e82c3301', ticketId: 'TKT-48213' },
-      { note: 'ref123', other: 'see ride 4821', third: 'Bus 4 was late' },
+      { rideId: 'ride_01hx3', orderId: 'ORD/2026/118', idempotency: 'a1:b2' },
       { fullRefund: true },
     ]) {
       expect(findRefundPayloadProblem(payload)).toBeNull();
@@ -2295,6 +2295,56 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
     expect(findRefundPayloadProblem({ fullRefund: true, refundAmountMinor: 100 })?.key).toBe(
       'fullRefund',
     );
+  });
+
+  it('161: any other text with a digit is a possible amount, except reason, dates and references', () => {
+    for (const value of [
+      'USD $1.00',
+      'EUR 1.00 €',
+      'Usd 100',
+      'USD 1.00 refund',
+      'CHF 100.-',
+      'Rs 100',
+      '"100"',
+      'about 100 cents',
+      'USD-100',
+      'usd_100',
+      'ref123',
+      'see ride 4821',
+      '２ euros',
+      '½ of it',
+    ]) {
+      expect(findRefundPayloadProblem({ note: value })?.key).toBe('note');
+      expect(findRefundPayloadProblem({ note: value, fullRefund: true })).toBeNull();
+    }
+    for (const value of ['no digits here', 'one dollar', '', 'TKT-48213', 'pi_3NabC2eZ']) {
+      expect(findRefundPayloadProblem({ note: value })).toBeNull();
+    }
+
+    // `reason` is where staff write sentences: only an amount at its start counts.
+    for (const reason of [
+      'USD-100',
+      'USD 1.00 refund',
+      '1 dollar',
+      '100',
+      'USD $1.00',
+      'EUR 1.00 €',
+      'usd 100',
+      '(1.00)',
+      '"100"',
+    ]) {
+      expect(findRefundPayloadProblem({ reason })?.key).toBe('reason');
+    }
+    for (const reason of [
+      'duplicate of ride 4821',
+      'All 3 riders left',
+      'TKT-48213',
+      'Bus 4 was late',
+      'ref123',
+      'driver took I-95',
+    ]) {
+      expect(findRefundPayloadProblem({ reason })).toBeNull();
+    }
   });
 
   it('154: findRefundPayloadWarnings names back-office refunds that accept any payload', () => {
