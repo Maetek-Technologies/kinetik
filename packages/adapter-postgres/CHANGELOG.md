@@ -1,5 +1,12 @@
 # @maetek/kinetik-adapter-postgres
 
+## 0.9.1
+
+### Patch Changes
+
+- Updated dependencies [2aaa152]
+  - @maetek/kinetik-core@0.10.0
+
 ## 0.9.0
 
 ### Minor Changes
