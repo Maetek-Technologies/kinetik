@@ -1,4 +1,4 @@
-import type { Context } from 'hono';
+import type { Context, Hono } from 'hono';
 import type { KinetikAuthContext } from '../types';
 
 export type AppVariables = {
@@ -8,3 +8,5 @@ export type AppVariables = {
 };
 
 export type AppContext = Context<{ Variables: AppVariables }>;
+
+export type KinetikApp = Hono<{ Variables: AppVariables }>;
