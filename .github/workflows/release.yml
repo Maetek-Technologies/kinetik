@@ -46,6 +46,7 @@ jobs:
       - run: pnpm test
       - run: cargo test --manifest-path crates/tauri-plugin-kinetik/Cargo.toml
       - uses: changesets/action@v1
+        id: changesets
         with:
           publish: pnpm release
           version: pnpm version-packages
@@ -53,3 +54,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Install the published packages from npm
+        if: steps.changesets.outputs.published == 'true'
+        run: node scripts/verify-published.mjs

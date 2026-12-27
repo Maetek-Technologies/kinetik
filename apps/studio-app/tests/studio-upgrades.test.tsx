@@ -536,11 +536,13 @@ describe('Task 19: App multi-product workspaces and legacy compatibility', () =>
         expect(within(switcher).getByRole('button', { name: 'MetroRide XL' })).toBeTruthy();
       });
 
-      const persisted = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
-        products?: unknown[];
-      };
-      expect(Array.isArray(persisted.products)).toBe(true);
-      expect(persisted.products).toHaveLength(2);
+      // Saved in an effect, which can run after the DOM already shows the products.
+      await waitFor(() => {
+        const persisted = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+          products?: unknown[];
+        };
+        expect(persisted.products).toHaveLength(2);
+      });
       view2.unmount();
 
       // 4. Multi-product share link restores activeProductIndex

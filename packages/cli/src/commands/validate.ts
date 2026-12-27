@@ -30,7 +30,8 @@ export interface DocumentValidationResult {
   valid: boolean;
   kind: ValidationKind;
   issues: StructuredIssue[];
-  /** Problems that leave the document valid but fail `--strict` (e.g. `OPERATOR_METRICS_PAYLOAD_KEYS`, `REFUND_PAYLOAD_SCHEMA`). */
+  /** Problems that leave the document valid but fail `--strict` (e.g. `OPERATOR_METRICS_PAYLOAD_KEYS`, `REFUND_PAYLOAD_SCHEMA`,
+   * `REFUND_PAYLOAD_TEXT_KEY`). */
   warnings?: StructuredIssue[];
   requiredCustomEffects?: string[];
 }

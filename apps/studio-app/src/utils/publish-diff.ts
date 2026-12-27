@@ -1,4 +1,12 @@
-import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
+import {
+  type CheckoutWorkflow,
+  KinetikValidationError,
+  type Product,
+  type RuleSet,
+  validateProduct,
+  validateRuleSet,
+  validateWorkflow,
+} from '@maetek/kinetik-core';
 
 export type PublishArtifactKind = 'product' | 'ruleSet' | 'workflow';
 
@@ -22,40 +30,42 @@ export interface StudioBaseSnapshot {
 export type RebaseArtifactResolution =
   | 'auto_take_remote' // local unchanged vs base, remote changed -> silently adopt remote
   | 'auto_keep_local' // local changed vs base, remote unchanged -> keep local (no conflict)
-  | 'merge_rules' // RuleSet only: both changed vs base -> merge by rule id; ask only per conflicting rule/field
-  | 'manual_required'; // product/workflow changed on both sides, OR base unavailable -> user must pick 'local' | 'remote'
+  | 'merge_parts' // both changed vs base -> merge by rule, state or field; ask only per conflicting part
+  | 'manual_required'; // base unavailable or the parts cannot be merged -> user must pick 'local' | 'remote'
 
 export type RebaseSide = 'local' | 'remote';
+export type MergeChoices = Readonly<Record<string, RebaseSide | undefined>>;
+type ArtifactValue = Product | RuleSet | CheckoutWorkflow;
 type CommerceRuleItem = RuleSet['rules'][number];
 
-export type RuleSetMergeConflictReason =
-  | 'both_modified' // same rule or field changed differently on both sides
-  | 'both_added' // same rule id added on both sides with different content
+export type MergeConflictReason =
+  | 'both_modified' // same rule, state or field changed differently on both sides
+  | 'both_added' // same rule or state id added on both sides with different content
   | 'local_modified_remote_deleted'
   | 'local_deleted_remote_modified'
   | 'both_reordered'; // both sides reordered the existing rules differently
 
-export interface RuleSetMergeConflict {
-  /** Stable key for storing the user's choice: `rule:<id>`, `field:<name>` or `order`. */
+export interface MergeConflict {
+  /** Stable key for storing the user's choice: `rule:<id>`, `state:<id>`, `field:<path>` or `order`. */
   key: string;
-  kind: 'rule' | 'field' | 'order';
-  /** Rule id, ruleset field name, or `rules` for the order conflict. */
+  kind: 'rule' | 'state' | 'field' | 'order';
+  /** Rule id, state id, field path, or `rules` for the order conflict. */
   id: string;
-  reason: RuleSetMergeConflictReason;
+  reason: MergeConflictReason;
   /** `undefined` means "deleted / unset" on that side. */
   local: unknown;
   remote: unknown;
   base: unknown;
 }
 
-export interface RuleSetMergeResult {
+export interface ArtifactMergeResult<T = ArtifactValue> {
   /**
-   * Merged ruleset carrying the remote `version` (and remote audit fields), so publishing it uses
+   * Merged artifact carrying the remote `version` (and remote audit fields), so publishing it uses
    * the server's current version for optimistic concurrency. Conflicts without a choice keep the
    * remote side here; do not publish while `unresolved` is non-empty.
    */
-  merged: RuleSet;
-  conflicts: RuleSetMergeConflict[];
+  merged: T;
+  conflicts: MergeConflict[];
   /** Keys of conflicts that have no entry in `choices`. */
   unresolved: string[];
   /** Human-readable lines for everything that merged without a prompt. */
@@ -70,8 +80,12 @@ export interface RebaseArtifactPlan {
   local: Product | RuleSet | CheckoutWorkflow;
   remote: Product | RuleSet | CheckoutWorkflow;
   diffLines: string[];
-  /** Present when `resolution === 'merge_rules'`: the rule-level merge with no choices applied. */
-  ruleSetMerge?: RuleSetMergeResult;
+  /** Present when `resolution === 'merge_parts'`: the merge with no choices applied. */
+  merge?: ArtifactMergeResult;
+  /** Version both sides started from. Present with `merge`. */
+  base?: ArtifactValue;
+  /** Why a merge that was possible is not offered: the combined result is not valid. */
+  mergeProblem?: string;
 }
 
 export function stripAuditAndVersion<T extends Product | RuleSet | CheckoutWorkflow>(
@@ -123,6 +137,8 @@ export function buildRebasePlan(
   },
   baseWorkspace: StudioBaseSnapshot | null,
   conflicts: PublishConflictItem[],
+  /** Artifacts (`<kind>:<id>`) whose merge turned out invalid, with the reason: choose a whole side. */
+  mergeProblems: Readonly<Record<string, string | undefined>> = {},
 ): RebaseArtifactPlan[] {
   return conflicts.map((conflict) => {
     let local: Product | RuleSet | CheckoutWorkflow = conflict.local;
@@ -150,18 +166,20 @@ export function buildRebasePlan(
     }
 
     const resolution = classifyRebaseArtifact(local, remote, baseItem);
-    if (conflict.kind === 'ruleSet' && resolution === 'manual_required' && baseItem) {
-      const ruleSetMerge = mergeRuleSet(baseItem as RuleSet, local as RuleSet, remote as RuleSet);
-      if (ruleSetMerge) {
+    const mergeProblem = mergeProblems[`${conflict.kind}:${conflict.id}`];
+    if (resolution === 'manual_required' && baseItem && mergeProblem === undefined) {
+      const merge = mergeArtifact(conflict.kind, baseItem, local, remote);
+      if (merge) {
         return {
           kind: conflict.kind,
           id: conflict.id,
           label: conflict.label,
-          resolution: 'merge_rules' as const,
+          resolution: 'merge_parts' as const,
           local,
           remote,
           diffLines: conflict.diffLines,
-          ruleSetMerge,
+          merge,
+          base: baseItem,
         };
       }
     }
@@ -174,20 +192,322 @@ export function buildRebasePlan(
       local,
       remote,
       diffLines: conflict.diffLines,
+      ...(mergeProblem !== undefined ? { mergeProblem } : {}),
     };
   });
 }
 
-const RULESET_NON_MERGED_KEYS = new Set([
+/** Merges two edits of one artifact. Returns `null` when only a whole side can be chosen. */
+export function mergeArtifact(
+  kind: PublishArtifactKind,
+  base: ArtifactValue,
+  local: ArtifactValue,
+  remote: ArtifactValue,
+  choices: MergeChoices = {},
+): ArtifactMergeResult | null {
+  if (kind === 'ruleSet') {
+    return mergeRuleSet(base as RuleSet, local as RuleSet, remote as RuleSet, choices);
+  }
+  if (kind === 'workflow') {
+    return mergeWorkflow(
+      base as CheckoutWorkflow,
+      local as CheckoutWorkflow,
+      remote as CheckoutWorkflow,
+      choices,
+    );
+  }
+  return mergeProduct(base as Product, local as Product, remote as Product, choices);
+}
+
+/**
+ * Two edits that are fine alone can be invalid together, e.g. one deletes a workflow state and the
+ * other adds a transition to it. Returns the first problems, or `null` when the artifact is valid.
+ */
+export function findArtifactProblem(
+  kind: PublishArtifactKind,
+  artifact: ArtifactValue,
+): string | null {
+  try {
+    if (kind === 'product') {
+      const { inputSchema } = validateProduct(artifact);
+      // One side deleted the field while the other made it required: nobody could order it.
+      const missing = inputSchema.required?.find(
+        (name) => !Object.hasOwn(inputSchema.properties, name),
+      );
+      if (missing !== undefined) {
+        return `Input field "${missing}" is required but no longer exists`;
+      }
+    } else if (kind === 'ruleSet') {
+      validateRuleSet(artifact);
+    } else {
+      validateWorkflow(artifact);
+    }
+    return null;
+  } catch (error) {
+    if (error instanceof KinetikValidationError && error.issues.length > 0) {
+      return error.issues
+        .slice(0, 3)
+        .map((issue) => issue.message)
+        .join('; ');
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+/** Collects the outcome of a three-way merge, one part at a time. */
+class PartMerger {
+  readonly conflicts: MergeConflict[] = [];
+  readonly unresolved: string[] = [];
+  readonly autoMerged: string[] = [];
+
+  constructor(private readonly choices: MergeChoices) {}
+
+  /** Records a conflict and returns the chosen side; the server's until the user has chosen. */
+  resolve(conflict: MergeConflict): RebaseSide {
+    this.conflicts.push(conflict);
+    const choice = this.choices[conflict.key];
+    if (choice === 'local' || choice === 'remote') {
+      return choice;
+    }
+    this.unresolved.push(conflict.key);
+    return 'remote';
+  }
+
+  /** Picks the value of one part. `undefined` means that the part does not exist on that side. */
+  pick<T>(kind: 'rule' | 'state' | 'field', id: string, base: T, local: T, remote: T): T {
+    const label = kind === 'field' ? id : `${kind} ${id}`;
+    const baseJson = stableStringify(base);
+    const localJson = stableStringify(local);
+    const remoteJson = stableStringify(remote);
+    const localChanged = localJson !== baseJson;
+    const remoteChanged = remoteJson !== baseJson;
+    const isEntry = kind !== 'field';
+
+    if (!localChanged && !remoteChanged) {
+      return remote;
+    }
+    if (localJson === remoteJson) {
+      this.autoMerged.push(`${label}: same change on both sides`);
+      return remote;
+    }
+    if (!localChanged) {
+      this.autoMerged.push(
+        `${label}: ${isEntry && base === undefined ? 'added on server' : isEntry && remote === undefined ? 'deleted on server' : 'took server change'}`,
+      );
+      return remote;
+    }
+    if (!remoteChanged) {
+      this.autoMerged.push(
+        `${label}: ${isEntry && base === undefined ? 'added locally' : isEntry && local === undefined ? 'deleted locally' : 'kept local change'}`,
+      );
+      return local;
+    }
+    const reason: MergeConflictReason = !isEntry
+      ? 'both_modified'
+      : base === undefined
+        ? 'both_added'
+        : remote === undefined
+          ? 'local_modified_remote_deleted'
+          : local === undefined
+            ? 'local_deleted_remote_modified'
+            : 'both_modified';
+    const side = this.resolve({ key: `${kind}:${id}`, kind, id, reason, local, remote, base });
+    return side === 'local' ? local : remote;
+  }
+
+  /**
+   * Merges the fields of an object one by one. `nested` names fields that are merged themselves
+   * instead of being compared whole.
+   */
+  fields(
+    base: UnknownRecord,
+    local: UnknownRecord,
+    remote: UnknownRecord,
+    options: {
+      prefix?: string;
+      skip?: ReadonlySet<string>;
+      nested?: Readonly<
+        Record<string, (path: string, base: unknown, local: unknown, remote: unknown) => unknown>
+      >;
+    } = {},
+  ): UnknownRecord {
+    const merged = new Map<string, unknown>(Object.entries(remote));
+    const keys = [
+      ...new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)]),
+    ].sort();
+    for (const key of keys) {
+      if (options.skip?.has(key)) {
+        continue;
+      }
+      const path = `${options.prefix ?? ''}${key}`;
+      const values = [own(base, key), own(local, key), own(remote, key)] as const;
+      const mergeNested =
+        options.nested && Object.hasOwn(options.nested, key) ? options.nested[key] : undefined;
+      const value = mergeNested
+        ? mergeNested(path, ...values)
+        : this.pick('field', path, ...values);
+      if (value === undefined) {
+        merged.delete(key);
+      } else {
+        merged.set(key, value);
+      }
+    }
+    return Object.fromEntries(merged);
+  }
+
+  /** Merges an object field by field, or compares it whole when it is not an object everywhere. */
+  object(path: string, base: unknown, local: unknown, remote: unknown): unknown {
+    if (!isPlainObject(base) || !isPlainObject(local) || !isPlainObject(remote)) {
+      return this.pick('field', path, base, local, remote);
+    }
+    return this.fields(base, local, remote, { prefix: `${path}.` });
+  }
+
+  /** Merges a list of names whose order has no meaning, such as `required`. Never conflicts. */
+  nameSet(path: string, base: unknown, local: unknown, remote: unknown): unknown {
+    const lists = [base ?? [], local ?? [], remote ?? []];
+    if (!lists.every((list) => Array.isArray(list) && list.every((x) => typeof x === 'string'))) {
+      return this.pick('field', path, base, local, remote);
+    }
+    const [baseNames, localNames, remoteNames] = lists as [string[], string[], string[]];
+    const kept = remoteNames.filter(
+      (name) => localNames.includes(name) || !baseNames.includes(name),
+    );
+    const added = localNames.filter(
+      (name) => !baseNames.includes(name) && !remoteNames.includes(name),
+    );
+    const merged = [...kept, ...added];
+    if (merged.length === 0 && (local === undefined || remote === undefined)) {
+      return undefined;
+    }
+    return merged;
+  }
+
+  result<T>(merged: T): ArtifactMergeResult<T> {
+    return {
+      merged,
+      conflicts: this.conflicts,
+      unresolved: this.unresolved,
+      autoMerged: this.autoMerged,
+    };
+  }
+}
+
+function own(record: UnknownRecord, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+const IDENTITY_AND_AUDIT_KEYS = [
   'id',
   'tenantId',
-  'rules',
   'version',
   'createdAt',
   'createdBy',
   'updatedAt',
   'updatedBy',
-]);
+] as const;
+const PRODUCT_SKIPPED_KEYS: ReadonlySet<string> = new Set(IDENTITY_AND_AUDIT_KEYS);
+const WORKFLOW_SKIPPED_KEYS: ReadonlySet<string> = new Set([...IDENTITY_AND_AUDIT_KEYS, 'states']);
+
+/**
+ * Three-way merge of a workflow by state.
+ *
+ * A state is never merged inside: its effects and transitions decide when money moves, and halves
+ * of two edits could, for example, capture twice. A state changed on both sides is a conflict.
+ * Other fields (`name`, `initialState`, `metadata`, …) merge one at a time.
+ */
+export function mergeWorkflow(
+  base: CheckoutWorkflow,
+  local: CheckoutWorkflow,
+  remote: CheckoutWorkflow,
+  choices: MergeChoices = {},
+): ArtifactMergeResult<CheckoutWorkflow> | null {
+  if (local.id !== remote.id) {
+    return null;
+  }
+  const merger = new PartMerger(choices);
+  const fields = merger.fields(
+    base as unknown as UnknownRecord,
+    local as unknown as UnknownRecord,
+    remote as unknown as UnknownRecord,
+    {
+      skip: WORKFLOW_SKIPPED_KEYS,
+      nested: { metadata: (path, b, l, r) => merger.object(path, b, l, r) },
+    },
+  );
+  // The server's order, then states that only exist locally.
+  const stateIds = [
+    ...new Set([
+      ...Object.keys(remote.states),
+      ...Object.keys(local.states),
+      ...Object.keys(base.states),
+    ]),
+  ];
+  const states = new Map<string, unknown>();
+  for (const stateId of stateIds) {
+    const state = merger.pick(
+      'state',
+      stateId,
+      own(base.states, stateId),
+      own(local.states, stateId),
+      own(remote.states, stateId),
+    );
+    if (state !== undefined) {
+      states.set(stateId, state);
+    }
+  }
+  return merger.result({
+    ...fields,
+    states: Object.fromEntries(states),
+  } as unknown as CheckoutWorkflow);
+}
+
+/**
+ * Three-way merge of a product by field. `fulfillmentConfig` and `metadata` merge by their own
+ * fields, `inputSchema` by input field (`inputSchema.properties.<name>`), and its `required` list
+ * as a set of names.
+ */
+export function mergeProduct(
+  base: Product,
+  local: Product,
+  remote: Product,
+  choices: MergeChoices = {},
+): ArtifactMergeResult<Product> | null {
+  // Studio also matches products by slug; those are two different products.
+  if (local.id !== remote.id) {
+    return null;
+  }
+  const merger = new PartMerger(choices);
+  const mergeObject = (path: string, b: unknown, l: unknown, r: unknown) =>
+    merger.object(path, b, l, r);
+  const merged = merger.fields(
+    base as unknown as UnknownRecord,
+    local as unknown as UnknownRecord,
+    remote as unknown as UnknownRecord,
+    {
+      skip: PRODUCT_SKIPPED_KEYS,
+      nested: {
+        fulfillmentConfig: mergeObject,
+        metadata: mergeObject,
+        inputSchema: (path, b, l, r) =>
+          isPlainObject(b) && isPlainObject(l) && isPlainObject(r)
+            ? merger.fields(b, l, r, {
+                prefix: `${path}.`,
+                nested: {
+                  properties: mergeObject,
+                  required: (requiredPath, rb, rl, rr) => merger.nameSet(requiredPath, rb, rl, rr),
+                },
+              })
+            : merger.pick('field', path, b, l, r),
+      },
+    },
+  );
+  return merger.result(merged as unknown as Product);
+}
+
+const RULESET_SKIPPED_KEYS: ReadonlySet<string> = new Set([...IDENTITY_AND_AUDIT_KEYS, 'rules']);
 
 function hasUniqueRuleIds(rules: readonly CommerceRuleItem[]): boolean {
   return new Set(rules.map((rule) => rule.id)).size === rules.length;
@@ -217,8 +537,8 @@ export function mergeRuleSet(
   base: RuleSet,
   local: RuleSet,
   remote: RuleSet,
-  choices: Readonly<Record<string, RebaseSide | undefined>> = {},
-): RuleSetMergeResult | null {
+  choices: MergeChoices = {},
+): ArtifactMergeResult<RuleSet> | null {
   if (
     !hasUniqueRuleIds(base.rules) ||
     !hasUniqueRuleIds(local.rules) ||
@@ -227,128 +547,33 @@ export function mergeRuleSet(
     return null;
   }
 
-  const conflicts: RuleSetMergeConflict[] = [];
-  const unresolved: string[] = [];
-  const autoMerged: string[] = [];
-
-  const resolve = (conflict: RuleSetMergeConflict): RebaseSide => {
-    conflicts.push(conflict);
-    const choice = choices[conflict.key];
-    if (choice === 'local' || choice === 'remote') {
-      return choice;
-    }
-    unresolved.push(conflict.key);
-    return 'remote';
-  };
-
-  // Ruleset-level fields
-  const baseRecord = base as unknown as Record<string, unknown>;
-  const localRecord = local as unknown as Record<string, unknown>;
-  const remoteRecord = remote as unknown as Record<string, unknown>;
-  const mergedRecord: Record<string, unknown> = { ...remoteRecord };
-  const fieldKeys = [
-    ...new Set([
-      ...Object.keys(baseRecord),
-      ...Object.keys(localRecord),
-      ...Object.keys(remoteRecord),
-    ]),
-  ]
-    .filter((key) => !RULESET_NON_MERGED_KEYS.has(key))
-    .sort();
-  for (const field of fieldKeys) {
-    const baseJson = stableStringify(baseRecord[field]);
-    const localJson = stableStringify(localRecord[field]);
-    const remoteJson = stableStringify(remoteRecord[field]);
-    let side: RebaseSide = 'remote';
-    if (localJson === remoteJson || localJson === baseJson) {
-      side = 'remote';
-    } else if (remoteJson === baseJson) {
-      side = 'local';
-      autoMerged.push(`${field}: kept local change`);
-    } else {
-      side = resolve({
-        key: `field:${field}`,
-        kind: 'field',
-        id: field,
-        reason: 'both_modified',
-        local: localRecord[field],
-        remote: remoteRecord[field],
-        base: baseRecord[field],
-      });
-    }
-    if (localJson !== baseJson && remoteJson !== baseJson && localJson === remoteJson) {
-      autoMerged.push(`${field}: same change on both sides`);
-    } else if (side === 'remote' && remoteJson !== baseJson && localJson === baseJson) {
-      autoMerged.push(`${field}: took server change`);
-    }
-    const value = side === 'local' ? localRecord[field] : remoteRecord[field];
-    if (value === undefined) {
-      delete mergedRecord[field];
-    } else {
-      mergedRecord[field] = value;
-    }
-  }
+  const merger = new PartMerger(choices);
+  const mergedRecord = merger.fields(
+    base as unknown as UnknownRecord,
+    local as unknown as UnknownRecord,
+    remote as unknown as UnknownRecord,
+    { skip: RULESET_SKIPPED_KEYS },
+  );
 
   // Rules, by id
   const baseRules = new Map(base.rules.map((rule) => [rule.id, rule]));
   const localRules = new Map(local.rules.map((rule) => [rule.id, rule]));
   const remoteRules = new Map(remote.rules.map((rule) => [rule.id, rule]));
   const mergedRules = new Map<string, CommerceRuleItem>();
-  const allRuleIds = [
-    ...new Set([
-      ...remote.rules.map((rule) => rule.id),
-      ...local.rules.map((rule) => rule.id),
-      ...base.rules.map((rule) => rule.id),
-    ]),
-  ];
-
-  for (const ruleId of allRuleIds) {
-    const baseRule = baseRules.get(ruleId);
-    const localRule = localRules.get(ruleId);
-    const remoteRule = remoteRules.get(ruleId);
-    const baseJson = stableStringify(baseRule);
-    const localJson = stableStringify(localRule);
-    const remoteJson = stableStringify(remoteRule);
-    const localChanged = localJson !== baseJson;
-    const remoteChanged = remoteJson !== baseJson;
-
-    let side: RebaseSide;
-    if (!localChanged && !remoteChanged) {
-      side = 'remote';
-    } else if (localJson === remoteJson) {
-      side = 'remote';
-      autoMerged.push(`rule ${ruleId}: same change on both sides`);
-    } else if (!localChanged) {
-      side = 'remote';
-      autoMerged.push(
-        `rule ${ruleId}: ${!baseRule ? 'added on server' : !remoteRule ? 'deleted on server' : 'took server change'}`,
-      );
-    } else if (!remoteChanged) {
-      side = 'local';
-      autoMerged.push(
-        `rule ${ruleId}: ${!baseRule ? 'added locally' : !localRule ? 'deleted locally' : 'kept local change'}`,
-      );
-    } else {
-      side = resolve({
-        key: `rule:${ruleId}`,
-        kind: 'rule',
-        id: ruleId,
-        reason: !baseRule
-          ? 'both_added'
-          : !remoteRule
-            ? 'local_modified_remote_deleted'
-            : !localRule
-              ? 'local_deleted_remote_modified'
-              : 'both_modified',
-        local: localRule,
-        remote: remoteRule,
-        base: baseRule,
-      });
-    }
-
-    const chosen = side === 'local' ? localRule : remoteRule;
-    if (chosen) {
-      mergedRules.set(ruleId, chosen);
+  for (const ruleId of new Set([
+    ...remoteRules.keys(),
+    ...localRules.keys(),
+    ...baseRules.keys(),
+  ])) {
+    const rule = merger.pick(
+      'rule',
+      ruleId,
+      baseRules.get(ruleId),
+      localRules.get(ruleId),
+      remoteRules.get(ruleId),
+    );
+    if (rule) {
+      mergedRules.set(ruleId, rule);
     }
   }
 
@@ -364,13 +589,13 @@ export function mergeRuleSet(
   let backbone: RebaseSide = 'remote';
   if (localReordered && !remoteReordered) {
     backbone = 'local';
-    autoMerged.push('rule order: kept local order');
+    merger.autoMerged.push('rule order: kept local order');
   } else if (
     localReordered &&
     remoteReordered &&
     commonOrder(localIds, new Set(remoteIds)) !== commonOrder(remoteIds, new Set(localIds))
   ) {
-    backbone = resolve({
+    backbone = merger.resolve({
       key: 'order',
       kind: 'order',
       id: 'rules',
@@ -407,10 +632,10 @@ export function mergeRuleSet(
     rules: orderedIds.map((id) => mergedRules.get(id) as CommerceRuleItem),
   } as unknown as RuleSet;
 
-  return { merged, conflicts, unresolved, autoMerged };
+  return merger.result(merged);
 }
 
-const MERGE_CONFLICT_REASON_TEXT: Record<RuleSetMergeConflictReason, string> = {
+const MERGE_CONFLICT_REASON_TEXT: Record<MergeConflictReason, string> = {
   both_modified: 'changed differently locally and on the server',
   both_added: 'added both locally and on the server with different content',
   local_modified_remote_deleted: 'changed locally, deleted on the server',
@@ -418,10 +643,10 @@ const MERGE_CONFLICT_REASON_TEXT: Record<RuleSetMergeConflictReason, string> = {
   both_reordered: 'rules reordered differently locally and on the server',
 };
 
-export function describeRuleSetMergeConflict(conflict: RuleSetMergeConflict): string {
+export function describeMergeConflict(conflict: MergeConflict): string {
   const subject =
-    conflict.kind === 'rule'
-      ? `Rule ${conflict.id}`
+    conflict.kind === 'rule' || conflict.kind === 'state'
+      ? `${conflict.kind === 'rule' ? 'Rule' : 'State'} ${conflict.id}`
       : conflict.kind === 'field'
         ? `Field ${conflict.id}`
         : 'Rule order';

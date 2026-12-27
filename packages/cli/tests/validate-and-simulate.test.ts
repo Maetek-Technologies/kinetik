@@ -1333,6 +1333,12 @@ describe('validate & simulate commands', () => {
     );
     expect(closed.valid).toBe(true);
     expect(closed.warnings).toBeUndefined();
+    const text = validateDomainDocument(
+      'workflow',
+      buildWf({ type: 'object', properties: { refundCents: { type: 'string' } } }),
+    );
+    expect(text.valid).toBe(true);
+    expect(text.warnings?.map((warning) => warning.code)).toEqual(['REFUND_PAYLOAD_TEXT_KEY']);
     const nested = validateDomainDocument(
       'workflow',
       buildWf({ type: 'object', properties: { refund: { type: 'object' } } }),

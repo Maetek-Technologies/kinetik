@@ -1,5 +1,5 @@
 import { type FetchLike, KinetikClientError, createKinetikClient } from '@maetek/kinetik-client';
-import type { RuleSet } from '@maetek/kinetik-core';
+import type { CheckoutWorkflow, Product, RuleSet } from '@maetek/kinetik-core';
 import {
   DEMO_TOKENS,
   METRORIDE_TENANT_ID,
@@ -14,9 +14,12 @@ import { App, STUDIO_STORAGE_KEY } from '../src/App';
 import {
   buildRebasePlan,
   classifyRebaseArtifact,
-  describeRuleSetMergeConflict,
+  describeMergeConflict,
   detectPublishConflicts,
+  findArtifactProblem,
+  mergeProduct,
   mergeRuleSet,
+  mergeWorkflow,
   stripAuditAndVersion,
 } from '../src/utils/publish-diff';
 
@@ -83,6 +86,18 @@ afterEach(() => {
     // Ignore when localStorage is unavailable
   }
 });
+
+function readSaved(): unknown {
+  return JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}');
+}
+
+/**
+ * Waits for the saved workspace. The App writes it in an effect, which can run after the DOM
+ * already shows the new status, so reading it directly is a race.
+ */
+async function waitForSaved<T>(check: (saved: T) => void): Promise<void> {
+  await waitFor(() => check(readSaved() as T));
+}
 
 async function createInProcessAdminClient() {
   const { kinetik } = await createMetroRideApp({ now: () => '2026-12-22T18:00:00Z' });
@@ -476,7 +491,9 @@ describe('Studio optimistic concurrency on publish', () => {
     fireEvent.click(rebaseBtn);
     await waitFor(() => {
       expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
-      expect(screen.getByTestId('publish-status').textContent).toContain('merged by rule');
+      expect(screen.getByTestId('publish-status').textContent).toContain(
+        'merged both edits of RuleSet',
+      );
     });
 
     // Local added rule is preserved intact after rebase
@@ -761,17 +778,18 @@ describe('Studio optimistic concurrency on publish', () => {
       expect(bannerText).toContain('Already published: Product (metroride-standard v2).');
       expect(bannerText).toContain('Mid-Publish Remote v2');
       // baseWorkspace advances for the product that actually saved sequentially
-      const persisted = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         baseWorkspace: {
           products: Array<{ name: string; version: number }>;
           ruleSet: { version: number };
         };
-      };
-      expect(persisted.baseWorkspace.products[0]).toMatchObject({
-        name: 'Edited Before Race',
-        version: 2,
+      }>((saved) => {
+        expect(saved.baseWorkspace.products[0]).toMatchObject({
+          name: 'Edited Before Race',
+          version: 2,
+        });
+        expect(saved.baseWorkspace.ruleSet.version).toBe(1);
       });
-      expect(persisted.baseWorkspace.ruleSet.version).toBe(1);
     } finally {
       restoreStorage();
     }
@@ -1043,7 +1061,7 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
         ['rule:mod_peak_surge', 'rule', 'both_modified'],
       ]);
       expect(pending.unresolved).toEqual(['rule:mod_peak_surge']);
-      expect(describeRuleSetMergeConflict(pending.conflicts[0] as never)).toBe(
+      expect(describeMergeConflict(pending.conflicts[0] as never)).toBe(
         'Rule mod_peak_surge: changed differently locally and on the server',
       );
 
@@ -1146,7 +1164,7 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
       expect(ids(merge(reversed, rotated, { order: 'remote' }).merged)).toEqual(ids(rotated));
     });
 
-    it('buildRebasePlan uses merge_rules for a ruleset changed on both sides and keeps whole-artifact choices elsewhere', () => {
+    it('buildRebasePlan uses merge_parts for artifacts changed on both sides and falls back to a whole-artifact choice without a baseline', () => {
       const baseProduct = { ...metrorideStandardProduct, version: 1, description: 'A' };
       const baseWorkflow = { ...metrorideWorkflow, version: 1 };
       const local = editRule(base, 'base_standard', { name: 'Start price (mine)' });
@@ -1175,22 +1193,299 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
         conflicts,
       );
       const rulePlan = plan.find((item) => item.kind === 'ruleSet');
-      expect(rulePlan?.resolution).toBe('merge_rules');
-      expect(rulePlan?.ruleSetMerge?.conflicts).toEqual([]);
-      expect(rulePlan?.ruleSetMerge?.merged.version).toBe(2);
-      // Products changed on both sides still need a whole-artifact choice.
-      expect(plan.find((item) => item.kind === 'product')?.resolution).toBe('manual_required');
+      expect(rulePlan?.resolution).toBe('merge_parts');
+      expect(rulePlan?.merge?.conflicts).toEqual([]);
+      expect(rulePlan?.merge?.merged.version).toBe(2);
+      // The product is merged by field: only the description needs a choice.
+      const productPlan = plan.find((item) => item.kind === 'product');
+      expect(productPlan?.resolution).toBe('merge_parts');
+      expect(productPlan?.merge?.conflicts.map((c) => c.key)).toEqual(['field:description']);
 
       // Without a baseline the ruleset also falls back to the whole-artifact choice.
       const noBase = buildRebasePlan(localWorkspace, remoteWorkspace, null, conflicts);
       expect(noBase.find((item) => item.kind === 'ruleSet')?.resolution).toBe('manual_required');
-      expect(noBase.find((item) => item.kind === 'ruleSet')?.ruleSetMerge).toBeUndefined();
+      expect(noBase.find((item) => item.kind === 'ruleSet')?.merge).toBeUndefined();
     });
 
     it('returns null for duplicate rule ids so callers fall back to a whole-ruleset choice', () => {
       const dup = { ...base, rules: [...base.rules, base.rules[0] as never] };
       expect(mergeRuleSet(base, dup, asRemote(base))).toBeNull();
     });
+  });
+
+  describe('158: mergeWorkflow (by state) and mergeProduct (by field)', () => {
+    const base = { ...metrorideWorkflow, version: 1 } as CheckoutWorkflow;
+    const stateIds = Object.keys(base.states);
+    const [first, second] = stateIds as [string, string];
+    const editState = (workflow: CheckoutWorkflow, id: string, label: string) =>
+      ({
+        ...workflow,
+        states: { ...workflow.states, [id]: { ...workflow.states[id], label } },
+      }) as CheckoutWorkflow;
+    const withoutState = (workflow: CheckoutWorkflow, id: string) =>
+      ({
+        ...workflow,
+        states: Object.fromEntries(Object.entries(workflow.states).filter(([key]) => key !== id)),
+      }) as CheckoutWorkflow;
+
+    it('keeps a rename and edits of different states without asking', () => {
+      const local = editState(base, first, 'Mine');
+      const remote = { ...editState(base, second, 'Theirs'), name: 'Renamed', version: 2 };
+      const result = mergeWorkflow(base, local, remote);
+      expect(result?.conflicts).toEqual([]);
+      expect(result?.merged).toMatchObject({ name: 'Renamed', version: 2 });
+      expect(result?.merged.states[first]?.label).toBe('Mine');
+      expect(result?.merged.states[second]?.label).toBe('Theirs');
+      expect(Object.keys(result?.merged.states ?? {})).toEqual(stateIds);
+      expect(findArtifactProblem('workflow', result?.merged as CheckoutWorkflow)).toBeNull();
+    });
+
+    it('asks for a state changed on both sides, and never mixes the two edits of one state', () => {
+      const local = editState(base, first, 'Mine');
+      const remote = {
+        ...base,
+        version: 2,
+        states: {
+          ...base.states,
+          [first]: { ...base.states[first], timeout: { afterSeconds: 60, event: 'X' } },
+        },
+      } as CheckoutWorkflow;
+      const open = mergeWorkflow(base, local, remote);
+      expect(open?.unresolved).toEqual([`state:${first}`]);
+      expect(describeMergeConflict(open?.conflicts[0] as never)).toBe(
+        `State ${first}: changed differently locally and on the server`,
+      );
+      const mine = mergeWorkflow(base, local, remote, { [`state:${first}`]: 'local' });
+      expect(mine?.unresolved).toEqual([]);
+      expect(mine?.merged.states[first]).toEqual(local.states[first]);
+      const theirs = mergeWorkflow(base, local, remote, { [`state:${first}`]: 'remote' });
+      expect(theirs?.merged.states[first]).toEqual(remote.states[first]);
+    });
+
+    it('asks when a state is changed on one side and deleted on the other', () => {
+      const result = mergeWorkflow(base, editState(base, second, 'Mine'), {
+        ...withoutState(base, second),
+        version: 2,
+      });
+      expect(result?.conflicts[0]?.reason).toBe('local_modified_remote_deleted');
+    });
+
+    it('finds the problem when two valid edits do not work together', () => {
+      const local = {
+        ...base,
+        initialState: second,
+      } as CheckoutWorkflow;
+      const result = mergeWorkflow(base, local, { ...withoutState(base, second), version: 2 });
+      expect(result?.conflicts).toEqual([]);
+      expect(findArtifactProblem('workflow', result?.merged as CheckoutWorkflow)).toContain(second);
+    });
+
+    const product = { ...metrorideStandardProduct, version: 1 } as Product;
+    const withInput = (source: Product, name: string, required = false) =>
+      ({
+        ...source,
+        inputSchema: {
+          ...source.inputSchema,
+          properties: { ...source.inputSchema.properties, [name]: { type: 'string' } },
+          ...(required ? { required: [...(source.inputSchema.required ?? []), name] } : {}),
+        },
+      }) as Product;
+
+    it('merges product fields, input fields and required names one by one', () => {
+      const local = { ...withInput(product, 'mine', true), description: 'Mine' } as Product;
+      const remote = {
+        ...withInput(product, 'theirs', true),
+        name: 'Theirs',
+        version: 2,
+      } as Product;
+      const result = mergeProduct(product, local, remote);
+      expect(result?.conflicts).toEqual([]);
+      expect(result?.merged).toMatchObject({ name: 'Theirs', description: 'Mine', version: 2 });
+      expect(Object.keys(result?.merged.inputSchema.properties ?? {})).toEqual(
+        expect.arrayContaining(['mine', 'theirs']),
+      );
+      expect(result?.merged.inputSchema.required).toEqual([
+        ...(product.inputSchema.required ?? []),
+        'theirs',
+        'mine',
+      ]);
+      expect(findArtifactProblem('product', result?.merged as Product)).toBeNull();
+    });
+
+    it('asks only for the product field that both sides changed', () => {
+      const result = mergeProduct(
+        product,
+        { ...product, name: 'Mine', description: 'Mine' } as Product,
+        { ...product, name: 'Theirs', version: 2 } as Product,
+      );
+      expect(result?.conflicts.map((conflict) => conflict.key)).toEqual(['field:name']);
+      expect(result?.merged.description).toBe('Mine');
+    });
+
+    it('refuses a merge that requires a deleted input field, and products matched by slug only', () => {
+      const shared = withInput(product, 'extra');
+      const local = {
+        ...shared,
+        inputSchema: {
+          ...shared.inputSchema,
+          required: [...(shared.inputSchema.required ?? []), 'extra'],
+        },
+      } as Product;
+      const result = mergeProduct(shared, local, { ...product, version: 2 } as Product);
+      expect(findArtifactProblem('product', result?.merged as Product)).toContain('"extra"');
+      expect(
+        mergeProduct(product, product, { ...product, id: 'prod_other' } as Product),
+      ).toBeNull();
+    });
+  });
+
+  it('158: rebases a workflow edited by two people without a choice, and publishes both edits', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const [server] = await adminClient.admin.listWorkflows();
+      if (!server) {
+        throw new Error('Expected a workflow');
+      }
+      const [mine] = Object.keys(server.states) as [string];
+      const localWorkflow = {
+        ...server,
+        states: { ...server.states, [mine]: { ...server.states[mine], label: 'My label' } },
+      };
+      const [products, ruleSets] = await Promise.all([
+        adminClient.admin.listProducts(),
+        adminClient.admin.listRuleSets(),
+      ]);
+      localStorage.setItem(
+        STUDIO_STORAGE_KEY,
+        JSON.stringify({
+          products,
+          ruleSet: ruleSets[0],
+          workflow: localWorkflow,
+          baseWorkspace: { products, ruleSet: ruleSets[0], workflow: server },
+        }),
+      );
+      await adminClient.admin.upsertWorkflow(
+        { ...server, name: 'Renamed by a colleague' },
+        { expectedVersion: server.version },
+      );
+
+      render(<App initialTab="workflow" publishClient={adminClient} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+          'will merge by state onto server v2, nothing to choose',
+        );
+      });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Rebase My Changes onto Latest Versions' }),
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain(
+          'merged both edits of Workflow',
+        );
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain('Published');
+      });
+      const latest = (await adminClient.admin.listWorkflows()).find((w) => w.id === server.id);
+      expect(latest).toMatchObject({ name: 'Renamed by a colleague', version: 3 });
+      expect(latest?.states[mine]?.label).toBe('My label');
+    } finally {
+      restoreStorage();
+    }
+  });
+
+  it('158: asks for a whole side when the merged workflow would be invalid, without changing anything', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const adminClient = await createInProcessAdminClient();
+      const [server] = await adminClient.admin.listWorkflows();
+      if (!server) {
+        throw new Error('Expected a workflow');
+      }
+      const terminal = Object.keys(server.states).find((id) => server.states[id]?.terminal);
+      const from = Object.keys(server.states).find((id) => !server.states[id]?.terminal);
+      if (!terminal || !from) {
+        throw new Error('Expected states');
+      }
+      const extra = {
+        ...server.states[terminal],
+        id: 'Extra',
+        label: 'Extra',
+        onEnterEffects: [],
+        transitions: [],
+      };
+      const link = (source: typeof server, state: string) => ({
+        ...source,
+        states: {
+          ...source.states,
+          [state]: {
+            ...source.states[state],
+            transitions: [
+              ...(source.states[state]?.transitions ?? []),
+              { event: 'TO_EXTRA', target: 'Extra', allowedActors: ['admin' as const] },
+            ],
+          },
+        },
+      });
+      const nonTerminal = Object.keys(server.states).filter((id) => !server.states[id]?.terminal);
+      const withExtra = await adminClient.admin.upsertWorkflow(
+        link({ ...server, states: { ...server.states, Extra: extra } } as never, from) as never,
+        { expectedVersion: server.version },
+      );
+      const other = nonTerminal.find((id) => id !== from) as string;
+      // I link to Extra from another state; a colleague deletes Extra and its only link.
+      const localWorkflow = link(withExtra as never, other);
+      await adminClient.admin.upsertWorkflow(
+        { ...server, version: withExtra.version },
+        { expectedVersion: withExtra.version },
+      );
+      const [products, ruleSets] = await Promise.all([
+        adminClient.admin.listProducts(),
+        adminClient.admin.listRuleSets(),
+      ]);
+      localStorage.setItem(
+        STUDIO_STORAGE_KEY,
+        JSON.stringify({
+          products,
+          ruleSet: ruleSets[0],
+          workflow: localWorkflow,
+          baseWorkspace: { products, ruleSet: ruleSets[0], workflow: withExtra },
+        }),
+      );
+
+      render(<App initialTab="workflow" publishClient={adminClient} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+      });
+      const rebase = () =>
+        screen.getByRole('button', {
+          name: 'Rebase My Changes onto Latest Versions',
+        }) as HTMLButtonElement;
+      fireEvent.click(rebase());
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+          'The two edits do not work together',
+        );
+      });
+      expect(rebase().disabled).toBe(true);
+      await waitForSaved<{ workflow: CheckoutWorkflow }>((saved) => {
+        expect(saved.workflow.states[other]?.transitions.at(-1)?.event).toBe('TO_EXTRA');
+      });
+
+      fireEvent.click(screen.getByLabelText(/Take Server Version/));
+      fireEvent.click(rebase());
+      await waitFor(() => {
+        expect(screen.getByTestId('publish-status').textContent).toContain(
+          'adopted server Workflow',
+        );
+      });
+    } finally {
+      restoreStorage();
+    }
   });
 
   it('MetroRide scenario: auto-adopts untouched server RuleSet v2 (1.5x) while keeping local product description ("B")', async () => {
@@ -1321,7 +1616,9 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
       fireEvent.click(rebaseBtn);
       await waitFor(() => {
         expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
-        expect(screen.getByTestId('publish-status').textContent).toContain('merged by rule');
+        expect(screen.getByTestId('publish-status').textContent).toContain(
+          'merged both edits of RuleSet',
+        );
       });
       expect(screen.getByRole('button', { name: 'Edit mod_peak_surge' })).toBeTruthy();
 
@@ -1414,10 +1711,11 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
       await waitFor(() => {
         expect(screen.getByTestId('publish-status').textContent).toContain('Imported');
       });
-      const persistedAfterImport = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         baseWorkspace?: unknown;
-      };
-      expect(persistedAfterImport.baseWorkspace).toBeNull();
+      }>((saved) => {
+        expect(saved.baseWorkspace).toBeNull();
+      });
 
       fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
       await waitFor(() => {
@@ -1450,30 +1748,33 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
       render(<App initialTab="product" publishClient={adminClient} />);
 
       // Initial load persists baseWorkspace
-      const initialSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         baseWorkspace: { products: Array<{ name: string }> } | null;
-      };
-      expect(initialSaved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+      }>((saved) => {
+        expect(saved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+      });
 
       // Local edit must NOT mutate baseWorkspace
       fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Local Edited Name' } });
-      const afterEditSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         products: Array<{ name: string }>;
         baseWorkspace: { products: Array<{ name: string }> } | null;
-      };
-      expect(afterEditSaved.products[0]?.name).toBe('Local Edited Name');
-      expect(afterEditSaved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+      }>((saved) => {
+        expect(saved.products[0]?.name).toBe('Local Edited Name');
+        expect(saved.baseWorkspace?.products[0]?.name).toBe('MetroRide Standard');
+      });
 
       // Clean publish updates baseWorkspace to match newly published v2
       fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
       await waitFor(() => {
         expect(screen.getByTestId('publish-status').textContent).toContain('Published');
       });
-      const afterPublishSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         baseWorkspace: { products: Array<{ name: string; version: number }> } | null;
-      };
-      expect(afterPublishSaved.baseWorkspace?.products[0]?.name).toBe('Local Edited Name');
-      expect(afterPublishSaved.baseWorkspace?.products[0]?.version).toBe(2);
+      }>((saved) => {
+        expect(saved.baseWorkspace?.products[0]?.name).toBe('Local Edited Name');
+        expect(saved.baseWorkspace?.products[0]?.version).toBe(2);
+      });
 
       // Reload from server updates baseWorkspace to the reloaded server v3 snapshot
       const [serverProduct] = await adminClient.admin.listProducts();
@@ -1494,11 +1795,12 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
         expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
         expect(screen.getByTestId('publish-status').textContent).toContain('Reloaded');
       });
-      const afterReloadSaved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}') as {
+      await waitForSaved<{
         baseWorkspace: { products: Array<{ name: string; version: number }> } | null;
-      };
-      expect(afterReloadSaved.baseWorkspace?.products[0]?.name).toBe('Reloaded Server v3');
-      expect(afterReloadSaved.baseWorkspace?.products[0]?.version).toBe(3);
+      }>((saved) => {
+        expect(saved.baseWorkspace?.products[0]?.name).toBe('Reloaded Server v3');
+        expect(saved.baseWorkspace?.products[0]?.version).toBe(3);
+      });
     } finally {
       restoreStorage();
     }

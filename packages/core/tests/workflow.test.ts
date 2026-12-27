@@ -2258,6 +2258,18 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
       '100 USD',
       'USD 100',
       '1e2',
+      // 160: amounts written in words
+      '100 cents',
+      '100 usd',
+      'usd 100',
+      'USD100',
+      '1 dollar',
+      '100c',
+      '(1.00)',
+      '-$1.00',
+      '.50',
+      '100,-',
+      '5 of the 11 dollars',
       { cents: 100 },
       [100],
     ]) {
@@ -2271,7 +2283,9 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
       {},
       { reason: 'duplicate of ride 4821' },
       { reason: '', urgent: true, note: null },
-      { at: '2026-12-26T10:00:00.000Z', paymentMethodId: 'pm_123' },
+      { at: '2026-12-26T10:00:00.000Z', paymentMethodId: 'pm_123', day: '2026-12-26' },
+      { rideId: '3f2504e0-4f89-11d3-9a0c-0305e82c3301', ticketId: 'TKT-48213' },
+      { note: 'ref123', other: 'see ride 4821', third: 'Bus 4 was late' },
       { fullRefund: true },
     ]) {
       expect(findRefundPayloadProblem(payload)).toBeNull();
@@ -2309,6 +2323,27 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
       transition.allowedActors = ['customer'];
     }
     expect(codes(customerOnly)).toEqual([]);
+  });
+
+  it('160: findRefundPayloadWarnings names free texts that could hold an amount', () => {
+    const paths = (properties: Record<string, unknown>) =>
+      findRefundPayloadWarnings(buildRefundWorkflow(properties)).map((w) => [w.code, w.path]);
+    expect(
+      paths({
+        refundCents: { type: 'string' },
+        reason: { type: 'string' },
+        vip: { type: 'boolean' },
+      }),
+    ).toEqual([
+      [
+        'REFUND_PAYLOAD_TEXT_KEY',
+        'states.Paid.transitions[0].payloadSchema.properties.refundCents',
+      ],
+    ]);
+    expect(paths({ kind: { type: 'string', enum: ['goodwill', 'duplicate'] } })).toEqual([]);
+    expect(paths({ preset: { type: 'string', enum: ['100', '200'] } })).toHaveLength(1);
+    expect(paths({ day: { type: 'string', format: 'date' } })).toEqual([]);
+    expect(paths({ refundAmountMinor: { type: 'integer' }, note: { type: 'string' } })).toEqual([]);
   });
 
   it('138: publish-time rules are skipped for stored workflows and reported by auditWorkflowPublishRules', () => {

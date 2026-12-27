@@ -301,17 +301,28 @@ const AMBIGUOUS_REFUND_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(
   AMBIGUOUS_REFUND_PAYLOAD_KEYS,
 );
 
-/**
- * Text that reads as an amount: "100", "1.00", "$1.00", "1,00 €", "100 USD". Free text that only
- * mentions a number ("duplicate of ride 4821") does not match.
- */
-const AMOUNT_TEXT_REGEX =
-  /^(?:[A-Z]{3}|[A-Z]{0,3}\p{Sc})?\s*[+-]?\d[\d\s.,'_]*(?:[A-Z]{3}|[A-Z]{0,3}\p{Sc})?$/u;
+/** Text that starts with a number: "100", "100 cents", "$1.00", "US$5", "(1.00)", "-1,00 €". */
+const LEADING_AMOUNT_REGEX = /^[([]?\s*[+-]?\s*(?:[A-Za-z]{0,3}\p{Sc}\s*)?[+-]?[.,]?\p{Nd}/u;
 
+/** A currency code before the number: "USD 100", "usd 100", "EUR1.00". */
+const CODE_BEFORE_AMOUNT_REGEX =
+  /^(?:[A-Z]{3}(?:\s+[+-]?)?|[a-z]{3}\s+[+-]?)[.,]?\p{Nd}[\p{Nd}\s.,'_]*$/u;
+
+/** Dates and UUIDs start with a digit but are never amounts. */
+const DATE_OR_UUID_REGEX =
+  /^(?:\d{4}-\d{2}-\d{2}(?:[T ].*)?|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+
+/**
+ * Errs on the side of "yes": the cost of a wrong yes is sending `fullRefund: true`, the cost of a
+ * wrong no is refunding the whole charge.
+ */
 function mayBeAmount(value: unknown): boolean {
   if (typeof value === 'string') {
     const text = value.trim();
-    return text !== '' && (Number.isFinite(Number(text)) || AMOUNT_TEXT_REGEX.test(text));
+    return (
+      !DATE_OR_UUID_REGEX.test(text) &&
+      (LEADING_AMOUNT_REGEX.test(text) || CODE_BEFORE_AMOUNT_REGEX.test(text))
+    );
   }
   return typeof value === 'number' || (typeof value === 'object' && value !== null);
 }
@@ -325,7 +336,7 @@ export interface RefundPayloadProblem {
 /**
  * Checks the payload of a back-office event that runs `REFUND_PAYMENT`. Without
  * `refundAmountMinor` the whole charge is refunded, so any value that may be meant as an amount
- * (a number, a text that reads as one, an object, a list) is a problem unless the payload says
+ * (a number, a text that starts with one, an object, a list) is a problem unless the payload says
  * `fullRefund: true`. Returns null when the intent is clear.
  */
 export function findRefundPayloadProblem(
@@ -429,10 +440,26 @@ export function auditWorkflowPublishRules(workflow: {
   return issues;
 }
 
+/** True for a text property that could be filled with an amount. */
+function declaresFreeText(property: unknown): boolean {
+  if (typeof property !== 'object' || property === null) {
+    return false;
+  }
+  const { type, enum: values, format } = property as Record<string, unknown>;
+  if (Array.isArray(values)) {
+    return values.some(mayBeAmount);
+  }
+  const types = Array.isArray(type) ? type : [type];
+  return types.includes('string') && format === undefined;
+}
+
 /**
- * Non-fatal warnings for refund transitions open to the back office whose payload is not
- * restricted: no `payloadSchema`, or `additionalProperties: true` without `refundAmountMinor`.
- * A misnamed amount is then only caught when the refund is sent.
+ * Non-fatal warnings for refund transitions open to the back office that do not declare
+ * `refundAmountMinor`:
+ * - `REFUND_PAYLOAD_SCHEMA`: any payload is accepted (no `payloadSchema`, or
+ *   `additionalProperties: true`).
+ * - `REFUND_PAYLOAD_TEXT_KEY`: a free-text property other than `reason` could be filled with an
+ *   amount, which `REFUND_PAYMENT` never reads.
  */
 export function findRefundPayloadWarnings(workflow: {
   states: Record<string, WorkflowStateNode>;
@@ -450,18 +477,30 @@ export function findRefundPayloadWarnings(workflow: {
         continue;
       }
       const schema = transition.payloadSchema;
-      if (
-        schema &&
-        (schema.additionalProperties !== true ||
-          Object.hasOwn(schema.properties, REFUND_AMOUNT_PAYLOAD_KEY))
-      ) {
+      if (schema && Object.hasOwn(schema.properties, REFUND_AMOUNT_PAYLOAD_KEY)) {
         continue;
       }
-      warnings.push({
-        path: `states.${key}.transitions[${i}].payloadSchema`,
-        code: 'REFUND_PAYLOAD_SCHEMA',
-        message: `Transition "${transition.event}" invokes REFUND_PAYMENT and accepts any payload. Declare a payloadSchema with "${REFUND_AMOUNT_PAYLOAD_KEY}" (integer) for partial refunds, or with only the texts it needs.`,
-      });
+      const path = `states.${key}.transitions[${i}].payloadSchema`;
+      if (!schema || schema.additionalProperties === true) {
+        warnings.push({
+          path,
+          code: 'REFUND_PAYLOAD_SCHEMA',
+          message: `Transition "${transition.event}" invokes REFUND_PAYMENT and accepts any payload. Declare a payloadSchema with "${REFUND_AMOUNT_PAYLOAD_KEY}" (integer) for partial refunds, or with only the texts it needs.`,
+        });
+      }
+      for (const name of Object.keys(schema?.properties ?? {})) {
+        if (
+          name !== 'reason' &&
+          !AMBIGUOUS_REFUND_PAYLOAD_KEY_SET.has(name) &&
+          declaresFreeText(schema?.properties[name])
+        ) {
+          warnings.push({
+            path: `${path}.properties.${name}`,
+            code: 'REFUND_PAYLOAD_TEXT_KEY',
+            message: `Transition "${transition.event}" invokes REFUND_PAYMENT and takes the text "${name}" but not "${REFUND_AMOUNT_PAYLOAD_KEY}". An amount written there is not read, and may refund the whole charge. Declare "${REFUND_AMOUNT_PAYLOAD_KEY}" (integer) as well.`,
+          });
+        }
+      }
     }
   }
   return warnings;
