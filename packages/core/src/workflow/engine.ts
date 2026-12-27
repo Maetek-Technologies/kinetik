@@ -6,6 +6,7 @@ import {
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
   ClientTimestampSchema,
+  FULL_REFUND_PAYLOAD_KEY,
   REFUND_AMOUNT_PAYLOAD_KEY,
   RESERVED_CONTEXT_KEYS,
   type SessionMetadata,
@@ -272,24 +273,27 @@ function normalizePayloadSchema(schema: JsonSchemaObject): JsonSchemaObject {
 }
 
 /**
- * A transition that refunds always takes `refundAmountMinor`, also when its payloadSchema was
- * stored before that name was required and does not list it. The executor checks the value.
+ * A transition that refunds always takes `refundAmountMinor` and `fullRefund`, also when its
+ * payloadSchema was stored before those names existed and does not list them. The server checks
+ * the values.
  */
 function payloadForSchemaCheck(
   workflow: CheckoutWorkflow,
   transition: WorkflowTransition,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
+  const declared = transition.payloadSchema?.properties ?? {};
+  const undeclared = [REFUND_AMOUNT_PAYLOAD_KEY, FULL_REFUND_PAYLOAD_KEY].filter(
+    (key) => Object.hasOwn(payload, key) && !Object.hasOwn(declared, key),
+  );
   if (
-    !Object.hasOwn(payload, REFUND_AMOUNT_PAYLOAD_KEY) ||
+    undeclared.length === 0 ||
     !transition.payloadSchema ||
-    Object.hasOwn(transition.payloadSchema.properties ?? {}, REFUND_AMOUNT_PAYLOAD_KEY) ||
     !transitionHasRefundPayment(workflow, transition)
   ) {
     return payload;
   }
-  const { [REFUND_AMOUNT_PAYLOAD_KEY]: _refundAmountMinor, ...rest } = payload;
-  return rest;
+  return Object.fromEntries(Object.entries(payload).filter(([key]) => !undeclared.includes(key)));
 }
 
 function pickContextPayload(

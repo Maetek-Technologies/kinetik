@@ -71,6 +71,7 @@ import {
 import { type Context, Hono } from 'hono';
 import { HttpError, mapErrorToHttp } from './errors';
 import {
+  assertRefundPayload,
   ensureStoredPaymentCustomer,
   findExistingPaymentCustomer,
 } from './services/effect-executor';
@@ -2784,6 +2785,15 @@ export class Kinetik {
       );
     }
 
+    if (isDefinitive) {
+      assertRefundPayload(
+        pending.effects.slice(pending.nextEffectIndex),
+        payload,
+        actor,
+        session.currentState,
+      );
+    }
+
     const keys = pending.outcome.processedIdempotencyKeys;
     const allowedPayloadKeys = check.transition.payloadSchema?.properties
       ? Object.keys(check.transition.payloadSchema.properties)
@@ -2895,7 +2905,7 @@ export class Kinetik {
       if (!isRetry) {
         // The caller changed direction (e.g. another card or timeout). Check that the new event is
         // valid before canceling the payment they were asked to authenticate.
-        transitionSession(workflow, session, {
+        const redirected = transitionSession(workflow, session, {
           event: eventName,
           actor,
           payload,
@@ -2905,6 +2915,7 @@ export class Kinetik {
             : {}),
           timestamp: nowIso,
         });
+        assertRefundPayload(redirected.effectsToExecute, payload, actor, fromState);
         session = await this.runner.abandon(
           auth.tenantId,
           session,
@@ -2941,6 +2952,7 @@ export class Kinetik {
         if (replayed) {
           break;
         }
+        assertRefundPayload(transitioned.effectsToExecute, payload, actor, fromState);
         try {
           const result = await this.runner.start(auth.tenantId, session, {
             kind: 'event',

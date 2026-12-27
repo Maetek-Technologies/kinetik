@@ -1300,6 +1300,46 @@ describe('validate & simulate commands', () => {
     expect(withWorkflow.quote?.trace.length).toBeGreaterThan(0);
   });
 
+  it('154: warns about a back-office refund transition that accepts any payload', () => {
+    const buildWf = (payloadSchema?: Record<string, unknown>) => ({
+      ...SAMPLE_WORKFLOW,
+      states: {
+        Pay: {
+          ...SAMPLE_WORKFLOW.states.Pay,
+          transitions: [
+            {
+              event: 'REFUND',
+              target: 'Receipt',
+              allowedActors: ['admin'],
+              ...(payloadSchema ? { payloadSchema } : {}),
+              effects: [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Receipt: SAMPLE_WORKFLOW.states.Receipt,
+      },
+    });
+    const open = validateDomainDocument('workflow', buildWf());
+    expect(open.valid).toBe(true);
+    expect(open.warnings).toEqual([
+      expect.objectContaining({
+        code: 'REFUND_PAYLOAD_SCHEMA',
+        path: 'states.Pay.transitions[0].payloadSchema',
+      }),
+    ]);
+    const closed = validateDomainDocument(
+      'workflow',
+      buildWf({ type: 'object', properties: { refundAmountMinor: { type: 'integer' } } }),
+    );
+    expect(closed.valid).toBe(true);
+    expect(closed.warnings).toBeUndefined();
+    const nested = validateDomainDocument(
+      'workflow',
+      buildWf({ type: 'object', properties: { refund: { type: 'object' } } }),
+    );
+    expect(nested.valid).toBe(false);
+  });
+
   it('rejects REFUND_PAYMENT transitions declaring ambiguous payloadSchema amount keys without refundAmountMinor', () => {
     const buildWf = (
       properties: Record<string, { type: 'number' | 'string' }>,

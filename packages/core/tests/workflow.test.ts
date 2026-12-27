@@ -23,6 +23,8 @@ import {
   canTransition,
   createCheckoutSession,
   findOperatorMetricsPayloadWarnings,
+  findRefundPayloadProblem,
+  findRefundPayloadWarnings,
   findReservedContextKeys,
   getAvailableTransitions,
   getBuiltInEffectParamKeys,
@@ -2067,7 +2069,7 @@ describe('checkout workflow state machine', () => {
         {
           path: `states.Paid.transitions[0].payloadSchema.properties.${badKey}`,
           code: 'REFUND_PAYLOAD_AMOUNT_KEY',
-          message: `Transition "PARTIAL_REFUND" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+          message: `Transition "PARTIAL_REFUND" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which may carry an amount. A refund that sends it without "refundAmountMinor" or "fullRefund: true" is refused with INVALID_TRANSITION_PAYLOAD. Declare "refundAmountMinor" for partial refunds.`,
         },
       ]);
       const safeResult = safeValidateWorkflow(wf);
@@ -2219,6 +2221,96 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
     expect(validateWorkflowGraph(buildRefundWorkflow(undefined))).toEqual([]);
   });
 
+  it('154: a REFUND_PAYMENT payloadSchema without refundAmountMinor may only declare texts and booleans', () => {
+    const codes = (properties: Record<string, unknown>) =>
+      validateWorkflowGraph(buildRefundWorkflow(properties)).map((issue) => issue.path);
+    const at = (name: string) => [`states.Paid.transitions[0].payloadSchema.properties.${name}`];
+
+    expect(
+      codes({ refund: { type: 'object', properties: { cents: { type: 'integer' } } } }),
+    ).toEqual(at('refund'));
+    expect(codes({ lines: { type: 'array', items: { type: 'integer' } } })).toEqual(at('lines'));
+    expect(codes({ anything: {} })).toEqual(at('anything'));
+    expect(codes({ preset: { enum: [100, 200] } })).toEqual(at('preset'));
+
+    expect(codes({ reason: { type: 'string' }, fullRefund: { type: 'boolean' } })).toEqual([]);
+    expect(codes({ reason: { enum: ['duplicate', 'goodwill'] } })).toEqual([]);
+    expect(codes({ refundAmountMinor: { type: 'integer' }, refund: { type: 'object' } })).toEqual(
+      [],
+    );
+
+    // 159: the server refuses such a refund; it no longer refunds everything.
+    const message = validateWorkflowGraph(
+      buildRefundWorkflow({ amountMinor: { type: 'integer' } }),
+    )[0]?.message;
+    expect(message).toContain('INVALID_TRANSITION_PAYLOAD');
+    expect(message).not.toContain('would issue a full refund');
+  });
+
+  it('154: findRefundPayloadProblem names a value that may be an unnamed refund amount', () => {
+    for (const value of [
+      100,
+      '100',
+      ' 1.00 ',
+      '$1.00',
+      'US$1.00',
+      '1,00 €',
+      '100 USD',
+      'USD 100',
+      '1e2',
+      { cents: 100 },
+      [100],
+    ]) {
+      expect(findRefundPayloadProblem({ reason: 'x', refundCents: value })?.key).toBe(
+        'refundCents',
+      );
+      expect(findRefundPayloadProblem({ refundCents: value, fullRefund: true })).toBeNull();
+      expect(findRefundPayloadProblem({ refundCents: value, refundAmountMinor: 100 })).toBeNull();
+    }
+    for (const payload of [
+      {},
+      { reason: 'duplicate of ride 4821' },
+      { reason: '', urgent: true, note: null },
+      { at: '2026-12-26T10:00:00.000Z', paymentMethodId: 'pm_123' },
+      { fullRefund: true },
+    ]) {
+      expect(findRefundPayloadProblem(payload)).toBeNull();
+    }
+    expect(findRefundPayloadProblem({ fullRefund: false })?.key).toBe('fullRefund');
+    expect(findRefundPayloadProblem({ fullRefund: 'true' })?.key).toBe('fullRefund');
+    expect(findRefundPayloadProblem({ fullRefund: true, refundAmountMinor: 100 })?.key).toBe(
+      'fullRefund',
+    );
+  });
+
+  it('154: findRefundPayloadWarnings names back-office refunds that accept any payload', () => {
+    const codes = (wf: CheckoutWorkflow) =>
+      findRefundPayloadWarnings(wf).map((warning) => [warning.code, warning.path]);
+    expect(codes(buildRefundWorkflow(undefined))).toEqual([
+      ['REFUND_PAYLOAD_SCHEMA', 'states.Paid.transitions[0].payloadSchema'],
+    ]);
+    expect(
+      codes(buildRefundWorkflow({ reason: { type: 'string' } }, { additionalProperties: true })),
+    ).toEqual([['REFUND_PAYLOAD_SCHEMA', 'states.Paid.transitions[0].payloadSchema']]);
+    expect(codes(buildRefundWorkflow({ reason: { type: 'string' } }))).toEqual([]);
+    expect(
+      codes(
+        buildRefundWorkflow(
+          { refundAmountMinor: { type: 'integer' } },
+          { additionalProperties: true },
+        ),
+      ),
+    ).toEqual([]);
+
+    // The amount in a customer's payload is never read, so there is nothing to warn about.
+    const customerOnly = structuredClone(buildRefundWorkflow(undefined));
+    const transition = customerOnly.states.Paid?.transitions[0];
+    if (transition) {
+      transition.allowedActors = ['customer'];
+    }
+    expect(codes(customerOnly)).toEqual([]);
+  });
+
   it('138: publish-time rules are skipped for stored workflows and reported by auditWorkflowPublishRules', () => {
     const legacy = buildRefundWorkflow(
       { amountMinor: { type: 'integer' } },
@@ -2272,6 +2364,15 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
       timestamp: '2026-12-26T10:01:00.000Z',
     });
     expect(moved.session.history[0]?.payload).toEqual({ refundAmountMinor: 100 });
+
+    // 154: so is fullRefund.
+    expect(
+      canTransition(stored, session, {
+        event: 'PARTIAL_REFUND',
+        actor: admin,
+        payload: { amountMinor: 1123, fullRefund: true },
+      }).allowed,
+    ).toBe(true);
 
     // Other undeclared keys are still refused.
     const refused = canTransition(stored, session, {

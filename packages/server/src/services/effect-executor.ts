@@ -1,9 +1,9 @@
 import {
-  AMBIGUOUS_REFUND_PAYLOAD_KEYS,
   type CheckoutSession,
   type CurrencyCode,
   type Customer,
   type EventBusAdapter,
+  FULL_REFUND_PAYLOAD_KEY,
   KinetikError,
   type KinetikStreamEvent,
   KinetikWorkflowError,
@@ -20,6 +20,7 @@ import {
   type WorkflowActorRole,
   type WorkflowEffect,
   evaluatePricing,
+  findRefundPayloadProblem,
 } from '@maetek/kinetik-core';
 import {
   type CustomEffectHandler,
@@ -682,6 +683,33 @@ async function obtainPayment(
     },
     buildStatusEvent(intent, 'failed'),
   );
+}
+
+/**
+ * Refuses a back-office payload that does not make clear how much `REFUND_PAYMENT` should return.
+ * Run it before a session is claimed: once an earlier effect has run, a refusal can no longer
+ * undo the transition. Amounts sent by other roles are ignored, so they are not checked.
+ */
+export function assertRefundPayload(
+  effects: WorkflowEffect[],
+  payload: Record<string, unknown>,
+  actor: WorkflowActor | undefined,
+  fromState: string,
+): void {
+  if (
+    actor === undefined ||
+    !isBackOfficeRole(actor.role) ||
+    !effects.some((effect) => effect.type === 'REFUND_PAYMENT')
+  ) {
+    return;
+  }
+  const problem = findRefundPayloadProblem(payload);
+  if (problem) {
+    throw new KinetikWorkflowError('INVALID_TRANSITION_PAYLOAD', problem.message, {
+      fromState,
+      actorRole: actor.role,
+    });
+  }
 }
 
 export async function executeEffects(input: ExecuteEffectsInput): Promise<ExecuteEffectsResult> {
@@ -1825,22 +1853,10 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
       case 'REFUND_PAYMENT': {
         const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
-        if (trustedBackOffice && payloadRefundAmount === undefined) {
-          // Any number in the payload may be meant as an amount. Without "refundAmountMinor" it
-          // would be ignored and the whole charge refunded, so refuse instead of guessing.
-          const matchedKey =
-            AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
-              (key) => Object.hasOwn(payload, key) && payload[key] !== undefined,
-            ) ?? Object.keys(payload).find((key) => typeof payload[key] === 'number');
-          if (matchedKey) {
-            throw new KinetikWorkflowError(
-              'INVALID_TRANSITION_PAYLOAD',
-              `REFUND_PAYMENT requires "refundAmountMinor" in the event payload for partial refunds; received "${matchedKey}" which would be ignored. Omit amount fields for a full refund or pass "refundAmountMinor".`,
-              { fromState: input.session.currentState, actorRole: input.actor?.role },
-            );
-          }
-        }
-        const paramRefundAmount = effect.params?.amountMinor;
+        // Checked before the claim as well; this covers journals and direct callers.
+        assertRefundPayload([effect], payload, input.actor, input.session.currentState);
+        const isExplicitFullRefund = trustedBackOffice && payload[FULL_REFUND_PAYLOAD_KEY] === true;
+        const paramRefundAmount = isExplicitFullRefund ? undefined : effect.params?.amountMinor;
         let requestedAmountMinor: number | undefined;
         if (payloadRefundAmount !== undefined) {
           if (

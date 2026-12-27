@@ -284,6 +284,9 @@ export const AMBIGUOUS_REFUND_PAYLOAD_KEYS = [
 /** Payload key `REFUND_PAYMENT` reads a partial refund amount from. */
 export const REFUND_AMOUNT_PAYLOAD_KEY = 'refundAmountMinor';
 
+/** Payload key that says a refund without an amount is meant to return the whole charge. */
+export const FULL_REFUND_PAYLOAD_KEY = 'fullRefund';
+
 /**
  * Payload keys `RECALCULATE_FINAL_QUOTE` reads metered usage from. Any other name is ignored and
  * the customer is charged the estimate.
@@ -298,19 +301,87 @@ const AMBIGUOUS_REFUND_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(
   AMBIGUOUS_REFUND_PAYLOAD_KEYS,
 );
 
-function declaresNumericType(property: unknown): boolean {
-  if (typeof property !== 'object' || property === null) {
-    return false;
+/**
+ * Text that reads as an amount: "100", "1.00", "$1.00", "1,00 €", "100 USD". Free text that only
+ * mentions a number ("duplicate of ride 4821") does not match.
+ */
+const AMOUNT_TEXT_REGEX =
+  /^(?:[A-Z]{3}|[A-Z]{0,3}\p{Sc})?\s*[+-]?\d[\d\s.,'_]*(?:[A-Z]{3}|[A-Z]{0,3}\p{Sc})?$/u;
+
+function mayBeAmount(value: unknown): boolean {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    return text !== '' && (Number.isFinite(Number(text)) || AMOUNT_TEXT_REGEX.test(text));
   }
-  const type = (property as { type?: unknown }).type;
-  const types = Array.isArray(type) ? type : [type];
-  return types.some((entry) => entry === 'number' || entry === 'integer');
+  return typeof value === 'number' || (typeof value === 'object' && value !== null);
+}
+
+export interface RefundPayloadProblem {
+  /** Payload key that has to change. */
+  key: string;
+  message: string;
 }
 
 /**
- * Publish-time rule: a transition that invokes REFUND_PAYMENT must not take a number in its
- * payload unless it also declares `refundAmountMinor`, because any other amount is ignored and
- * the whole charge is refunded.
+ * Checks the payload of a back-office event that runs `REFUND_PAYMENT`. Without
+ * `refundAmountMinor` the whole charge is refunded, so any value that may be meant as an amount
+ * (a number, a text that reads as one, an object, a list) is a problem unless the payload says
+ * `fullRefund: true`. Returns null when the intent is clear.
+ */
+export function findRefundPayloadProblem(
+  payload: Record<string, unknown>,
+): RefundPayloadProblem | null {
+  const amount = payload[REFUND_AMOUNT_PAYLOAD_KEY];
+  const fullRefund = payload[FULL_REFUND_PAYLOAD_KEY];
+  if (fullRefund === true) {
+    return amount === undefined
+      ? null
+      : {
+          key: FULL_REFUND_PAYLOAD_KEY,
+          message: `REFUND_PAYMENT received both "${REFUND_AMOUNT_PAYLOAD_KEY}" and "${FULL_REFUND_PAYLOAD_KEY}: true"; send only one of them.`,
+        };
+  }
+  if (amount !== undefined) {
+    return null;
+  }
+  if (fullRefund !== undefined) {
+    return {
+      key: FULL_REFUND_PAYLOAD_KEY,
+      message: `REFUND_PAYMENT accepts "${FULL_REFUND_PAYLOAD_KEY}" only as true; for a partial refund send "${REFUND_AMOUNT_PAYLOAD_KEY}".`,
+    };
+  }
+  const key =
+    AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
+      (name) => Object.hasOwn(payload, name) && payload[name] !== undefined,
+    ) ?? Object.keys(payload).find((name) => mayBeAmount(payload[name]));
+  return key === undefined
+    ? null
+    : {
+        key,
+        message: `REFUND_PAYMENT requires "${REFUND_AMOUNT_PAYLOAD_KEY}" in the event payload for partial refunds; received "${key}", which may be an amount and would be ignored. Send "${REFUND_AMOUNT_PAYLOAD_KEY}", or "${FULL_REFUND_PAYLOAD_KEY}: true" to refund everything.`,
+      };
+}
+
+/** True when a payload property can only hold a text or a boolean. */
+function declaresPlainValue(property: unknown): boolean {
+  if (typeof property !== 'object' || property === null) {
+    return false;
+  }
+  const { type, enum: values } = property as { type?: unknown; enum?: unknown };
+  if (type === undefined) {
+    return (
+      Array.isArray(values) &&
+      values.every((value) => typeof value === 'string' || typeof value === 'boolean')
+    );
+  }
+  const types = Array.isArray(type) ? type : [type];
+  return types.every((entry) => entry === 'string' || entry === 'boolean' || entry === 'null');
+}
+
+/**
+ * Publish-time rule: a transition that invokes REFUND_PAYMENT must declare `refundAmountMinor`
+ * if its payload can hold anything but texts and booleans, because an amount under any other name
+ * is never read.
  */
 function collectRefundPayloadIssues(
   workflow: { states: Record<string, WorkflowStateNode> },
@@ -327,11 +398,11 @@ function collectRefundPayloadIssues(
     return;
   }
   for (const badKey of Object.keys(properties)) {
-    if (AMBIGUOUS_REFUND_PAYLOAD_KEY_SET.has(badKey) || declaresNumericType(properties[badKey])) {
+    if (AMBIGUOUS_REFUND_PAYLOAD_KEY_SET.has(badKey) || !declaresPlainValue(properties[badKey])) {
       issues.push({
         path: `states.${stateKey}.transitions[${transitionIndex}].payloadSchema.properties.${badKey}`,
         code: 'REFUND_PAYLOAD_AMOUNT_KEY',
-        message: `Transition "${transition.event}" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+        message: `Transition "${transition.event}" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which may carry an amount. A refund that sends it without "refundAmountMinor" or "fullRefund: true" is refused with INVALID_TRANSITION_PAYLOAD. Declare "refundAmountMinor" for partial refunds.`,
       });
     }
   }
@@ -356,6 +427,44 @@ export function auditWorkflowPublishRules(workflow: {
     }
   }
   return issues;
+}
+
+/**
+ * Non-fatal warnings for refund transitions open to the back office whose payload is not
+ * restricted: no `payloadSchema`, or `additionalProperties: true` without `refundAmountMinor`.
+ * A misnamed amount is then only caught when the refund is sent.
+ */
+export function findRefundPayloadWarnings(workflow: {
+  states: Record<string, WorkflowStateNode>;
+}): WorkflowGraphIssue[] {
+  const warnings: WorkflowGraphIssue[] = [];
+  for (const key of Object.keys(workflow.states)) {
+    const transitions = workflow.states[key]?.transitions ?? [];
+    for (let i = 0; i < transitions.length; i += 1) {
+      const transition = transitions[i];
+      if (
+        !transition ||
+        !transition.allowedActors.some((role) => role === 'admin' || role === 'system') ||
+        !transitionHasRefundPayment(workflow, transition)
+      ) {
+        continue;
+      }
+      const schema = transition.payloadSchema;
+      if (
+        schema &&
+        (schema.additionalProperties !== true ||
+          Object.hasOwn(schema.properties, REFUND_AMOUNT_PAYLOAD_KEY))
+      ) {
+        continue;
+      }
+      warnings.push({
+        path: `states.${key}.transitions[${i}].payloadSchema`,
+        code: 'REFUND_PAYLOAD_SCHEMA',
+        message: `Transition "${transition.event}" invokes REFUND_PAYMENT and accepts any payload. Declare a payloadSchema with "${REFUND_AMOUNT_PAYLOAD_KEY}" (integer) for partial refunds, or with only the texts it needs.`,
+      });
+    }
+  }
+  return warnings;
 }
 
 /**
@@ -437,8 +546,9 @@ export function transitionHasRefundPayment(
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
  * 9. built-in effect params match their strict schemas across onEnterEffects, onExitEffects, and transitions
  * 10. APPLY_CANCELLATION_POLICY.params.referenceState (when provided) exists in states
- * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) do not declare a
- *     number/integer payload property (or one of AMBIGUOUS_REFUND_PAYLOAD_KEYS) without refundAmountMinor
+ * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) declare
+ *     refundAmountMinor, or only string/boolean payload properties (and none of
+ *     AMBIGUOUS_REFUND_PAYLOAD_KEYS)
  */
 export function validateWorkflowGraph(
   workflow: {

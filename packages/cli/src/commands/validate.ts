@@ -4,6 +4,7 @@ import {
   type CheckoutWorkflow,
   type WorkflowEffect,
   findOperatorMetricsPayloadWarnings,
+  findRefundPayloadWarnings,
   safeValidateProduct,
   safeValidateRuleSet,
   safeValidateWorkflow,
@@ -29,7 +30,7 @@ export interface DocumentValidationResult {
   valid: boolean;
   kind: ValidationKind;
   issues: StructuredIssue[];
-  /** Problems that leave the document valid but fail `--strict` (e.g. `OPERATOR_METRICS_PAYLOAD_KEYS`). */
+  /** Problems that leave the document valid but fail `--strict` (e.g. `OPERATOR_METRICS_PAYLOAD_KEYS`, `REFUND_PAYLOAD_SCHEMA`). */
   warnings?: StructuredIssue[];
   requiredCustomEffects?: string[];
 }
@@ -208,13 +209,14 @@ export function validateDomainDocument(
       ...customEffects.issues,
     ];
 
-    const workflowWarnings: StructuredIssue[] = findOperatorMetricsPayloadWarnings(parsed.data).map(
-      (warning) => ({
-        code: warning.code,
-        path: warning.path || '$',
-        message: warning.message,
-      }),
-    );
+    const workflowWarnings: StructuredIssue[] = [
+      ...findOperatorMetricsPayloadWarnings(parsed.data),
+      ...findRefundPayloadWarnings(parsed.data),
+    ].map((warning) => ({
+      code: warning.code,
+      path: warning.path || '$',
+      message: warning.message,
+    }));
 
     return {
       valid: issues.length === 0,

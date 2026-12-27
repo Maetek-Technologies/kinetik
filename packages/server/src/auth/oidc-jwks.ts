@@ -254,7 +254,8 @@ export function createOidcJwksVerifier(config: OidcJwksVerifierConfig): Identity
       } else if (
         typeof claims.exp !== 'number' ||
         !Number.isFinite(claims.exp) ||
-        nowSeconds > claims.exp + clockToleranceSeconds
+        // Refused from `expiresAt` on, the instant at which streams opened with it end.
+        nowSeconds >= claims.exp + clockToleranceSeconds
       ) {
         return null;
       }
