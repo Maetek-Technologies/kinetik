@@ -387,9 +387,12 @@ describe('Customer profiles & multi-IdP OIDC/JWKS auth', () => {
     expect(suspendedRes.status).toBe(403);
   });
 
-  async function createRsaVerifierSetup(options?: { requireExpiration?: boolean }) {
+  async function createRsaVerifierSetup(options?: {
+    requireExpiration?: boolean;
+    nowMs?: () => number;
+  }) {
     const nowSeconds = Math.floor(Date.parse('2026-12-23T12:00:00Z') / 1000);
-    const nowMs = () => nowSeconds * 1000;
+    const nowMs = options?.nowMs ?? (() => nowSeconds * 1000);
     const nowIso = () => '2026-12-23T12:00:00Z';
 
     const rsaPair = await globalThis.crypto.subtle.generateKey(
@@ -505,6 +508,30 @@ describe('Customer profiles & multi-IdP OIDC/JWKS auth', () => {
     );
     expect(staticContext).not.toBeNull();
     expect(staticContext && 'expiresAt' in staticContext).toBe(false);
+  });
+
+  it('155: refuses a token from expiresAt on, the instant its streams end', async () => {
+    let clockMs = 0;
+    const { nowSeconds, rsaPair, verifier } = await createRsaVerifierSetup({
+      nowMs: () => clockMs,
+    });
+    const token = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_edge',
+      exp: nowSeconds + 600,
+    });
+    const verify = () =>
+      verifier.verify(
+        new Request('https://api.example.com/v1/customers/me', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      );
+    clockMs = (nowSeconds + 660) * 1000 - 1;
+    const expiresAt = (await verify())?.expiresAt;
+    expect(expiresAt).toBe(new Date((nowSeconds + 660) * 1000).toISOString());
+    clockMs = Date.parse(expiresAt as string);
+    expect(await verify()).toBeNull();
   });
 
   it('rejects OIDC tokens with non-finite or string exp', async () => {

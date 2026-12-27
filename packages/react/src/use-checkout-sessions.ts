@@ -18,7 +18,10 @@ export interface UseCheckoutSessionsResult {
   isLoading: boolean;
   isLoadingMore: boolean;
   error: Error | null;
+  /** Re-reads every page on screen. */
   refresh: () => Promise<void>;
+  /** Goes back to page one, dropping the pages added by `loadMore()`. */
+  reset: () => Promise<void>;
   loadMore: () => Promise<void>;
 }
 
@@ -69,7 +72,7 @@ function stableRecordKey(record?: Record<string, SessionMetadataValue>): string 
  * Lists tenant-scoped checkout sessions with optional state/status/actor/date filters, stable sorting,
  * cursor pagination (`loadMore`), and polling. `refresh()` and polling re-read as many pages as
  * `loadMore()` has loaded, so a grown list does not shrink back to page one; a change of filters,
- * `limit`, `sortBy` or `cursor` resets to page one.
+ * `limit`, `sortBy` or `cursor` resets to page one, and so does `reset()`.
  */
 export function useCheckoutSessions(
   options: UseCheckoutSessionsOptions = {},
@@ -292,6 +295,12 @@ export function useCheckoutSessions(
     await fetchSessions();
   }, [fetchSessions]);
 
+  const reset = useCallback(async () => {
+    // Forgotten first, so a poll or refresh() that overtakes this request also reads page one.
+    loadedPagesRef.current = null;
+    await fetchSessions();
+  }, [fetchSessions]);
+
   const loadMore = useCallback(async () => {
     if (
       !enabled ||
@@ -345,6 +354,7 @@ export function useCheckoutSessions(
     isLoadingMore,
     error,
     refresh,
+    reset,
     loadMore,
   };
 }

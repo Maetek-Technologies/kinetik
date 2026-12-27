@@ -1614,4 +1614,77 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
     expect(full.status).toBe(200);
     expect(full.body.data.session.context.refundedAmountMinor).toBe(3627);
   });
+
+  it('154: refuses a text, nested or listed amount instead of refunding the whole charge', async () => {
+    const t = await setupRideFlow();
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+    const refunds = () =>
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sessionId);
+
+    for (const payload of [
+      { refundCents: '100' },
+      { refundCents: '$1.00' },
+      { refund: { cents: 100 } },
+      { refunds: [100] },
+      { fullRefund: false },
+      { fullRefund: true, refundAmountMinor: 100 },
+    ]) {
+      const rejected = await t.send(sessionId, 'PARTIAL_REFUND', payload, 'admin');
+      expect(rejected.status).toBe(422);
+      expect(rejected.body.error.code).toBe('INVALID_TRANSITION_PAYLOAD');
+    }
+    expect(refunds()).toHaveLength(0);
+    const inspected = await t.get(sessionId, 'admin');
+    expect(inspected.body.data.session.pendingTransition).toBeUndefined();
+    expect(inspected.body.data.session.context.refundedAmountMinor ?? 0).toBe(0);
+
+    // Said explicitly, everything is refunded whatever else the payload carries.
+    const full = await t.send(
+      sessionId,
+      'REFUND',
+      { fullRefund: true, ticketId: '48213', ride: { id: 'r_1' } },
+      'admin',
+    );
+    expect(full.status).toBe(200);
+    expect(full.body.data.session.context.refundedAmountMinor).toBe(3627);
+    expect(refunds().length).toBeGreaterThan(0);
+  });
+
+  it('154: fullRefund overrides a fixed amountMinor on the effect', async () => {
+    const t = await setupRideFlow({
+      partialRefundEffects: [{ type: 'REFUND_PAYMENT', params: { amountMinor: 200 } }],
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+    const full = await t.send(sessionId, 'PARTIAL_REFUND', { fullRefund: true }, 'admin');
+    expect(full.status).toBe(200);
+    expect(full.body.data.session.context.refundedAmountMinor).toBe(3627);
+  });
+
+  it('154: refuses the payload before the session is claimed, so no earlier effect has run', async () => {
+    const t = await setupRideFlow({
+      partialRefundEffects: [
+        { type: 'EMIT_DISPATCH_EVENT', params: { channel: 'refunds' } },
+        { type: 'REFUND_PAYMENT' },
+      ],
+    });
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+    const before = (await t.get(sessionId, 'admin')).body.data.session.revision;
+    const rejected = await t.send(sessionId, 'PARTIAL_REFUND', { refundCents: '100' }, 'admin');
+    expect(rejected.status).toBe(422);
+    expect((await t.get(sessionId, 'admin')).body.data.session.revision).toBe(before);
+  });
 });

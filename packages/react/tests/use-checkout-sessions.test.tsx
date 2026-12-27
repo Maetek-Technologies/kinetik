@@ -386,6 +386,27 @@ describe('useCheckoutSessions', () => {
     expect(result.current.sessions).toHaveLength(5);
     rerender({ state: 'Active' });
 
+    // 157: reset() goes back to page one without a filter change, and refresh() then stays there.
+    await act(async () => {
+      await result.current.reset();
+    });
+    expect(result.current.sessions.map((s) => s.id)).toEqual(pageOneIds);
+    expect(result.current.hasMore).toBe(true);
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.sessions.map((s) => s.id)).toEqual(pageOneIds);
+
+    // A refresh (or poll) that overtakes a reset does not bring the longer list back.
+    await act(async () => {
+      await result.current.loadMore();
+    });
+    expect(result.current.sessions).toHaveLength(4);
+    await act(async () => {
+      await Promise.all([result.current.reset(), result.current.refresh()]);
+    });
+    expect(result.current.sessions.map((s) => s.id)).toEqual(pageOneIds);
+
     // A filter change still resets to page one of the new filter.
     await storage.saveSession(tenantId, seed(11, 'Done'));
     await storage.saveSession(tenantId, seed(12, 'Done'));
