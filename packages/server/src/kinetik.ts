@@ -59,13 +59,12 @@ import {
 } from '@maetek/kinetik-core';
 import { Hono } from 'hono';
 import { HookFaultError, HttpError, mapErrorToHttp } from './errors';
-import type { AppContext, AppVariables } from './http/app-types';
+import type { AppVariables } from './http/app-types';
 import { requireAdmin, requireAdminRead, requireNotAuditor } from './http/guards';
 import { toPublicProduct } from './http/public-product';
 import {
   MAX_STOCK,
   parseDefinitionOptionsObject,
-  parseEventTypesQuery,
   parseOptionalClientTimestamp,
   parsePositiveVersionParam,
   parseSaveDefinitionRequest,
@@ -88,22 +87,20 @@ import {
 import { trackedSku } from './services/inventory';
 import {
   getAssignedOperatorId,
-  getPreviousOperatorId,
-  hasExecutedAssignOperator,
   isStaleOperatorTelemetryEvent,
   isStateClaimableByOperator,
 } from './services/operator-assignment';
 import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
-import { stripClientSecret, toCompactSessionSummary } from './services/session-summary';
+import { stripClientSecret } from './services/session-summary';
 import { sweepTenant } from './services/sweeper';
 import {
   TransitionRunner,
   isClaimTimeSessionConflict,
   withoutPending,
 } from './services/transition-runner';
-import { type SseStreamWriter, createSseResponse } from './streams/sse';
+import { type SharedTenantEventEnvelope, StreamService } from './streams/stream-service';
 import {
   type ExecutedEffectRecord,
   type KinetikAuthContext,
@@ -145,9 +142,6 @@ const PUBLIC_CATALOG_PRODUCT_PREFIX = '/v1/catalog/products/';
 const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 2000;
 /** How often a transition whose claim lost to a harmless write (a tag, a position) is re-claimed. */
 const MAX_CLAIM_RETRIES = 2;
-/** Longest delay `setTimeout` accepts. */
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
 /**
  * A session without the fields that a tag or a position ping may change. Two reads with the same
  * fingerprint describe the same workflow, payment and assignment state.
@@ -235,21 +229,7 @@ function toQuoteSummary(quote: StoredQuote): SessionQuoteSummary {
   };
 }
 
-interface SharedTenantEventEnvelope {
-  event: KinetikStreamEvent;
-  /** Lazily fetches the session at most once across all operator listeners for this event. */
-  getSession: () => Promise<CheckoutSession | null>;
-}
-
-interface TenantEventHub {
-  listeners: Set<(envelope: SharedTenantEventEnvelope) => void>;
-  unsubscribe: () => void;
-}
-
-const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
 const HEALTH_TIMED_OUT = Symbol('HEALTH_TIMED_OUT');
-const SNAPSHOT_SESSION_LIMIT = 200;
-const SNAPSHOT_MAX_PAGE_SCANS = 10;
 const MAX_TENANT_WORKFLOW_CACHE_ENTRIES = 500;
 
 export class Kinetik {
@@ -263,11 +243,8 @@ export class Kinetik {
   private readonly maxClientTimestampFutureSkewSeconds: number;
   private readonly clientTimestampFuturePolicy: 'flag' | 'reject';
   private readonly runner: TransitionRunner;
-  private readonly tenantHubs = new Map<string, TenantEventHub>();
-  /** One event-bus subscription and one session read per event for all viewers of a ride. */
-  private readonly sessionHubs = new Map<string, TenantEventHub>();
+  private readonly streams: StreamService;
   private readonly healthCheckTimeoutMs: number;
-  private readonly tenantWorkflowCache = new Map<string, CheckoutWorkflow | null>();
   private sweeperTimer: ReturnType<typeof setInterval> | null = null;
   private sweeperInFlight = false;
 
@@ -373,6 +350,26 @@ export class Kinetik {
       leaseSeconds: config.transitionLeaseSeconds ?? 120,
       inventoryTtlSeconds: config.inventoryReservationTtlSeconds ?? 900,
       allowClientPricingContext: config.allowClientPricingContext ?? false,
+    });
+
+    this.streams = new StreamService({
+      config,
+      now: this.now,
+      generateId: this.generateId,
+      settings: {
+        get allowUnassignedOperatorTelemetry() {
+          return config.operatorSessionAccess === 'tenant_wide';
+        },
+      },
+      workflows: {
+        resolveWorkflowCached: (...args) => this.resolveWorkflowCached(...args),
+      },
+      quotes: {
+        hydrateSessionQuoteSummaries: (...args) => this.hydrateSessionQuoteSummaries(...args),
+      },
+      access: {
+        canAccessSession: (...args) => this.canAccessSession(...args),
+      },
     });
 
     this.app = new Hono<{ Variables: AppVariables }>();
@@ -633,220 +630,6 @@ export class Kinetik {
     return isStateClaimableByOperator(workflow, session.currentState);
   }
 
-  private createEventEnvelope(
-    tenantId: string,
-    event: KinetikStreamEvent,
-  ): SharedTenantEventEnvelope {
-    let sessionPromise: Promise<CheckoutSession | null> | undefined;
-    return {
-      event,
-      getSession: () => {
-        if (!sessionPromise) {
-          sessionPromise = this.config.storage.getSessionById(tenantId, event.sessionId);
-        }
-        return sessionPromise;
-      },
-    };
-  }
-
-  /**
-   * Registers a listener on a hub that holds a single event-bus subscription for its key and
-   * hands every listener the same envelope, so the session is read at most once per event however
-   * many streams are open on this server instance.
-   */
-  private subscribeShared(
-    hubs: Map<string, TenantEventHub>,
-    key: string,
-    tenantId: string,
-    subscribeBus: (handler: (event: KinetikStreamEvent) => void) => () => void,
-    listener: (envelope: SharedTenantEventEnvelope) => void,
-  ): () => void {
-    let hub = hubs.get(key);
-    if (!hub) {
-      const listeners = new Set<(envelope: SharedTenantEventEnvelope) => void>();
-      listeners.add(listener);
-      const unsubscribe = subscribeBus((event) => {
-        const envelope = this.createEventEnvelope(tenantId, event);
-        // Snapshot listeners so synchronous add/remove during dispatch cannot skip entries.
-        for (const entry of Array.from(listeners)) {
-          if (!listeners.has(entry)) {
-            continue;
-          }
-          entry(envelope);
-        }
-      });
-      hub = { listeners, unsubscribe };
-      hubs.set(key, hub);
-    } else {
-      hub.listeners.add(listener);
-    }
-
-    const ownedHub = hub;
-    let removed = false;
-    return () => {
-      if (removed) {
-        return;
-      }
-      removed = true;
-      const currentHub = hubs.get(key);
-      if (currentHub !== ownedHub) {
-        return;
-      }
-      currentHub.listeners.delete(listener);
-      if (currentHub.listeners.size === 0) {
-        hubs.delete(key);
-        currentHub.unsubscribe();
-      }
-    };
-  }
-
-  private subscribeTenantShared(
-    tenantId: string,
-    listener: (envelope: SharedTenantEventEnvelope) => void,
-  ): () => void {
-    return this.subscribeShared(
-      this.tenantHubs,
-      tenantId,
-      tenantId,
-      (handler) => this.config.eventBus.subscribeTenant(tenantId, handler),
-      listener,
-    );
-  }
-
-  /** All viewers of one ride on this instance share a subscription and one read per event. */
-  private subscribeSessionShared(
-    tenantId: string,
-    sessionId: string,
-    listener: (envelope: SharedTenantEventEnvelope) => void,
-  ): () => void {
-    return this.subscribeShared(
-      this.sessionHubs,
-      JSON.stringify([tenantId, sessionId]),
-      tenantId,
-      (handler) => this.config.eventBus.subscribe(tenantId, sessionId, handler),
-      listener,
-    );
-  }
-
-  /**
-   * Ends a stream when the credential it was opened with stops being valid: at `auth.expiresAt`,
-   * or when `revalidateStreamAuth` says so. The client gets a final `stream.auth_expired` frame,
-   * the stream closes, and the client reconnects with a fresh credential. Returns the cleanup that
-   * clears both timers.
-   */
-  private guardStreamAuth(
-    auth: KinetikAuthContext,
-    frameSessionId: string,
-    writer: SseStreamWriter,
-  ): () => void {
-    let stopped = false;
-    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
-    let recheckTimer: ReturnType<typeof setInterval> | null = null;
-
-    const stop = () => {
-      stopped = true;
-      if (expiryTimer !== null) {
-        clearTimeout(expiryTimer);
-        expiryTimer = null;
-      }
-      if (recheckTimer !== null) {
-        clearInterval(recheckTimer);
-        recheckTimer = null;
-      }
-    };
-
-    const end = (reason: 'expired' | 'revoked') => {
-      if (stopped) {
-        return;
-      }
-      stop();
-      writer.sendNotice({
-        id: this.generateId('evt'),
-        type: 'stream.auth_expired',
-        tenantId: auth.tenantId,
-        sessionId: frameSessionId,
-        timestamp: this.now(),
-        data: {
-          reason,
-          ...(reason === 'expired' && auth.expiresAt !== undefined
-            ? { expiresAt: auth.expiresAt }
-            : {}),
-        },
-      });
-      writer.close();
-    };
-
-    const expiresAtMs = auth.expiresAt !== undefined ? Date.parse(auth.expiresAt) : Number.NaN;
-    if (Number.isFinite(expiresAtMs)) {
-      const serverNowMs = Date.parse(this.now());
-      const remainingAtOpen =
-        expiresAtMs - (Number.isFinite(serverNowMs) ? serverNowMs : Date.now());
-      const deadline = Date.now() + Math.max(0, remainingAtOpen);
-      const arm = () => {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          end('expired');
-          return;
-        }
-        const timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_DELAY_MS));
-        (timer as { unref?: () => void }).unref?.();
-        expiryTimer = timer;
-      };
-      // Always asynchronous, so a stream never closes before its response exists.
-      const timer = setTimeout(arm, Math.min(Math.max(0, remainingAtOpen), MAX_TIMER_DELAY_MS));
-      (timer as { unref?: () => void }).unref?.();
-      expiryTimer = timer;
-    }
-
-    const { revalidateStreamAuth, streamAuthRecheckSeconds } = this.config;
-    if (revalidateStreamAuth && streamAuthRecheckSeconds !== undefined) {
-      let checking = false;
-      const timer = setInterval(() => {
-        if (stopped || checking) {
-          return;
-        }
-        checking = true;
-        Promise.resolve()
-          .then(() => revalidateStreamAuth(auth))
-          .then(
-            (stillValid) => {
-              checking = false;
-              if (!stillValid) {
-                end('revoked');
-              }
-            },
-            () => {
-              // Fail closed: an unanswered check must not keep a stream open.
-              checking = false;
-              end('revoked');
-            },
-          );
-      }, streamAuthRecheckSeconds * 1000);
-      (timer as { unref?: () => void }).unref?.();
-      recheckTimer = timer;
-    }
-
-    return stop;
-  }
-
-  /** An SSE response whose lifetime is bound to the caller's credential. */
-  private openAuthBoundSseStream(
-    c: AppContext,
-    auth: KinetikAuthContext,
-    frameSessionId: string,
-    subscribe: (writer: SseStreamWriter) => () => void,
-  ): Response {
-    const keepAliveMs = this.config.sseKeepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
-    return createSseResponse(c.req.raw.signal, keepAliveMs, (writer) => {
-      const unsubscribe = subscribe(writer);
-      const stopGuard = this.guardStreamAuth(auth, frameSessionId, writer);
-      return () => {
-        stopGuard();
-        unsubscribe();
-      };
-    });
-  }
-
   private async resolveWorkflowCached(
     session: CheckoutSession,
     workflowCache: Map<string, CheckoutWorkflow | null>,
@@ -875,370 +658,6 @@ export class Kinetik {
       workflowCache.set(cacheKey, workflow);
     }
     return workflow;
-  }
-
-  private async buildCompactTenantSnapshot(
-    auth: KinetikAuthContext,
-    reason: 'initial' | 'truncated',
-    mode: 'admin' | 'operator',
-    workflowCache: Map<string, CheckoutWorkflow | null>,
-    isClosed: () => boolean,
-  ): Promise<KinetikStreamEvent | null> {
-    const visibleSessions: CheckoutSession[] = [];
-    let hasMore = false;
-
-    if (mode === 'admin') {
-      const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-        limit: SNAPSHOT_SESSION_LIMIT,
-      });
-      if (isClosed()) {
-        return null;
-      }
-      visibleSessions.push(...page.sessions);
-      hasMore = page.nextCursor !== null;
-    } else {
-      let pageCursor: string | undefined;
-      for (let scan = 0; scan < SNAPSHOT_MAX_PAGE_SCANS; scan += 1) {
-        if (isClosed()) {
-          return null;
-        }
-        const page = await this.config.storage.listSessionsPage(auth.tenantId, {
-          limit: SNAPSHOT_SESSION_LIMIT,
-          cursor: pageCursor,
-        });
-        for (const session of page.sessions) {
-          if (isClosed()) {
-            return null;
-          }
-          if (await this.canAccessSession(auth, session, 'stream', workflowCache)) {
-            if (visibleSessions.length < SNAPSHOT_SESSION_LIMIT) {
-              visibleSessions.push(session);
-            } else {
-              hasMore = true;
-              break;
-            }
-          }
-        }
-        if (hasMore || page.nextCursor === null) {
-          break;
-        }
-        if (scan === SNAPSHOT_MAX_PAGE_SCANS - 1) {
-          hasMore = true;
-        }
-        pageCursor = page.nextCursor;
-      }
-    }
-
-    if (isClosed()) {
-      return null;
-    }
-    const hydratedSessions = await this.hydrateSessionQuoteSummaries(
-      auth.tenantId,
-      visibleSessions,
-    );
-    if (isClosed()) {
-      return null;
-    }
-    const compactSessions = hydratedSessions.map((session) =>
-      toCompactSessionSummary(session, this.allowUnassignedOperatorTelemetry),
-    );
-    return {
-      id: this.generateId('evt'),
-      type: 'tenant.snapshot',
-      tenantId: auth.tenantId,
-      sessionId: '*',
-      timestamp: this.now(),
-      data: {
-        reason,
-        truncated: reason === 'truncated',
-        sessions: compactSessions,
-        hasMore,
-      },
-    };
-  }
-
-  private async buildOperatorUnavailableEvent(
-    auth: KinetikAuthContext,
-    event: KinetikStreamEvent,
-    postTransitionSession: CheckoutSession,
-    workflowCache: Map<string, CheckoutWorkflow | null>,
-  ): Promise<KinetikStreamEvent | null> {
-    if (
-      auth.role !== 'operator' ||
-      event.type !== 'session.transitioned' ||
-      this.config.operatorSessionAccess === 'tenant_wide' ||
-      typeof event.data.fromState !== 'string' ||
-      typeof event.data.toState !== 'string'
-    ) {
-      return null;
-    }
-
-    const fromState = event.data.fromState;
-    const toState = event.data.toState;
-    const previousOperatorId = getPreviousOperatorId(event.data);
-    const wasAssignedToCaller = previousOperatorId === auth.userId;
-    const workflow =
-      !wasAssignedToCaller || this.config.authorizeSession
-        ? await this.resolveWorkflowCached(postTransitionSession, workflowCache)
-        : null;
-    const wasOpenOfferLost =
-      previousOperatorId === undefined &&
-      isStateClaimableByOperator(workflow, fromState) &&
-      (!isStateClaimableByOperator(workflow, toState) || hasExecutedAssignOperator(event.data));
-
-    if (!wasAssignedToCaller && !wasOpenOfferLost) {
-      return null;
-    }
-
-    if (this.config.authorizeSession) {
-      const base = withoutPending(postTransitionSession);
-      let preSession: CheckoutSession;
-      if (previousOperatorId !== undefined) {
-        preSession = {
-          ...base,
-          currentState: fromState,
-          status: workflow?.states[fromState]?.terminal ? 'completed' : 'active',
-          operatorId: previousOperatorId,
-          context: { ...base.context, operatorId: previousOperatorId },
-        };
-      } else {
-        const { operatorId: _removedContextOperatorId, ...nextContext } = base.context;
-        const { operatorId: _removedOperatorId, ...rest } = base;
-        preSession = {
-          ...rest,
-          currentState: fromState,
-          status: workflow?.states[fromState]?.terminal ? 'completed' : 'active',
-          context: nextContext,
-        };
-      }
-
-      try {
-        const preAuthorized = await this.config.authorizeSession({
-          auth,
-          session: preSession,
-          action: 'stream',
-        });
-        if (!preAuthorized) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
-
-    return {
-      id: event.id,
-      type: 'session.unavailable',
-      tenantId: event.tenantId,
-      sessionId: event.sessionId,
-      timestamp: event.timestamp,
-      data: {
-        sessionId: event.sessionId,
-        fromState,
-        toState,
-      },
-    };
-  }
-
-  private async filterOperatorStreamEvent(
-    auth: KinetikAuthContext,
-    envelope: SharedTenantEventEnvelope,
-    workflowCache: Map<string, CheckoutWorkflow | null>,
-  ): Promise<KinetikStreamEvent | null> {
-    const { event } = envelope;
-    if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
-      return null;
-    }
-    if (
-      auth.role === 'operator' &&
-      event.type === 'session.telemetry' &&
-      this.config.operatorSessionAccess !== 'tenant_wide' &&
-      event.data.actorRole === 'operator' &&
-      typeof event.data.actorId === 'string' &&
-      event.data.actorId !== auth.userId
-    ) {
-      return null;
-    }
-    const session = await envelope.getSession();
-    if (!session) {
-      return null;
-    }
-    const allowed = await this.canAccessSession(auth, session, 'stream', workflowCache);
-    if (allowed) {
-      if (isStaleOperatorTelemetryEvent(event, session, this.allowUnassignedOperatorTelemetry)) {
-        return null;
-      }
-      return {
-        ...event,
-        data: stripClientSecret(event.data) as Record<string, unknown>,
-      };
-    }
-
-    return this.buildOperatorUnavailableEvent(auth, event, session, workflowCache);
-  }
-
-  private createTenantSseStream(
-    c: AppContext,
-    auth: KinetikAuthContext,
-    mode: 'admin' | 'operator',
-  ): Response {
-    const allowedTypes = parseEventTypesQuery(c.req.query('types'));
-    const lastEventId = c.req.header('Last-Event-ID')?.trim() || undefined;
-
-    return this.openAuthBoundSseStream(c, auth, '*', (writer) => {
-      let closed = false;
-      let phase: 'buffering' | 'live' = 'buffering';
-      const bufferedLive: SharedTenantEventEnvelope[] = [];
-      const seenIds = new Set<string>();
-      const workflowCache = this.tenantWorkflowCache;
-      const operatorQueue: SharedTenantEventEnvelope[] = [];
-      let operatorDraining = false;
-
-      const matchesFilter = (event: KinetikStreamEvent): boolean =>
-        !allowedTypes || allowedTypes.has(event.type);
-
-      const processOperatorQueue = async () => {
-        if (operatorDraining || closed) {
-          return;
-        }
-        operatorDraining = true;
-        try {
-          while (!closed && operatorQueue.length > 0) {
-            const next = operatorQueue.shift();
-            if (!next) {
-              continue;
-            }
-            let outgoing: KinetikStreamEvent | null = null;
-            try {
-              outgoing = await this.filterOperatorStreamEvent(auth, next, workflowCache);
-            } catch {
-              // Fail closed on lookup failures so unauthorized data is never emitted.
-              outgoing = null;
-            }
-            if (closed || !outgoing || !matchesFilter(outgoing)) {
-              continue;
-            }
-            writer.sendEvent(outgoing);
-          }
-        } finally {
-          operatorDraining = false;
-          if (!closed && operatorQueue.length > 0) {
-            void processOperatorQueue();
-          }
-        }
-      };
-
-      const dispatchEvent = (envelope: SharedTenantEventEnvelope) => {
-        if (closed) {
-          return;
-        }
-        if (mode === 'admin') {
-          if (matchesFilter(envelope.event)) {
-            writer.sendEvent(envelope.event);
-          }
-          return;
-        }
-        operatorQueue.push(envelope);
-        void processOperatorQueue();
-      };
-
-      // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
-      const unsubBus = this.subscribeTenantShared(auth.tenantId, (envelope) => {
-        if (closed) {
-          return;
-        }
-        if (phase === 'buffering') {
-          bufferedLive.push(envelope);
-          return;
-        }
-        dispatchEvent(envelope);
-      });
-
-      writer.sendComment('connected');
-
-      void (async () => {
-        try {
-          if (lastEventId) {
-            let replay: { events: KinetikStreamEvent[]; truncated: boolean } = {
-              events: [],
-              truncated: true,
-            };
-            if (typeof this.config.eventBus.listTenantEventsAfter === 'function') {
-              try {
-                replay = await this.config.eventBus.listTenantEventsAfter(
-                  auth.tenantId,
-                  lastEventId,
-                );
-              } catch {
-                replay = { events: [], truncated: true };
-              }
-            }
-            if (closed) {
-              return;
-            }
-            if (replay.truncated) {
-              const snapshot = await this.buildCompactTenantSnapshot(
-                auth,
-                'truncated',
-                mode,
-                workflowCache,
-                () => closed,
-              );
-              if (closed || !snapshot) {
-                return;
-              }
-              writer.sendEvent(snapshot);
-            } else {
-              for (const event of replay.events) {
-                if (closed) {
-                  return;
-                }
-                if (seenIds.has(event.id)) {
-                  continue;
-                }
-                seenIds.add(event.id);
-                dispatchEvent(this.createEventEnvelope(auth.tenantId, event));
-              }
-            }
-          } else {
-            const snapshot = await this.buildCompactTenantSnapshot(
-              auth,
-              'initial',
-              mode,
-              workflowCache,
-              () => closed,
-            );
-            if (closed || !snapshot) {
-              return;
-            }
-            writer.sendEvent(snapshot);
-          }
-
-          while (!closed && bufferedLive.length > 0) {
-            const batch = bufferedLive.splice(0, bufferedLive.length);
-            for (const envelope of batch) {
-              if (seenIds.has(envelope.event.id)) {
-                continue;
-              }
-              seenIds.add(envelope.event.id);
-              dispatchEvent(envelope);
-            }
-          }
-          phase = 'live';
-          seenIds.clear();
-        } catch {
-          // Swallow stream initialization failures after disconnect/errors without unhandled rejections.
-        }
-      })();
-
-      return () => {
-        closed = true;
-        bufferedLive.length = 0;
-        operatorQueue.length = 0;
-        seenIds.clear();
-        unsubBus();
-      };
-    });
   }
 
   private async findSessionWorkflowWithCacheability(
@@ -4246,7 +3665,7 @@ export class Kinetik {
           ? { session }
           : { session: stripClientSecret(session) as CheckoutSession };
 
-      return this.openAuthBoundSseStream(c, auth, sessionId, (writer) => {
+      return this.streams.openAuthBoundSseStream(c, auth, sessionId, (writer) => {
         if (!needsLiveAuthCheck) {
           let closed = false;
           const pendingQueue: SharedTenantEventEnvelope[] = [];
@@ -4298,22 +3717,26 @@ export class Kinetik {
           };
 
           // Subscribe before sending snapshot so no in-flight transition is missed.
-          const unsub = this.subscribeSessionShared(auth.tenantId, sessionId, (envelope) => {
-            if (closed) {
-              return;
-            }
-            const { event } = envelope;
-            if (
-              !checking &&
-              pendingQueue.length === 0 &&
-              !(event.type === 'session.telemetry' && event.data.actorRole === 'operator')
-            ) {
-              writer.sendEvent(sanitizeEvent(event));
-              return;
-            }
-            pendingQueue.push(envelope);
-            void drainQueue();
-          });
+          const unsub = this.streams.subscribeSessionShared(
+            auth.tenantId,
+            sessionId,
+            (envelope) => {
+              if (closed) {
+                return;
+              }
+              const { event } = envelope;
+              if (
+                !checking &&
+                pendingQueue.length === 0 &&
+                !(event.type === 'session.telemetry' && event.data.actorRole === 'operator')
+              ) {
+                writer.sendEvent(sanitizeEvent(event));
+                return;
+              }
+              pendingQueue.push(envelope);
+              void drainQueue();
+            },
+          );
 
           writer.sendEvent({
             id: this.generateId('evt'),
@@ -4344,7 +3767,7 @@ export class Kinetik {
           let unavailable: KinetikStreamEvent | null = null;
           if (latest) {
             try {
-              unavailable = await this.buildOperatorUnavailableEvent(
+              unavailable = await this.streams.buildOperatorUnavailableEvent(
                 auth,
                 event,
                 latest,
@@ -4451,7 +3874,7 @@ export class Kinetik {
         };
 
         // Subscribe before sending snapshot so no in-flight transition is missed.
-        const unsub = this.subscribeSessionShared(auth.tenantId, sessionId, (envelope) => {
+        const unsub = this.streams.subscribeSessionShared(auth.tenantId, sessionId, (envelope) => {
           if (closed) {
             return;
           }
@@ -4487,7 +3910,7 @@ export class Kinetik {
         );
       }
 
-      return this.createTenantSseStream(c, auth, 'admin');
+      return this.streams.createTenantSseStream(c, auth, 'admin');
     });
 
     // Real-time isolated Server-Sent Events stream for operators (and back-office roles)
@@ -4501,7 +3924,7 @@ export class Kinetik {
         );
       }
 
-      return this.createTenantSseStream(c, auth, 'operator');
+      return this.streams.createTenantSseStream(c, auth, 'operator');
     });
   }
 }
