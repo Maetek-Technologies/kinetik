@@ -2,8 +2,6 @@ import {
   type CheckoutSession,
   GeoPointSchema,
   KinetikValidationError,
-  type Product,
-  type RuleSet,
   type SessionMetadata,
   type WorkflowActor,
   buildPricingAuditRecord,

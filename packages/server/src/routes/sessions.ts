@@ -3,7 +3,6 @@ import {
   type CheckoutWorkflow,
   KinetikError,
   type ListSessionsOptions,
-  type Product,
   type SessionMetadata,
   SessionMetadataSchema,
   type SessionSortBy,
