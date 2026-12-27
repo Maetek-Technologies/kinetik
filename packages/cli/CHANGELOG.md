@@ -1,5 +1,17 @@
 # @maetek/kinetik-cli
 
+## 0.8.1
+
+### Patch Changes
+
+- Updated dependencies [d0e9288]
+- Updated dependencies [d0e9288]
+  - @maetek/kinetik-core@0.12.0
+  - @maetek/kinetik-server@0.12.0
+  - @maetek/kinetik-adapter-memory@0.8.4
+  - @maetek/kinetik-client@0.9.3
+  - @maetek/kinetik-ui@0.8.3
+
 ## 0.8.0
 
 ### Minor Changes
