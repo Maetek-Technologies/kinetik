@@ -3,22 +3,18 @@ import {
   CartContextSchema,
   type CheckoutSession,
   type CheckoutWorkflow,
-  ClientTimestampSchema,
   type Customer,
   CustomerIdentitySchema,
   CustomerProfileSchema,
   CustomerStatusSchema,
   type EnvironmentContext,
   EnvironmentContextSchema,
-  FORBIDDEN_SESSION_METADATA_KEYS,
   GeoPointSchema,
   KinetikError,
   type KinetikStreamEvent,
   KinetikValidationError,
   KinetikWorkflowError,
   type ListSessionsOptions,
-  MAX_SESSION_METADATA_FILTER_ENTRIES,
-  type PaymentIntentStatus,
   type PendingTransition,
   type Product,
   type PublishDefinitionsInput,
@@ -31,18 +27,13 @@ import {
   SavedAddressSchema,
   type SessionMetadata,
   SessionMetadataSchema,
-  type SessionMetadataValue,
-  SessionMetadataValueSchema,
-  SessionPaymentStatusSchema,
   type SessionQuoteSummary,
   type SessionSortBy,
-  type SessionSummaryGroupBy,
   type StockLevel,
   type StorageHealthResult,
   type StoredQuote,
   type SweepOptions,
   type SweepReport,
-  type ValidationIssue,
   type WorkflowActor,
   type WorkflowActorRole,
   auditWorkflowPublishRules,
@@ -56,8 +47,6 @@ import {
   findReservedContextKeys,
   formatSlotSku,
   getAvailableTransitions,
-  isValidSessionMetadataKey,
-  isValidTimeZone,
   replaySessionPricing,
   sanitizeSessionTelemetry,
   transitionSession,
@@ -68,25 +57,54 @@ import {
   validateRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
-import { type Context, Hono } from 'hono';
+import { Hono } from 'hono';
 import { HookFaultError, HttpError, mapErrorToHttp } from './errors';
+import type { AppContext, AppVariables } from './http/app-types';
+import { requireAdmin, requireAdminRead, requireNotAuditor } from './http/guards';
+import { toPublicProduct } from './http/public-product';
+import {
+  MAX_STOCK,
+  parseDefinitionOptionsObject,
+  parseEventTypesQuery,
+  parseOptionalClientTimestamp,
+  parsePositiveVersionParam,
+  parseSaveDefinitionRequest,
+  parseSessionFilterQuery,
+  parseSessionMetadataPatch,
+  parseSessionReportGroupBy,
+  parseSessionReportTimeZone,
+  readJsonBody,
+  readOptionalJsonBody,
+  requireSameRequest,
+  requireStockInteger,
+  stripClientAuditMetadata,
+  success,
+} from './http/request-parsing';
 import {
   assertRefundPayload,
   ensureStoredPaymentCustomer,
   findExistingPaymentCustomer,
 } from './services/effect-executor';
 import { trackedSku } from './services/inventory';
+import {
+  getAssignedOperatorId,
+  getPreviousOperatorId,
+  hasExecutedAssignOperator,
+  isStaleOperatorTelemetryEvent,
+  isStateClaimableByOperator,
+} from './services/operator-assignment';
 import { resolveQuoteContext } from './services/quote-context';
 import { reconcileTenantSessions } from './services/reconciler';
 import { hashRequest } from './services/request-hash';
+import { stripClientSecret, toCompactSessionSummary } from './services/session-summary';
 import { sweepTenant } from './services/sweeper';
 import {
   TransitionRunner,
   isClaimTimeSessionConflict,
   withoutPending,
 } from './services/transition-runner';
+import { type SseStreamWriter, createSseResponse } from './streams/sse';
 import {
-  type ApiSuccessEnvelope,
   type ExecutedEffectRecord,
   type KinetikAuthContext,
   type KinetikServerConfig,
@@ -96,16 +114,9 @@ import {
   isAuditReadRole,
   isBackOfficeRole,
 } from './types';
+import { isPlainRecord, nonEmptyTrimmed } from './util';
 
 const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
-
-type AppVariables = {
-  auth: KinetikAuthContext;
-  /** Set when an anonymous caller reads the catalog under `publicCatalog`. */
-  publicCatalog?: boolean;
-};
-
-type AppContext = Context<{ Variables: AppVariables }>;
 
 function defaultGenerateId(prefix: string): string {
   const globalCrypto = globalThis.crypto;
@@ -115,360 +126,12 @@ function defaultGenerateId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** True for a client error (4xx) thrown on purpose by `authorizeSession`. */
 function isRefusal(error: unknown): boolean {
   return (
     (error instanceof HttpError || error instanceof KinetikError) &&
     mapErrorToHttp(error).status < 500
   );
-}
-
-function parseOptionalClientTimestamp(
-  raw: unknown,
-  nowIso: string,
-  maxFutureSkewSeconds: number,
-  policy: 'flag' | 'reject',
-): { clientTimestamp?: string; clientTimestampSkewed?: boolean } {
-  if (raw === undefined) {
-    return {};
-  }
-  const parsed = ClientTimestampSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      'clientTimestamp must be a valid ISO-8601 date-time string with timezone offset',
-      {
-        issues: parsed.error.issues.map((issue) => ({
-          path: 'clientTimestamp',
-          message: issue.message,
-          code: issue.code,
-        })),
-      },
-    );
-  }
-  const clientMs = Date.parse(parsed.data);
-  const nowMs = Date.parse(nowIso);
-  if (
-    Number.isFinite(clientMs) &&
-    Number.isFinite(nowMs) &&
-    clientMs - nowMs > maxFutureSkewSeconds * 1000
-  ) {
-    if (policy === 'reject') {
-      const message = `clientTimestamp exceeds maximum allowed future skew of ${maxFutureSkewSeconds} seconds`;
-      throw new HttpError(400, 'VALIDATION_ERROR', message, {
-        issues: [
-          {
-            path: 'clientTimestamp',
-            message,
-            code: 'custom',
-          },
-        ],
-      });
-    }
-    return { clientTimestamp: parsed.data, clientTimestampSkewed: true };
-  }
-  return { clientTimestamp: parsed.data };
-}
-
-function parseOptionalIsoQueryBound(name: string, raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  const parsed = ClientTimestampSchema.safeParse(trimmed);
-  if (!parsed.success) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `Query parameter "${name}" must be a valid ISO-8601 date-time string with timezone offset`,
-      {
-        issues: parsed.error.issues.map((issue) => ({
-          path: name,
-          message: issue.message,
-          code: issue.code,
-        })),
-      },
-    );
-  }
-  return parsed.data;
-}
-
-function parseSessionFilterQuery(
-  c: AppContext,
-): Omit<ListSessionsOptions, 'limit' | 'cursor' | 'dueTimeoutBefore'> {
-  const state = c.req.query('state')?.trim() || undefined;
-  const rawStates = (c.req.queries('states') ?? [])
-    .flatMap((entry) => entry.split(','))
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  const states = rawStates.length > 0 ? Array.from(new Set(rawStates)) : undefined;
-
-  const statusRaw = c.req.query('status')?.trim() || undefined;
-  if (statusRaw !== undefined && statusRaw !== 'active' && statusRaw !== 'completed') {
-    throw new HttpError(
-      400,
-      'INVALID_QUERY',
-      'Query parameter "status" must be "active" or "completed"',
-    );
-  }
-
-  const paymentStatusRaw = c.req.query('paymentStatus')?.trim() || undefined;
-  let paymentStatus: PaymentIntentStatus | undefined;
-  if (paymentStatusRaw !== undefined) {
-    const parsedPayment = SessionPaymentStatusSchema.safeParse(paymentStatusRaw);
-    if (!parsedPayment.success) {
-      throw new HttpError(
-        400,
-        'INVALID_QUERY',
-        `Query parameter "paymentStatus" is invalid: "${paymentStatusRaw}"`,
-      );
-    }
-    paymentStatus = parsedPayment.data;
-  }
-
-  const hasPendingRaw = c.req.query('hasPendingTransition')?.trim() || undefined;
-  let hasPendingTransition: boolean | undefined;
-  if (hasPendingRaw === 'true') {
-    hasPendingTransition = true;
-  } else if (hasPendingRaw === 'false') {
-    hasPendingTransition = false;
-  } else if (hasPendingRaw !== undefined) {
-    throw new HttpError(
-      400,
-      'INVALID_QUERY',
-      'Query parameter "hasPendingTransition" must be "true" or "false"',
-    );
-  }
-
-  const sortByRaw = c.req.query('sortBy')?.trim() || undefined;
-  if (sortByRaw !== undefined && sortByRaw !== 'updatedAt' && sortByRaw !== 'createdAt') {
-    throw new HttpError(
-      400,
-      'INVALID_QUERY',
-      'Query parameter "sortBy" must be "updatedAt" or "createdAt"',
-    );
-  }
-  const sortBy: SessionSortBy | undefined = sortByRaw;
-
-  const createdAfter = parseOptionalIsoQueryBound('createdAfter', c.req.query('createdAfter'));
-  const createdBefore = parseOptionalIsoQueryBound('createdBefore', c.req.query('createdBefore'));
-  const updatedAfter = parseOptionalIsoQueryBound('updatedAfter', c.req.query('updatedAfter'));
-  const updatedBefore = parseOptionalIsoQueryBound('updatedBefore', c.req.query('updatedBefore'));
-
-  const customerId = c.req.query('customerId')?.trim() || undefined;
-  const operatorId = c.req.query('operatorId')?.trim() || undefined;
-  const productId = c.req.query('productId')?.trim() || undefined;
-
-  const metadata: Record<string, string> = {};
-  const excludeMetadata: Record<string, string> = {};
-  let metadataFilterCount = 0;
-  const searchParams = new URL(c.req.url).searchParams;
-  searchParams.forEach((paramValue, paramName) => {
-    let target: Record<string, string>;
-    let key: string;
-    if (paramName.startsWith('metadata.')) {
-      target = metadata;
-      key = paramName.slice('metadata.'.length);
-    } else if (paramName.startsWith('excludeMetadata.')) {
-      target = excludeMetadata;
-      key = paramName.slice('excludeMetadata.'.length);
-    } else {
-      return;
-    }
-    if (!isValidSessionMetadataKey(key)) {
-      throw new HttpError(400, 'INVALID_QUERY', `Invalid metadata filter key "${key}"`);
-    }
-    if (!Object.hasOwn(target, key)) {
-      metadataFilterCount += 1;
-      if (metadataFilterCount > MAX_SESSION_METADATA_FILTER_ENTRIES) {
-        throw new HttpError(
-          400,
-          'INVALID_QUERY',
-          `At most ${MAX_SESSION_METADATA_FILTER_ENTRIES} metadata filter entries are allowed`,
-        );
-      }
-    }
-    target[key] = paramValue;
-  });
-
-  return {
-    ...(state !== undefined ? { state } : {}),
-    ...(states !== undefined ? { states } : {}),
-    ...(statusRaw !== undefined ? { status: statusRaw } : {}),
-    ...(customerId !== undefined ? { customerId } : {}),
-    ...(operatorId !== undefined ? { operatorId } : {}),
-    ...(productId !== undefined ? { productId } : {}),
-    ...(hasPendingTransition !== undefined ? { hasPendingTransition } : {}),
-    ...(paymentStatus !== undefined ? { paymentStatus } : {}),
-    ...(createdAfter !== undefined ? { createdAfter } : {}),
-    ...(createdBefore !== undefined ? { createdBefore } : {}),
-    ...(updatedAfter !== undefined ? { updatedAfter } : {}),
-    ...(updatedBefore !== undefined ? { updatedBefore } : {}),
-    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-    ...(Object.keys(excludeMetadata).length > 0 ? { excludeMetadata } : {}),
-    ...(sortBy !== undefined ? { sortBy } : {}),
-  };
-}
-
-const VALID_SESSION_REPORT_GROUP_BY: ReadonlySet<SessionSummaryGroupBy> = new Set([
-  'operatorId',
-  'productId',
-  'status',
-  'state',
-  'day',
-]);
-
-function parseSessionReportGroupBy(c: AppContext): SessionSummaryGroupBy | undefined {
-  const groupByRaw = c.req.query('groupBy')?.trim() || undefined;
-  if (
-    groupByRaw !== undefined &&
-    !VALID_SESSION_REPORT_GROUP_BY.has(groupByRaw as SessionSummaryGroupBy)
-  ) {
-    throw new HttpError(
-      400,
-      'INVALID_QUERY',
-      'Query parameter "groupBy" must be "operatorId", "productId", "status", "state", or "day"',
-    );
-  }
-  return groupByRaw as SessionSummaryGroupBy | undefined;
-}
-
-function parseSessionReportTimeZone(c: AppContext): string | undefined {
-  const timeZoneRaw = c.req.query('timeZone')?.trim() || undefined;
-  if (timeZoneRaw !== undefined && !isValidTimeZone(timeZoneRaw)) {
-    throw new HttpError(
-      400,
-      'INVALID_QUERY',
-      `Query parameter "timeZone" must be a valid IANA time zone (got "${timeZoneRaw}")`,
-    );
-  }
-  return timeZoneRaw;
-}
-
-function parseSessionMetadataPatch(body: Record<string, unknown>): {
-  mode: 'merge' | 'replace';
-  entries: Array<[string, SessionMetadataValue | null]>;
-} {
-  const rawMode = body.mode === undefined ? 'merge' : body.mode;
-  if (rawMode !== 'merge' && rawMode !== 'replace') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'mode must be "merge" or "replace"', {
-      issues: [
-        {
-          path: 'mode',
-          message: 'mode must be "merge" or "replace"',
-          code: 'custom',
-        },
-      ],
-    });
-  }
-
-  const rawMetadata = body.metadata;
-  const isPlainObj =
-    typeof rawMetadata === 'object' &&
-    rawMetadata !== null &&
-    !Array.isArray(rawMetadata) &&
-    (Object.getPrototypeOf(rawMetadata) === Object.prototype ||
-      Object.getPrototypeOf(rawMetadata) === null);
-  if (!isPlainObj) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', {
-      issues: [
-        {
-          path: 'metadata',
-          message: 'metadata must be a plain object',
-          code: 'custom',
-        },
-      ],
-    });
-  }
-
-  const record = rawMetadata as Record<string, unknown>;
-  const issues: ValidationIssue[] = [];
-  const entries: Array<[string, SessionMetadataValue | null]> = [];
-
-  for (const key of Object.keys(record)) {
-    if (!isValidSessionMetadataKey(key)) {
-      issues.push({
-        path: `metadata.${key}`,
-        message: FORBIDDEN_SESSION_METADATA_KEYS.has(key)
-          ? `Metadata key "${key}" is forbidden`
-          : `Metadata key "${key}" is invalid`,
-        code: 'custom',
-      });
-    }
-    const value = record[key];
-    if (value === null) {
-      if (rawMode === 'replace') {
-        issues.push({
-          path: `metadata.${key}`,
-          message: 'null values are not allowed when mode is "replace"',
-          code: 'custom',
-        });
-      } else {
-        entries.push([key, null]);
-      }
-      continue;
-    }
-    const parsedVal = SessionMetadataValueSchema.safeParse(value);
-    if (!parsedVal.success) {
-      for (const issue of parsedVal.error.issues) {
-        issues.push({
-          path:
-            issue.path.length > 0
-              ? `metadata.${key}.${issue.path.map(String).join('.')}`
-              : `metadata.${key}`,
-          message: issue.message,
-          code: issue.code,
-        });
-      }
-      continue;
-    }
-    entries.push([key, parsedVal.data]);
-  }
-
-  if (issues.length > 0) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid session metadata', { issues });
-  }
-
-  return { mode: rawMode, entries };
-}
-
-async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
-  }
-  if (!isPlainRecord(body)) {
-    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
-  }
-  return body;
-}
-
-async function readOptionalJsonBody(c: AppContext): Promise<Record<string, unknown>> {
-  const rawText = await c.req.text();
-  if (rawText.trim().length === 0) {
-    return {};
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON');
-  }
-  if (!isPlainRecord(parsed)) {
-    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object');
-  }
-  return parsed;
-}
-
-function success<T>(data: T): ApiSuccessEnvelope<T> {
-  return { ok: true, data };
 }
 
 /** Webhooks are authenticated by their signature instead of auth.verifyRequest. */
@@ -484,74 +147,6 @@ const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 2000;
 const MAX_CLAIM_RETRIES = 2;
 /** Longest delay `setTimeout` accepts. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
-/** Trims a configured or caller-supplied tenant ID, treating blanks as absent. */
-function nonEmptyTrimmed(value: unknown): string | undefined {
-  if (typeof value !== 'string') {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-/**
- * What an anonymous visitor needs to render a product's configurator and ask for an estimate.
- * An allow-list: pricing and workflow references, internal metadata, SKUs, cancellation terms and
- * audit fields never leave the server.
- */
-function toPublicProduct(product: Product): Record<string, unknown> {
-  let fulfillmentConfig: Record<string, unknown>;
-  switch (product.archetype) {
-    case 'on_demand_service':
-      fulfillmentConfig = {
-        requiresOriginDestination: product.fulfillmentConfig.requiresOriginDestination,
-        ...(product.fulfillmentConfig.serviceTiers
-          ? {
-              serviceTiers: product.fulfillmentConfig.serviceTiers.map((tier) => ({
-                code: tier.code,
-                label: tier.label,
-                ...(tier.capacity !== undefined ? { capacity: tier.capacity } : {}),
-              })),
-            }
-          : {}),
-      };
-      break;
-    case 'time_slot_resource': {
-      const config = product.fulfillmentConfig;
-      fulfillmentConfig = {
-        slotDurationMinutes: config.slotDurationMinutes,
-        minBookingSlots: config.minBookingSlots,
-        ...(config.maxBookingSlots !== undefined
-          ? { maxBookingSlots: config.maxBookingSlots }
-          : {}),
-        ...(config.advanceBookingMinMinutes !== undefined
-          ? { advanceBookingMinMinutes: config.advanceBookingMinMinutes }
-          : {}),
-        ...(config.advanceBookingMaxDays !== undefined
-          ? { advanceBookingMaxDays: config.advanceBookingMaxDays }
-          : {}),
-        ...(config.timezone !== undefined ? { timezone: config.timezone } : {}),
-      };
-      break;
-    }
-    case 'physical':
-      fulfillmentConfig = { requiresShipping: product.fulfillmentConfig.requiresShipping };
-      break;
-    default:
-      fulfillmentConfig = { deliveryMethod: product.fulfillmentConfig.deliveryMethod };
-  }
-  return {
-    id: product.id,
-    tenantId: product.tenantId,
-    slug: product.slug,
-    name: product.name,
-    ...(product.description !== undefined ? { description: product.description } : {}),
-    archetype: product.archetype,
-    baseCurrency: product.baseCurrency,
-    inputSchema: product.inputSchema,
-    fulfillmentConfig,
-  };
-}
 
 /**
  * A session without the fields that a tag or a position ping may change. Two reads with the same
@@ -580,138 +175,6 @@ const DEFAULT_CORS_HEADERS = [
 ] as const;
 const DEFAULT_CORS_EXPOSE_HEADERS = ['ETag', 'X-Idempotency-Replayed'] as const;
 
-function parseIfMatchHeader(raw: string | undefined): number | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  const match = /^(?:W\/)?"(\d+)"$|^(\d+)$/.exec(trimmed);
-  const digits = match?.[1] ?? match?.[2];
-  if (digits === undefined) {
-    throw new HttpError(
-      400,
-      'INVALID_HEADER',
-      'If-Match header must be an integer version ETag such as "3", W/"3", or 3',
-    );
-  }
-  const parsed = Number(digits);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new HttpError(
-      400,
-      'INVALID_HEADER',
-      'If-Match header must be a non-negative integer version',
-    );
-  }
-  return parsed;
-}
-
-function parseExpectedVersionValue(rawExpectedVersion: unknown): number | null | undefined {
-  if (rawExpectedVersion === undefined) {
-    return undefined;
-  }
-  if (rawExpectedVersion === null) {
-    return null;
-  }
-  if (
-    typeof rawExpectedVersion === 'number' &&
-    Number.isSafeInteger(rawExpectedVersion) &&
-    rawExpectedVersion >= 0
-  ) {
-    return rawExpectedVersion;
-  }
-  throw new HttpError(
-    400,
-    'VALIDATION_ERROR',
-    'expectedVersion must be null or a non-negative integer',
-  );
-}
-
-function parseAllowAutoIncrementValue(rawAllowAutoIncrement: unknown): boolean | undefined {
-  if (rawAllowAutoIncrement === undefined) {
-    return undefined;
-  }
-  if (typeof rawAllowAutoIncrement !== 'boolean') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'allowAutoIncrement must be a boolean');
-  }
-  return rawAllowAutoIncrement;
-}
-
-function parseSaveDefinitionRequest(
-  rawIfMatch: string | undefined,
-  body: Record<string, unknown>,
-): { definitionBody: Record<string, unknown>; options?: SaveDefinitionOptions } {
-  const headerExpectedVersion = parseIfMatchHeader(rawIfMatch);
-  const {
-    expectedVersion: rawExpectedVersion,
-    allowAutoIncrement: rawAllowAutoIncrement,
-    createdAt: _clientCreatedAt,
-    createdBy: _clientCreatedBy,
-    updatedAt: _clientUpdatedAt,
-    updatedBy: _clientUpdatedBy,
-    ...rest
-  } = body;
-
-  const bodyExpectedVersion = parseExpectedVersionValue(rawExpectedVersion);
-
-  if (headerExpectedVersion !== undefined && bodyExpectedVersion !== undefined) {
-    const normalizedBody = bodyExpectedVersion === null ? 0 : bodyExpectedVersion;
-    if (headerExpectedVersion !== normalizedBody) {
-      throw new HttpError(
-        400,
-        'CONFLICTING_VERSION_EXPECTATION',
-        'If-Match header and body.expectedVersion disagree',
-        { details: { ifMatch: headerExpectedVersion, expectedVersion: bodyExpectedVersion } },
-      );
-    }
-  }
-
-  const allowAutoIncrement = parseAllowAutoIncrementValue(rawAllowAutoIncrement);
-
-  const expectedVersion =
-    bodyExpectedVersion !== undefined ? bodyExpectedVersion : headerExpectedVersion;
-  const options: SaveDefinitionOptions | undefined =
-    expectedVersion !== undefined || allowAutoIncrement !== undefined
-      ? {
-          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-          ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
-        }
-      : undefined;
-
-  return { definitionBody: rest, options };
-}
-
-function parseDefinitionOptionsObject(
-  rawOptions: unknown,
-  fieldPath: string,
-): SaveDefinitionOptions | undefined {
-  if (rawOptions === undefined) {
-    return undefined;
-  }
-  if (!isPlainRecord(rawOptions)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${fieldPath} must be a JSON object`);
-  }
-  const expectedVersion = parseExpectedVersionValue(rawOptions.expectedVersion);
-  const allowAutoIncrement = parseAllowAutoIncrementValue(rawOptions.allowAutoIncrement);
-  if (expectedVersion === undefined && allowAutoIncrement === undefined) {
-    return undefined;
-  }
-  return {
-    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-    ...(allowAutoIncrement !== undefined ? { allowAutoIncrement } : {}),
-  };
-}
-
-function stripClientAuditMetadata(body: Record<string, unknown>): Record<string, unknown> {
-  const {
-    createdAt: _clientCreatedAt,
-    createdBy: _clientCreatedBy,
-    updatedAt: _clientUpdatedAt,
-    updatedBy: _clientUpdatedBy,
-    ...rest
-  } = body;
-  return rest;
-}
-
 function wrapPublishArtifactError(
   error: unknown,
   artifactKind: 'product' | 'ruleSet' | 'workflow',
@@ -730,65 +193,6 @@ function wrapPublishArtifactError(
     });
   }
   throw error;
-}
-
-function requireAdmin(auth: KinetikAuthContext): void {
-  if (auth.role !== 'admin') {
-    throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin role');
-  }
-}
-
-function requireAdminRead(auth: KinetikAuthContext): void {
-  if (auth.role !== 'admin' && auth.role !== 'auditor') {
-    throw new HttpError(403, 'ADMIN_REQUIRED', 'This endpoint requires the admin or auditor role');
-  }
-}
-
-function requireNotAuditor(
-  auth: KinetikAuthContext,
-): asserts auth is KinetikAuthContext & { role: WorkflowActorRole } {
-  if (auth.role === 'auditor') {
-    throw new HttpError(
-      403,
-      'READ_ONLY_ROLE',
-      'The auditor role is read-only and cannot perform mutations',
-    );
-  }
-}
-
-function parsePositiveVersionParam(raw: string): number {
-  if (!/^[1-9]\d*$/.test(raw)) {
-    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
-  }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new HttpError(400, 'INVALID_VERSION', 'Version must be a positive integer');
-  }
-  return parsed;
-}
-
-const MAX_STOCK = 2_147_483_647;
-
-function requireStockInteger(body: Record<string, unknown>, field: string, min: number): number {
-  const value = body[field];
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > MAX_STOCK) {
-    throw new HttpError(
-      422,
-      'VALIDATION_ERROR',
-      `"${field}" must be an integer from ${min} to ${MAX_STOCK}`,
-    );
-  }
-  return value;
-}
-
-function requireSameRequest(storedHash: string | undefined, requestHash: string): void {
-  if (storedHash !== undefined && storedHash !== requestHash) {
-    throw new HttpError(
-      422,
-      'IDEMPOTENCY_KEY_REUSED',
-      'This Idempotency-Key was already used for a different request',
-    );
-  }
 }
 
 /** The session fields a transition changes. */
@@ -831,23 +235,6 @@ function toQuoteSummary(quote: StoredQuote): SessionQuoteSummary {
   };
 }
 
-interface SseFramePayload {
-  id: string;
-  type: string;
-  timestamp: string;
-  sessionId: string;
-  tenantId: string;
-  data: Record<string, unknown>;
-}
-
-interface SseStreamWriter {
-  sendEvent: (event: SseFramePayload) => void;
-  /** A stream-level frame without an SSE `id:` line, so it never becomes a `Last-Event-ID`. */
-  sendNotice: (event: SseFramePayload) => void;
-  sendComment: (comment: string) => void;
-  close: () => void;
-}
-
 interface SharedTenantEventEnvelope {
   event: KinetikStreamEvent;
   /** Lazily fetches the session at most once across all operator listeners for this event. */
@@ -859,263 +246,11 @@ interface TenantEventHub {
   unsubscribe: () => void;
 }
 
-function formatSseFrame(event: SseFramePayload, withId = true): string {
-  const payload = JSON.stringify(event);
-  return `${withId ? `id: ${event.id}\n` : ''}event: ${event.type}\ndata: ${payload}\n\n`;
-}
-
 const DEFAULT_SSE_KEEP_ALIVE_MS = 15_000;
 const HEALTH_TIMED_OUT = Symbol('HEALTH_TIMED_OUT');
 const SNAPSHOT_SESSION_LIMIT = 200;
 const SNAPSHOT_MAX_PAGE_SCANS = 10;
 const MAX_TENANT_WORKFLOW_CACHE_ENTRIES = 500;
-
-function parseEventTypesQuery(raw: string | undefined): Set<string> | null {
-  const trimmed = raw?.trim();
-  if (!trimmed) {
-    return null;
-  }
-  const values = trimmed
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  return values.length > 0 ? new Set(values) : null;
-}
-
-function getAssignedOperatorId(session: CheckoutSession): string | undefined {
-  if (session.operatorId) {
-    return session.operatorId;
-  }
-  return typeof session.context.operatorId === 'string' && session.context.operatorId.length > 0
-    ? session.context.operatorId
-    : undefined;
-}
-
-function isStaleOperatorTelemetryEvent(
-  event: KinetikStreamEvent,
-  session: CheckoutSession,
-  allowUnassignedOperator = false,
-): boolean {
-  if (event.type !== 'session.telemetry' || event.data.actorRole !== 'operator') {
-    return false;
-  }
-  const actorId = event.data.actorId;
-  const currentOperatorId = getAssignedOperatorId(session);
-  if (typeof actorId !== 'string' || actorId.length === 0) {
-    return true;
-  }
-  if (allowUnassignedOperator) {
-    return currentOperatorId !== undefined && actorId !== currentOperatorId;
-  }
-  return !currentOperatorId || actorId !== currentOperatorId;
-}
-
-function isStateClaimableByOperator(workflow: CheckoutWorkflow | null, stateId: string): boolean {
-  if (!workflow) {
-    return false;
-  }
-  const node = workflow.states[stateId];
-  if (!node || node.terminal) {
-    return false;
-  }
-  return node.transitions.some((transition) => {
-    if (!transition.allowedActors.includes('operator')) {
-      return false;
-    }
-    if (transition.effects?.some((effect) => effect.type === 'ASSIGN_OPERATOR')) {
-      return true;
-    }
-    const targetNode = workflow.states[transition.target];
-    return Boolean(targetNode?.onEnterEffects?.some((effect) => effect.type === 'ASSIGN_OPERATOR'));
-  });
-}
-
-function hasExecutedAssignOperator(data: Record<string, unknown>): boolean {
-  if (!Array.isArray(data.effectsExecuted)) {
-    return false;
-  }
-  return data.effectsExecuted.some(
-    (entry) =>
-      isPlainRecord(entry) && entry.type === 'ASSIGN_OPERATOR' && entry.status === 'executed',
-  );
-}
-
-function getPreviousOperatorId(data: Record<string, unknown>): string | undefined {
-  if (!Array.isArray(data.effectsExecuted)) {
-    return undefined;
-  }
-  const firstOperatorEffect = data.effectsExecuted.find(
-    (entry) =>
-      isPlainRecord(entry) &&
-      (entry.type === 'ASSIGN_OPERATOR' || entry.type === 'UNASSIGN_OPERATOR') &&
-      entry.status === 'executed',
-  );
-  if (!isPlainRecord(firstOperatorEffect) || !isPlainRecord(firstOperatorEffect.details)) {
-    return undefined;
-  }
-  const previous = firstOperatorEffect.details.previousOperatorId;
-  return typeof previous === 'string' && previous.length > 0 ? previous : undefined;
-}
-
-function stripClientSecret(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => stripClientSecret(item));
-  }
-  if (!isPlainRecord(value)) {
-    return value;
-  }
-  const sanitized: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (key === 'clientSecret') {
-      continue;
-    }
-    sanitized[key] = stripClientSecret(entry);
-  }
-  return sanitized;
-}
-
-function toCompactSessionSummary(
-  rawSession: CheckoutSession,
-  allowUnassignedOperator = false,
-): Record<string, unknown> {
-  const session = sanitizeSessionTelemetry(withoutPending(rawSession), {
-    allowUnassignedOperator,
-  });
-  const compactContext = stripClientSecret(session.context) as Record<string, unknown>;
-  if (isPlainRecord(compactContext.finalQuote)) {
-    const { trace: _trace, ...compactFinalQuote } = compactContext.finalQuote;
-    compactContext.finalQuote = compactFinalQuote;
-  }
-  return {
-    id: session.id,
-    tenantId: session.tenantId,
-    workflowId: session.workflowId,
-    workflowVersion: session.workflowVersion,
-    productId: session.productId,
-    ...(session.quoteId !== undefined ? { quoteId: session.quoteId } : {}),
-    ...(session.quoteSummary !== undefined
-      ? { quoteSummary: stripClientSecret(session.quoteSummary) }
-      : {}),
-    ...(session.customerId !== undefined ? { customerId: session.customerId } : {}),
-    ...(session.operatorId !== undefined ? { operatorId: session.operatorId } : {}),
-    ...(session.revision !== undefined ? { revision: session.revision } : {}),
-    currentState: session.currentState,
-    status: session.status,
-    ...(session.stateEnteredAt !== undefined ? { stateEnteredAt: session.stateEnteredAt } : {}),
-    ...(session.stateTimeoutAt !== undefined ? { stateTimeoutAt: session.stateTimeoutAt } : {}),
-    ...(session.latestTelemetry !== undefined
-      ? { latestTelemetry: stripClientSecret(session.latestTelemetry) }
-      : {}),
-    context: compactContext,
-    historyCount: session.history.length,
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-  };
-}
-
-function createSseResponse(
-  reqSignal: AbortSignal,
-  keepAliveMs: number,
-  subscribe: (writer: SseStreamWriter) => () => void,
-): Response {
-  const encoder = new TextEncoder();
-  let unsubscribe: (() => void) | null = null;
-  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
-  let onAbort: (() => void) | null = null;
-  let closed = false;
-
-  const cleanup = () => {
-    closed = true;
-    if (keepAliveTimer !== null) {
-      clearInterval(keepAliveTimer);
-      keepAliveTimer = null;
-    }
-    if (onAbort !== null) {
-      reqSignal.removeEventListener('abort', onAbort);
-      onAbort = null;
-    }
-    if (unsubscribe !== null) {
-      const unsub = unsubscribe;
-      unsubscribe = null;
-      unsub();
-    }
-  };
-
-  const stream = new ReadableStream<Uint8Array>({
-    start: (controller) => {
-      const enqueueRaw = (raw: string) => {
-        if (closed) {
-          return;
-        }
-        try {
-          controller.enqueue(encoder.encode(raw));
-        } catch {
-          cleanup();
-        }
-      };
-
-      const writer: SseStreamWriter = {
-        sendEvent: (event) => enqueueRaw(formatSseFrame(event)),
-        sendNotice: (event) => enqueueRaw(formatSseFrame(event, false)),
-        sendComment: (comment) => enqueueRaw(`: ${comment}\n\n`),
-        close: () => {
-          cleanup();
-          try {
-            controller.close();
-          } catch {
-            // stream already closed
-          }
-        },
-      };
-
-      unsubscribe = subscribe(writer);
-      if (closed) {
-        cleanup();
-        return;
-      }
-
-      if (reqSignal.aborted) {
-        cleanup();
-        try {
-          controller.close();
-        } catch {
-          // stream already closed
-        }
-        return;
-      }
-
-      onAbort = () => {
-        cleanup();
-        try {
-          controller.close();
-        } catch {
-          // stream already closed
-        }
-      };
-      reqSignal.addEventListener('abort', onAbort, { once: true });
-
-      if (Number.isFinite(keepAliveMs) && keepAliveMs > 0) {
-        const timer = setInterval(() => {
-          writer.sendComment('keep-alive');
-        }, keepAliveMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
-        keepAliveTimer = timer;
-      }
-    },
-    cancel: () => {
-      cleanup();
-    },
-  });
-
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    },
-  });
-}
 
 export class Kinetik {
   public readonly app: Hono<{ Variables: AppVariables }>;
