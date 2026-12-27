@@ -1,23 +1,20 @@
 import {
-  type CheckoutSession,
-  type CheckoutWorkflow,
   KinetikError,
-  type PendingTransition,
   type ReconciliationOptions,
   type ReconciliationReport,
   type StorageHealthResult,
   type SweepOptions,
   type SweepReport,
-  type WorkflowActorRole,
 } from '@maetek/kinetik-core';
 import { CatalogService } from './services/catalog-service';
 import { QuoteService } from './services/quote-service';
 import { SessionAccess } from './services/session-access';
 import { SessionService } from './services/session-service';
+import { TransitionDispatch } from './services/transition-dispatch';
 import { TransitionRunner } from './services/transition-runner';
 import { WorkflowLookup } from './services/workflow-lookup';
 import { StreamService } from './streams/stream-service';
-import type { ExecutedEffectRecord, KinetikAuthContext, KinetikServerConfig } from './types';
+import type { KinetikServerConfig } from './types';
 
 /** What every service may use: configuration, clock, ID generator, and the transition runner. */
 export interface ServerBase {
@@ -49,28 +46,6 @@ export interface ServerDependencies extends ServerBase {
   readonly streams: StreamService;
   readonly transitions: TransitionDispatch;
   readonly ops: ServerOps;
-}
-
-/** Runs and resumes workflow transitions. */
-export interface TransitionDispatch {
-  finishPending(session: CheckoutSession, pending: PendingTransition): Promise<CheckoutSession>;
-  dispatchEventInternal(params: {
-    auth: KinetikAuthContext & { role: WorkflowActorRole };
-    session: CheckoutSession;
-    workflow: CheckoutWorkflow;
-    eventName: string;
-    payload: Record<string, unknown>;
-    clientTimestamp?: string;
-    clientTimestampSkewed?: boolean;
-    scopedEventKey?: string;
-    requestHash: string;
-  }): Promise<{
-    session: CheckoutSession;
-    fromState: string;
-    effectsExecuted: ExecutedEffectRecord[];
-    replayed: boolean;
-    timestamp: string;
-  }>;
 }
 
 /** Maintenance entry points that stay on the `Kinetik` class, as routes reach them. */
@@ -230,7 +205,7 @@ export function createServerBase(config: KinetikServerConfig): ServerBase {
 /** Builds the services in dependency order; each one names only the peers it needs. */
 export function createServerDependencies(
   config: KinetikServerConfig,
-  late: Pick<ServerDependencies, 'transitions' | 'ops'>,
+  ops: ServerOps,
 ): ServerDependencies {
   const base = createServerBase(config);
   const workflows = new WorkflowLookup(base);
@@ -239,5 +214,6 @@ export function createServerDependencies(
   const access = new SessionAccess({ ...base, workflows });
   const sessions = new SessionService({ ...base, workflows, quotes });
   const streams = new StreamService({ ...base, workflows, quotes, access });
-  return { ...base, workflows, quotes, catalog, access, sessions, streams, ...late };
+  const transitions = new TransitionDispatch({ ...base, workflows, access, sessions });
+  return { ...base, workflows, quotes, catalog, access, sessions, streams, transitions, ops };
 }
