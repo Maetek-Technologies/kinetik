@@ -99,6 +99,14 @@ const PAGE_SPECS = [
     summary: 'Run MetroRide, Customer/Operator apps, Studio, and the local docs portal.',
     sources: [{ level: 2, match: '8. Local Apps, Studio & Reference Demo' }],
   },
+  {
+    slug: 'tutorials/agent-skills',
+    group: 'tutorials',
+    title: 'Agent Skills for App Developers',
+    summary:
+      'Ten skills that teach a coding agent to model, build, run, and debug apps on Kinetik.',
+    sources: [{ level: 3, match: 'Agent Skills for App Developers' }],
+  },
   // 4. Recipes
   {
     slug: 'recipes/surge-pricing',

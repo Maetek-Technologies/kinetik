@@ -162,13 +162,13 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(screen.getByRole('link', { name: 'Adding Kinetik to a Next.js App' })).toBeTruthy();
   });
 
-  it('generates llms.txt with all 18 canonical URLs and zero internal VPS details', () => {
+  it('generates llms.txt with all 19 canonical URLs and zero internal VPS details', () => {
     const llms = readFileSync(resolve(process.cwd(), 'public/llms.txt'), 'utf8');
     expect(llms).toContain('# Kinetik');
     expect(llms).toContain('https://kinetik.build/schemas/kinetik.config.v1.json');
     expect(llms).not.toContain('maetek-vps-1');
 
-    expect(DOC_PAGES).toHaveLength(18);
+    expect(DOC_PAGES).toHaveLength(19);
     for (const page of DOC_PAGES) {
       expect(llms).toContain(`https://docs.kinetik.build/docs/${page.slug}`);
       expect(page.markdown).not.toContain('maetek-vps-1');
