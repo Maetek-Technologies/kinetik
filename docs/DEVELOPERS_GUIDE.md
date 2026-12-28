@@ -94,7 +94,7 @@ flowchart LR
 | `@maetek/kinetik-react` | `packages/react` | Headless React provider and hooks (`useCustomer`, `useProduct`, `useQuote`, `useCheckoutSession`, `useCheckoutSessions`, `useOperatorEvents`, `useTenantEvents`). |
 | `@maetek/kinetik-ui` | `packages/ui` | `<KinetikTargetProvider>`, adaptive `Kinetik.*` primitives, commerce components (`DynamicProductConfigurator`, `QuoteReceiptCard`, `CheckoutOrchestrator`), and zero-React `@maetek/kinetik-ui/archetypes`. |
 | `@maetek/kinetik-tokens` | `packages/tokens` | Zero-dependency W3C design tokens, brand SVG marks, ANSI badges, and CSS/SwiftUI/Compose emitters. |
-| `@maetek/kinetik-cli` | `packages/cli` | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. |
+| `@maetek/kinetik-cli` | `packages/cli` | Agent-first scaffolding CLI (`init`, `tokens build`, `generate screen`, `validate --json`, `simulate --json`), stdio `kinetik mcp` server, and bundled Agent Skill. For building apps, see [Agent Skills](https://docs.kinetik.build/docs/tutorials/agent-skills). |
 | `tauri-plugin-kinetik` | `crates/tauri-plugin-kinetik` | Shared Rust Tauri v2 plugin providing an atomic JSON-persisted, idempotent FIFO offline command queue. |
 | `@maetek/kinetik-customer-app` | `apps/customer-app` | Responsive Tauri v2 Rider/Customer app (`build.kinetik.customer`) with Live Server Mode, interactive map pins, Saved Places (`useCustomer`), Trip History, receipt deltas, and Demo Mode. |
 | `@maetek/kinetik-operator-app` | `apps/operator-app` | Mobile-first Tauri v2 Driver/Operator app (`build.kinetik.operator`) with Live Server Mode, Dispatch Queue (`listSessions`), watch GPS, and tunnel offline sync. |
@@ -1701,6 +1701,43 @@ Network failures on `kinetik_live_*` tools return `code: 'MCP_LIVE_API_UNREACHAB
 - Any JSON-RPC notification (message without an `id` member, including `notifications/initialized` and `notifications/cancelled`) receives **no reply**.
 - Malformed JSON returns `-32700` (Parse error) and non-object JSON values (`null`, numbers, strings, arrays) return `-32600` (Invalid Request) without terminating the server.
 - Zero React runtime dependency: component prop verification runs at compile time using `import type` only.
+
+### Agent Skills for App Developers
+
+Ten [Agent Skills](https://github.com/Maetek-Technologies/kinetik/tree/main/skills) teach a coding agent, such as Claude Code, to build an app on the `@maetek/kinetik-*` packages. Each covers one task, and the agent loads it when the task comes up. The skills work without the Kinetik repository. They describe `@maetek/kinetik-core` 0.14, `@maetek/kinetik-server` 0.15 and `@maetek/kinetik-cli` 0.9 or later.
+
+| Skill | Use it for |
+| --- | --- |
+| [kinetik-getting-started](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-getting-started/SKILL.md) | Whether Kinetik fits, packages, scaffolding, MCP setup, and which skill to use next |
+| [kinetik-model-domain](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-model-domain/SKILL.md) | Products, rulesets and workflows for rides, delivery, bookings, retail and digital goods, with tested starters |
+| [kinetik-pricing-rules](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-pricing-rules/SKILL.md) | Rates, surge, discounts, fees, taxes and service areas |
+| [kinetik-workflows](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-workflows/SKILL.md) | States, roles, guards, timeouts and effects |
+| [kinetik-payments](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-payments/SKILL.md) | Holds, capture, tips, fees, refunds, 3-D Secure and retries |
+| [kinetik-backend](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-backend/SKILL.md) | Server setup, auth, hooks, custom effects and tests |
+| [kinetik-frontend](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-frontend/SKILL.md) | Client, React hooks, UI components and live updates |
+| [kinetik-operator-apps](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-operator-apps/SKILL.md) | Driver apps, GPS, the offline queue and Tauri |
+| [kinetik-production](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-production/SKILL.md) | Postgres, Stripe, Redis, the sweeper, publishing and upgrades |
+| [kinetik-diagnose](https://github.com/Maetek-Technologies/kinetik/blob/main/skills/kinetik-diagnose/SKILL.md) | Error codes, stuck orders and wrong prices |
+
+#### Installing the Skills
+
+The skills are not part of an npm package. Copy them from GitHub into your app. For Claude Code, run this in the app's folder:
+
+```bash
+git clone --depth 1 https://github.com/Maetek-Technologies/kinetik.git /tmp/kinetik
+mkdir -p .claude/skills
+cp -R /tmp/kinetik/skills/kinetik-* .claude/skills/
+```
+
+For another agent that supports `SKILL.md` files, copy the folders to the place where it looks for skills. To update, delete the old `kinetik-*` skill folders and copy them again.
+
+Then describe the task, for example "Build a booking checkout for a pottery studio with Kinetik". To start with one skill in Claude Code, type its name: `/kinetik-getting-started`.
+
+#### How the Skills Fit with the CLI and MCP Server
+
+The skills explain what to build and which mistakes to avoid. The CLI checks the result with `validate`, `simulate`, `simulate --chaos` and `simulate --invariants`, and the MCP server gives the agent real component props and rule results. Use all three together.
+
+`@maetek/kinetik-cli` also bundles its own skill, a reference of every CLI command and MCP tool.
 
 ---
 

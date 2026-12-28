@@ -29,6 +29,7 @@ Kinetik is pre-1.0, so APIs may change between releases.
 | **Kinetik Framework** | The `@maetek/kinetik-*` npm packages |
 | **[Kinetik Studio](https://studio.kinetik.build)** | A visual editor for products, pricing rules and workflows |
 | **Kinetik CLI** | Scaffolding, validation, simulation and an MCP server for coding agents |
+| **[Agent Skills](./skills/README.md)** | Ten skills that teach a coding agent to build apps on Kinetik |
 
 ## Workspace Structure
 
@@ -58,6 +59,7 @@ kinetik/
 │   └── cli/                     # @maetek/kinetik-cli — Scaffolding CLI, --json tools & kinetik mcp server
 ├── crates/
 │   └── tauri-plugin-kinetik/    # Shared Tauri v2 Rust plugin (persistent offline command queue)
+├── skills/                      # Agent Skills for developers building apps on Kinetik
 ├── apps/
 │   ├── customer-app/            # @maetek/kinetik-customer-app — Tauri v2 Rider app (build.kinetik.customer)
 │   ├── operator-app/            # @maetek/kinetik-operator-app — Tauri v2 Driver app (build.kinetik.operator)

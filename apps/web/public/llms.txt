@@ -31,6 +31,7 @@ pnpm add @maetek/kinetik-core @maetek/kinetik-server @maetek/kinetik-adapter-mem
 - [Production & Custom Adapters](https://docs.kinetik.build/docs/tutorials/production-adapters): Swap in PostgreSQL + PostGIS, Stripe PaymentIntents, and Redis Pub/Sub (with optional Streams replay).
 - [Frontend & Tauri v2 Clients](https://docs.kinetik.build/docs/tutorials/frontend-and-tauri): Build web, desktop, and mobile apps with client SDK, React hooks, UI, and offline queue.
 - [Local Apps, Studio & Reference Demo](https://docs.kinetik.build/docs/tutorials/studio-and-demo): Run MetroRide, Customer/Operator apps, Studio, and the local docs portal.
+- [Agent Skills for App Developers](https://docs.kinetik.build/docs/tutorials/agent-skills): Ten skills that teach a coding agent to model, build, run, and debug apps on Kinetik.
 
 ## Recipes
 
