@@ -1,0 +1,36 @@
+{
+  "cart": {
+    "quantity": 3,
+    "inputs": {
+      "email": "dev@example.com",
+      "plan": "team"
+    }
+  },
+  "environment": {
+    "timestamp": "2026-03-02T15:00:00Z"
+  },
+  "events": [
+    {
+      "event": "PAY",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "payload": {
+        "paymentMethodId": "pm_card_visa"
+      },
+      "timestamp": "2026-03-02T15:01:00Z"
+    },
+    {
+      "event": "LICENSE_ISSUED",
+      "actor": {
+        "id": "system:worker",
+        "role": "system"
+      },
+      "payload": {
+        "licenseId": "lic_1"
+      },
+      "timestamp": "2026-03-02T15:01:05Z"
+    }
+  ]
+}

@@ -1,0 +1,246 @@
+{
+  "id": "wf_retail",
+  "tenantId": "tnt_demo",
+  "name": "Retail order",
+  "version": 1,
+  "initialState": "Cart",
+  "states": {
+    "Cart": {
+      "id": "Cart",
+      "label": "Cart",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "collect_inputs",
+        "title": "Review your order"
+      },
+      "transitions": [
+        {
+          "event": "START_CHECKOUT",
+          "label": "Check out",
+          "target": "Checkout",
+          "allowedActors": ["customer"],
+          "effects": [
+            {
+              "type": "RESERVE_INVENTORY",
+              "params": {
+                "ttlSeconds": 900
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "Checkout": {
+      "id": "Checkout",
+      "label": "Checkout",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "payment_authorization",
+        "title": "Pay for your order"
+      },
+      "timeout": {
+        "afterSeconds": 900,
+        "event": "EXPIRE"
+      },
+      "transitions": [
+        {
+          "event": "PAY",
+          "label": "Pay",
+          "target": "Paid",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["paymentMethodId"],
+            "properties": {
+              "paymentMethodId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "CAPTURE_PAYMENT"
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        },
+        {
+          "event": "EXPIRE",
+          "target": "Cancelled",
+          "allowedActors": ["system"],
+          "effects": [
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        }
+      ]
+    },
+    "Paid": {
+      "id": "Paid",
+      "label": "Paid",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "custom",
+        "title": "We are packing your order"
+      },
+      "transitions": [
+        {
+          "event": "SHIP",
+          "label": "Mark as shipped",
+          "target": "Shipped",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["trackingNumber"],
+            "properties": {
+              "trackingNumber": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        {
+          "event": "CANCEL_ORDER",
+          "label": "Cancel and refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            },
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        }
+      ]
+    },
+    "Shipped": {
+      "id": "Shipped",
+      "label": "Shipped",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Your order is on its way"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        },
+        {
+          "event": "ACCEPT_RETURN",
+          "label": "Refund and restock",
+          "target": "Returned",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            },
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        }
+      ]
+    },
+    "Returned": {
+      "id": "Returned",
+      "label": "Returned",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Return accepted"
+      },
+      "transitions": []
+    },
+    "Refunded": {
+      "id": "Refunded",
+      "label": "Refunded",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Order refunded"
+      },
+      "transitions": []
+    },
+    "Cancelled": {
+      "id": "Cancelled",
+      "label": "Cancelled",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "Order cancelled"
+      },
+      "transitions": []
+    }
+  }
+}

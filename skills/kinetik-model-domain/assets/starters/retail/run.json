@@ -1,0 +1,47 @@
+{
+  "cart": {
+    "quantity": 2,
+    "inputs": {
+      "email": "buyer@example.com",
+      "shippingAddress": "1 Market St, San Francisco"
+    }
+  },
+  "environment": {
+    "timestamp": "2026-03-02T15:00:00Z"
+  },
+  "stock": {
+    "AERO-RUN-42": 5
+  },
+  "events": [
+    {
+      "event": "START_CHECKOUT",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "timestamp": "2026-03-02T15:00:30Z"
+    },
+    {
+      "event": "PAY",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "payload": {
+        "paymentMethodId": "pm_card_visa"
+      },
+      "timestamp": "2026-03-02T15:02:00Z"
+    },
+    {
+      "event": "SHIP",
+      "actor": {
+        "id": "usr_admin",
+        "role": "admin"
+      },
+      "payload": {
+        "trackingNumber": "TRK-1"
+      },
+      "timestamp": "2026-03-02T15:10:00Z"
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "id": "rs_license",
+  "tenantId": "tnt_demo",
+  "name": "License pricing",
+  "version": 1,
+  "currency": "USD",
+  "roundingMode": "half_even",
+  "rules": [
+    {
+      "id": "base_personal",
+      "name": "Personal",
+      "phase": "base_rate",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.plan",
+            "operator": "eq",
+            "value": "personal"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "add_per_unit",
+          "code": "SEATS",
+          "label": "Personal ($49.00 per seat)",
+          "fact": "quantity",
+          "rateMinor": 4900
+        }
+      ]
+    },
+    {
+      "id": "base_team",
+      "name": "Team",
+      "phase": "base_rate",
+      "priority": 20,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.plan",
+            "operator": "eq",
+            "value": "team"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "add_per_unit",
+          "code": "SEATS",
+          "label": "Team ($89.00 per seat)",
+          "fact": "quantity",
+          "rateMinor": 8900
+        }
+      ]
+    },
+    {
+      "id": "tax",
+      "name": "Tax",
+      "phase": "fees_and_taxes",
+      "priority": 100,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_percentage",
+          "code": "TAX",
+          "label": "Tax",
+          "rate": 0.08,
+          "basis": "subtotal"
+        }
+      ]
+    }
+  ]
+}

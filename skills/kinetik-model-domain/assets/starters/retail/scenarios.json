@@ -1,0 +1,64 @@
+{
+  "scenarios": [
+    {
+      "id": "one",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "email": "buyer@example.com",
+          "shippingAddress": "1 Market St, San Francisco"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true,
+      "minTotalMinor": 13759,
+      "maxTotalMinor": 13759
+    },
+    {
+      "id": "two",
+      "cart": {
+        "quantity": 2,
+        "inputs": {
+          "email": "buyer@example.com",
+          "shippingAddress": "1 Market St, San Francisco"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true,
+      "minTotalMinor": 25920,
+      "maxTotalMinor": 25920
+    },
+    {
+      "id": "three",
+      "cart": {
+        "quantity": 3,
+        "inputs": {
+          "email": "buyer@example.com",
+          "shippingAddress": "1 Market St, San Francisco"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true
+    }
+  ],
+  "options": {
+    "monotonicity": [
+      {
+        "lowerScenarioId": "one",
+        "higherScenarioId": "two",
+        "allowEqual": false
+      },
+      {
+        "lowerScenarioId": "two",
+        "higherScenarioId": "three",
+        "allowEqual": false
+      }
+    ]
+  }
+}

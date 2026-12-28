@@ -1,0 +1,234 @@
+{
+  "id": "rs_ride",
+  "tenantId": "tnt_demo",
+  "name": "Ride pricing",
+  "version": 1,
+  "currency": "USD",
+  "roundingMode": "half_even",
+  "rules": [
+    {
+      "id": "elig_pickup",
+      "name": "Pickup is outside the service area.",
+      "phase": "eligibility",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "not": {
+          "fact": "inputs.origin",
+          "operator": "within_polygon",
+          "value": "env.geofences.service_area"
+        }
+      },
+      "actions": [
+        {
+          "type": "reject",
+          "code": "PICKUP_OUT_OF_AREA",
+          "message": "Pickup is outside the service area."
+        }
+      ]
+    },
+    {
+      "id": "elig_dropoff",
+      "name": "Dropoff is outside the service area.",
+      "phase": "eligibility",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "not": {
+          "fact": "inputs.destination",
+          "operator": "within_polygon",
+          "value": "env.geofences.service_area"
+        }
+      },
+      "actions": [
+        {
+          "type": "reject",
+          "code": "DROPOFF_OUT_OF_AREA",
+          "message": "Dropoff is outside the service area."
+        }
+      ]
+    },
+    {
+      "id": "elig_capacity",
+      "name": "Standard seats 4",
+      "phase": "eligibility",
+      "priority": 20,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.vehicleTier",
+            "operator": "eq",
+            "value": "standard"
+          },
+          {
+            "fact": "inputs.passengerCount",
+            "operator": "gt",
+            "value": 4
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "reject",
+          "code": "CAPACITY_EXCEEDED",
+          "message": "Standard seats up to 4 passengers."
+        }
+      ]
+    },
+    {
+      "id": "base_standard",
+      "name": "Standard fare",
+      "phase": "base_rate",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.vehicleTier",
+            "operator": "eq",
+            "value": "standard"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "add_fixed",
+          "code": "BASE_FARE",
+          "label": "Base fare",
+          "amountMinor": 350
+        },
+        {
+          "type": "add_per_unit",
+          "code": "DISTANCE",
+          "label": "Distance ($1.75/mi)",
+          "fact": "metrics.distanceMiles",
+          "rateMinor": 175
+        },
+        {
+          "type": "add_per_unit",
+          "code": "TIME",
+          "label": "Time ($0.35/min)",
+          "fact": "metrics.durationMinutes",
+          "rateMinor": 35
+        }
+      ]
+    },
+    {
+      "id": "base_xl",
+      "name": "XL fare",
+      "phase": "base_rate",
+      "priority": 20,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.vehicleTier",
+            "operator": "eq",
+            "value": "xl"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "add_fixed",
+          "code": "BASE_FARE",
+          "label": "Base fare",
+          "amountMinor": 550
+        },
+        {
+          "type": "add_per_unit",
+          "code": "DISTANCE",
+          "label": "Distance ($2.60/mi)",
+          "fact": "metrics.distanceMiles",
+          "rateMinor": 260
+        },
+        {
+          "type": "add_per_unit",
+          "code": "TIME",
+          "label": "Time ($0.50/min)",
+          "fact": "metrics.durationMinutes",
+          "rateMinor": 50
+        }
+      ]
+    },
+    {
+      "id": "mod_peak",
+      "name": "Peak hours",
+      "phase": "modifiers",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "any": [
+          {
+            "fact": "env.hourOfDay",
+            "operator": "between",
+            "value": [7, 8]
+          },
+          {
+            "fact": "env.hourOfDay",
+            "operator": "between",
+            "value": [17, 18]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "multiply_subtotal",
+          "code": "PEAK",
+          "label": "Peak hours (1.35x)",
+          "factor": 1.35
+        }
+      ]
+    },
+    {
+      "id": "mod_minimum",
+      "name": "Minimum fare",
+      "phase": "modifiers",
+      "priority": 100,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "enforce_minimum",
+          "code": "MIN_FARE",
+          "label": "Minimum fare",
+          "minAmountMinor": 800
+        }
+      ]
+    },
+    {
+      "id": "fee_booking",
+      "name": "Booking fee",
+      "phase": "fees_and_taxes",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_fixed",
+          "code": "BOOKING_FEE",
+          "label": "Booking fee",
+          "amountMinor": 225
+        }
+      ]
+    },
+    {
+      "id": "tax",
+      "name": "Tax",
+      "phase": "fees_and_taxes",
+      "priority": 100,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_percentage",
+          "code": "TAX",
+          "label": "Tax",
+          "rate": 0.08,
+          "basis": "subtotal"
+        }
+      ]
+    }
+  ]
+}

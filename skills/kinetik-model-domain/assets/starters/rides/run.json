@@ -1,0 +1,106 @@
+{
+  "cart": {
+    "quantity": 1,
+    "inputs": {
+      "origin": {
+        "lat": 37.7749,
+        "lng": -122.4194
+      },
+      "destination": {
+        "lat": 37.7897,
+        "lng": -122.4014
+      },
+      "vehicleTier": "standard",
+      "passengerCount": 2
+    },
+    "metrics": {
+      "distanceMiles": 4,
+      "durationMinutes": 12
+    }
+  },
+  "environment": {
+    "timestamp": "2026-03-02T12:00:00Z",
+    "hourOfDay": 12,
+    "dayOfWeek": 1,
+    "geofences": {
+      "service_area": [
+        {
+          "lat": 37.7,
+          "lng": -122.52
+        },
+        {
+          "lat": 37.7,
+          "lng": -122.36
+        },
+        {
+          "lat": 37.82,
+          "lng": -122.36
+        },
+        {
+          "lat": 37.82,
+          "lng": -122.52
+        }
+      ]
+    }
+  },
+  "events": [
+    {
+      "event": "AUTHORIZE_PAYMENT",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "payload": {
+        "paymentMethodId": "pm_card_visa"
+      },
+      "timestamp": "2026-03-02T12:00:10Z"
+    },
+    {
+      "event": "CLAIM",
+      "actor": {
+        "id": "usr_operator",
+        "role": "operator"
+      },
+      "timestamp": "2026-03-02T12:01:00Z"
+    },
+    {
+      "event": "ARRIVE",
+      "actor": {
+        "id": "usr_operator",
+        "role": "operator"
+      },
+      "timestamp": "2026-03-02T12:06:00Z"
+    },
+    {
+      "event": "START_TRIP",
+      "actor": {
+        "id": "usr_operator",
+        "role": "operator"
+      },
+      "timestamp": "2026-03-02T12:08:00Z"
+    },
+    {
+      "event": "COMPLETE_TRIP",
+      "actor": {
+        "id": "usr_operator",
+        "role": "operator"
+      },
+      "payload": {
+        "actualDistanceMiles": 6.2,
+        "actualDurationMinutes": 17
+      },
+      "timestamp": "2026-03-02T12:25:00Z"
+    },
+    {
+      "event": "SUBMIT_TIP",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "payload": {
+        "tipMinor": 300
+      },
+      "timestamp": "2026-03-02T12:26:00Z"
+    }
+  ]
+}

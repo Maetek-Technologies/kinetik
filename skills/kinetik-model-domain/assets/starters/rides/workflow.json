@@ -1,0 +1,497 @@
+{
+  "id": "wf_ride",
+  "tenantId": "tnt_demo",
+  "name": "Metered ride",
+  "version": 1,
+  "initialState": "Quote",
+  "states": {
+    "Quote": {
+      "id": "Quote",
+      "label": "Quote",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "payment_authorization",
+        "title": "Confirm your ride"
+      },
+      "transitions": [
+        {
+          "event": "AUTHORIZE_PAYMENT",
+          "label": "Confirm and pay",
+          "target": "FindingDriver",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["paymentMethodId"],
+            "properties": {
+              "paymentMethodId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "CREATE_PAYMENT_HOLD",
+              "params": {
+                "holdBufferPercent": 20
+              }
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"]
+        }
+      ]
+    },
+    "FindingDriver": {
+      "id": "FindingDriver",
+      "label": "Finding a driver",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "awaiting_assignment",
+        "title": "Finding a nearby driver"
+      },
+      "onEnterEffects": [
+        {
+          "type": "EMIT_DISPATCH_EVENT"
+        }
+      ],
+      "timeout": {
+        "afterSeconds": 300,
+        "event": "DISPATCH_TIMEOUT"
+      },
+      "transitions": [
+        {
+          "event": "CLAIM",
+          "label": "Accept ride",
+          "target": "DriverEnRoute",
+          "allowedActors": ["operator", "admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "operatorId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "ASSIGN_OPERATOR"
+            }
+          ]
+        },
+        {
+          "event": "DISPATCH_TIMEOUT",
+          "target": "Cancelled",
+          "allowedActors": ["system"],
+          "effects": [
+            {
+              "type": "RELEASE_PAYMENT_HOLD",
+              "params": {
+                "reason": "no_driver_available"
+              }
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "RELEASE_PAYMENT_HOLD"
+            }
+          ]
+        }
+      ]
+    },
+    "DriverEnRoute": {
+      "id": "DriverEnRoute",
+      "label": "Driver on the way",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Your driver is on the way"
+      },
+      "transitions": [
+        {
+          "event": "ARRIVE",
+          "label": "I have arrived",
+          "target": "DriverArrived",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          }
+        },
+        {
+          "event": "GIVE_UP",
+          "label": "Give up ride",
+          "target": "FindingDriver",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "effects": [
+            {
+              "type": "UNASSIGN_OPERATOR"
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "APPLY_CANCELLATION_POLICY",
+              "params": {
+                "referenceState": "DriverEnRoute"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "DriverArrived": {
+      "id": "DriverArrived",
+      "label": "Driver arrived",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Your driver is here"
+      },
+      "transitions": [
+        {
+          "event": "START_TRIP",
+          "label": "Start trip",
+          "target": "InProgress",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          }
+        },
+        {
+          "event": "NO_SHOW",
+          "label": "Rider did not show up",
+          "target": "NoShow",
+          "allowedActors": ["operator", "admin"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "effects": [
+            {
+              "type": "APPLY_CANCELLATION_POLICY",
+              "params": {
+                "mode": "no_show",
+                "onEarlyNoShow": "reject"
+              }
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "APPLY_CANCELLATION_POLICY",
+              "params": {
+                "referenceState": "DriverEnRoute"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "InProgress": {
+      "id": "InProgress",
+      "label": "Trip in progress",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Heading to your destination"
+      },
+      "transitions": [
+        {
+          "event": "COMPLETE_TRIP",
+          "label": "Complete trip",
+          "target": "AwaitingTip",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "payloadSchema": {
+            "type": "object",
+            "required": ["actualDistanceMiles", "actualDurationMinutes"],
+            "properties": {
+              "actualDistanceMiles": {
+                "type": "number",
+                "minimum": 0
+              },
+              "actualDurationMinutes": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "RECALCULATE_FINAL_QUOTE",
+              "params": {
+                "allowOperatorMetrics": true
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "AwaitingTip": {
+      "id": "AwaitingTip",
+      "label": "Add a tip",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "post_fulfillment",
+        "title": "Add a tip?"
+      },
+      "timeout": {
+        "afterSeconds": 600,
+        "event": "TIP_TIMEOUT"
+      },
+      "transitions": [
+        {
+          "event": "SUBMIT_TIP",
+          "label": "Pay",
+          "target": "Completed",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["tipMinor"],
+            "properties": {
+              "tipMinor": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20000
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "RECALCULATE_FINAL_QUOTE"
+            },
+            {
+              "type": "CAPTURE_PAYMENT"
+            },
+            {
+              "type": "COLLECT_PAYMENT_SHORTFALL",
+              "params": {
+                "onFailure": "record_shortfall"
+              }
+            }
+          ]
+        },
+        {
+          "event": "TIP_TIMEOUT",
+          "target": "Completed",
+          "allowedActors": ["system"],
+          "effects": [
+            {
+              "type": "CAPTURE_PAYMENT"
+            },
+            {
+              "type": "COLLECT_PAYMENT_SHORTFALL",
+              "params": {
+                "onFailure": "record_shortfall"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "Completed": {
+      "id": "Completed",
+      "label": "Completed",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Thanks for riding"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "NoShow": {
+      "id": "NoShow",
+      "label": "No-show",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "Ride ended: rider did not show up"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Cancelled": {
+      "id": "Cancelled",
+      "label": "Cancelled",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "Ride cancelled"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Refunded": {
+      "id": "Refunded",
+      "label": "Refunded",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Ride refunded"
+      },
+      "transitions": []
+    }
+  }
+}

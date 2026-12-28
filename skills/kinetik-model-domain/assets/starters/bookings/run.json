@@ -1,0 +1,37 @@
+{
+  "cart": {
+    "quantity": 2,
+    "inputs": {
+      "slotStart": "2026-03-07T18:00:00Z",
+      "email": "guest@example.com"
+    },
+    "metrics": {
+      "slotDayOfWeek": 6,
+      "slotIsOpen": true
+    }
+  },
+  "environment": {
+    "timestamp": "2026-03-02T09:00:00Z"
+  },
+  "events": [
+    {
+      "event": "PAY",
+      "actor": {
+        "id": "usr_customer",
+        "role": "customer"
+      },
+      "payload": {
+        "paymentMethodId": "pm_card_visa"
+      },
+      "timestamp": "2026-03-02T09:02:00Z"
+    },
+    {
+      "event": "CHECK_IN",
+      "actor": {
+        "id": "usr_admin",
+        "role": "admin"
+      },
+      "timestamp": "2026-03-07T18:01:00Z"
+    }
+  ]
+}

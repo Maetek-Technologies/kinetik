@@ -1,0 +1,168 @@
+{
+  "id": "wf_license",
+  "tenantId": "tnt_demo",
+  "name": "License purchase",
+  "version": 1,
+  "initialState": "Checkout",
+  "states": {
+    "Checkout": {
+      "id": "Checkout",
+      "label": "Checkout",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "payment_authorization",
+        "title": "Buy your license"
+      },
+      "timeout": {
+        "afterSeconds": 3600,
+        "event": "EXPIRE"
+      },
+      "transitions": [
+        {
+          "event": "PAY",
+          "label": "Buy now",
+          "target": "Issuing",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["paymentMethodId"],
+            "properties": {
+              "paymentMethodId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "CAPTURE_PAYMENT"
+            }
+          ]
+        },
+        {
+          "event": "EXPIRE",
+          "target": "Expired",
+          "allowedActors": ["system"]
+        }
+      ]
+    },
+    "Issuing": {
+      "id": "Issuing",
+      "label": "Issuing",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "custom",
+        "title": "Creating your license"
+      },
+      "transitions": [
+        {
+          "event": "LICENSE_ISSUED",
+          "target": "Delivered",
+          "allowedActors": ["system", "admin"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["licenseId"],
+            "properties": {
+              "licenseId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "SEND_NOTIFICATION",
+              "params": {
+                "template": "license_ready"
+              }
+            }
+          ]
+        },
+        {
+          "event": "ISSUE_FAILED",
+          "target": "Refunded",
+          "allowedActors": ["system", "admin"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Delivered": {
+      "id": "Delivered",
+      "label": "Delivered",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Your license is ready"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Refunded": {
+      "id": "Refunded",
+      "label": "Refunded",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Purchase refunded"
+      },
+      "transitions": []
+    },
+    "Expired": {
+      "id": "Expired",
+      "label": "Expired",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "This checkout expired"
+      },
+      "transitions": []
+    }
+  }
+}

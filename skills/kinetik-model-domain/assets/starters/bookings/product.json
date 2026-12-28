@@ -1,0 +1,36 @@
+{
+  "id": "prod_class",
+  "tenantId": "tnt_demo",
+  "slug": "pottery-class",
+  "name": "Pottery Class",
+  "version": 1,
+  "archetype": "time_slot_resource",
+  "baseCurrency": "USD",
+  "defaultRuleSetId": "rs_class",
+  "defaultWorkflowId": "wf_class",
+  "active": true,
+  "inputSchema": {
+    "type": "object",
+    "required": ["slotStart", "email"],
+    "additionalProperties": false,
+    "properties": {
+      "slotStart": {
+        "type": "string",
+        "format": "date-time",
+        "title": "Session"
+      },
+      "email": {
+        "type": "string",
+        "format": "email",
+        "title": "Email"
+      }
+    }
+  },
+  "fulfillmentConfig": {
+    "slotDurationMinutes": 120,
+    "minBookingSlots": 1,
+    "maxBookingSlots": 6,
+    "capacityPerSlot": 8,
+    "timezone": "America/Los_Angeles"
+  }
+}

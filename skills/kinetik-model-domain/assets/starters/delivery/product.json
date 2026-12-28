@@ -1,0 +1,87 @@
+{
+  "id": "prod_delivery",
+  "tenantId": "tnt_demo",
+  "slug": "same-day-delivery",
+  "name": "Same-Day Delivery",
+  "version": 1,
+  "archetype": "on_demand_service",
+  "baseCurrency": "USD",
+  "defaultRuleSetId": "rs_delivery",
+  "defaultWorkflowId": "wf_delivery",
+  "active": true,
+  "inputSchema": {
+    "type": "object",
+    "required": ["origin", "destination", "serviceTier"],
+    "additionalProperties": false,
+    "properties": {
+      "origin": {
+        "type": "object",
+        "format": "coordinates",
+        "title": "Collect from",
+        "x-kinetik-widget": "map_pin",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90
+          },
+          "lng": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          }
+        }
+      },
+      "destination": {
+        "type": "object",
+        "format": "coordinates",
+        "title": "Deliver to",
+        "x-kinetik-widget": "map_pin",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90
+          },
+          "lng": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          }
+        }
+      },
+      "serviceTier": {
+        "type": "string",
+        "enum": ["small", "large"],
+        "title": "Parcel size",
+        "x-kinetik-widget": "tier_select"
+      },
+      "instructions": {
+        "type": "string",
+        "maxLength": 500,
+        "title": "Instructions for the courier"
+      }
+    }
+  },
+  "fulfillmentConfig": {
+    "requiresOperatorMatch": true,
+    "requiresOriginDestination": true,
+    "supportsLiveMetering": false,
+    "serviceTiers": [
+      {
+        "code": "small",
+        "label": "Small parcel"
+      },
+      {
+        "code": "large",
+        "label": "Large parcel"
+      }
+    ],
+    "cancellationPolicy": {
+      "freeWindowSeconds": 300,
+      "feeMinor": 400
+    }
+  }
+}

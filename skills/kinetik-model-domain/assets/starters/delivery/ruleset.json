@@ -1,0 +1,116 @@
+{
+  "id": "rs_delivery",
+  "tenantId": "tnt_demo",
+  "name": "Delivery pricing",
+  "version": 1,
+  "currency": "USD",
+  "roundingMode": "half_even",
+  "rules": [
+    {
+      "id": "elig_origin",
+      "name": "We do not collect from this address.",
+      "phase": "eligibility",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "not": {
+          "fact": "inputs.origin",
+          "operator": "within_polygon",
+          "value": "env.geofences.service_area"
+        }
+      },
+      "actions": [
+        {
+          "type": "reject",
+          "code": "PICKUP_OUT_OF_AREA",
+          "message": "We do not collect from this address."
+        }
+      ]
+    },
+    {
+      "id": "elig_destination",
+      "name": "We do not deliver to this address.",
+      "phase": "eligibility",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "not": {
+          "fact": "inputs.destination",
+          "operator": "within_polygon",
+          "value": "env.geofences.service_area"
+        }
+      },
+      "actions": [
+        {
+          "type": "reject",
+          "code": "DROPOFF_OUT_OF_AREA",
+          "message": "We do not deliver to this address."
+        }
+      ]
+    },
+    {
+      "id": "base",
+      "name": "Delivery",
+      "phase": "base_rate",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_fixed",
+          "code": "BASE",
+          "label": "Delivery",
+          "amountMinor": 599
+        },
+        {
+          "type": "add_per_unit",
+          "code": "DISTANCE",
+          "label": "Distance ($0.90/mi)",
+          "fact": "metrics.distanceMiles",
+          "rateMinor": 90
+        }
+      ]
+    },
+    {
+      "id": "mod_large",
+      "name": "Large parcel",
+      "phase": "modifiers",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "inputs.serviceTier",
+            "operator": "eq",
+            "value": "large"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "multiply_subtotal",
+          "code": "LARGE",
+          "label": "Large parcel (1.5x)",
+          "factor": 1.5
+        }
+      ]
+    },
+    {
+      "id": "tax",
+      "name": "Tax",
+      "phase": "fees_and_taxes",
+      "priority": 100,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_percentage",
+          "code": "TAX",
+          "label": "Tax",
+          "rate": 0.08,
+          "basis": "subtotal"
+        }
+      ]
+    }
+  ]
+}
