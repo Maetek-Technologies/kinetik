@@ -1,5 +1,29 @@
 # @maetek/kinetik-server
 
+## 0.13.0
+
+### Minor Changes
+
+- f33821d: - **Shortfalls on a new card (`#166`, behaviour change):** when the session's workflow contains `COLLECT_PAYMENT_SHORTFALL` and a payment customer is known, `CREATE_PAYMENT_HOLD` now saves the card to that customer (`CreatePaymentHoldInput.savePaymentMethod`, sent to Stripe as `setup_future_usage: 'off_session'`). Before, Stripe refused the second charge and the shortfall was only recorded. Storing a card needs the cardholder's consent: set `params: { savePaymentMethod: false }` on `CREATE_PAYMENT_HOLD` to switch it off, or `true` to save the card in any workflow.
+  - **Reused idempotency keys:** Stripe's error for a key that was used with other parameters is now `503 PAYMENT_INDETERMINATE` instead of `402 PAYMENT_FAILED`, because the earlier request may have succeeded. A hold that was interrupted before this upgrade is read back instead of being made a second time.
+  - **Rate limits (`#167`):** `StripePaymentAdapter` repeats a request that Stripe answered with `429` up to three times (after 0.5, 1 and 2 seconds, `rateLimitRetryDelaysMs`) with the same idempotency key, for at most about 10 seconds. If the limit persists, the outcome stays `PAYMENT_INDETERMINATE`, because the Stripe SDK may have sent the request before without reporting it.
+  - **Resumed payments:** the payment customer of a hold or charge is journaled before the payment is sent and reused when it is resumed. Before, a customer that was linked or changed in between could lock the session, or lead to a second hold or charge.
+  - **Upgrade note:** do not run old and new server versions side by side while holds are pending, and let pending transitions finish before you roll back. An old version that resumes a hold started by the new one can make a second hold.
+
+### Patch Changes
+
+- f33821d: Refund reasons that start with a currency (`#164`, behaviour change): without `refundAmountMinor` or `fullRefund: true`, an `admin`/`system` refund whose `reason` starts with a currency code in any letter case and a number (`"Usd 100"`, `"usd100"`, `"Usd: 1.00 refund"`), or with a common abbreviation or name (`"Rs 100"`, `"kr. 100"`, `"zł 100"`, `"S/ 100"`, `"Euro 100"`), is refused with `422 INVALID_TRANSITION_PAYLOAD`. Before, it refunded the whole charge. Signs, quotes and marks before the amount no longer hide it (`"−1.00"`, `"~100"`, `"US $100"`). Codes that are also words are read as a currency when written in capitals, or when the amount stands alone or has a symbol, cents or at least three digits, so `"Try 2 failed"` and `"All 3 stops missed"` are still accepted.
+
+  Some plain sentences are now refused too, such as `"Rm 204 was not ready"`, `"Euro 2024 trip"`, `"All 120 riders left"` or `"~2 hours late"`. Send `fullRefund: true` with them to refund everything. A very long `reason` no longer slows the check down.
+
+- 70e55d2: A payment provider that refuses the API key (for example a rotated or revoked key) while an interrupted transition is resumed no longer counts as proof that the earlier request did nothing (`#170`). The transition stays pending with `503 PAYMENT_INDETERMINATE` and is finished with the same idempotency keys once the key works. Before, the next attempt used a new key and could make a second hold or charge, or pay a refund twice. A first attempt that is refused still answers `502 PAYMENT_CONFIGURATION_ERROR` and is forgotten.
+- f33821d: - **Event feeds no longer go silent after a failed check (`#163`):** when the database or `authorizeSession` fails, an operator or admin feed reports the original error to `onError` and ends, so the client reconnects and gets what it missed. A feed that has not sent anything yet ends after 2 to 4 seconds. If `authorizeSession` fails twice for one session while it answers for another, that event is skipped and reported, and the feed stays open. Ride streams report such errors too, and no longer send `session.unavailable` because of them.
+  - **Reconnect delay (`#163`):** the delay now keeps growing while feeds end without an event. This part is in `@maetek/kinetik-client`: apps need the updated client. Older clients reconnect without a growing delay, slowed only by the server's 2 to 4 seconds.
+  - **Error statuses (`#165`):** an `HttpError` with a status outside 400-599, thrown by `authorizeSession` or another application hook, answers a plain `500 INTERNAL_ERROR`, and `onError` gets the original. Before, `HttpError(200)` answered with status 200.
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+  - @maetek/kinetik-core@0.13.0
+
 ## 0.12.0
 
 ### Minor Changes
