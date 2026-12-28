@@ -1,5 +1,18 @@
 # @maetek/kinetik-studio-app
 
+## 0.1.16
+
+### Patch Changes
+
+- Updated dependencies [6da7cc8]
+  - @maetek/kinetik-server@0.14.0
+  - @maetek/kinetik-core@0.13.1
+  - @maetek/kinetik-example-rideshare@0.1.15
+  - @maetek/kinetik-client@0.9.5
+  - @maetek/kinetik-react@0.9.4
+  - @maetek/kinetik-ui@0.8.5
+  - @maetek/kinetik-adapter-memory@0.8.6
+
 ## 0.1.15
 
 ### Patch Changes
