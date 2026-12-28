@@ -1,5 +1,11 @@
 # @maetek/kinetik-tokens
 
+## 0.2.2
+
+### Patch Changes
+
+- fe05570: Name Maetek Technologies alongside Kinetik Contributors in the MIT `LICENSE` copyright line. The license terms are unchanged.
+
 ## 0.2.1
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @maetek/kinetik-core
 
+## 0.14.1
+
+### Patch Changes
+
+- fe05570: Name Maetek Technologies alongside Kinetik Contributors in the MIT `LICENSE` copyright line. The license terms are unchanged.
+
 ## 0.14.0
 
 ### Minor Changes

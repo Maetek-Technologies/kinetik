@@ -1,5 +1,18 @@
 # @maetek/kinetik-cli
 
+## 0.9.1
+
+### Patch Changes
+
+- fe05570: Name Maetek Technologies alongside Kinetik Contributors in the MIT `LICENSE` copyright line. The license terms are unchanged.
+- Updated dependencies [fe05570]
+  - @maetek/kinetik-adapter-memory@0.9.1
+  - @maetek/kinetik-client@0.9.7
+  - @maetek/kinetik-core@0.14.1
+  - @maetek/kinetik-server@0.15.1
+  - @maetek/kinetik-tokens@0.2.2
+  - @maetek/kinetik-ui@0.8.7
+
 ## 0.9.0
 
 ### Minor Changes
