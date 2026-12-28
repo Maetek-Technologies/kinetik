@@ -112,6 +112,12 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
+/**
+ * A connection that lasted this long worked, even if nothing happened on it. Longer than a server
+ * holds a feed open that it could not start (up to 4 s after the failure).
+ */
+const HEALTHY_CONNECTION_MS = 10_000;
+
 export function subscribeToSessionStream(params: SubscribeStreamParams): SessionSubscription {
   const { url, fetchImpl, buildHeaders, options } = params;
   const initialRetryDelayMs = options.initialRetryDelayMs ?? 250;
@@ -166,6 +172,7 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
       let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
       let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
       let idleTimedOut = false;
+      let openedAt: number | null = null;
 
       const clearWatchdog = () => {
         if (watchdogTimer !== null) {
@@ -246,7 +253,7 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
           });
         }
 
-        retryAttempt = 0;
+        openedAt = Date.now();
         emitState('open');
 
         const reader = response.body.getReader();
@@ -267,6 +274,12 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
             const chunk = decoder.decode(result.value, { stream: true });
             const parsed = parseSseChunk(buffer, chunk);
             buffer = parsed.remainder;
+
+            // A server that cannot build the stream answers 200 and then ends it, so a 200 alone does
+            // not reset the growing delay: a frame does, or a connection that lasted.
+            if (parsed.frames.length > 0) {
+              retryAttempt = 0;
+            }
 
             for (const frame of parsed.frames) {
               if (frame.id) {
@@ -313,6 +326,9 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
         break;
       }
 
+      if (openedAt !== null && !idleTimedOut && Date.now() - openedAt >= HEALTHY_CONNECTION_MS) {
+        retryAttempt = 0;
+      }
       totalReconnects += 1;
       retryAttempt += 1;
       if (maxRetries !== undefined && totalReconnects > maxRetries) {
@@ -321,7 +337,8 @@ export function subscribeToSessionStream(params: SubscribeStreamParams): Session
 
       emitState('reconnecting');
       const delay = Math.min(maxRetryDelayMs, initialRetryDelayMs * 2 ** (retryAttempt - 1));
-      await sleep(delay, controller.signal);
+      // Up to a quarter shorter at random, so that clients cut off together do not return together.
+      await sleep(delay * (1 - Math.random() / 4), controller.signal);
     }
 
     options.signal?.removeEventListener('abort', onExternalAbort);

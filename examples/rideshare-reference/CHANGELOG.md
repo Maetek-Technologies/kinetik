@@ -1,5 +1,32 @@
 # @maetek/kinetik-example-rideshare
 
+## 0.1.15
+
+### Patch Changes
+
+- Updated dependencies [6da7cc8]
+  - @maetek/kinetik-payment-stripe@0.6.0
+  - @maetek/kinetik-server@0.14.0
+  - @maetek/kinetik-core@0.13.1
+  - @maetek/kinetik-adapter-postgres@0.9.5
+  - @maetek/kinetik-client@0.9.5
+  - @maetek/kinetik-adapter-memory@0.8.6
+
+## 0.1.14
+
+### Patch Changes
+
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [70e55d2]
+- Updated dependencies [f33821d]
+  - @maetek/kinetik-core@0.13.0
+  - @maetek/kinetik-payment-stripe@0.5.0
+  - @maetek/kinetik-server@0.13.0
+  - @maetek/kinetik-client@0.9.4
+  - @maetek/kinetik-adapter-memory@0.8.5
+  - @maetek/kinetik-adapter-postgres@0.9.4
+
 ## 0.1.13
 
 ### Patch Changes

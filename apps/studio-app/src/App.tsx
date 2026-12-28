@@ -10,6 +10,8 @@ import {
   type RuleSet,
   validateProduct,
   validateRuleSet,
+  validateStoredRuleSet,
+  validateStoredWorkflow,
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { DEMO_TOKENS } from '@maetek/kinetik-example-rideshare';
@@ -101,8 +103,8 @@ function parseOptionalBaseWorkspace(raw: unknown): StudioBaseSnapshot | null {
     }
     return cloneBaseSnapshot({
       products: candidate.products.map((item) => validateProduct(item)),
-      ruleSet: validateRuleSet(candidate.ruleSet),
-      workflow: validateWorkflow(candidate.workflow),
+      ruleSet: validateStoredRuleSet(candidate.ruleSet),
+      workflow: validateStoredWorkflow(candidate.workflow),
     });
   } catch {
     return null;
@@ -146,10 +148,29 @@ function defaultWorkspace(): StudioWorkspace {
   };
 }
 
+/**
+ * Reads a definition from the saved draft. A draft that took over a stored version may fail a
+ * publish-time rule. It is kept as written, not parsed (which could turn a malformed condition
+ * into "always"), so the server still refuses to publish it until it is fixed.
+ */
+function restoreDraft<T>(
+  raw: unknown,
+  validate: (raw: unknown) => T,
+  check: (raw: unknown) => T,
+): T {
+  try {
+    return validate(raw);
+  } catch {
+    check(raw);
+    return raw as T;
+  }
+}
+
 function validateWorkspaceBundle(
   raw: unknown,
   templateId: StudioTemplateId | null = null,
   baseWorkspace: StudioBaseSnapshot | null = null,
+  isSavedDraft = false,
 ): StudioWorkspace {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error(
@@ -187,8 +208,12 @@ function validateWorkspaceBundle(
   return {
     products,
     activeProductIndex,
-    ruleSet: validateRuleSet(bundle.ruleSet),
-    workflow: validateWorkflow(bundle.workflow),
+    ruleSet: isSavedDraft
+      ? restoreDraft(bundle.ruleSet, validateRuleSet, validateStoredRuleSet)
+      : validateRuleSet(bundle.ruleSet),
+    workflow: isSavedDraft
+      ? restoreDraft(bundle.workflow, validateWorkflow, validateStoredWorkflow)
+      : validateWorkflow(bundle.workflow),
     templateId,
     baseWorkspace,
   };
@@ -270,6 +295,7 @@ function loadInitialWorkspace(): StudioWorkspace {
           parsed,
           tplId,
           parseOptionalBaseWorkspace(parsed.baseWorkspace),
+          true,
         );
       }
     }

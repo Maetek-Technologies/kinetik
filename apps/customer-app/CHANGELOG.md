@@ -1,5 +1,29 @@
 # @maetek/kinetik-customer-app
 
+## 0.1.16
+
+### Patch Changes
+
+- Updated dependencies [6da7cc8]
+  - @maetek/kinetik-core@0.13.1
+  - @maetek/kinetik-client@0.9.5
+  - @maetek/kinetik-react@0.9.4
+  - @maetek/kinetik-ui@0.8.5
+
+## 0.1.15
+
+### Patch Changes
+
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+  - @maetek/kinetik-core@0.13.0
+  - @maetek/kinetik-react@0.9.3
+  - @maetek/kinetik-client@0.9.4
+  - @maetek/kinetik-ui@0.8.4
+
 ## 0.1.14
 
 ### Patch Changes

@@ -50,8 +50,13 @@ export interface MappedHttpError {
   body: ApiErrorEnvelope;
 }
 
+/** Application code can construct an `HttpError` with any number; only these say "error". */
+function isErrorStatus(status: number): boolean {
+  return Number.isInteger(status) && status >= 400 && status <= 599;
+}
+
 export function mapErrorToHttp(err: unknown): MappedHttpError {
-  if (err instanceof HttpError) {
+  if (err instanceof HttpError && isErrorStatus(err.status)) {
     return {
       status: err.status,
       body: {
@@ -150,7 +155,7 @@ export function mapErrorToHttp(err: unknown): MappedHttpError {
       status = 500;
     } else if (err.code === 'PAYMENT_CONFIGURATION_ERROR') {
       status = 502;
-    } else if (err.code === 'PAYMENT_INDETERMINATE') {
+    } else if (err.code === 'PAYMENT_INDETERMINATE' || err.code === 'PAYMENT_RATE_LIMITED') {
       status = 503;
     } else if (err.code === 'UNTRUSTED_PRICING_INPUT' || err.code === 'CUSTOMER_SUSPENDED') {
       status = 403;

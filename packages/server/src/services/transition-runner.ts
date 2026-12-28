@@ -203,6 +203,52 @@ function isDefinitiveFailure(error: unknown): boolean {
 }
 
 /**
+ * What a payment error says about the running effect, in three cases:
+ * - Its earlier run may have paid. A provider that refuses our credentials or is too busy did not
+ *   look at this request, so it says nothing about that run: the outcome is still unknown. A 400 is
+ *   an answer to the request itself and stays definitive.
+ * - Nothing has happened outside the session (`isUntouched`), and the provider was too busy to
+ *   process the payment. That is certain, so the session need not wait for the same event.
+ * - Otherwise the error stands, without `notProcessed`, which is only about the last request.
+ */
+function judgeFailure(error: unknown, run: { mayHaveRun: boolean; isUntouched: boolean }): unknown {
+  if (!(error instanceof KinetikError)) {
+    return error;
+  }
+  const isUnprocessed =
+    error.code === 'PAYMENT_INDETERMINATE' && error.details?.notProcessed === true;
+  const isRefusedAccess =
+    error.code === 'PAYMENT_CONFIGURATION_ERROR' && error.details?.statusCode !== 400;
+  if (isUnprocessed && !run.mayHaveRun && run.isUntouched) {
+    return replaceError(
+      error,
+      'PAYMENT_RATE_LIMITED',
+      'The payment provider is busy and nothing was changed; please try again',
+    );
+  }
+  if (isUnprocessed || (isRefusedAccess && run.mayHaveRun)) {
+    return replaceError(
+      error,
+      'PAYMENT_INDETERMINATE',
+      'Payment provider request could not be confirmed; please retry',
+    );
+  }
+  return error;
+}
+
+function replaceError(error: KinetikError, code: string, message: string): KinetikError {
+  const replacement = new KinetikError(code, message);
+  // Not enumerable, like the causes set by payment adapters: only onError may see it.
+  Object.defineProperty(replacement, 'cause', {
+    value: (error as Error & { cause?: unknown }).cause ?? error,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return replacement;
+}
+
+/**
  * Applies a transition so that its side effects happen at most once:
  * 1. claim the session with a compare-and-swap write that journals the transition;
  * 2. run the effects, using idempotency keys derived from the journal;
@@ -334,7 +380,7 @@ export class TransitionRunner {
         ),
       },
     };
-    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending));
+    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending), true);
   }
 
   /**
@@ -406,9 +452,17 @@ export class TransitionRunner {
     return claimed;
   }
 
-  private async run(tenantId: string, claimed: CheckoutSession): Promise<TransitionRunResult> {
+  private async run(
+    tenantId: string,
+    claimed: CheckoutSession,
+    isResume = false,
+  ): Promise<TransitionRunResult> {
     let current = claimed;
     let pending = claimed.pendingTransition as PendingTransition;
+    // Journals of earlier versions can be behind: the first external effect of a resume may have run
+    // before, even if others come first.
+    let mayHaveRun = isResume;
+    let journaledIndex = pending.nextEffectIndex;
     const pendingEvents: KinetikStreamEvent[] = [];
     let committed: CheckoutSession;
 
@@ -416,12 +470,25 @@ export class TransitionRunner {
       while (pending.nextEffectIndex < pending.effects.length) {
         const index = pending.nextEffectIndex;
         const effect = pending.effects[index] as WorkflowEffect;
+        if (EXTERNAL_EFFECTS.has(effect.type) && index !== journaledIndex) {
+          // A resume must start here. If it repeated the effects before this one and they failed, the
+          // transition would be forgotten although this one may have run.
+          const next = {
+            ...current,
+            revision: (current.revision ?? 0) + 1,
+            pendingTransition: pending,
+          };
+          await this.write(tenantId, next, current.revision ?? 0);
+          current = next;
+          journaledIndex = index;
+        }
         const execute = () =>
           executeEffects({
             tenantId,
             session: applyOutcome(current, pending.outcome),
             effects: [effect],
             firstEffectIndex: index,
+            mayHaveRun,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
             awaitedPayment: pending.awaitingPayment,
             payload: pending.payload,
@@ -492,6 +559,9 @@ export class TransitionRunner {
           effectsExecuted: [...pending.effectsExecuted, ...result.effectsExecuted],
         };
         pendingEvents.push(...result.pendingEvents);
+        if (EXTERNAL_EFFECTS.has(effect.type)) {
+          mayHaveRun = false;
+        }
 
         // The commit below records the last effect.
         if (EXTERNAL_EFFECTS.has(effect.type) && index + 1 < pending.effects.length) {
@@ -503,6 +573,7 @@ export class TransitionRunner {
           };
           await this.write(tenantId, next, current.revision ?? 0);
           current = next;
+          journaledIndex = pending.nextEffectIndex;
         }
       }
 
@@ -514,7 +585,13 @@ export class TransitionRunner {
       if (pending.outcome.latestTelemetry === null) {
         await this.config.storage.clearSessionTelemetry?.(tenantId, current.id).catch(() => {});
       }
-    } catch (error) {
+    } catch (caught) {
+      const error = judgeFailure(caught, {
+        mayHaveRun,
+        // A custom effect can pay several times without telling us.
+        isUntouched:
+          this.canRollBack(pending) && pending.effects[pending.nextEffectIndex]?.type !== 'CUSTOM',
+      });
       if (error instanceof CustomerActionRequiredError) {
         const existingAwaiting =
           pending.awaitingPayment?.paymentIntentId === error.paymentIntentId

@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { ConditionGroupSchema } from '../pricing/schema';
+import {
+  type ConditionGroup,
+  ConditionGroupSchema,
+  StoredConditionGroupSchema,
+  findConditionIssues,
+} from '../pricing/schema';
 import { JsonSchemaObjectSchema, validateAgainstJsonSchema } from '../primitives/json-schema';
 import { CurrencyCodeSchema } from '../primitives/money';
 
@@ -40,6 +45,7 @@ const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodObject
       .object({
         holdBufferPercent: z.number().finite().min(0).max(500).optional(),
         autoProvisionCustomer: z.boolean().optional(),
+        savePaymentMethod: z.boolean().optional(),
       })
       .strict(),
     CAPTURE_PAYMENT: z
@@ -215,16 +221,19 @@ export const UiStepSchema = z.object({
 
 export type UiStep = z.infer<typeof UiStepSchema>;
 
-export const WorkflowTransitionSchema = z.object({
-  event: z.string().min(1),
-  label: z.string().min(1).optional(),
-  target: z.string().min(1),
-  allowedActors: z.array(WorkflowActorRoleSchema).min(1),
-  guard: ConditionGroupSchema.optional(),
-  payloadSchema: JsonSchemaObjectSchema.optional(),
-  effects: z.array(WorkflowEffectSchema).optional(),
-  description: z.string().optional(),
-});
+const buildWorkflowTransitionSchema = (guard: z.ZodType<ConditionGroup>) =>
+  z.object({
+    event: z.string().min(1),
+    label: z.string().min(1).optional(),
+    target: z.string().min(1),
+    allowedActors: z.array(WorkflowActorRoleSchema).min(1),
+    guard: guard.optional(),
+    payloadSchema: JsonSchemaObjectSchema.optional(),
+    effects: z.array(WorkflowEffectSchema).optional(),
+    description: z.string().optional(),
+  });
+
+export const WorkflowTransitionSchema = buildWorkflowTransitionSchema(ConditionGroupSchema);
 
 export type WorkflowTransition = z.infer<typeof WorkflowTransitionSchema>;
 
@@ -236,16 +245,19 @@ export const WorkflowStateTimeoutSchema = z.object({
 
 export type WorkflowStateTimeout = z.infer<typeof WorkflowStateTimeoutSchema>;
 
-export const WorkflowStateNodeSchema = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
-  terminal: z.boolean().default(false),
-  uiStepSchema: UiStepSchema,
-  onEnterEffects: z.array(WorkflowEffectSchema).optional(),
-  onExitEffects: z.array(WorkflowEffectSchema).optional(),
-  transitions: z.array(WorkflowTransitionSchema).default([]),
-  timeout: WorkflowStateTimeoutSchema.optional(),
-});
+const buildWorkflowStateNodeSchema = (transition: typeof WorkflowTransitionSchema) =>
+  z.object({
+    id: z.string().min(1),
+    label: z.string().min(1),
+    terminal: z.boolean().default(false),
+    uiStepSchema: UiStepSchema,
+    onEnterEffects: z.array(WorkflowEffectSchema).optional(),
+    onExitEffects: z.array(WorkflowEffectSchema).optional(),
+    transitions: z.array(transition).default([]),
+    timeout: WorkflowStateTimeoutSchema.optional(),
+  });
+
+export const WorkflowStateNodeSchema = buildWorkflowStateNodeSchema(WorkflowTransitionSchema);
 
 export type WorkflowStateNode = z.infer<typeof WorkflowStateNodeSchema>;
 
@@ -325,15 +337,55 @@ function isReference(text: string): boolean {
   return REFERENCE_REGEX.test(text) && !text.split(/[-_:/#]/).some(isCurrencyCode);
 }
 
-/** `reason` that starts with a number: "100", "1 dollar", "$1.00", "US$5", "(1.00)", "-1,00 €". */
-const LEADING_AMOUNT_REGEX = /^[(["'“‘]*\s*[+-]?\s*(?:[A-Za-z]{0,3}\p{Sc}\s*)?[+-]?[.,]?\p{N}/u;
+/** `reason` that starts with a number: "1 dollar", "$1.00", "US$5", "(1.00)", "~5", not "#4821". */
+const LEADING_AMOUNT_REGEX = /^[^\p{L}\p{N}#]*(?:[A-Za-z]{1,3}\p{Sc}[^\p{L}\p{N}#]*)?\p{N}/u;
 
 /** `reason` that is only an amount after a currency code: "USD 100", "usd 100", "EUR 1.00 €". */
 const CODE_BEFORE_AMOUNT_REGEX =
   /^(?:[A-Z]{3}(?:\s+[+-]?)?|[a-z]{3}\s+[+-]?)(?:\p{Sc}\s*)?[.,]?\p{N}[\p{N}\s.,'_]*(?:\p{Sc}|[A-Z]{3})?$/u;
 
-/** `reason` that starts with a real currency code in capitals and a number: "USD-1.00 refund". */
-const LEADING_CODE_REGEX = /^([A-Z]{3})\P{L}*?\p{N}/u;
+/** The word before the first number, when no other word is between them: "Usd: 1.00 refund". */
+const LEADING_CURRENCY_REGEX =
+  /^[^\p{L}\p{N}]*(?:[Uu][Ss]\s+(?=\p{L}))?([Ss]\/|\p{L}{1,7})(?=\P{L}*?\p{N})/u;
+
+/** Common ways to write a currency without its ISO code; the list cannot be complete. */
+const CURRENCY_ABBREVIATIONS: ReadonlySet<string> = new Set(
+  (
+    'rs kr zł zl fr sfr ft kč kc lei leu rm rp s/ rmb ntd tl tk dh dhs ksh лв руб грн ' +
+    'euro euros dollar dollars bucks cent cents pound pounds quid rupee rupees yen peso pesos ' +
+    'franc francs krona kronor krone kroner dirham dirhams baht rand lira zloty złoty'
+  ).split(' '),
+);
+
+/** Currency codes and abbreviations that also start sentences: "Try 2 failed", "All 3 stops". */
+const AMBIGUOUS_CURRENCIES: ReadonlySet<string> = new Set(
+  'all bam bob bs cop cup gel mad mop pen r ron sos stn top try us'.split(' '),
+);
+
+/** After an ambiguous currency: only the amount, or one with a symbol, cents or three digits. */
+const CLEAR_AMOUNT_REGEX = /^\P{L}*$|^\P{L}*?(?:\p{Sc}|\p{N}[.,]?\p{N}{2})/u;
+
+/** "R50 back" is an amount in rand, "R2 was late" is not. */
+const RAND_AMOUNT_REGEX = /^\P{L}*?\p{N}{2}/u;
+
+/** True for a text that starts with a currency and a number, in any letter case. */
+function startsWithCurrency(text: string): boolean {
+  // NFKC turns full-width letters into plain ones and joins "c" and its accent in "Kč". Only the
+  // start is normalized, because a long run of accents takes quadratic time.
+  const normalized = text.slice(0, 32).normalize('NFKC') + text.slice(32);
+  const match = LEADING_CURRENCY_REGEX.exec(normalized);
+  const currency = match?.[1];
+  if (!match || !currency) {
+    return false;
+  }
+  const name = currency.toLowerCase();
+  // In capitals a real code is taken as one, even if it is also a word.
+  if (AMBIGUOUS_CURRENCIES.has(name) && !/^[A-Z]{3}$/.test(currency)) {
+    const rest = normalized.slice(match[0].length);
+    return CLEAR_AMOUNT_REGEX.test(rest) || (name === 'r' && RAND_AMOUNT_REGEX.test(rest));
+  }
+  return CURRENCY_ABBREVIATIONS.has(name) || isCurrencyCode(currency);
+}
 
 const LEADING_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(?!\d)/;
 
@@ -356,7 +408,7 @@ function mayBeAmount(key: string, value: unknown): boolean {
       !LEADING_DATE_REGEX.test(text) &&
       (LEADING_AMOUNT_REGEX.test(text) ||
         CODE_BEFORE_AMOUNT_REGEX.test(text) ||
-        isCurrencyCode(LEADING_CODE_REGEX.exec(text)?.[1] ?? ''))
+        startsWithCurrency(text))
     );
   }
   return !isReference(text);
@@ -455,8 +507,27 @@ function collectRefundPayloadIssues(
   }
 }
 
+/** Publish-time rule: a guard must not contain anything that would be dropped or misread. */
+function collectGuardIssues(
+  stateKey: string,
+  transitionIndex: number,
+  transition: WorkflowTransition,
+  issues: WorkflowGraphIssue[],
+): void {
+  if (transition.guard === undefined) {
+    return;
+  }
+  for (const issue of findConditionIssues(transition.guard)) {
+    issues.push({
+      path: ['states', stateKey, 'transitions', transitionIndex, 'guard', ...issue.path].join('.'),
+      code: issue.code,
+      message: `Guard of "${transition.event}": ${issue.message}`,
+    });
+  }
+}
+
 /**
- * Issues from the publish-time rules only (currently `REFUND_PAYLOAD_AMOUNT_KEY`). Stored
+ * Issues from the publish-time rules only (`REFUND_PAYLOAD_AMOUNT_KEY`, `MALFORMED_CONDITION`). Stored
  * workflow versions are not rejected for these, so use this to report versions that were stored
  * before a rule existed.
  */
@@ -470,6 +541,7 @@ export function auditWorkflowPublishRules(workflow: {
       const transition = transitions[i];
       if (transition) {
         collectRefundPayloadIssues(workflow, key, i, transition, issues);
+        collectGuardIssues(key, i, transition, issues);
       }
     }
   }
@@ -606,9 +678,9 @@ export function transitionHasRefundPayment(
 }
 
 /**
- * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rule 11 is
- * a publish-time rule: it runs by default, and is skipped with `{ rules: 'structural' }`, which is
- * how an already stored workflow version is re-checked so that a rule added later cannot stop the
+ * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rules 11
+ * and 12 are publish-time rules: they run by default, and are skipped with
+ * `{ rules: 'structural' }`, which is how an already stored workflow version is re-checked so that a rule added later cannot stop the
  * sessions that use it (see `auditWorkflowPublishRules`).
  *
  * 1. initialState exists in states
@@ -624,6 +696,7 @@ export function transitionHasRefundPayment(
  * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) declare
  *     refundAmountMinor, or only string/boolean payload properties (and none of
  *     AMBIGUOUS_REFUND_PAYLOAD_KEYS)
+ * 12. transition guards are well-formed condition trees (see `findConditionIssues`)
  */
 export function validateWorkflowGraph(
   workflow: {
@@ -759,6 +832,7 @@ export function validateWorkflowGraph(
       );
       if (includePublishRules) {
         collectRefundPayloadIssues(workflow, key, i, transition, issues);
+        collectGuardIssues(key, i, transition, issues);
       }
       if (!Object.hasOwn(workflow.states, transition.target)) {
         issues.push({
@@ -858,18 +932,25 @@ export function validateWorkflowGraph(
   return issues;
 }
 
-const CheckoutWorkflowObjectSchema = z.object({
-  id: z.string().min(1),
-  tenantId: z.string().min(1),
-  name: z.string().min(1),
-  version: z.number().int().positive().default(1),
-  initialState: z.string().min(1),
-  initialContextSchema: JsonSchemaObjectSchema.optional(),
-  states: z.record(z.string(), WorkflowStateNodeSchema),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-  createdAt: z.string().min(1).optional(),
-  createdBy: z.string().min(1).optional(),
-});
+const buildCheckoutWorkflowObjectSchema = (node: typeof WorkflowStateNodeSchema) =>
+  z.object({
+    id: z.string().min(1),
+    tenantId: z.string().min(1),
+    name: z.string().min(1),
+    version: z.number().int().positive().default(1),
+    initialState: z.string().min(1),
+    initialContextSchema: JsonSchemaObjectSchema.optional(),
+    states: z.record(z.string(), node),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    createdAt: z.string().min(1).optional(),
+    createdBy: z.string().min(1).optional(),
+  });
+
+const CheckoutWorkflowObjectSchema = buildCheckoutWorkflowObjectSchema(WorkflowStateNodeSchema);
+
+const StoredCheckoutWorkflowObjectSchema = buildCheckoutWorkflowObjectSchema(
+  buildWorkflowStateNodeSchema(buildWorkflowTransitionSchema(StoredConditionGroupSchema)),
+);
 
 function refineWorkflowGraph(rules: 'publish' | 'structural') {
   return (workflow: z.infer<typeof CheckoutWorkflowObjectSchema>, ctx: z.RefinementCtx): void => {
@@ -889,10 +970,11 @@ export const CheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
 );
 
 /**
- * Same shape as `CheckoutWorkflowSchema`, checked with the structural rules only. For workflow
- * versions read back from storage: they were accepted when published and stay usable.
+ * Same shape as `CheckoutWorkflowSchema`, checked with the structural rules only; a malformed guard
+ * is read as before instead of being rejected. For workflow versions read back from storage: they
+ * were accepted when published and stay usable.
  */
-export const StoredCheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
+export const StoredCheckoutWorkflowSchema = StoredCheckoutWorkflowObjectSchema.superRefine(
   refineWorkflowGraph('structural'),
 );
 

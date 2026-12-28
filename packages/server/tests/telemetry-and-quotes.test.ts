@@ -748,8 +748,8 @@ describe('Telemetry snapshots & quote retrieval', () => {
 
     const finalSession = await storage.getSessionById(TENANT, sessionId);
     expect(finalSession?.currentState).toBe('Completed');
-    // SLOW_CHECKPOINT (lease + commit = +2) + COMPLETE_RIDE (lease + commit = +2) = +4; 0 bumps from telemetry
-    expect(finalSession?.revision).toBe(baselineRevision + 4);
+    // SLOW_CHECKPOINT (lease + commit = +2) + COMPLETE_RIDE (lease + payment customer + commit = +3) = +5; 0 bumps from telemetry
+    expect(finalSession?.revision).toBe(baselineRevision + 5);
     expect(finalSession?.latestTelemetry?.data.speedKmh).toBe(20);
   });
 

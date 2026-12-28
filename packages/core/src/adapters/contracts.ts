@@ -412,6 +412,11 @@ export interface CreatePaymentHoldInput {
   currency: CurrencyCode;
   paymentMethodId: string;
   paymentCustomerId?: string;
+  /**
+   * Save the payment method to paymentCustomerId, so that a later charge (such as a shortfall) can
+   * use it without the customer. Has no effect without paymentCustomerId.
+   */
+  savePaymentMethod?: boolean;
   idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
@@ -464,6 +469,9 @@ export interface PaymentCustomerRecord {
  * Implementations must be idempotent per idempotencyKey, and must throw:
  * - KinetikError('PAYMENT_INDETERMINATE') when the outcome is unknown (timeouts, provider 5xx).
  *   The server retries these with the same key. Errors that are not a KinetikError count as this.
+ *   Add the detail `notProcessed: true` when this call certainly did nothing, e.g. because the
+ *   provider was too busy. The server then forgets the transition if nothing else can have
+ *   happened.
  * - any other KinetikError only when the operation certainly did not take effect.
  *
  * createHold and capture may return status "requires_action". The server then waits for the customer
