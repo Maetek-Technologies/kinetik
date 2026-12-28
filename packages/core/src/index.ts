@@ -88,14 +88,19 @@ export {
 export {
   type CartContext,
   CartContextSchema,
+  auditRuleSetPublishRules,
   type CommerceRule,
   CommerceRuleSchema,
   type ConditionGroup,
   ConditionGroupSchema,
+  type ConditionIssue,
   type ConditionOperator,
   ConditionOperatorSchema,
   type EnvironmentContext,
   EnvironmentContextSchema,
+  findConditionIssues,
+  isUnconditional,
+  MALFORMED_CONDITION_CODE,
   type PricingAction,
   PricingActionSchema,
   type PricingPhase,
@@ -103,7 +108,10 @@ export {
   type RuleCondition,
   RuleConditionSchema,
   type RuleSet,
+  type RuleSetIssue,
   RuleSetSchema,
+  StoredConditionGroupSchema,
+  StoredRuleSetSchema,
 } from './pricing/schema';
 export {
   type ConditionEvalDetail,
@@ -120,6 +128,7 @@ export {
   type RuleTraceEntry,
   safeValidateRuleSet,
   validateRuleSet,
+  validateStoredRuleSet,
 } from './pricing/engine';
 export {
   type BuildPricingAuditInput,
@@ -292,10 +301,16 @@ export {
   type InventoryReservation,
   type ReservationStatus,
   type StockLevel,
-  formatSlotSku,
   isReservationActive,
   planReservation,
 } from './inventory/reservations';
+export {
+  DATED_SLOT_SKU_PATTERN,
+  canonicalStockSku,
+  datedSlotSkuPrefix,
+  formatSlotSku,
+  planStockMerge,
+} from './inventory/slot-sku';
 export type {
   ExpiringHoldItem,
   ReconciledTransitionItem,

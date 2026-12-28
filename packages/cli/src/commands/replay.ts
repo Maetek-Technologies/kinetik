@@ -8,6 +8,7 @@ import {
   replaySessionPricing,
   validateProduct,
   validateRuleSet,
+  validateStoredRuleSet,
 } from '@maetek/kinetik-core';
 import { z } from 'zod';
 
@@ -59,7 +60,8 @@ export function runReplayInProcess(input: unknown): ReplayCommandResult {
   try {
     const parsed = ReplayInputSchema.parse(input);
     const product = validateProduct(parsed.product);
-    const pinnedRuleSet = validateRuleSet(parsed.pinnedRuleSet);
+    // The version the customer was quoted under, as stored.
+    const pinnedRuleSet = validateStoredRuleSet(parsed.pinnedRuleSet);
     const candidateRuleSet =
       parsed.candidateRuleSet !== undefined ? validateRuleSet(parsed.candidateRuleSet) : undefined;
 

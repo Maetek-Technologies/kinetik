@@ -1,0 +1,92 @@
+{
+  "id": "rs_retail",
+  "tenantId": "tnt_demo",
+  "name": "Retail pricing",
+  "version": 1,
+  "currency": "USD",
+  "roundingMode": "half_even",
+  "rules": [
+    {
+      "id": "base",
+      "name": "Items",
+      "phase": "base_rate",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_per_unit",
+          "code": "ITEMS",
+          "label": "Aero Run ($120.00 each)",
+          "fact": "quantity",
+          "rateMinor": 12000
+        }
+      ]
+    },
+    {
+      "id": "mod_multibuy",
+      "name": "3 or more",
+      "phase": "modifiers",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "quantity",
+            "operator": "gte",
+            "value": 3
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "multiply_subtotal",
+          "code": "MULTIBUY",
+          "label": "Multi-buy (10% off)",
+          "factor": 0.9
+        }
+      ]
+    },
+    {
+      "id": "fee_shipping",
+      "name": "Shipping",
+      "phase": "fees_and_taxes",
+      "priority": 10,
+      "enabled": true,
+      "conditions": {
+        "all": [
+          {
+            "fact": "quantity",
+            "operator": "lt",
+            "value": 2
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "add_fixed",
+          "code": "SHIPPING",
+          "label": "Shipping",
+          "amountMinor": 799
+        }
+      ]
+    },
+    {
+      "id": "tax",
+      "name": "Sales tax",
+      "phase": "fees_and_taxes",
+      "priority": 100,
+      "enabled": true,
+      "conditions": {},
+      "actions": [
+        {
+          "type": "add_percentage",
+          "code": "TAX",
+          "label": "Sales tax",
+          "rate": 0.08,
+          "basis": "subtotal"
+        }
+      ]
+    }
+  ]
+}

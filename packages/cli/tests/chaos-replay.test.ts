@@ -14,6 +14,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import { MCP_TOOLS, handleMcpRequest, runChaosSimulation, runCli } from '../src';
 import { evaluateChaosPaymentInvariant } from '../src/commands/chaos';
+import { runReplayInProcess } from '../src/commands/replay';
 
 const tempDirs: string[] = [];
 
@@ -271,6 +272,16 @@ describe('CLI chaos simulation, invariants, replay, and new MCP tools', () => {
     const parsed = JSON.parse(out.join(''));
     expect(parsed.replay.initialQuote.deterministicMatch).toBe(true);
     expect(parsed.replay.candidateComparison.initialQuote.deltaMinor).toBe(400);
+
+    // A pinned version stored with a malformed condition is still replayed; a candidate is refused.
+    const bare = { fact: 'quantity', operator: 'gte', value: 1 };
+    const malformed = {
+      ...RULESET,
+      rules: RULESET.rules.map((rule) => ({ ...rule, conditions: bare })),
+    };
+    const input = { session, quote, product: PRODUCT, pinnedRuleSet: malformed };
+    expect(runReplayInProcess(input).ok).toBe(true);
+    expect(runReplayInProcess({ ...input, candidateRuleSet: malformed }).ok).toBe(false);
 
     // MCP kinetik_replay_pricing
     const mcpReplay = handleMcpRequest({

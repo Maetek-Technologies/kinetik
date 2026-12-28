@@ -1,0 +1,32 @@
+{
+  "id": "prod_license",
+  "tenantId": "tnt_demo",
+  "slug": "editor-license",
+  "name": "Editor License",
+  "version": 1,
+  "archetype": "digital",
+  "baseCurrency": "USD",
+  "defaultRuleSetId": "rs_license",
+  "defaultWorkflowId": "wf_license",
+  "active": true,
+  "inputSchema": {
+    "type": "object",
+    "required": ["email", "plan"],
+    "additionalProperties": false,
+    "properties": {
+      "email": {
+        "type": "string",
+        "format": "email",
+        "title": "Email"
+      },
+      "plan": {
+        "type": "string",
+        "enum": ["personal", "team"],
+        "title": "Plan"
+      }
+    }
+  },
+  "fulfillmentConfig": {
+    "deliveryMethod": "license_key"
+  }
+}

@@ -1,0 +1,430 @@
+{
+  "id": "wf_delivery",
+  "tenantId": "tnt_demo",
+  "name": "Courier delivery",
+  "version": 1,
+  "initialState": "Quote",
+  "states": {
+    "Quote": {
+      "id": "Quote",
+      "label": "Quote",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "payment_authorization",
+        "title": "Confirm your delivery"
+      },
+      "transitions": [
+        {
+          "event": "AUTHORIZE_PAYMENT",
+          "label": "Confirm and pay",
+          "target": "FindingCourier",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["paymentMethodId"],
+            "properties": {
+              "paymentMethodId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "CREATE_PAYMENT_HOLD"
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"]
+        }
+      ]
+    },
+    "FindingCourier": {
+      "id": "FindingCourier",
+      "label": "Finding a courier",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "awaiting_assignment",
+        "title": "Finding a courier"
+      },
+      "onEnterEffects": [
+        {
+          "type": "EMIT_DISPATCH_EVENT"
+        }
+      ],
+      "timeout": {
+        "afterSeconds": 1800,
+        "event": "DISPATCH_TIMEOUT"
+      },
+      "transitions": [
+        {
+          "event": "CLAIM",
+          "label": "Accept delivery",
+          "target": "CourierAssigned",
+          "allowedActors": ["operator", "admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "operatorId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "ASSIGN_OPERATOR"
+            }
+          ]
+        },
+        {
+          "event": "DISPATCH_TIMEOUT",
+          "target": "Cancelled",
+          "allowedActors": ["system"],
+          "effects": [
+            {
+              "type": "RELEASE_PAYMENT_HOLD",
+              "params": {
+                "reason": "no_courier_available"
+              }
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "RELEASE_PAYMENT_HOLD"
+            }
+          ]
+        }
+      ]
+    },
+    "CourierAssigned": {
+      "id": "CourierAssigned",
+      "label": "Courier on the way",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Your courier is on the way to collect"
+      },
+      "transitions": [
+        {
+          "event": "PICK_UP",
+          "label": "Parcel collected",
+          "target": "InTransit",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          }
+        },
+        {
+          "event": "GIVE_UP",
+          "label": "Give up delivery",
+          "target": "FindingCourier",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "effects": [
+            {
+              "type": "UNASSIGN_OPERATOR"
+            }
+          ]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel",
+          "target": "Cancelled",
+          "allowedActors": ["customer", "admin", "system"],
+          "effects": [
+            {
+              "type": "APPLY_CANCELLATION_POLICY"
+            }
+          ]
+        }
+      ]
+    },
+    "InTransit": {
+      "id": "InTransit",
+      "label": "In transit",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Your parcel is on its way"
+      },
+      "transitions": [
+        {
+          "event": "DELIVER",
+          "label": "Delivered",
+          "target": "Delivered",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "payloadSchema": {
+            "type": "object",
+            "required": ["proofUrl"],
+            "properties": {
+              "proofUrl": {
+                "type": "string",
+                "format": "uri"
+              },
+              "recipientName": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "CAPTURE_PAYMENT"
+            },
+            {
+              "type": "COLLECT_PAYMENT_SHORTFALL",
+              "params": {
+                "onFailure": "record_shortfall"
+              }
+            }
+          ]
+        },
+        {
+          "event": "DELIVERY_FAILED",
+          "label": "Could not deliver",
+          "target": "Returning",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "payloadSchema": {
+            "type": "object",
+            "required": ["failureReason"],
+            "properties": {
+              "failureReason": {
+                "type": "string",
+                "enum": ["nobody_home", "refused", "wrong_address"]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Returning": {
+      "id": "Returning",
+      "label": "Returning to sender",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "live_fulfillment",
+        "title": "Your parcel is coming back"
+      },
+      "transitions": [
+        {
+          "event": "RETURN_TO_SENDER",
+          "label": "Returned to sender",
+          "target": "ReturnedToSender",
+          "allowedActors": ["operator", "admin", "system"],
+          "guard": {
+            "any": [
+              {
+                "fact": "actor.id",
+                "operator": "eq",
+                "valueFromFact": "session.operatorId"
+              },
+              {
+                "fact": "actor.role",
+                "operator": "in",
+                "value": ["admin", "system"]
+              }
+            ]
+          },
+          "effects": [
+            {
+              "type": "CAPTURE_PAYMENT"
+            },
+            {
+              "type": "COLLECT_PAYMENT_SHORTFALL",
+              "params": {
+                "onFailure": "record_shortfall"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "Delivered": {
+      "id": "Delivered",
+      "label": "Delivered",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Delivered"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "ReturnedToSender": {
+      "id": "ReturnedToSender",
+      "label": "Returned to sender",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Returned to sender"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Cancelled": {
+      "id": "Cancelled",
+      "label": "Cancelled",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "Delivery cancelled"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Refunded": {
+      "id": "Refunded",
+      "label": "Refunded",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Delivery refunded"
+      },
+      "transitions": []
+    }
+  }
+}

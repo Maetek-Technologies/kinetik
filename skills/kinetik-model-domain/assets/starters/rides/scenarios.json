@@ -1,0 +1,365 @@
+{
+  "scenarios": [
+    {
+      "id": "short",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 1
+        },
+        "metrics": {
+          "distanceMiles": 0.5,
+          "durationMinutes": 3
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T12:00:00Z",
+        "hourOfDay": 12,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true,
+      "minTotalMinor": 1089,
+      "maxTotalMinor": 1089
+    },
+    {
+      "id": "midday",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 2
+        },
+        "metrics": {
+          "distanceMiles": 4,
+          "durationMinutes": 12
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T12:00:00Z",
+        "hourOfDay": 12,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "peak",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 2
+        },
+        "metrics": {
+          "distanceMiles": 4,
+          "durationMinutes": 12
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T17:30:00Z",
+        "hourOfDay": 17,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "after_peak",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 2
+        },
+        "metrics": {
+          "distanceMiles": 4,
+          "durationMinutes": 12
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T19:00:00Z",
+        "hourOfDay": 19,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "xl",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "xl",
+          "passengerCount": 5
+        },
+        "metrics": {
+          "distanceMiles": 4,
+          "durationMinutes": 12
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T12:00:00Z",
+        "hourOfDay": 12,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "too_many_passengers",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 5
+        },
+        "metrics": {
+          "distanceMiles": 4,
+          "durationMinutes": 12
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T12:00:00Z",
+        "hourOfDay": 12,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": false
+    },
+    {
+      "id": "out_of_area",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 38.5816,
+            "lng": -121.4944
+          },
+          "vehicleTier": "standard",
+          "passengerCount": 1
+        },
+        "metrics": {
+          "distanceMiles": 90,
+          "durationMinutes": 100
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T12:00:00Z",
+        "hourOfDay": 12,
+        "dayOfWeek": 1,
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": false
+    }
+  ],
+  "options": {
+    "monotonicity": [
+      {
+        "lowerScenarioId": "short",
+        "higherScenarioId": "midday",
+        "allowEqual": false
+      },
+      {
+        "lowerScenarioId": "midday",
+        "higherScenarioId": "peak",
+        "allowEqual": false
+      },
+      {
+        "lowerScenarioId": "after_peak",
+        "higherScenarioId": "midday"
+      },
+      {
+        "lowerScenarioId": "midday",
+        "higherScenarioId": "xl",
+        "allowEqual": false
+      }
+    ]
+  }
+}

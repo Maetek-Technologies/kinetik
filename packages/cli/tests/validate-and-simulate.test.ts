@@ -1258,6 +1258,57 @@ describe('validate & simulate commands', () => {
     expect(cliCodes).not.toContain('custom');
   });
 
+  it('reports malformed conditions and guards from kinetik validate and simulate', async () => {
+    const leaf = { fact: 'inputs.quantity', operator: 'gte', value: 2 };
+    const dir = makeTempDir();
+    const cases: [unknown, string][] = [
+      [leaf, ''],
+      [{ all: [{ ...leaf, operator: 'more_than' }] }, '.all.0.operator'],
+    ];
+    for (const [conditions, suffix] of cases) {
+      const badRuleSet = {
+        ...SAMPLE_RULESET,
+        rules: SAMPLE_RULESET.rules.map((rule) => ({ ...rule, conditions })),
+      };
+      const badWorkflow = JSON.parse(JSON.stringify(SAMPLE_WORKFLOW));
+      const [stateKey, node] = Object.entries(badWorkflow.states).find(
+        ([, state]) => ((state as { transitions?: unknown[] }).transitions?.length ?? 0) > 0,
+      ) as [string, { transitions: Record<string, unknown>[] }];
+      (node.transitions[0] as Record<string, unknown>).guard = conditions;
+
+      for (const [kind, document, path_] of [
+        ['ruleset', badRuleSet, `rules.0.conditions${suffix}`],
+        ['workflow', badWorkflow, `states.${stateKey}.transitions.0.guard${suffix}`],
+      ] as const) {
+        const file = path.join(dir, `${kind}.json`);
+        writeFileSync(file, JSON.stringify(document));
+        const out: string[] = [];
+        expect(
+          await runCli(['validate', '--file', file, '--kind', kind, '--json'], {
+            cwd: dir,
+            stdout: (chunk) => out.push(chunk),
+          }),
+        ).toBe(1);
+        expect(JSON.parse(out.join('')).results[0].issues).toEqual([
+          expect.objectContaining({ code: 'MALFORMED_CONDITION', path: path_ }),
+        ]);
+      }
+
+      // The live version may be malformed: comparing a fixed candidate with it still works.
+      const spec = {
+        product: SAMPLE_PRODUCT,
+        ruleSet: badRuleSet,
+        scenarios: [{ id: 'one', cart: { quantity: 1, inputs: { quantity: 1 } } }],
+      };
+      const fixed = {
+        ...SAMPLE_RULESET,
+        rules: SAMPLE_RULESET.rules.map((rule) => ({ ...rule, conditions: { all: [leaf] } })),
+      };
+      expect(runRegressionInProcess(spec, fixed).regression).toBeDefined();
+      expect(runRegressionInProcess(spec, badRuleSet).ok).toBe(false);
+    }
+  });
+
   it('blocks workflow simulation on ineligible quotes while preserving pricing-only ok: true', () => {
     const eligibilityRuleSet = {
       ...SAMPLE_RULESET,

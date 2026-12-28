@@ -1,0 +1,62 @@
+{
+  "scenarios": [
+    {
+      "id": "personal",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "email": "dev@example.com",
+          "plan": "personal"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true,
+      "minTotalMinor": 5292,
+      "maxTotalMinor": 5292
+    },
+    {
+      "id": "team",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "email": "dev@example.com",
+          "plan": "team"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "team_three",
+      "cart": {
+        "quantity": 3,
+        "inputs": {
+          "email": "dev@example.com",
+          "plan": "team"
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T15:00:00Z"
+      },
+      "expectEligible": true
+    }
+  ],
+  "options": {
+    "monotonicity": [
+      {
+        "lowerScenarioId": "personal",
+        "higherScenarioId": "team",
+        "allowEqual": false
+      },
+      {
+        "lowerScenarioId": "team",
+        "higherScenarioId": "team_three",
+        "allowEqual": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,244 @@
+{
+  "id": "wf_class",
+  "tenantId": "tnt_demo",
+  "name": "Slot booking",
+  "version": 1,
+  "initialState": "Review",
+  "states": {
+    "Review": {
+      "id": "Review",
+      "label": "Review",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "payment_authorization",
+        "title": "Confirm your booking"
+      },
+      "timeout": {
+        "afterSeconds": 1800,
+        "event": "EXPIRE"
+      },
+      "transitions": [
+        {
+          "event": "PAY",
+          "label": "Book and pay",
+          "target": "Confirmed",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "required": ["paymentMethodId"],
+            "properties": {
+              "paymentMethodId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "RESERVE_INVENTORY"
+            },
+            {
+              "type": "CAPTURE_PAYMENT"
+            }
+          ]
+        },
+        {
+          "event": "EXPIRE",
+          "target": "Expired",
+          "allowedActors": ["system"]
+        }
+      ]
+    },
+    "Confirmed": {
+      "id": "Confirmed",
+      "label": "Confirmed",
+      "terminal": false,
+      "uiStepSchema": {
+        "stepType": "custom",
+        "title": "You are booked"
+      },
+      "transitions": [
+        {
+          "event": "CHECK_IN",
+          "label": "Check in",
+          "target": "Attended",
+          "allowedActors": ["admin", "system"]
+        },
+        {
+          "event": "MARK_NO_SHOW",
+          "label": "Did not attend",
+          "target": "NoShow",
+          "allowedActors": ["admin", "system"]
+        },
+        {
+          "event": "CANCEL",
+          "label": "Cancel booking",
+          "target": "Cancelled",
+          "allowedActors": ["customer"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "guard": {
+            "all": [
+              {
+                "fact": "session.elapsedInStateSeconds",
+                "operator": "lt",
+                "value": 86400
+              }
+            ]
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            },
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        },
+        {
+          "event": "CANCEL_BY_STAFF",
+          "label": "Cancel and refund",
+          "target": "Cancelled",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            },
+            {
+              "type": "RELEASE_INVENTORY"
+            }
+          ]
+        }
+      ]
+    },
+    "Attended": {
+      "id": "Attended",
+      "label": "Attended",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Thanks for coming"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "NoShow": {
+      "id": "NoShow",
+      "label": "No-show",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "You missed this session"
+      },
+      "transitions": [
+        {
+          "event": "REFUND",
+          "label": "Refund",
+          "target": "Refunded",
+          "allowedActors": ["admin", "system"],
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "refundAmountMinor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "fullRefund": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effects": [
+            {
+              "type": "REFUND_PAYMENT"
+            }
+          ]
+        }
+      ]
+    },
+    "Cancelled": {
+      "id": "Cancelled",
+      "label": "Cancelled",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "Booking cancelled"
+      },
+      "transitions": []
+    },
+    "Expired": {
+      "id": "Expired",
+      "label": "Expired",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "cancelled",
+        "title": "This booking was not completed"
+      },
+      "transitions": []
+    },
+    "Refunded": {
+      "id": "Refunded",
+      "label": "Refunded",
+      "terminal": true,
+      "uiStepSchema": {
+        "stepType": "receipt",
+        "title": "Booking refunded"
+      },
+      "transitions": []
+    }
+  }
+}

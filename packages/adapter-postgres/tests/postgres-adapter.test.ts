@@ -13,6 +13,7 @@ import {
   type RuleSet,
   type StorageAdapter,
   type StoredQuote,
+  formatSlotSku,
 } from '@maetek/kinetik-core';
 import { createKinetikServer } from '@maetek/kinetik-server';
 import { sql } from 'drizzle-orm';
@@ -174,6 +175,77 @@ function runStorageContractSuite(
           ),
         ).toBe(true);
         expect(await level(later)).toEqual([-2, 0, 0]);
+      } finally {
+        await cleanup?.();
+      }
+    });
+
+    it('merges the stock and reservations of every spelling of a slot', async () => {
+      const { adapter, cleanup } = await createAdapter();
+      const now = '2026-12-22T12:00:00.000Z';
+      const sku = formatSlotSku('room', '2027-03-07T18:00:00Z');
+      const seconds = 'slot:room:2027-03-07T18:00:00Z';
+      const offset = 'slot:room:2027-03-07T10:00:00-08:00';
+      const reserve = async (
+        id: string,
+        key: string,
+        quantity: number,
+        status: InventoryReservation['status'],
+        tenantId = 'tnt_1',
+      ) => {
+        await adapter.ensureStockOnHand(tenantId, key, 8);
+        const expiresAt = status === 'held' ? '2026-12-22T12:15:00.000Z' : null;
+        return adapter.applyReservation(
+          tenantId,
+          { id, sku: key, quantity, status, expiresAt },
+          now,
+        );
+      };
+      try {
+        // Nothing to merge: no stock is created.
+        await adapter.mergeStockSpellings?.('tnt_1', sku);
+        expect(await adapter.getStockLevel('tnt_1', sku, now)).toBeNull();
+
+        await reserve('sold', seconds, 3, 'committed');
+        await reserve('held', offset, 2, 'held');
+        await reserve('neighbour', 'slot:room:2027-03-07T18:30:00Z', 4, 'committed');
+        await reserve('named', 'slot:room:morning', 4, 'committed');
+        await reserve('other', 'slot:room:b:2027-03-07T18:00:00Z', 4, 'committed');
+        await reserve('foreign', seconds, 5, 'committed', 'tnt_2');
+
+        await Promise.all([
+          adapter.mergeStockSpellings?.('tnt_1', sku),
+          adapter.mergeStockSpellings?.('tnt_1', sku),
+        ]);
+        const merged = { sku, onHand: 5, reserved: 2, available: 3 };
+        expect(await adapter.getStockLevel('tnt_1', sku, now)).toEqual(merged);
+        expect((await adapter.getReservation('tnt_1', 'sold'))?.sku).toBe(sku);
+        expect((await adapter.getReservation('tnt_1', 'held'))?.sku).toBe(sku);
+        expect(
+          (await adapter.listStockLevels('tnt_1', now)).map((level) => level.sku).sort(),
+        ).toEqual(
+          [
+            sku,
+            'slot:room:2027-03-07T18:30:00Z',
+            'slot:room:b:2027-03-07T18:00:00Z',
+            'slot:room:morning',
+          ].sort(),
+        );
+        expect((await adapter.getStockLevel('tnt_2', seconds, now))?.onHand).toBe(3);
+
+        // An old server that is still running sells the slot under its own key again.
+        await reserve('late', seconds, 1, 'committed');
+        await adapter.mergeStockSpellings?.('tnt_1', sku);
+        await adapter.mergeStockSpellings?.('tnt_1', sku);
+        expect(await adapter.getStockLevel('tnt_1', sku, now)).toEqual({
+          ...merged,
+          onHand: 4,
+          available: 2,
+        });
+
+        // Units sold under an old key can be given back.
+        expect(await reserve('sold', sku, 3, 'released')).toBe(true);
+        expect((await adapter.getStockLevel('tnt_1', sku, now))?.onHand).toBe(7);
       } finally {
         await cleanup?.();
       }
@@ -3113,14 +3185,11 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         },
       });
 
-      const quote = async () => {
+      const quote = async (slotStart = '2026-12-26T09:00:00Z') => {
         const res = await server.app.request('/v1/quotes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            productSlug: 'room-1',
-            inputs: { slotStart: '2026-12-26T09:00:00Z' },
-          }),
+          body: JSON.stringify({ productSlug: 'room-1', inputs: { slotStart } }),
         });
         return ((await res.json()) as { data: { quote: { id: string } } }).data.quote.id;
       };
@@ -3138,6 +3207,30 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
         }),
       ]);
       expect([s1.status, s2.status].sort()).toEqual([201, 409]);
+
+      // Sold before the upgrade, under the text that the customer had sent.
+      const soldBefore = 'slot:room_1:2026-12-27T09:00:00Z';
+      await storage.ensureStockOnHand('tnt_1', soldBefore, 1);
+      await storage.applyReservation(
+        'tnt_1',
+        { id: 'sess_old', sku: soldBefore, quantity: 1, status: 'committed', expiresAt: null },
+        '2026-12-22T12:00:00Z',
+      );
+      const book = async (slotStart: string) => {
+        const res = await server.app.request('/v1/checkout/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quoteId: await quote(slotStart) }),
+        });
+        return res.status;
+      };
+      for (const day of ['26', '27']) {
+        expect(await book(`2026-12-${day}T09:00:00Z`)).toBe(409);
+        expect(await book(`2026-12-${day}T09:00:00.000Z`)).toBe(409);
+        expect(await book(`2026-12-${day}T01:00:00-08:00`)).toBe(409);
+      }
+      expect(await book('2026-12-28T01:00:00-08:00')).toBe(201);
+      expect(await book('2026-12-28T09:00:00Z')).toBe(409);
     } finally {
       await client.close();
     }

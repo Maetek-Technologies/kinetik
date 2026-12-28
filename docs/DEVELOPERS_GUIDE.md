@@ -307,6 +307,31 @@ const inputCheck = validateProductInputs(product, {
 #### Supported Condition Operators
 `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. `between` takes `[min, max]` and includes both ends; `env.hourOfDay` is a whole hour (`0`–`23`), so `between [7, 9]` also matches 9:00–9:59 (use `[7, 8]` to stop at 9:00). Use `valueFromFact` to compare one fact against another at runtime (for example, `{ fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' }`). Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
 
+#### Condition Shape
+A rule's `conditions` and a transition's `guard` are a group: an object with `all`, `any` and/or `not`. Groups may contain conditions and other groups. `{}` at the top level means "always".
+
+```ts
+import type { ConditionGroup } from '@maetek/kinetik-core';
+
+export const always: ConditionGroup = {};
+export const xlOnly: ConditionGroup = {
+  all: [{ fact: 'inputs.vehicleTier', operator: 'eq', value: 'xl' }],
+};
+```
+
+Everything else that Kinetik would drop or misread is refused with `MALFORMED_CONDITION`, because it would usually match always:
+
+- a single condition that is not wrapped in a group (`conditions: { fact, operator, value }`);
+- an unknown operator, or a missing `fact`, `operator` or `value`/`valueFromFact`;
+- `{}` inside `all`, `any` or `not`;
+- any other key in a group or condition, such as a misspelled one, a comment, or a condition written next to `all`.
+
+An empty list (`{ all: [] }` or `{ any: [] }`) is accepted and matches always.
+
+The check runs when a definition is published, in `kinetik validate`, `simulate` and `chaos`, in the MCP tools, and in `validateRuleSet`, `validateWorkflow`, `RuleSetSchema`, `CheckoutWorkflowSchema` and `ConditionGroupSchema`. `findConditionIssues(conditions)` runs it on one raw tree. **`evaluatePricing` does not run it**, because it also prices stored versions: call `validateRuleSet` on a ruleset you wrote before you price with it in a test.
+
+**Stored rulesets keep their prices.** A ruleset version already in storage is read as before, malformed conditions included, so quotes and sessions that use it do not change (`validateStoredRuleSet`, `StoredRuleSetSchema`). `auditRuleSetPublishRules(ruleSet)` lists what it would fail today, and `server.auditStoredDefinitions(tenantId)` does so for every stored version (see [Checkout Workflow State Machines](#c-checkout-workflow-state-machines)).
+
 #### Supported Actions
 - `reject`: `{ type: 'reject', code, message }` (eligibility phase only)
 - `add_fixed`: `{ type: 'add_fixed', code, label, amountMinor }`
@@ -326,7 +351,7 @@ const inputCheck = validateProductInputs(product, {
 
 ### C. Checkout Workflow State Machines
 
-`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **10 structural rules** (1–10) and **1 publish-time rule** (11):
+`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **10 structural rules** (1–10) and **2 publish-time rules** (11–12):
 1. `initialState` exists in `states`.
 2. Every key in `states` matches its node `id`.
 3. Every transition `target` exists in `states`.
@@ -338,6 +363,7 @@ const inputCheck = validateProductInputs(product, {
 9. Built-in workflow effect `params` match their strict schemas across `onEnterEffects`, `onExitEffects`, and `transitions` (unknown or misspelled keys fail with `INVALID_EFFECT_PARAMS`; the message lists the params that effect accepts, see [Built-in effect params](#built-in-effect-params)).
 10. `APPLY_CANCELLATION_POLICY.params.referenceState`, when provided, exists in `states` (fails with `UNKNOWN_EFFECT_REFERENCE_STATE`).
 11. *Publish-time rule.* A transition invoking `REFUND_PAYMENT` (directly or via target `onEnterEffects`) must declare `refundAmountMinor` in its `payloadSchema`, or only `string`/`boolean` properties (such as `reason` or `fullRefund`); a number, object, list or untyped property without it fails with `REFUND_PAYLOAD_AMOUNT_KEY`, because an amount under any other name is never read. (The legacy names `amountMinor`, `amount`, `refundAmount`, `refundMinor` are flagged whatever their type.)
+12. *Publish-time rule.* Every `guard` is a well-formed condition group (see [Condition Shape](#condition-shape)); otherwise it fails with `MALFORMED_CONDITION`, because a guard that is misread usually lets everyone in `allowedActors` pass.
 
 Zod v4 `CheckoutWorkflowSchema.superRefine` preserves these workflow graph error codes on `ZodError.issues`.
 
@@ -353,7 +379,14 @@ export function reportLegacyWorkflow(stored: CheckoutWorkflow): void {
 }
 ```
 
-On a running server, `server.auditStoredDefinitions(tenantId)` runs the same check over every stored workflow version of a tenant and returns one `{ kind: 'workflow', id, version, issues }` entry (`StoredDefinitionAuditEntry`, `issues` as `{ code, path, message }`) per version that would fail today. It only reads and never blocks traffic; run it after an upgrade to find definitions worth republishing.
+On a running server, `server.auditStoredDefinitions(tenantId)` runs the same check over every stored workflow and ruleset version of a tenant (`kind` is `'workflow'` or `'ruleset'`) and returns one `{ kind, id, version, issues }` entry (`StoredDefinitionAuditEntry`, `issues` as `{ code, path, message }`) per version that would fail today. It only reads and never blocks traffic; run it after an upgrade to find definitions worth republishing.
+
+The audit cannot see everything: earlier releases saved the *parsed* definition, so a condition published without its group is stored as `{}`, exactly like an intended "always". Two extra codes list the candidates:
+
+- `GUARD_ALWAYS_MATCHES`: a stored `guard` is `{}`. Always reported, because a guard that lets everyone pass has no purpose. Such a definition can still be published.
+- `RULE_ALWAYS_MATCHES`: a stored rule has `conditions: {}`. Only with `auditStoredDefinitions(tenantId, { includeUnconditionalRules: true })`, because base fares and taxes often use it on purpose.
+
+To find the rest, run `kinetik validate` on the source files the definitions were published from. A corrected definition is published as a new version and applies to new quotes and sessions; those under way finish on the version they started with. If a malformed guard protects something important, also refuse the event in `authorizeSession` until those sessions are finished.
 
 > **Upgrading from 0.7.0:** workflows stored under 0.7.0 whose refund transitions declare `amountMinor`, `amount`, `refundAmount` or `refundMinor` keep working, and rides already under way finish on them. A partial refund on such a workflow must send `refundAmountMinor`; a payload with any other amount is refused with `422 INVALID_TRANSITION_PAYLOAD` (send `fullRefund: true` for a full refund). Publishing a new version requires fixing the `payloadSchema`.
 
@@ -660,9 +693,25 @@ Then reserve before paying in the workflow. For most shops this is enough:
 - **Only workflows with `RESERVE_INVENTORY` are protected.** Tracked products are not reserved automatically.
 - **Quantity comes from the quote.** Make sure your pricing rules multiply by it.
 - **Variants** such as sizes need a product and SKU each.
-- **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` using canonical slot SKUs (`formatSlotSku(productId, slotStart)` = `slot:<productId>:<slotStart>`). Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
+- **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` per slot. Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
 
-`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }`. Callers without credentials under `publicCatalog` always get `inventory: null` (see [Trust Model](#trust-model)).
+#### Time slots
+
+The slot is read from the `slotStart` effect param, then `inputs.slotStart`, `inputs.slotId` and `inputs.startTime`. `formatSlotSku(productId, slotStart)` turns it into the stock key `slot:<productId>:<slot>`:
+
+| `slotStart` | Stock key |
+| --- | --- |
+| A date and time with a zone: `2026-03-07T18:00:00Z`, `2026-03-07T10:00:00-08:00`, `Sat, 07 Mar 2026 18:00:00 GMT` | The instant in UTC with milliseconds: `slot:room:2026-03-07T18:00:00.000Z`. All spellings share one capacity. |
+| A date and time without a zone: `2026-03-07T10:00` | The clock time: `slot:room:2026-03-07T10:00:00.000`. It is a different slot from any time with a zone, even if the product has a `timezone`. |
+| Anything else: `morning`, `2026-03-07` | The trimmed text. |
+
+The catalog route and the admin inventory routes use the same key, so any spelling works there: `client.admin.setStock('slot:room:2026-03-07T18:00:00Z', 0)` closes that slot.
+
+**Kinetik does not know your timetable.** Every slot it has not seen gets the full capacity, including times in the past, times between two slots and made-up text. `advanceBookingMinMinutes`, `advanceBookingMaxDays`, `slotDurationMinutes` and `timezone` are not enforced. Customers choose `slotStart`, so check it on the server: return a metric from `resolvePricingContext` that says whether the slot is open, and reject the quote with an `eligibility` rule if it is not.
+
+**Upgrading from 0.13 or earlier:** older versions used the text as it was sent, so one slot can have stock under several keys. `StorageAdapter.mergeStockSpellings?()` moves the stock and reservations of such keys onto the new one when the slot is next reserved or looked up, or its reservation changes. Sold units stay sold, and `available` is `0` if the slot was oversold. If the keys had different capacities, the lowest counts. The memory and PostgreSQL adapters implement this method; a custom adapter must add it, or units sold under old keys no longer count.
+
+`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` (URL-encoded, because of the `+` in offsets) returns `inventory: { inStock, available, capacity, sku }`. Callers without credentials under `publicCatalog` always get `inventory: null` (see [Trust Model](#trust-model)).
 
 ### REST & SSE Endpoint Reference
 
@@ -1539,7 +1588,7 @@ For self-hosting Docker images, environment variables, Traefik routing, and oper
 
 ### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
 
-`@maetek/kinetik-cli` helps coding agents **build, validate, and simulate** Kinetik checkouts locally before anything ships. `kinetik init` infers `namespace` from `package.json` and creates the `config/*` domain directories, `kinetik generate screen` writes screen archetypes to the configured `domain.screensDir` (or `--screens-dir`), `kinetik validate` preserves workflow graph error codes (such as `REFUND_PAYLOAD_AMOUNT_KEY`) through Zod v4 `superRefine`, `kinetik simulate` checks early no-show wait windows (`onEarlyNoShow: 'reject'`), and `kinetik simulate --chaos` validates multi-intent hold + shortfall ledgers. Every CLI command supports `--json` so agents receive pure structured JSON on stdout without ANSI noise:
+`@maetek/kinetik-cli` helps coding agents **build, validate, and simulate** Kinetik checkouts locally before anything ships. `kinetik init` infers `namespace` from `package.json` and creates the `config/*` domain directories, `kinetik generate screen` writes screen archetypes to the configured `domain.screensDir` (or `--screens-dir`), `kinetik validate` preserves workflow graph error codes (such as `REFUND_PAYLOAD_AMOUNT_KEY` and `MALFORMED_CONDITION`) through Zod v4 `superRefine`, `kinetik simulate` checks early no-show wait windows (`onEarlyNoShow: 'reject'`), and `kinetik simulate --chaos` validates multi-intent hold + shortfall ledgers. Every CLI command supports `--json` so agents receive pure structured JSON on stdout without ANSI noise:
 
 ```bash
 kinetik init --json

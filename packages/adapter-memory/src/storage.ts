@@ -29,6 +29,8 @@ import {
   type StorageHealthResult,
   type StoredQuote,
   type SummarizeSessionsOptions,
+  canonicalStockSku,
+  datedSlotSkuPrefix,
   decodeKeysetCursor,
   encodeKeysetCursor,
   isReservationActive,
@@ -38,6 +40,7 @@ import {
   planProductVersion,
   planReservation,
   planRuleSetVersion,
+  planStockMerge,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
 import { deepClone } from './clone';
@@ -960,6 +963,39 @@ export class MemoryStorageAdapter implements StorageAdapter {
     if (!bucket.has(sku)) {
       bucket.set(sku, initialOnHand);
     }
+  }
+
+  async mergeStockSpellings(tenantId: string, sku: string): Promise<void> {
+    const prefix = datedSlotSkuPrefix(sku);
+    const stock = this.stock.get(tenantId);
+    if (!prefix || !stock) {
+      return;
+    }
+    const others = Array.from(stock.keys()).filter(
+      (key) => key !== sku && key.startsWith(prefix) && canonicalStockSku(key) === sku,
+    );
+    if (others.length === 0) {
+      return;
+    }
+    const reservations = Array.from(this.reservations.get(tenantId)?.values() ?? []);
+    const merged = stock.has(sku) ? [sku, ...others] : others;
+    const onHand = planStockMerge(
+      merged.map((key) => ({
+        onHand: stock.get(key) ?? 0,
+        committed: reservations
+          .filter((item) => item.sku === key && item.status === 'committed')
+          .reduce((sum, item) => sum + item.quantity, 0),
+      })),
+    );
+    for (const item of reservations) {
+      if (others.includes(item.sku)) {
+        item.sku = sku;
+      }
+    }
+    for (const key of others) {
+      stock.delete(key);
+    }
+    stock.set(sku, onHand);
   }
 
   async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {

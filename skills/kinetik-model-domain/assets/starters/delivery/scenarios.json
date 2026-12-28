@@ -1,0 +1,194 @@
+{
+  "scenarios": [
+    {
+      "id": "small_near",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "serviceTier": "small"
+        },
+        "metrics": {
+          "distanceMiles": 1
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T10:00:00Z",
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "small_far",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "serviceTier": "small"
+        },
+        "metrics": {
+          "distanceMiles": 6
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T10:00:00Z",
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "large_far",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 37.7897,
+            "lng": -122.4014
+          },
+          "serviceTier": "large"
+        },
+        "metrics": {
+          "distanceMiles": 6
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T10:00:00Z",
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": true
+    },
+    {
+      "id": "out_of_area",
+      "cart": {
+        "quantity": 1,
+        "inputs": {
+          "origin": {
+            "lat": 37.7749,
+            "lng": -122.4194
+          },
+          "destination": {
+            "lat": 38.5816,
+            "lng": -121.4944
+          },
+          "serviceTier": "small"
+        },
+        "metrics": {
+          "distanceMiles": 80
+        }
+      },
+      "environment": {
+        "timestamp": "2026-03-02T10:00:00Z",
+        "geofences": {
+          "service_area": [
+            {
+              "lat": 37.7,
+              "lng": -122.52
+            },
+            {
+              "lat": 37.7,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.36
+            },
+            {
+              "lat": 37.82,
+              "lng": -122.52
+            }
+          ]
+        }
+      },
+      "expectEligible": false
+    }
+  ],
+  "options": {
+    "monotonicity": [
+      {
+        "lowerScenarioId": "small_near",
+        "higherScenarioId": "small_far",
+        "allowEqual": false
+      },
+      {
+        "lowerScenarioId": "small_far",
+        "higherScenarioId": "large_far",
+        "allowEqual": false
+      }
+    ]
+  }
+}

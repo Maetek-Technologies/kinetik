@@ -1805,4 +1805,33 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
       restoreStorage();
     }
   });
+
+  it('keeps a saved draft whose definitions fail a publish-time rule', async () => {
+    const restoreStorage = ensureLocalStorage();
+    try {
+      const conditions = { fact: 'quantity', operator: 'gt', value: 1 };
+      const ruleSet = {
+        ...metrorideRuleSet,
+        rules: metrorideRuleSet.rules.map((rule, i) => (i === 0 ? { ...rule, conditions } : rule)),
+      };
+      localStorage.setItem(
+        STUDIO_STORAGE_KEY,
+        JSON.stringify({
+          products: [{ ...metrorideStandardProduct, name: 'My Draft' }],
+          ruleSet,
+          workflow: metrorideWorkflow,
+        }),
+      );
+      render(<App initialTab="product" />);
+      expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('My Draft');
+      // Not rewritten to {}, which could be published by mistake.
+      await waitFor(() => {
+        const saved = JSON.parse(localStorage.getItem(STUDIO_STORAGE_KEY) ?? '{}');
+        expect(saved.ruleSet.rules[0].conditions).toEqual(conditions);
+      });
+    } finally {
+      cleanup();
+      restoreStorage();
+    }
+  });
 });

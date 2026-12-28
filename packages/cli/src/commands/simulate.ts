@@ -25,6 +25,7 @@ import {
   validateProduct,
   validateProductInputs,
   validateRuleSet,
+  validateStoredRuleSet,
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { z } from 'zod';
@@ -600,7 +601,8 @@ export function runRegressionInProcess(
   try {
     const spec = InvariantInputSchema.parse(input);
     const product = validateProduct(spec.product);
-    const baselineRuleSet = validateRuleSet(spec.ruleSet);
+    // Usually the version that is live today, which may predate a publish-time rule.
+    const baselineRuleSet = validateStoredRuleSet(spec.ruleSet);
     const candidateRuleSet = validateRuleSet(candidateRuleSetDoc);
     const { scenarios, invalid } = parseAndValidateScenarios(product, spec.scenarios);
     const report = compareRuleSetRegression(product, baselineRuleSet, candidateRuleSet, scenarios, {

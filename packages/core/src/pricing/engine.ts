@@ -19,6 +19,7 @@ import {
   type RuleCondition,
   type RuleSet,
   RuleSetSchema,
+  StoredRuleSetSchema,
 } from './schema';
 
 export const PRICING_PHASE_ORDER: readonly PricingPhase[] = [
@@ -323,14 +324,19 @@ function buildEvaluationContext(
 
 function formatZodError(
   label: string,
-  issues: { path: (string | number | symbol)[]; message: string; code: string }[],
+  issues: {
+    path: (string | number | symbol)[];
+    message: string;
+    code: string;
+    params?: Record<string, unknown>;
+  }[],
 ): KinetikValidationError {
   return new KinetikValidationError(
     `Invalid ${label}`,
     issues.map((issue) => ({
       path: issue.path.map(String).join('.'),
       message: issue.message,
-      code: issue.code,
+      code: typeof issue.params?.kinetikCode === 'string' ? issue.params.kinetikCode : issue.code,
     })),
   );
 }
@@ -354,6 +360,20 @@ export function safeValidateRuleSet(
     success: false,
     error: formatZodError('ruleset definition', parsed.error.issues),
   };
+}
+
+/**
+ * Checks a ruleset version that is already stored. A malformed condition is read as before
+ * (usually as "always matches") instead of being rejected, so quotes and sessions that use the
+ * version keep working. Use `validateRuleSet` for anything that is about to be published, and
+ * `auditRuleSetPublishRules` to list what a stored version would fail today.
+ */
+export function validateStoredRuleSet(input: unknown): RuleSet {
+  const parsed = StoredRuleSetSchema.safeParse(input);
+  if (!parsed.success) {
+    throw formatZodError('ruleset definition', parsed.error.issues);
+  }
+  return parsed.data;
 }
 
 function sortRulesDeterministically(rules: CommerceRule[]): CommerceRule[] {
@@ -527,7 +547,8 @@ export function evaluatePricing(
   if (!envParsed.success) {
     throw formatZodError('environment context', envParsed.error.issues);
   }
-  const ruleSetParsed = RuleSetSchema.safeParse(ruleSetInput);
+  // The ruleset comes from storage or was validated by the caller; see validateStoredRuleSet.
+  const ruleSetParsed = StoredRuleSetSchema.safeParse(ruleSetInput);
   if (!ruleSetParsed.success) {
     throw formatZodError('ruleset definition', ruleSetParsed.error.issues);
   }
@@ -698,6 +719,7 @@ export const RuleEngine = {
   evaluate: evaluatePricing,
   validateRuleSet,
   safeValidateRuleSet,
+  validateStoredRuleSet,
   evaluateConditionGroup,
   resolveFact,
 } as const;
