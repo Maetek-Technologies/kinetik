@@ -8,7 +8,7 @@
 
 # Kinetik
 
-**The order-to-fulfillment framework.** Checkout for when the price isn't final yet.
+**The order-to-fulfillment framework.** From first quote to final charge.
 
 Kinetik is an open-source TypeScript framework for apps where the sale is only the start, such as rides, deliveries and bookings. It quotes by rules, holds the payment, tracks the work, and charges the final amount.
 
