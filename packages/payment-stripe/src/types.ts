@@ -46,6 +46,11 @@ export interface StripeRequestOptionsLike {
 }
 
 export interface StripeClientLike {
+  /**
+   * Reports every request that is really sent, including the ones the SDK repeats by itself. Without
+   * it a persistent rate limit always leaves the outcome of a payment unknown.
+   */
+  on?(event: 'request', listener: (event: { idempotency_key?: string }) => void): void;
   paymentIntents: {
     create(
       params: Stripe.PaymentIntentCreateParams,

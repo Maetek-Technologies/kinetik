@@ -2149,4 +2149,199 @@ describe('StripePaymentAdapter rate limits', () => {
       expect(keys).toEqual(Array(2 + rateLimitRetryDelaysMs.length).fill('key_1'));
     },
   );
+
+  describe('proof that a rate-limited request was not processed', () => {
+    type Answer = 'limited' | 'lock_timeout' | 'lost' | 'server_error' | 'should_retry' | 'reused';
+    const intent = {
+      id: 'pi_1',
+      amount: 1000,
+      amount_received: 0,
+      currency: 'usd',
+      status: 'requires_capture',
+      payment_method: 'pm_1',
+      created: 1766390400,
+    };
+    const answer = (kind: Answer | 'ok'): Response => {
+      const fail = (status: number, error: object, headers = {}) =>
+        Response.json({ error }, { status, headers });
+      switch (kind) {
+        case 'ok':
+          return Response.json(intent);
+        case 'limited':
+          return fail(429, { type: 'invalid_request_error', code: 'rate_limit' });
+        case 'should_retry':
+          return fail(
+            429,
+            { type: 'invalid_request_error', code: 'rate_limit' },
+            { 'Stripe-Should-Retry': 'true' },
+          );
+        case 'lock_timeout':
+          return fail(429, { type: 'invalid_request_error', code: 'lock_timeout' });
+        case 'server_error':
+          return fail(500, { type: 'api_error' });
+        case 'reused':
+          return fail(400, { type: 'idempotency_error' });
+        case 'lost':
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+    };
+    /** The real SDK over a fake network that gives these answers, the last one for ever. */
+    const adapterOver = (answers: (Answer | 'ok')[], options: object = {}) => {
+      const sent: string[] = [];
+      const stripe = new Stripe('sk_test_fake', {
+        maxNetworkRetries: 1,
+        httpClient: Stripe.createFetchHttpClient(async (url: unknown, init?: RequestInit) => {
+          sent.push(`${init?.method} ${new URL(String(url)).pathname}`);
+          return answer(answers[Math.min(sent.length, answers.length) - 1] ?? 'ok');
+        }),
+      });
+      const adapter = new StripePaymentAdapter({
+        client: stripe as unknown as StripeClientLike,
+        rateLimitRetryDelaysMs: [0],
+        ...options,
+      });
+      return { adapter, sent };
+    };
+    const failure = (promise: Promise<unknown>) =>
+      promise.then(
+        () => 'ok',
+        (error: KinetikError) => [error.code, error.details?.notProcessed ?? false],
+      );
+
+    it('marks the error when Stripe refused every request that was sent', async () => {
+      const { adapter, sent } = adapterOver(['limited']);
+      expect(await failure(adapter.createHold(holdInput))).toEqual(['PAYMENT_INDETERMINATE', true]);
+      expect(sent).toHaveLength(2);
+    });
+
+    it.each<[string, Answer[]]>([
+      ['a lost answer that the SDK repeated by itself', ['lost', 'limited']],
+      ['a lost answer in a later try', ['limited', 'lost', 'limited']],
+      ['a server error that the SDK repeated by itself', ['server_error', 'limited']],
+      ['a lock timeout', ['lock_timeout', 'limited']],
+      ['a lock timeout at the end', ['limited', 'lock_timeout']],
+      ['a hidden repetition that Stripe asked for', ['should_retry', 'limited']],
+    ])('does not mark it after %s', async (_name, answers) => {
+      const { adapter } = adapterOver(answers);
+      expect(await failure(adapter.createHold(holdInput))).toEqual([
+        'PAYMENT_INDETERMINATE',
+        false,
+      ]);
+    });
+
+    it('does not mark a hold whose key an earlier version already used', async () => {
+      const { adapter } = adapterOver(['reused', 'limited']);
+      const input = { ...holdInput, paymentCustomerId: 'cus_1', savePaymentMethod: true };
+      expect(await failure(adapter.createHold(input))).toEqual(['PAYMENT_INDETERMINATE', false]);
+    });
+
+    it('does not mark concurrent requests with the same key', async () => {
+      const { adapter } = adapterOver(['limited']);
+      const outcomes = await Promise.all([
+        failure(adapter.createHold(holdInput)),
+        failure(adapter.createHold(holdInput)),
+      ]);
+      expect(outcomes).toEqual(Array(2).fill(['PAYMENT_INDETERMINATE', false]));
+    });
+
+    it('does not mark a client that does not report its requests, or a write without a key', async () => {
+      const { client } = createMockStripeClient();
+      vi.mocked(client.paymentIntents.create).mockRejectedValue(rateLimited());
+      const silent = new StripePaymentAdapter({ client, rateLimitRetryDelaysMs: [] });
+      expect(await failure(silent.createHold(holdInput))).toEqual(['PAYMENT_INDETERMINATE', false]);
+      const { idempotencyKey: _key, ...input } = holdInput;
+      const { adapter } = adapterOver(['limited']);
+      expect(await failure(adapter.createHold(input))).toEqual(['PAYMENT_INDETERMINATE', false]);
+    });
+
+    it('marks a capture that could not even read the payment', async () => {
+      const { adapter, sent } = adapterOver(['limited']);
+      const input = { ...holdInput, paymentIntentId: 'pi_1' };
+      expect(await failure(adapter.capture(input))).toEqual(['PAYMENT_INDETERMINATE', true]);
+      expect(new Set(sent)).toEqual(new Set(['GET /v1/payment_intents/pi_1']));
+    });
+
+    it('never marks a refund that was made but could not be read back', async () => {
+      const { adapter, sent } = adapterOver(['ok', 'limited']);
+      const input = { ...holdInput, paymentIntentId: 'pi_1' };
+      expect(await failure(adapter.refund(input))).toEqual(['PAYMENT_INDETERMINATE', false]);
+      expect(sent[0]).toBe('POST /v1/refunds');
+    });
+
+    it.each([
+      ['overcapture', { allowOvercapture: true }],
+      ['capture of the original hold', {}],
+    ])('does not mark a rate-limited %s after the hold was increased', async (_name, options) => {
+      const bodies: string[] = [];
+      const card = {
+        incremental_authorization: { status: 'available' },
+        overcapture: { status: 'available', maximum_amount_capturable: 2000 },
+      };
+      const stripe = new Stripe('sk_test_fake', {
+        httpClient: Stripe.createFetchHttpClient(async (url: unknown, init?: RequestInit) => {
+          const path = new URL(String(url)).pathname;
+          bodies.push(path);
+          if (path.endsWith('/capture')) {
+            const isFirst = bodies.filter((entry) => entry.endsWith('/capture')).length === 1;
+            return isFirst
+              ? Response.json({ error: { type: 'card_error' } }, { status: 402 })
+              : answer('limited');
+          }
+          return Response.json({
+            ...intent,
+            latest_charge: { payment_method_details: { card } },
+          });
+        }),
+      });
+      const adapter = new StripePaymentAdapter({
+        client: stripe as unknown as StripeClientLike,
+        autoIncrementAuthorization: true,
+        rateLimitRetryDelaysMs: [],
+        ...options,
+      });
+      const input = { ...holdInput, paymentIntentId: 'pi_1', amountMinor: 1500 };
+      expect(await failure(adapter.capture(input))).toEqual(['PAYMENT_INDETERMINATE', false]);
+      expect(bodies.some((path) => path.endsWith('/increment_authorization'))).toBe(true);
+    });
+
+    it('listens once to a client that several adapters share', async () => {
+      const { client } = createMockStripeClient();
+      client.on = vi.fn();
+      new StripePaymentAdapter({ client });
+      new StripePaymentAdapter({ client });
+      expect(client.on).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not mark a capture after the hold was already increased', async () => {
+      const { client } = createMockStripeClient();
+      const listeners: ((event: { idempotency_key?: string }) => void)[] = [];
+      client.on = (_event, listener) => {
+        listeners.push(listener);
+      };
+      const adapter = new StripePaymentAdapter({
+        client,
+        autoIncrementAuthorization: true,
+        rateLimitRetryDelaysMs: [],
+      });
+      const hold = await adapter.createHold(holdInput);
+      vi.mocked(client.paymentIntents.capture).mockImplementation(async (_id, _params, options) => {
+        for (const listener of listeners) {
+          listener({ idempotency_key: options?.idempotencyKey });
+        }
+        throw rateLimited();
+      });
+      const capture = (amountMinor: number) =>
+        failure(
+          adapter.capture({
+            ...holdInput,
+            paymentIntentId: hold.id,
+            amountMinor,
+            idempotencyKey: 'key_2',
+          }),
+        );
+      expect(await capture(1000)).toEqual(['PAYMENT_INDETERMINATE', true]);
+      expect(await capture(1500)).toEqual(['PAYMENT_INDETERMINATE', false]);
+      expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+    });
+  });
 });
