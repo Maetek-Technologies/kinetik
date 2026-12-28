@@ -33,6 +33,7 @@ Ordinary Stripe accounts cannot raise a hold. Leave `autoIncrementAuthorization`
 - Use a buffer on the hold, `{ "holdBufferPercent": 20 }`, and tell the customer about it.
 - `record_shortfall` lets the order finish if the second charge fails. The debt stays in `context.paymentShortfallMinor` and in the reconciliation report. With the default, `fail`, the order stops there.
 - If the second charge needs 3-D Secure, it waits up to 15 minutes, then is recorded as owed. The sweeper ends the wait.
+- **The hold saves the customer's card** when the workflow contains `COLLECT_PAYMENT_SHORTFALL`, because Stripe refuses a second charge on a new card otherwise. That needs the cardholder's consent, so say it at checkout. `{ "savePaymentMethod": false }` on `CREATE_PAYMENT_HOLD` turns it off; a shortfall on a new card is then only recorded. Without a payment customer the card cannot be saved.
 - Without `COLLECT_PAYMENT_SHORTFALL`, the difference is recorded but never collected.
 
 **Metered usage is read from three payload keys only**: `actualDistanceMiles`, `actualDurationMinutes` and `actualMetrics`. Anything else, such as `distanceMiles`, is ignored and the customer pays the estimate.
@@ -81,7 +82,7 @@ await staff.dispatchEvent('ses_1', {
 await staff.dispatchEvent('ses_2', { event: 'REFUND', payload: { fullRefund: true } });
 ```
 
-- **A staff refund with no amount returns everything.** Kinetik refuses payloads that look like they contain an amount under another name, but it cannot catch every wording, such as an amount inside `reason`. Always send `refundAmountMinor` or `fullRefund: true`.
+- **A staff refund with no amount returns everything.** Kinetik refuses payloads that look like they contain an amount under another name, but it cannot catch every wording, such as an amount in the middle of `reason`. It also refuses some harmless reasons that start like an amount (`"Euro 2024 trip"`). Always send `refundAmountMinor` or `fullRefund: true`.
 - An amount sent by a customer or operator is ignored: their event refunds in full, or the fixed `amountMinor` set on the effect. Only give customers a refund transition where a full refund is right.
 - A refund covers the hold and the shortfall payment together.
 - A refund does not restock. Add `RELEASE_INVENTORY` if the goods come back.
@@ -142,9 +143,10 @@ export async function payWithAuthentication(
 | `402 PAYMENT_FAILED` | Declined. Nothing happened | Ask for another card |
 | `402 PAYMENT_ACTION_REQUIRED` | Waiting for the customer | The 3-D Secure flow above |
 | `503 PAYMENT_INDETERMINATE` | **Unknown.** The card may have been charged | Send the **same event** again. Kinetik reuses the payment key |
+| `503 PAYMENT_RATE_LIMITED` | Stripe was too busy. Nothing happened, and Kinetik has forgotten the event | Send it again after a pause, or send any other event. The sweeper will not finish it |
 | `409 TRANSITION_PENDING` | An earlier event is unfinished | Send that earlier event again, or let the sweeper finish it |
 | `409 TRANSITION_IN_PROGRESS` | Being processed right now | Wait, then read the order |
-| `502 PAYMENT_CONFIGURATION_ERROR` | Stripe refused the setup | Check the adapter options and account |
+| `502 PAYMENT_CONFIGURATION_ERROR` | Stripe refused the setup | Check the API key, the adapter options and the account |
 
 **The retry finishes the first request, with its first payload.** If a customer sends a tip of $3, gets `503`, and then sends $10, they are charged $3 and the answer is `200`. After an unknown result, retry the same payload and keep the form locked. Then show the amount from the order, not from the form.
 

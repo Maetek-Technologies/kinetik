@@ -72,7 +72,7 @@ By default the server also hides orders from operators they are not assigned to.
 
 ## Guards
 
-**The top level must be `all`, `any`, `not` or `{}`.** A bare condition such as `{ "fact": ..., "operator": ... }` passes `validate --strict` but is read as `{}`, so **everyone passes the guard**. A misspelled operator inside a group does the same. Check with `check-conditions.mjs` from the `kinetik-pricing-rules` skill, and test each guard with someone it should refuse.
+**The top level must be `all`, `any`, `not` or `{}`.** A bare condition such as `{ "fact": ..., "operator": ... }`, an unknown operator or an extra key fails with `MALFORMED_CONDITION`. `{}` and an empty list (`{ "all": [] }`) are valid, but let everyone in `allowedActors` pass; leave `guard` out instead. Test each guard with someone it should refuse.
 
 Guards use the same condition syntax as pricing rules, but different facts:
 
@@ -126,6 +126,7 @@ The two most often misread:
 
 | Code | Fix |
 | --- | --- |
+| `MALFORMED_CONDITION` | Wrap the guard in `all`, `any` or `not`, and fix the operator or key at the path shown |
 | `INVALID_EFFECT_PARAMS` | Misspelled or unknown parameter. The message lists the allowed ones |
 | `UNKNOWN_EFFECT_REFERENCE_STATE` | `referenceState` names a state that does not exist |
 | `TERMINAL_TO_NON_TERMINAL` | A terminal state may only lead to terminal states |

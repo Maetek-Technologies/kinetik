@@ -11,7 +11,7 @@ Quote -> FindingDriver -> DriverEnRoute -> DriverArrived -> InProgress -> Awaiti
 
 ## Decisions in the starter
 
-- **Hold with a 20% buffer, capture later.** The final fare is unknown at booking. The buffer absorbs small overruns, and `COLLECT_PAYMENT_SHORTFALL` charges the rest as a second payment. Tell customers the hold is larger than the quote.
+- **Hold with a 20% buffer, capture later.** The final fare is unknown at booking. The buffer absorbs small overruns, and `COLLECT_PAYMENT_SHORTFALL` charges the rest as a second payment. Tell customers the hold is larger than the quote, and that their card is saved for that second payment.
 - **`COMPLETE_TRIP` recalculates but does not capture.** The payment is captured when the rider submits a tip, or by `TIP_TIMEOUT` after 10 minutes. Capturing at drop-off would leave no way to add the tip to the same payment.
 - **The rider sends the tip, not the driver.** Any actor allowed on the transition can set `tipMinor`, so keep it off driver events.
 - **Free cancellation counts from when a driver accepted** (`referenceState: "DriverEnRoute"`). Without `referenceState` it counts from the payment hold, which punishes riders for a slow match. If a driver gives up and another accepts, the free window starts again.

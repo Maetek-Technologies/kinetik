@@ -49,13 +49,9 @@ The environment uses the prefix `env.` in rules but the key `environment` in sim
 
 ## Conditions
 
-Combine with `all`, `any` and `not`. An empty object `{}` always matches.
+Combine with `all`, `any` and `not`. An empty object `{}` at the top level always matches.
 
-**The top level must be `all`, `any`, `not` or `{}`.** A bare condition such as `{ "fact": ..., "operator": ... }` passes `validate --strict` but is read as `{}`, so it **always matches**. A misspelled operator inside a group does the same. Until `validate` catches this, run the bundled [check-conditions.mjs](scripts/check-conditions.mjs) after every change:
-
-```bash
-node scripts/check-conditions.mjs config/rulesets config/workflows
-```
+**The top level must be `all`, `any`, `not` or `{}`.** Anything Kinetik would misread fails with `MALFORMED_CONDITION`: a bare condition such as `{ "fact": ..., "operator": ... }`, an unknown operator, `{}` inside a group, or any extra key, comments included.
 
 ```json
 {
@@ -74,6 +70,8 @@ Operators: `eq` `neq` `gt` `gte` `lt` `lte` `in` `not_in` `between` `exists` `wi
 
 Mistakes that pass validation but price wrongly:
 
+- **An empty list, `{ "all": [] }` or `{ "any": [] }`, always matches.** Watch for this when code builds the list.
+- **`evaluatePricing` does not check conditions**, because it also prices old stored versions. In a test, call `validateRuleSet` on the ruleset first.
 - **`between` includes both ends.** For 7:00-8:59 use `[7, 8]`. `[7, 9]` also covers 9:00-9:59.
 - **A missing fact makes a condition false, silently.** A surge rule on a misspelled fact never fires. A rule that rejects `metrics.distanceMiles > 50` lets everyone through when the metric is missing. Write safety rules so that missing data rejects: `not` + `within_polygon`, or `not` + `eq true`.
 - **`neq` and `not_in` match when the fact is missing.**

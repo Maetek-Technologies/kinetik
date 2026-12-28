@@ -44,6 +44,8 @@ These are plain JSON. Keep them in files, validate them, and publish them to the
 
 ## Packages
 
+These skills describe `@maetek/kinetik-core` 0.14, `-server` 0.15 and `-cli` 0.9 or later. Older versions accept a condition or guard that is not wrapped in `all`, `any` or `not` and treat it as "always", and count each spelling of a slot's time as a separate slot. Upgrade before relying on either.
+
 | Need | Install |
 | --- | --- |
 | Backend, local | `@maetek/kinetik-core` `@maetek/kinetik-server` `@maetek/kinetik-adapter-memory` `@hono/node-server`, and `@maetek/kinetik-client` for tests |
@@ -68,7 +70,6 @@ npx kinetik simulate --input scenarios.json --invariants --json
 - `simulate` checks prices, roles, guards and state changes. It does **not** run payment, inventory or custom effects.
 - `--chaos` runs the real server in memory and injects payment timeouts, then checks that the customer is charged once. It is the one that exercises effects.
 - `ok: true` from `--chaos` only means something when `invariants.evaluated` is also `true`.
-- `validate --strict` misses a condition or guard that is not wrapped in `all`, `any` or `not`, which then always matches. Run `check-conditions.mjs` from `kinetik-pricing-rules` as well.
 - Always pass `--json`, so stdout is only JSON.
 
 The `kinetik-model-domain` skill includes `scripts/compose-sim.mjs`, which builds `sim.json` from separate definition files.

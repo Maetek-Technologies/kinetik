@@ -49,7 +49,6 @@ Then:
    node scripts/compose-sim.mjs --product config/products/ride.json --ruleset config/rulesets/ride.json \
      --workflow config/workflows/ride.json --with tests/ride-run.json --out /tmp/sim.json
    npx kinetik validate --strict --json
-   node <kinetik-pricing-rules skill>/scripts/check-conditions.mjs config/rulesets config/workflows
    npx kinetik simulate --input /tmp/sim.json --json
    npx kinetik simulate --input /tmp/sim.json --chaos --json
    ```
@@ -71,7 +70,7 @@ The answers change the workflow, so ask before building:
 - `inputSchema` is what the customer fills in. Mark fields `required`, and set `additionalProperties: false` so typos fail.
 - Everything in `inputs` is chosen by the customer. A price may depend on a choice such as a tier. It must not depend on a claim such as distance, age or membership; those are `metrics` or `customer` facts that the server computes.
 - `requiresOriginDestination: true` needs `origin` and `destination` in `inputSchema.properties`.
-- `serviceTiers` needs a `vehicleTier` or `serviceTier` input. Any other field name fails.
+- `serviceTiers` needs a `vehicleTier` or `serviceTier` input. Any other field name fails. The configurator shows each tier's `label`, matched by `code`.
 - `slug` is lowercase kebab-case and unique per tenant.
 - Changing a product affects orders already under way, because products are not pinned. Put prices in the ruleset, which is pinned.
 - One product per thing with its own stock or its own rules. Sizes with separate stock are separate products.

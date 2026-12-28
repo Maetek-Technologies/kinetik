@@ -54,7 +54,7 @@ export function Offers({ onClaimed }: { onClaimed: (sessionId: string) => void }
 - The operator never sends their own ID. The server uses the signed-in user.
 - `session.unavailable` means the job was taken or reassigned. Remove it, and leave its screen if it is open.
 - Pickup, drop-off and distance are in `session.quoteSummary.inputs` and `.metrics`.
-- **Also refresh the list every minute or so** (`pollIntervalMs`). A stream that opens during a server fault can stay open without delivering anything.
+- Refresh the list on `tenant.snapshot` too. It can also arrive in the middle of a stream, when events were missed.
 
 ## Server settings
 
@@ -89,7 +89,7 @@ export async function sendPosition(client: KinetikClient, sessionId: string, fix
 
 - Only the assigned operator can send positions. Send one every few seconds while a job is active, and stop when it ends.
 - Only the **latest** position is kept. If you need the route, for billing or disputes, store it yourself.
-- Customers read it from `latestTelemetry` in `useCheckoutSession`.
+- Customers read it from `latestTelemetry` in `useCheckoutSession`. It is `null` again after a change of operator, until the new one reports.
 
 ## Working offline
 

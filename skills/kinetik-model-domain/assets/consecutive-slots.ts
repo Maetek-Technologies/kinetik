@@ -3,16 +3,11 @@ import type { CustomEffectHandler } from '@maetek/kinetik-server';
 
 type HandlerContext = Parameters<CustomEffectHandler>[0];
 
-/** The one spelling of a slot used everywhere: UTC, no milliseconds. */
-export function canonicalSlot(ms: number): string {
-  return new Date(ms).toISOString().replace('.000Z', 'Z');
-}
-
 /** Start times of every slot a booking covers, the first one included. */
 export function coveredSlots(slotStart: string, slotCount: number, slotMinutes: number): string[] {
   const first = Date.parse(slotStart);
   return Array.from({ length: slotCount }, (_, index) =>
-    canonicalSlot(first + index * slotMinutes * 60_000),
+    new Date(first + index * slotMinutes * 60_000).toISOString(),
   );
 }
 
@@ -23,6 +18,13 @@ async function loadBooking({ storage, tenantId, session }: HandlerContext) {
     throw new KinetikError('INVALID_SLOT_BOOKING', 'This order is not a slot booking.');
   }
   const { slotStart, slotCount } = quote.cartContext.inputs;
+  // Without a zone the first slot is another stock key than the ones computed from it.
+  if (
+    !/(Z|[+-]\d{2}:\d{2})$/.test(String(slotStart)) ||
+    Number.isNaN(Date.parse(String(slotStart)))
+  ) {
+    throw new KinetikError('INVALID_SLOT_BOOKING', 'slotStart must be a time with a time zone.');
+  }
   const config = product.fulfillmentConfig;
   return {
     quantity: quote.cartContext.quantity,
@@ -55,6 +57,7 @@ export const reserveFollowingSlots: CustomEffectHandler = async (context) => {
   const { slots, quantity, capacity } = await loadBooking(context);
   for (let index = 1; index < slots.length; index += 1) {
     const sku = formatSlotSku(session.productId, slots[index] ?? '');
+    await storage.mergeStockSpellings?.(tenantId, sku); // places sold before core 0.14
     await storage.ensureStockOnHand(tenantId, sku, capacity);
     const reservation = {
       id: reservationId(session.id, index),

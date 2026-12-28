@@ -1,6 +1,5 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
   MemoryEventBusAdapter,
@@ -34,10 +33,6 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
 const SKILLS_DIR = path.join(REPO_ROOT, 'skills');
 const MODEL_SKILL = path.join(SKILLS_DIR, 'kinetik-model-domain');
 const SLOT_HANDLERS = path.join(MODEL_SKILL, 'assets/consecutive-slots.ts');
-const CHECK_CONDITIONS = path.join(
-  SKILLS_DIR,
-  'kinetik-pricing-rules/scripts/check-conditions.mjs',
-);
 const STARTERS = ['rides', 'delivery', 'bookings', 'retail', 'digital'] as const;
 type Starter = (typeof STARTERS)[number];
 
@@ -341,34 +336,34 @@ async function openShop(
   };
 }
 
-describe('skills: check-conditions.mjs', () => {
-  const check = (target: string) =>
-    spawnSync(process.execPath, [CHECK_CONDITIONS, target], { encoding: 'utf8' });
-
-  it('accepts every starter', () => {
-    const result = check(path.join(MODEL_SKILL, 'assets/starters'));
-    expect(result.stderr).toBe('');
-    expect(result.status).toBe(0);
-  });
+describe('skills: malformed conditions', () => {
+  const fact = { fact: 'quantity', operator: 'gt', value: 1 };
 
   it.each([
-    ['a bare condition', { fact: 'quantity', operator: 'gt', value: 1 }],
-    ['an unknown operator', { all: [{ fact: 'quantity', operator: 'more_than', value: 1 }] }],
-    ['a missing operator', { all: [{ fact: 'quantity', op: 'gt', value: 1 }] }],
-    ['a misspelled group', { All: [{ fact: 'quantity', operator: 'gt', value: 1 }] }],
-    ['an empty group', { any: [] }],
-  ])('rejects %s in rules and guards', (_name, condition) => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'kinetik-conditions-'));
-    try {
-      const file = path.join(dir, 'document.json');
-      writeFileSync(file, JSON.stringify({ rules: [{ id: 'r', conditions: condition }] }));
-      expect(check(file).status).toBe(1);
-      const transitions = [{ event: 'GO', guard: condition }];
-      writeFileSync(file, JSON.stringify({ states: { A: { transitions } } }));
-      expect(check(file).status).toBe(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    ['a bare condition', fact],
+    ['an unknown operator', { all: [{ ...fact, operator: 'more_than' }] }],
+    ['an empty object in a group', { all: [{}] }],
+    ['a comment', { all: [fact], comment: 'large orders' }],
+  ])('refuses %s in rules and guards', (_name, condition) => {
+    const ruleSet = readStarter<{ rules: Array<Record<string, unknown>> }>('rides', 'ruleset');
+    ruleSet.rules[0] = { ...ruleSet.rules[0], conditions: condition };
+    const workflow = readStarter<CheckoutWorkflow>('rides', 'workflow');
+    const transition = Object.values(workflow.states).flatMap((state) => state.transitions)[0];
+    Object.assign(transition ?? {}, { guard: condition });
+    for (const [kind, document] of [
+      ['ruleset', ruleSet],
+      ['workflow', workflow],
+    ] as const) {
+      expect(JSON.stringify(validateDomainDocument(kind, document).issues)).toContain(
+        'MALFORMED_CONDITION',
+      );
     }
+  });
+
+  it.each([{}, { all: [] }, { any: [] }])('accepts %j as "always"', (condition) => {
+    const ruleSet = readStarter<{ rules: Array<Record<string, unknown>> }>('rides', 'ruleset');
+    ruleSet.rules[0] = { ...ruleSet.rules[0], conditions: condition };
+    expect(validateDomainDocument('ruleset', ruleSet).issues).toEqual([]);
   });
 });
 
@@ -387,6 +382,8 @@ describe('skills: consecutive slots recipe', () => {
     product.inputSchema.properties = {
       ...product.inputSchema.properties,
       slotCount: { type: 'integer', minimum: 1 },
+      // Without `format: date-time`, only the handler refuses times that have no zone.
+      slotStart: { type: 'string' },
     };
     product.fulfillmentConfig = {
       slotDurationMinutes: 60,
@@ -439,13 +436,13 @@ describe('skills: consecutive slots recipe', () => {
         release_following_slots: releaseFollowingSlots,
       },
     });
-    const prepare = (hour: string, slotCount: number) =>
+    const prepare = (hour: string, slotCount: number, zone = 'Z') =>
       shop.open({
         quantity: 1,
-        inputs: { slotStart: `2026-03-07T${hour}:00:00Z`, slotCount, email: 'a@example.com' },
+        inputs: { slotStart: `2026-03-07T${hour}:00:00${zone}`, slotCount, email: 'a@example.com' },
       });
-    const hold = async (hour: string, slotCount: number) => {
-      const id = await prepare(hour, slotCount);
+    const hold = async (hour: string, slotCount: number, zone?: string) => {
+      const id = await prepare(hour, slotCount, zone);
       return { id, ...(await shop.send(id, 'customer:c1', 'HOLD_SLOTS')) };
     };
     return { shop, prepare, hold };
@@ -461,6 +458,14 @@ describe('skills: consecutive slots recipe', () => {
     expect(await hold('13', 3)).toMatchObject({ code: 'OUT_OF_STOCK' });
     // The refused booking must not keep the slots it had already taken.
     expect(await hold('13', 2)).toMatchObject({ state: 'AwaitingPayment' });
+  });
+
+  it('counts every spelling of a time as one slot, and refuses a time without a zone', async () => {
+    const { hold } = await openCourt();
+    expect(await hold('01', 2, '-08:00')).toMatchObject({ state: 'AwaitingPayment' });
+    expect(await hold('10', 1, '.000Z')).toMatchObject({ code: 'OUT_OF_STOCK' });
+    const refused = await hold('13', 2, '');
+    expect(refused).toMatchObject({ code: 'INVALID_SLOT_BOOKING' });
   });
 
   it('lets exactly one of two simultaneous bookings win', async () => {
@@ -585,7 +590,7 @@ describe('skills: starters away from the normal path', () => {
 
   it('bookings: capacity, cancellation, and slots that are not on the timetable', async () => {
     const shop = await openShop('bookings');
-    const sku = 'slot:prod_class:2026-03-07T18:00:00Z';
+    const sku = 'slot:prod_class:2026-03-07T18:00:00.000Z';
     const first = await shop.open();
     await shop.send(first, 'customer:c1', 'PAY', CARD);
     expect(await shop.stock(sku)).toBe(6);
@@ -595,7 +600,7 @@ describe('skills: starters away from the normal path', () => {
     });
     expect(await shop.stock(sku)).toBe(8);
 
-    // The same moment written differently would be a separate slot with its own capacity.
+    // The timetable lookup compares strings, so another spelling is not on it.
     const respelled = await shop.quote({
       inputs: { slotStart: '2026-03-07T18:00:00.000Z', email: 'guest@example.com' },
     });
@@ -607,6 +612,23 @@ describe('skills: starters away from the normal path', () => {
     expect(await shop.send(tooMany, 'customer:c1', 'PAY', CARD)).toMatchObject({
       code: 'OUT_OF_STOCK',
     });
+
+    const lenient = await openShop('bookings', { slotIsOpen: true });
+    const bookAt = async (slotStart: string, quantity: number) => {
+      const inputs = { slotStart, email: 'guest@example.com' };
+      const id = await lenient.open({ quantity, inputs });
+      return lenient.send(id, 'customer:c1', 'PAY', CARD);
+    };
+    expect(await bookAt('2026-03-07T18:00:00Z', 6)).toMatchObject({ state: 'Confirmed' });
+    expect(await bookAt('2026-03-07T10:00:00-08:00', 6)).toMatchObject({ code: 'OUT_OF_STOCK' });
+    // Still not enforced by Kinetik itself, as the bookings reference says.
+    expect(await bookAt('2020-03-07T18:00:00Z', 6)).toMatchObject({ state: 'Confirmed' });
+    // The starter's `format: date-time` refuses these before any rule runs.
+    for (const slotStart of ['2026-03-07T18:00:00', 'evening']) {
+      expect(
+        await lenient.quote({ inputs: { slotStart, email: 'guest@example.com' } }),
+      ).toMatchObject({ status: 422, error: { code: 'VALIDATION_ERROR' } });
+    }
 
     shop.wait(90_000);
     expect(await shop.send(large, 'customer:c1', 'CANCEL')).toMatchObject({

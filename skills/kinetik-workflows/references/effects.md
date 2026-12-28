@@ -6,7 +6,7 @@ Every parameter is optional. An unknown parameter fails validation, except on th
 
 | Effect | Parameters | What it does |
 | --- | --- | --- |
-| `CREATE_PAYMENT_HOLD` | `holdBufferPercent` (0-500), `autoProvisionCustomer` | Authorizes the quoted total plus the buffer. Needs `paymentMethodId` in the payload or context |
+| `CREATE_PAYMENT_HOLD` | `holdBufferPercent` (0-500), `autoProvisionCustomer`, `savePaymentMethod` | Authorizes the quoted total plus the buffer. Needs `paymentMethodId` in the payload or context. Saves the card for a second charge if the workflow contains `COLLECT_PAYMENT_SHORTFALL`, unless `savePaymentMethod` is `false` |
 | `CAPTURE_PAYMENT` | `autoProvisionCustomer` | Captures the hold, or charges at once if there is none. The amount is the recalculated final charge, else the quoted total. Marks reserved stock as sold |
 | `COLLECT_PAYMENT_SHORTFALL` | `onFailure` (`fail`, `record_shortfall`), `onRequiresAction` (`wait`, `record_shortfall`), `requiresActionTimeoutSeconds`, `autoProvisionCustomer` | Charges what the hold did not cover as a second payment. Skipped if nothing is missing. Put it right after `CAPTURE_PAYMENT` |
 | `RELEASE_PAYMENT_HOLD` | `reason` | Releases the hold. Does not free stock at once; add `RELEASE_INVENTORY` |

@@ -11,24 +11,24 @@ Expired   Cancelled (refunded, place freed)
 
 ## Read this first: what is and is not enforced
 
-Kinetik keeps an atomic count per slot, so two people cannot take the last place. The slot is identified by the **exact text** of `inputs.slotStart`, and capacity is created the first time a slot is seen. So:
+Kinetik keeps an atomic count per slot, so two people cannot take the last place. All spellings of one moment share that count: `2026-03-07T18:00:00Z` and `2026-03-07T10:00:00-08:00` are the same slot.
 
-- `2026-03-07T18:00:00Z`, `2026-03-07T18:00:00.000Z` and `2026-03-07T10:00:00-08:00` are the same moment but **three slots, each with full capacity**.
-- A time that is not on the timetable, or in the past, is accepted too.
+But Kinetik does not know your timetable. **Any slot it has not seen gets full capacity**, including a time in the past or between two slots, even one millisecond off.
+
+Keep `"format": "date-time"` on `slotStart` in the `inputSchema`. It refuses made-up text and times without a zone, such as `2026-03-07T10:00:00`, which would count as a different slot from the same time with a zone.
 
 The starter closes this with the `elig_slot` rule. It rejects the quote unless the server set `metrics.slotIsOpen` to `true`. The rule fails closed: forget the resolver and nothing can be booked.
 
 ```ts
 import type { PricingContextResolver } from '@maetek/kinetik-server';
 
-/** Your timetable: every open slot, keyed by the exact string the app sends. */
+/** Your timetable: every open slot, keyed by the string the app sends. */
 declare const timetable: {
   find(productId: string, slotStart: string): Promise<{ localDayOfWeek: number } | null>;
 };
 
 export const resolveSlotPricing: PricingContextResolver = async ({ product, inputs, timestamp }) => {
   const slotStart = String(inputs.slotStart);
-  // Compare the exact string, so only one spelling of each slot can ever be booked.
   const slot = await timetable.find(product.id, slotStart);
   const isFuture = Date.parse(slotStart) > Date.parse(timestamp);
   return {
@@ -85,4 +85,4 @@ Throw a `KinetikError` type here, not `HttpError` or `Error`. Kinetik reads any 
 
 `GET /v1/catalog/products/:slug?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }` to signed-in callers. The typed client's `getProduct(slug)` has no `slotStart` option, so call the endpoint with `fetch`. Ask only for slots on your timetable.
 
-To close or shrink one slot, set its stock: `client.admin.setStock('slot:<productId>:<slotStart>', 0)`.
+To close or shrink one slot, set its stock: `client.admin.setStock('slot:<productId>:<slotStart>', 0)`. Any spelling of the time works. In your own code, build the key with `formatSlotSku(productId, slotStart)`; the stored one is UTC with milliseconds.

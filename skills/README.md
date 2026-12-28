@@ -33,7 +33,7 @@ mkdir -p .claude/skills && cp -R <path-to-kinetik>/skills/kinetik-* .claude/skil
 - validates the starters in strict mode, and runs each through simulation, payment failures and its price matrix,
 - walks the starters through cancellations, no-shows, timeouts, refunds and returns on a real in-memory server,
 - books several consecutive slots with the bundled handlers,
-- runs `check-conditions.mjs` on every starter, and on conditions it must reject,
+- checks that malformed conditions are refused and that respelled slot times share one capacity,
 - checks links between files, effect parameters and the names of MCP tools and packages.
 
 It cannot check prose. When you change an API, a default or an error code, search this folder for it.

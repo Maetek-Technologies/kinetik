@@ -80,10 +80,12 @@ To see what an order would cost with other rules: `kinetik replay ... --candidat
 | `422 INVALID_TRANSITION_PAYLOAD` | Payload does not match the schema, or an unclear refund amount | Send `refundAmountMinor` or `fullRefund: true` |
 | `422 RESERVED_CONTEXT_KEY` | Payload uses a name only the server may write | Rename the field |
 | `422 IDEMPOTENCY_KEY_REUSED` | Same key, different request | One new key per user action; reuse it only for retries |
+| `MALFORMED_CONDITION` | A rule or guard is not wrapped in `all`, `any` or `not`, or has an unknown operator or key | Fix it at the path shown |
 | `500 MISSING_CUSTOM_EFFECT_HANDLER` | No handler registered under `params.name` | Register it, or fix the spelling |
 | `500 INTERNAL_ERROR` | Hidden on purpose | Read what `onError` logged |
-| `502 PAYMENT_CONFIGURATION_ERROR` | Incremental authorization or overcapture without Stripe's approval | Turn both off |
+| `502 PAYMENT_CONFIGURATION_ERROR` | A refused API key, or incremental authorization or overcapture without Stripe's approval | Fix the key, or turn both off |
 | `503 PAYMENT_INDETERMINATE` | Result unknown | Send the **same** event again |
+| `503 PAYMENT_RATE_LIMITED` | Stripe was too busy. Nothing happened | Send the event again later; the sweeper will not |
 | `503 STORAGE_UNHEALTHY` | Database down, or tables missing after an upgrade | Run `bootstrapKinetikSchema` |
 
 ## Live updates are missing
@@ -91,7 +93,8 @@ To see what an order would cost with other rules: `kinetik replay ... --candidat
 - Only for some users, with several instances: the memory event bus is in use. Switch to Redis.
 - Stops after an hour or so: `getAuthToken` returns a stored token.
 - Arrives in bursts: a proxy buffers the stream.
-- Connected but silent: reconnect, and keep a slow poll as a safety net. A stream that opens during a short server fault can stay silent.
+- Reconnects again and again: storage or `authorizeSession` fails, so the server ends the stream. `onError` has the cause.
+- Connected but silent: `@maetek/kinetik-server` before 0.13 left a stream open after such a failure. Upgrade the server and the client.
 - A list does not change: lists do not follow events by themselves. Call `refresh()`.
 
 ## Repair

@@ -130,7 +130,15 @@ Upgrade all `@maetek/kinetik-*` packages together, and read the changelogs; befo
 1. Run `bootstrapKinetikSchema(db)` from the new version while old servers still run. It only adds.
 2. Replace **every** server.
 3. Only then publish definitions that use new features. Old servers refuse them.
-4. Run `kinetik.auditStoredDefinitions(tenantId)` to list stored workflows that today's rules would reject. They keep working.
+4. Run `kinetik.auditStoredDefinitions(tenantId)` to list stored workflows and rulesets that today's rules would reject. They keep working.
+   - Versions before core 0.14 stored a condition without its `all`/`any`/`not` as `{}`, which means "always". The audit reports such guards as `GUARD_ALWAYS_MATCHES`. Rules are listed only with `{ includeUnconditionalRules: true }`, because base fares often use `{}` on purpose. Run `kinetik validate` on the source files to tell them apart, then publish corrected versions.
+   - A guard fixed this way does not reach orders under way. Refuse the event in `authorizeSession` until they finish.
+
+When you come from an older version, also:
+
+- From core 0.12: switch servers quickly, at a time with few pending holds. A 0.12 server that resumes a hold started by a newer one can make a second hold. Before rolling back, let pending transitions finish.
+- From core 0.12: workflows with `COLLECT_PAYMENT_SHORTFALL` now save the customer's card. Check the consent text (`kinetik-payments`).
+- From core 0.13: a custom storage adapter needs `mergeStockSpellings`, or slot places sold before core 0.14 stop counting.
 
 Rolling back reverses this: first publish definitions the old version understands, then roll servers back.
 
@@ -138,12 +146,11 @@ Rolling back reverses this: first publish definitions the old version understand
 
 ```bash
 npx kinetik validate --strict --json
-node scripts/check-conditions.mjs config/rulesets config/workflows
 npx kinetik simulate --input tests/scenarios.json --invariants --json
 npx kinetik simulate --input tests/order.json --chaos --json
 ```
 
-Copy `check-conditions.mjs` from the `kinetik-pricing-rules` skill into the project; it finds conditions that `validate` misses. The commands exit with an error when a check fails. Check that `invariants.evaluated` is `true` in the chaos result, so a run that never reached a payment does not count as a pass.
+The commands exit with an error when a check fails. Check that `invariants.evaluated` is `true` in the chaos result, so a run that never reached a payment does not count as a pass.
 
 ## Before going live
 

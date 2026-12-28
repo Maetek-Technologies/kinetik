@@ -128,7 +128,7 @@ Do not build these again, and do not turn them off to make an error go away:
 | `customEffectHandlers` | Your code as a workflow step |
 | `onError` | Logging and alerts |
 
-`authorizeSession` returning `false` answers `404`. To tell staff why, throw `new HttpError(422, 'DRIVER_NOT_APPROVED', '...')`; customers and operators still see `404`. Use a 4xx status only. A hook that throws anything else answers `500` to everyone, so catch failures of services it calls.
+`authorizeSession` returning `false` answers `404`. To tell staff why, throw `new HttpError(422, 'DRIVER_NOT_APPROVED', '...')`; customers and operators still see `404`. Use a 4xx status only. A hook that throws anything else answers `500` to everyone and ends live streams, so catch failures of services it calls.
 
 `metadata` is visible to the customer. Do not put fraud flags or internal notes there.
 

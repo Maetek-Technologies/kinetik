@@ -45,7 +45,7 @@ Two shortcuts that look right and double-book:
 
 5. **Price** with `add_per_unit` on `inputs.slotCount`. If the rate changes during a booking, for example at 5pm, have `resolvePricingContext` count `metrics.offPeakSlots` and `metrics.peakSlots`, and add one line for each.
 
-6. **Timetable.** `metrics.slotIsOpen` must be true only if **every** covered slot is open, and `slotStart` is spelled exactly as `canonicalSlot()` writes it. Otherwise the first and following slots do not share stock.
+6. **Timetable.** `metrics.slotIsOpen` must be true only if **every** covered slot is open. `slotStart` needs a time zone (`Z` or an offset), so keep its `"format": "date-time"`. The handler also refuses a time without one, because the first and following slots would not share stock.
 
 ## Test
 
