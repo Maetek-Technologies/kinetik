@@ -21,6 +21,7 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(screen.getByTestId('hero-logo')).toBeTruthy();
     expect(screen.getByText('The order-to-fulfillment framework')).toBeTruthy();
     expect(screen.getByText('From first quote to final charge.')).toBeTruthy();
+    expect(screen.getByText(/© 2026 Maetek Technologies · MIT License/)).toBeTruthy();
     expect(screen.getByText(/rides, deliveries and bookings/i)).toBeTruthy();
     expect(screen.getByTestId('first-run-snippet')).toBeTruthy();
     expect(screen.getByTestId('install-cmd').textContent).toContain('@maetek/kinetik-core');

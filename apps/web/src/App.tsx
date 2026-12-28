@@ -614,8 +614,9 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
             height={18}
           />
           <span>
-            Kinetik · MIT License · <a href="https://kinetik.build">kinetik.build</a> ·{' '}
-            <a href="https://github.com/Maetek-Technologies/kinetik">Maetek-Technologies/kinetik</a>
+            © 2026 Maetek Technologies · MIT License ·{' '}
+            <a href="https://kinetik.build">kinetik.build</a> ·{' '}
+            <a href="https://github.com/Maetek-Technologies/kinetik">GitHub</a>
           </span>
         </footer>
       </div>
