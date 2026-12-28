@@ -1,12 +1,16 @@
 import {
+  type CheckoutWorkflow,
   KinetikError,
   type ReconciliationOptions,
   type ReconciliationReport,
+  type RuleSet,
   type StorageHealthResult,
   type SweepOptions,
   type SweepReport,
   type WorkflowActorRole,
+  auditRuleSetPublishRules,
   auditWorkflowPublishRules,
+  isUnconditional,
 } from '@maetek/kinetik-core';
 import { Hono } from 'hono';
 import { type ServerDependencies, createServerDependencies } from './dependencies';
@@ -61,33 +65,57 @@ export class Kinetik {
   }
 
   /**
-   * Lists stored workflow versions that would fail today's publish-time rules. Such versions keep
-   * working for sessions (they are only checked structurally), so this never blocks traffic; run it
-   * after an upgrade to find definitions worth republishing.
+   * Lists stored workflow and ruleset versions that would fail today's publish-time rules, or whose
+   * guard is `{}`. Such versions keep working (they are only checked structurally), so this never
+   * blocks traffic; run it after an upgrade to find definitions worth republishing.
+   *
+   * Earlier releases saved a condition without its `all`/`any`/`not` wrapper as `{}`, which cannot
+   * be told apart from an intended "always". A guard has no reason to be `{}`, so it is always
+   * reported (`GUARD_ALWAYS_MATCHES`). A rule often has one, so rules are only listed
+   * (`RULE_ALWAYS_MATCHES`) with `includeUnconditionalRules`.
    */
-  async auditStoredDefinitions(tenantId: string): Promise<StoredDefinitionAuditEntry[]> {
+  async auditStoredDefinitions(
+    tenantId: string,
+    options: AuditStoredDefinitionsOptions = {},
+  ): Promise<StoredDefinitionAuditEntry[]> {
+    const { storage } = this.deps.config;
     const entries: StoredDefinitionAuditEntry[] = [];
-    const latest = await this.deps.config.storage.listWorkflows(tenantId);
-    for (const head of latest) {
-      const versions = await this.deps.config.storage.listWorkflowVersions(tenantId, head.id);
+    const add = (
+      kind: StoredDefinitionAuditEntry['kind'],
+      definition: { id: string; version: number },
+      issues: StoredDefinitionAuditEntry['issues'],
+    ) => {
+      if (issues.length > 0) {
+        entries.push({
+          kind,
+          id: definition.id,
+          version: definition.version,
+          issues: issues.map(({ code, path, message }) => ({ code, path, message })),
+        });
+      }
+    };
+
+    for (const head of await storage.listWorkflows(tenantId)) {
+      const versions = await storage.listWorkflowVersions(tenantId, head.id);
       for (const workflow of versions.length > 0 ? versions : [head]) {
-        const issues = auditWorkflowPublishRules(workflow);
-        if (issues.length > 0) {
-          entries.push({
-            kind: 'workflow',
-            id: workflow.id,
-            version: workflow.version,
-            issues: issues.map((issue) => ({
-              code: issue.code,
-              path: issue.path,
-              message: issue.message,
-            })),
-          });
-        }
+        add('workflow', workflow, [
+          ...auditWorkflowPublishRules(workflow),
+          ...findUnconditionalGuards(workflow),
+        ]);
+      }
+    }
+    for (const head of await storage.listRuleSets(tenantId)) {
+      const versions = await storage.listRuleSetVersions(tenantId, head.id);
+      for (const ruleSet of versions.length > 0 ? versions : [head]) {
+        add('ruleset', ruleSet, [
+          ...auditRuleSetPublishRules(ruleSet),
+          ...(options.includeUnconditionalRules ? findUnconditionalRules(ruleSet) : []),
+        ]);
       }
     }
     return entries;
   }
+
   /**
    * Executes a unified tenant sweep: fires due declarative state timeouts as `system:timeout`
    * through the CAS-safe transition pipeline, then runs `reconcile()`.
@@ -255,8 +283,43 @@ export class Kinetik {
   }
 }
 
+function findUnconditionalGuards(workflow: CheckoutWorkflow): StoredDefinitionAuditEntry['issues'] {
+  return Object.entries(workflow.states).flatMap(([stateKey, node]) =>
+    (node.transitions ?? []).flatMap((transition, index) =>
+      transition.guard && isUnconditional(transition.guard)
+        ? [
+            {
+              code: 'GUARD_ALWAYS_MATCHES',
+              path: `states.${stateKey}.transitions.${index}.guard`,
+              message: `Guard of "${transition.event}" is {} and lets everyone in allowedActors pass. It may have been published as a condition without "all", "any" or "not"; compare it with its source.`,
+            },
+          ]
+        : [],
+    ),
+  );
+}
+
+function findUnconditionalRules(ruleSet: RuleSet): StoredDefinitionAuditEntry['issues'] {
+  return ruleSet.rules.flatMap((rule, index) =>
+    rule.conditions && isUnconditional(rule.conditions)
+      ? [
+          {
+            code: 'RULE_ALWAYS_MATCHES',
+            path: `rules.${index}.conditions`,
+            message: `Rule "${rule.id}" has conditions {} and always applies. If that is not intended, it may have been published as a condition without "all", "any" or "not"; compare it with its source.`,
+          },
+        ]
+      : [],
+  );
+}
+
+export interface AuditStoredDefinitionsOptions {
+  /** Also list every rule whose `conditions` is `{}` as `RULE_ALWAYS_MATCHES`. Default `false`. */
+  includeUnconditionalRules?: boolean;
+}
+
 export interface StoredDefinitionAuditEntry {
-  kind: 'workflow';
+  kind: 'workflow' | 'ruleset';
   id: string;
   version: number;
   issues: Array<{ code: string; path: string; message: string }>;

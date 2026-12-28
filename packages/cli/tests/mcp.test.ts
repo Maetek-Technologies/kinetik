@@ -1546,6 +1546,40 @@ describe('kinetik mcp server', () => {
     expect(payload.issues.every((i) => i.code !== 'custom')).toBe(true);
   });
 
+  it('rejects a bare condition in kinetik_validate_domain', async () => {
+    const res = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_validate_domain',
+        arguments: {
+          kind: 'ruleset',
+          document: {
+            id: 'rs',
+            tenantId: 't',
+            name: 'rs',
+            currency: 'USD',
+            rules: [
+              {
+                id: 'r',
+                name: 'r',
+                phase: 'base_rate',
+                conditions: { fact: 'quantity', operator: 'gt', value: 1 },
+                actions: [{ type: 'add_fixed', code: 'A', label: 'A', amountMinor: 1 }],
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    expect(parseToolText(res)).toMatchObject({
+      valid: false,
+      issues: [{ code: 'MALFORMED_CONDITION', path: 'rules.0.conditions' }],
+    });
+  });
+
   it('rejects unknown Kinetik.* component names in kinetik_validate_screen with a suggestion', () => {
     const screen = {
       id: 'home',

@@ -1,5 +1,6 @@
 import {
   type CheckoutWorkflow,
+  type RuleSet,
   auditWorkflowPublishRules,
   safeValidateWorkflow,
 } from '@maetek/kinetik-core';
@@ -150,5 +151,109 @@ describe('workflow versions', () => {
     const invalid = await t.send(id, 'PARTIAL_REFUND', { refundAmountMinor: -5 }, 'admin');
     expect(invalid.status).toBeGreaterThanOrEqual(400);
     expect((await t.get(id, 'admin')).body.data.session.context.refundedAmountMinor).toBe(100);
+  });
+
+  it('refuses to publish malformed conditions but keeps stored ones working', async () => {
+    const t = await setup();
+    const leaf = { fact: 'inputs.vip', operator: 'eq', value: true };
+    const guarded = (guard: unknown, id: string) => {
+      const base = workflow(id, []);
+      const cart = base.states.Cart as NonNullable<typeof base.states.Cart>;
+      const transitions = cart.transitions.map((item) =>
+        item.event === 'CANCEL' ? { ...item, guard } : item,
+      );
+      return {
+        ...base,
+        states: { ...base.states, Cart: { ...cart, transitions } },
+      } as CheckoutWorkflow;
+    };
+    const priced = (conditions: unknown, id = 'default') =>
+      ({
+        id,
+        tenantId: TENANT,
+        name: id,
+        version: 2,
+        currency: 'USD',
+        roundingMode: 'half_even',
+        rules: [
+          {
+            id: 'vip',
+            name: 'vip',
+            phase: 'base_rate',
+            priority: 1,
+            enabled: true,
+            conditions,
+            actions: [{ type: 'add_fixed', code: 'VIP', label: 'VIP', amountMinor: 700 }],
+          },
+        ],
+      }) as unknown as RuleSet;
+
+    for (const bad of [leaf, { all: [{ ...leaf, operator: 'more_than' }] }]) {
+      const attempts: [string, unknown][] = [
+        ['/v1/admin/rulesets', priced(bad)],
+        ['/v1/admin/workflows', guarded(bad, 'guarded')],
+        ['/v1/admin/definitions/publish', { ruleSet: { ruleSet: priced(bad) } }],
+        ['/v1/admin/definitions/publish', { workflow: { workflow: guarded(bad, 'guarded') } }],
+      ];
+      for (const [path, body] of attempts) {
+        const reply = await t.call('admin', 'POST', path, body);
+        expect(reply.status).toBe(422);
+        expect(JSON.stringify(reply.body)).toContain('MALFORMED_CONDITION');
+      }
+    }
+    expect(await t.server.auditStoredDefinitions(TENANT)).toEqual([]);
+
+    // Seeded straight into storage, or stored by an earlier release (which saved {}).
+    await t.storage.saveRuleSet(TENANT, priced(leaf));
+    await t.storage.saveWorkflow(TENANT, guarded(leaf, 'guarded'));
+    await t.storage.saveWorkflow(TENANT, guarded({}, 'stripped'));
+
+    const audit = await t.server.auditStoredDefinitions(TENANT);
+    expect(audit).toHaveLength(3);
+    expect(audit).toEqual(
+      expect.arrayContaining([
+        {
+          kind: 'ruleset',
+          id: 'default',
+          version: 2,
+          issues: [
+            {
+              code: 'MALFORMED_CONDITION',
+              path: 'rules.0.conditions',
+              message: expect.stringContaining('vip'),
+            },
+          ],
+        },
+        expect.objectContaining({
+          kind: 'workflow',
+          id: 'guarded',
+          issues: [expect.objectContaining({ code: 'MALFORMED_CONDITION' })],
+        }),
+        expect.objectContaining({
+          kind: 'workflow',
+          id: 'stripped',
+          issues: [expect.objectContaining({ code: 'GUARD_ALWAYS_MATCHES' })],
+        }),
+      ]),
+    );
+    const full = await t.server.auditStoredDefinitions(TENANT, { includeUnconditionalRules: true });
+    expect(full).toContainEqual(
+      expect.objectContaining({
+        kind: 'ruleset',
+        id: 'default',
+        version: 1,
+        issues: [expect.objectContaining({ code: 'RULE_ALWAYS_MATCHES' })],
+      }),
+    );
+
+    const quoted = await t.quote();
+    expect(quoted.status).toBe(201);
+    expect(JSON.stringify(quoted.body.data.quote)).toContain('"totalMinor":700');
+    const created = await t.create(
+      { quoteId: quoted.body.data.quote.id, customerId: 'alice', workflowId: 'guarded' },
+      'admin',
+    );
+    expect(created.status).toBe(201);
+    expect((await t.send(created.body.data.session.id, 'CANCEL')).status).toBe(200);
   });
 });

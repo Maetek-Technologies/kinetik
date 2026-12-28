@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { ConditionGroupSchema } from '../pricing/schema';
+import {
+  type ConditionGroup,
+  ConditionGroupSchema,
+  StoredConditionGroupSchema,
+  findConditionIssues,
+} from '../pricing/schema';
 import { JsonSchemaObjectSchema, validateAgainstJsonSchema } from '../primitives/json-schema';
 import { CurrencyCodeSchema } from '../primitives/money';
 
@@ -216,16 +221,19 @@ export const UiStepSchema = z.object({
 
 export type UiStep = z.infer<typeof UiStepSchema>;
 
-export const WorkflowTransitionSchema = z.object({
-  event: z.string().min(1),
-  label: z.string().min(1).optional(),
-  target: z.string().min(1),
-  allowedActors: z.array(WorkflowActorRoleSchema).min(1),
-  guard: ConditionGroupSchema.optional(),
-  payloadSchema: JsonSchemaObjectSchema.optional(),
-  effects: z.array(WorkflowEffectSchema).optional(),
-  description: z.string().optional(),
-});
+const buildWorkflowTransitionSchema = (guard: z.ZodType<ConditionGroup>) =>
+  z.object({
+    event: z.string().min(1),
+    label: z.string().min(1).optional(),
+    target: z.string().min(1),
+    allowedActors: z.array(WorkflowActorRoleSchema).min(1),
+    guard: guard.optional(),
+    payloadSchema: JsonSchemaObjectSchema.optional(),
+    effects: z.array(WorkflowEffectSchema).optional(),
+    description: z.string().optional(),
+  });
+
+export const WorkflowTransitionSchema = buildWorkflowTransitionSchema(ConditionGroupSchema);
 
 export type WorkflowTransition = z.infer<typeof WorkflowTransitionSchema>;
 
@@ -237,16 +245,19 @@ export const WorkflowStateTimeoutSchema = z.object({
 
 export type WorkflowStateTimeout = z.infer<typeof WorkflowStateTimeoutSchema>;
 
-export const WorkflowStateNodeSchema = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
-  terminal: z.boolean().default(false),
-  uiStepSchema: UiStepSchema,
-  onEnterEffects: z.array(WorkflowEffectSchema).optional(),
-  onExitEffects: z.array(WorkflowEffectSchema).optional(),
-  transitions: z.array(WorkflowTransitionSchema).default([]),
-  timeout: WorkflowStateTimeoutSchema.optional(),
-});
+const buildWorkflowStateNodeSchema = (transition: typeof WorkflowTransitionSchema) =>
+  z.object({
+    id: z.string().min(1),
+    label: z.string().min(1),
+    terminal: z.boolean().default(false),
+    uiStepSchema: UiStepSchema,
+    onEnterEffects: z.array(WorkflowEffectSchema).optional(),
+    onExitEffects: z.array(WorkflowEffectSchema).optional(),
+    transitions: z.array(transition).default([]),
+    timeout: WorkflowStateTimeoutSchema.optional(),
+  });
+
+export const WorkflowStateNodeSchema = buildWorkflowStateNodeSchema(WorkflowTransitionSchema);
 
 export type WorkflowStateNode = z.infer<typeof WorkflowStateNodeSchema>;
 
@@ -496,8 +507,27 @@ function collectRefundPayloadIssues(
   }
 }
 
+/** Publish-time rule: a guard must not contain anything that would be dropped or misread. */
+function collectGuardIssues(
+  stateKey: string,
+  transitionIndex: number,
+  transition: WorkflowTransition,
+  issues: WorkflowGraphIssue[],
+): void {
+  if (transition.guard === undefined) {
+    return;
+  }
+  for (const issue of findConditionIssues(transition.guard)) {
+    issues.push({
+      path: ['states', stateKey, 'transitions', transitionIndex, 'guard', ...issue.path].join('.'),
+      code: issue.code,
+      message: `Guard of "${transition.event}": ${issue.message}`,
+    });
+  }
+}
+
 /**
- * Issues from the publish-time rules only (currently `REFUND_PAYLOAD_AMOUNT_KEY`). Stored
+ * Issues from the publish-time rules only (`REFUND_PAYLOAD_AMOUNT_KEY`, `MALFORMED_CONDITION`). Stored
  * workflow versions are not rejected for these, so use this to report versions that were stored
  * before a rule existed.
  */
@@ -511,6 +541,7 @@ export function auditWorkflowPublishRules(workflow: {
       const transition = transitions[i];
       if (transition) {
         collectRefundPayloadIssues(workflow, key, i, transition, issues);
+        collectGuardIssues(key, i, transition, issues);
       }
     }
   }
@@ -647,9 +678,9 @@ export function transitionHasRefundPayment(
 }
 
 /**
- * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rule 11 is
- * a publish-time rule: it runs by default, and is skipped with `{ rules: 'structural' }`, which is
- * how an already stored workflow version is re-checked so that a rule added later cannot stop the
+ * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rules 11
+ * and 12 are publish-time rules: they run by default, and are skipped with
+ * `{ rules: 'structural' }`, which is how an already stored workflow version is re-checked so that a rule added later cannot stop the
  * sessions that use it (see `auditWorkflowPublishRules`).
  *
  * 1. initialState exists in states
@@ -665,6 +696,7 @@ export function transitionHasRefundPayment(
  * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) declare
  *     refundAmountMinor, or only string/boolean payload properties (and none of
  *     AMBIGUOUS_REFUND_PAYLOAD_KEYS)
+ * 12. transition guards are well-formed condition trees (see `findConditionIssues`)
  */
 export function validateWorkflowGraph(
   workflow: {
@@ -800,6 +832,7 @@ export function validateWorkflowGraph(
       );
       if (includePublishRules) {
         collectRefundPayloadIssues(workflow, key, i, transition, issues);
+        collectGuardIssues(key, i, transition, issues);
       }
       if (!Object.hasOwn(workflow.states, transition.target)) {
         issues.push({
@@ -899,18 +932,25 @@ export function validateWorkflowGraph(
   return issues;
 }
 
-const CheckoutWorkflowObjectSchema = z.object({
-  id: z.string().min(1),
-  tenantId: z.string().min(1),
-  name: z.string().min(1),
-  version: z.number().int().positive().default(1),
-  initialState: z.string().min(1),
-  initialContextSchema: JsonSchemaObjectSchema.optional(),
-  states: z.record(z.string(), WorkflowStateNodeSchema),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-  createdAt: z.string().min(1).optional(),
-  createdBy: z.string().min(1).optional(),
-});
+const buildCheckoutWorkflowObjectSchema = (node: typeof WorkflowStateNodeSchema) =>
+  z.object({
+    id: z.string().min(1),
+    tenantId: z.string().min(1),
+    name: z.string().min(1),
+    version: z.number().int().positive().default(1),
+    initialState: z.string().min(1),
+    initialContextSchema: JsonSchemaObjectSchema.optional(),
+    states: z.record(z.string(), node),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    createdAt: z.string().min(1).optional(),
+    createdBy: z.string().min(1).optional(),
+  });
+
+const CheckoutWorkflowObjectSchema = buildCheckoutWorkflowObjectSchema(WorkflowStateNodeSchema);
+
+const StoredCheckoutWorkflowObjectSchema = buildCheckoutWorkflowObjectSchema(
+  buildWorkflowStateNodeSchema(buildWorkflowTransitionSchema(StoredConditionGroupSchema)),
+);
 
 function refineWorkflowGraph(rules: 'publish' | 'structural') {
   return (workflow: z.infer<typeof CheckoutWorkflowObjectSchema>, ctx: z.RefinementCtx): void => {
@@ -930,10 +970,11 @@ export const CheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
 );
 
 /**
- * Same shape as `CheckoutWorkflowSchema`, checked with the structural rules only. For workflow
- * versions read back from storage: they were accepted when published and stay usable.
+ * Same shape as `CheckoutWorkflowSchema`, checked with the structural rules only; a malformed guard
+ * is read as before instead of being rejected. For workflow versions read back from storage: they
+ * were accepted when published and stay usable.
  */
-export const StoredCheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
+export const StoredCheckoutWorkflowSchema = StoredCheckoutWorkflowObjectSchema.superRefine(
   refineWorkflowGraph('structural'),
 );
 
