@@ -151,7 +151,11 @@ export function DocsPortal({ activeSlug, onSelectSlug }: DocsPortalProps) {
           <p className="muted">{activePage.summary}</p>
         </header>
 
-        <MarkdownContent markdown={activePage.markdown} onNavigateSlug={onSelectSlug} />
+        <MarkdownContent
+          markdown={activePage.markdown}
+          diagrams={activePage.diagrams}
+          onNavigateSlug={onSelectSlug}
+        />
 
         <nav className="docs-pager" aria-label="Documentation pagination">
           {prevPage ? (

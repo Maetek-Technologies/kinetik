@@ -1073,6 +1073,44 @@ select {
   color: #fb923c;
 }
 
+/* The SVGs are drawn by scripts/generate-docs.mjs and take their colors from --mermaid-*. */
+.md-diagram {
+  margin: 0.75rem 0 1.15rem;
+  padding: 1rem;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  overflow-x: auto;
+  background: #020617;
+  --mermaid-background: #020617;
+  --mermaid-mainBkg: #1e293b;
+  --mermaid-nodeBorder: #38bdf8;
+  --mermaid-nodeTextColor: #f8fafc;
+  --mermaid-lineColor: #94a3b8;
+  --mermaid-clusterBkg: #0b1220;
+  --mermaid-titleColor: #e2e8f0;
+  --mermaid-edgeLabelBackground: #020617;
+  --mermaid-dropShadow: none;
+}
+
+.md-diagram svg {
+  display: block;
+  min-width: 560px;
+  margin: 0 auto;
+}
+
+[data-kinetik-theme="light"] .md-diagram {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  --mermaid-background: #f8fafc;
+  --mermaid-mainBkg: #ffffff;
+  --mermaid-nodeBorder: #0284c7;
+  --mermaid-nodeTextColor: #0f172a;
+  --mermaid-lineColor: #475569;
+  --mermaid-clusterBkg: #eef2f7;
+  --mermaid-titleColor: #0f172a;
+  --mermaid-edgeLabelBackground: #f8fafc;
+}
+
 [data-kinetik-theme="light"] .code-block {
   background: #f8fafc;
   border-color: #cbd5e1;
