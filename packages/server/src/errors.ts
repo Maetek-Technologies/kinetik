@@ -50,8 +50,13 @@ export interface MappedHttpError {
   body: ApiErrorEnvelope;
 }
 
+/** Application code can construct an `HttpError` with any number; only these say "error". */
+function isErrorStatus(status: number): boolean {
+  return Number.isInteger(status) && status >= 400 && status <= 599;
+}
+
 export function mapErrorToHttp(err: unknown): MappedHttpError {
-  if (err instanceof HttpError) {
+  if (err instanceof HttpError && isErrorStatus(err.status)) {
     return {
       status: err.status,
       body: {

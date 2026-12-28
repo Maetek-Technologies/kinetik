@@ -203,6 +203,33 @@ function isDefinitiveFailure(error: unknown): boolean {
 }
 
 /**
+ * The error of a resumed effect, whose earlier run may have paid. A provider that refuses our
+ * credentials did not look at the request, so it says nothing about that run: the outcome is still
+ * unknown. A 400 is an answer to the request itself and stays definitive.
+ */
+function asResumedFailure(error: unknown): unknown {
+  if (
+    !(error instanceof KinetikError) ||
+    error.code !== 'PAYMENT_CONFIGURATION_ERROR' ||
+    error.details?.statusCode === 400
+  ) {
+    return error;
+  }
+  const unknown = new KinetikError(
+    'PAYMENT_INDETERMINATE',
+    'Payment provider request could not be confirmed; please retry',
+  );
+  // Not enumerable, like the causes set by payment adapters: only onError may see it.
+  Object.defineProperty(unknown, 'cause', {
+    value: (error as Error & { cause?: unknown }).cause ?? error,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return unknown;
+}
+
+/**
  * Applies a transition so that its side effects happen at most once:
  * 1. claim the session with a compare-and-swap write that journals the transition;
  * 2. run the effects, using idempotency keys derived from the journal;
@@ -334,7 +361,7 @@ export class TransitionRunner {
         ),
       },
     };
-    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending));
+    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending), true);
   }
 
   /**
@@ -406,9 +433,14 @@ export class TransitionRunner {
     return claimed;
   }
 
-  private async run(tenantId: string, claimed: CheckoutSession): Promise<TransitionRunResult> {
+  private async run(
+    tenantId: string,
+    claimed: CheckoutSession,
+    isResume = false,
+  ): Promise<TransitionRunResult> {
     let current = claimed;
     let pending = claimed.pendingTransition as PendingTransition;
+    const resumedEffectIndex = isResume ? pending.nextEffectIndex : undefined;
     const pendingEvents: KinetikStreamEvent[] = [];
     let committed: CheckoutSession;
 
@@ -422,6 +454,7 @@ export class TransitionRunner {
             session: applyOutcome(current, pending.outcome),
             effects: [effect],
             firstEffectIndex: index,
+            mayHaveRun: index === resumedEffectIndex,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
             awaitedPayment: pending.awaitingPayment,
             payload: pending.payload,
@@ -514,7 +547,9 @@ export class TransitionRunner {
       if (pending.outcome.latestTelemetry === null) {
         await this.config.storage.clearSessionTelemetry?.(tenantId, current.id).catch(() => {});
       }
-    } catch (error) {
+    } catch (caught) {
+      const error =
+        pending.nextEffectIndex === resumedEffectIndex ? asResumedFailure(caught) : caught;
       if (error instanceof CustomerActionRequiredError) {
         const existingAwaiting =
           pending.awaitingPayment?.paymentIntentId === error.paymentIntentId

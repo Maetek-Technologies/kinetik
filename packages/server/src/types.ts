@@ -333,7 +333,8 @@ export interface KinetikServerConfig {
    */
   clientTimestampFuturePolicy?: 'flag' | 'reject';
   /**
-   * Optional callback invoked when a request fails with an unhandled 500 error.
+   * Optional callback invoked when a request fails with an unhandled 500 error, or when a check
+   * behind an open SSE stream fails.
    * Receives the raw error and request context before a sanitized response is sent.
    */
   onError?: (

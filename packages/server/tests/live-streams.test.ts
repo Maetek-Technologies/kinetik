@@ -2194,6 +2194,8 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
       'drv_allow',
       'drv_deny',
       'drv_peer',
+      // Asked again by the snapshot that would replace the event; it fails too and ends the feed.
+      'drv_throw',
       'drv_throw',
     ]);
 

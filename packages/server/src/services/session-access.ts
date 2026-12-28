@@ -6,7 +6,12 @@ import {
 } from '@maetek/kinetik-core';
 import type { ServerBase } from '../dependencies';
 import { HookFaultError, HttpError, mapErrorToHttp } from '../errors';
-import { type KinetikAuthContext, type SessionAction, isBackOfficeRole } from '../types';
+import {
+  type KinetikAuthContext,
+  type SessionAction,
+  type SessionAuthorizationRequest,
+  isBackOfficeRole,
+} from '../types';
 import { getAssignedOperatorId, isStateClaimableByOperator } from './operator-assignment';
 import { withoutPending } from './transition-runner';
 import type { WorkflowLookup } from './workflow-lookup';
@@ -17,6 +22,13 @@ function isRefusal(error: unknown): boolean {
     (error instanceof HttpError || error instanceof KinetikError) &&
     mapErrorToHttp(error).status < 500
   );
+}
+
+export interface SessionHookObserver {
+  /** `authorizeSession` returned an answer or refused on purpose: the hook itself works. */
+  answered?: () => void;
+  /** Receives the error when `authorizeSession` refuses by throwing one. */
+  refused?: (error: unknown) => void;
 }
 
 export type SessionAccessDependencies = Pick<ServerBase, 'config' | 'settings'> & {
@@ -49,14 +61,38 @@ export class SessionAccess {
     return isStateClaimableByOperator(workflow, session.currentState);
   }
 
+  /**
+   * The answer of `authorizeSession`, or `true` without one. A thrown client error is a refusal
+   * with a reason; anything else is a fault in the hook and is thrown as `HookFaultError`, because
+   * its code and message are for `onError`, not for the caller.
+   */
+  async askSessionHook(
+    request: SessionAuthorizationRequest,
+    observer?: SessionHookObserver,
+  ): Promise<boolean> {
+    if (!this.deps.config.authorizeSession) {
+      return true;
+    }
+    let allowed = false;
+    try {
+      allowed = await this.deps.config.authorizeSession(request);
+    } catch (error) {
+      if (!isRefusal(error)) {
+        throw new HookFaultError(error);
+      }
+      observer?.refused?.(error);
+    }
+    observer?.answered?.();
+    return allowed;
+  }
+
   async canAccessSession(
     auth: KinetikAuthContext,
     rawSession: CheckoutSession,
     action: SessionAction,
     workflowCache?: Map<string, CheckoutWorkflow | null>,
     dispatched?: { event?: string; payload: Record<string, unknown> },
-    /** Receives the error when `authorizeSession` refuses by throwing one. */
-    onRefusal?: (error: unknown) => void,
+    observer?: SessionHookObserver,
   ): Promise<boolean> {
     const clean = withoutPending(rawSession);
     let allowed = true;
@@ -82,30 +118,23 @@ export class SessionAccess {
       }
       allowed = this.canOperatorAccessSession(workflow, clean, auth, action);
     }
-    if (allowed && this.deps.config.authorizeSession) {
-      try {
-        allowed = await this.deps.config.authorizeSession({
-          auth,
-          session: clean,
-          action,
-          ...(dispatched
-            ? {
-                ...(dispatched.event !== undefined ? { event: dispatched.event } : {}),
-                payload: dispatched.payload,
-              }
-            : {}),
-        });
-      } catch (error) {
-        // A thrown client error is a refusal with a reason; anything else is a fault in the hook.
-        // The fault's code and message are for `onError`, not for the caller.
-        if (!isRefusal(error)) {
-          throw new HookFaultError(error);
-        }
-        onRefusal?.(error);
-        allowed = false;
-      }
+    if (!allowed) {
+      return false;
     }
-    return allowed;
+    return this.askSessionHook(
+      {
+        auth,
+        session: clean,
+        action,
+        ...(dispatched
+          ? {
+              ...(dispatched.event !== undefined ? { event: dispatched.event } : {}),
+              payload: dispatched.payload,
+            }
+          : {}),
+      },
+      observer,
+    );
   }
 
   /** Loads a session the caller may access. Others look missing, so IDs cannot be probed. */
@@ -119,8 +148,10 @@ export class SessionAccess {
     let refusal: unknown;
     if (
       !rawSession ||
-      !(await this.canAccessSession(auth, rawSession, action, undefined, dispatched, (error) => {
-        refusal = error;
+      !(await this.canAccessSession(auth, rawSession, action, undefined, dispatched, {
+        refused: (error) => {
+          refusal = error;
+        },
       }))
     ) {
       // Only the back office learns the reason: it would tell others that the session exists.

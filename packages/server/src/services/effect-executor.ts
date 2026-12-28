@@ -39,6 +39,8 @@ export interface ExecuteEffectsInput {
   actor?: WorkflowActor;
   /** Position of effects[0] in the whole transition, so idempotency keys are stable on resume. */
   firstEffectIndex?: number;
+  /** True when an earlier run of effects[0] was interrupted, so that it may have sent a payment. */
+  mayHaveRun?: boolean;
   /** Payment created by an earlier run of effects[0], which waited for the customer. */
   awaitedPaymentIntentId?: string;
   /** Full awaitingPayment metadata persisted on the pending transition, if any. */
@@ -286,6 +288,11 @@ export async function ensureStoredPaymentCustomer(
 }
 
 const REFUND_PROGRESS_KEY = '__kinetikRefundProgress';
+/**
+ * The payment customer that the running effect uses, as `{ key, paymentCustomerId }`. A resumed
+ * effect must send the same one, because the provider compares all parameters of a repeated key.
+ */
+const PAYMENT_CUSTOMER_KEY = '__kinetikPaymentCustomer';
 
 interface RefundProgressState {
   key: string;
@@ -305,10 +312,13 @@ export function hasInFlightExternalProgress(context: Record<string, unknown>): b
 export function stripInFlightExternalProgress(
   context: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (!Object.hasOwn(context, REFUND_PROGRESS_KEY)) {
+  if (
+    !Object.hasOwn(context, REFUND_PROGRESS_KEY) &&
+    !Object.hasOwn(context, PAYMENT_CUSTOMER_KEY)
+  ) {
     return context;
   }
-  const { [REFUND_PROGRESS_KEY]: _ignored, ...rest } = context;
+  const { [REFUND_PROGRESS_KEY]: _refund, [PAYMENT_CUSTOMER_KEY]: _customer, ...rest } = context;
   return rest;
 }
 
@@ -317,7 +327,10 @@ export function preserveInFlightExternalProgress(
   targetContext: Record<string, unknown>,
   trustedJournalContext: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-  const cleaned = stripInFlightExternalProgress(targetContext);
+  const cleaned = { ...stripInFlightExternalProgress(targetContext) };
+  if (trustedJournalContext && Object.hasOwn(trustedJournalContext, PAYMENT_CUSTOMER_KEY)) {
+    cleaned[PAYMENT_CUSTOMER_KEY] = trustedJournalContext[PAYMENT_CUSTOMER_KEY];
+  }
   if (trustedJournalContext && hasInFlightExternalProgress(trustedJournalContext)) {
     return {
       ...cleaned,
@@ -741,7 +754,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
 
   let operatorId: string | null | undefined = input.session.operatorId;
   let clearTelemetry = false;
-  let context: Record<string, unknown> = { ...input.session.context };
+  const { [PAYMENT_CUSTOMER_KEY]: journaledCustomer, ...sessionContext } = input.session.context;
+  let context: Record<string, unknown> = sessionContext;
   const buildSessionSnapshot = (updatedAt?: string): CheckoutSession => {
     const {
       operatorId: _ignoredOperatorId,
@@ -768,7 +782,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
   );
   const hasReservation = () => context.inventoryReserved === true;
 
-  const resolvePaymentCustomerId = async (
+  const findOrProvisionPaymentCustomerId = async (
     effectParams: Record<string, unknown> | undefined,
     skipAutoProvision: boolean,
   ): Promise<string | undefined> => {
@@ -802,6 +816,57 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     return paymentCustomerId;
   };
 
+  /** Resolves the payment customer once per attempt, and journals it before anything is charged. */
+  const resolvePaymentCustomerId = async (
+    effectParams: Record<string, unknown> | undefined,
+    isAwaited: boolean,
+    key: string | undefined,
+  ): Promise<string | undefined> => {
+    if (key && isPlainRecord(journaledCustomer) && journaledCustomer.key === key) {
+      return asString(journaledCustomer.paymentCustomerId);
+    }
+    let paymentCustomerId: string | undefined;
+    try {
+      paymentCustomerId = await findOrProvisionPaymentCustomerId(effectParams, isAwaited);
+    } catch (error) {
+      if (!input.mayHaveRun || !(error instanceof KinetikError)) {
+        throw error;
+      }
+      // An earlier version may have sent the payment without journaling its customer.
+      const unknown = new KinetikError(
+        'PAYMENT_INDETERMINATE',
+        'The payment customer could not be resolved for a payment that may have been sent',
+      );
+      (unknown as Error & { cause?: unknown }).cause = error;
+      throw unknown;
+    }
+    if (key && !isAwaited) {
+      await input.onContextProgress?.({
+        ...context,
+        [PAYMENT_CUSTOMER_KEY]: { key, paymentCustomerId: paymentCustomerId ?? null },
+      });
+    }
+    return paymentCustomerId;
+  };
+
+  /** Whether the workflow version of this session may charge the payment method again later. */
+  const collectsShortfall = async (): Promise<boolean> => {
+    // Without the pinned version, the current one is no substitute: it can change between two
+    // attempts, which would send different parameters with the same idempotency key.
+    const workflow = await storage.getWorkflowVersion(
+      tenantId,
+      input.session.workflowId,
+      input.session.workflowVersion,
+    );
+    return Object.values(workflow?.states ?? {}).some((state) =>
+      [
+        ...(state.onEnterEffects ?? []),
+        ...(state.onExitEffects ?? []),
+        ...state.transitions.flatMap((transition) => transition.effects ?? []),
+      ].some((candidate) => candidate.type === 'COLLECT_PAYMENT_SHORTFALL'),
+    );
+  };
+
   for (let offset = 0; offset < effects.length; offset += 1) {
     const effect = effects[offset];
     const i = firstEffectIndex + offset;
@@ -831,6 +896,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const paymentCustomerId = await resolvePaymentCustomerId(
           effect.params,
           Boolean(awaitedPaymentIntentId),
+          effectIdempotencyKey,
         );
 
         let holdBufferPercent = 0;
@@ -850,6 +916,13 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             ? Math.ceil((amountMinor * (100 + holdBufferPercent)) / 100)
             : amountMinor;
 
+        const savePaymentMethod =
+          paymentCustomerId !== undefined &&
+          !awaitedPaymentIntentId &&
+          (typeof effect.params?.savePaymentMethod === 'boolean'
+            ? effect.params.savePaymentMethod
+            : await collectsShortfall());
+
         const createHold = () =>
           payments.createHold({
             tenantId,
@@ -858,6 +931,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             currency,
             paymentMethodId,
             ...(paymentCustomerId ? { paymentCustomerId } : {}),
+            ...(savePaymentMethod ? { savePaymentMethod } : {}),
             idempotencyKey: effectIdempotencyKey,
             metadata: {
               quoteId: input.session.quoteId,
@@ -1067,6 +1141,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const paymentCustomerId = await resolvePaymentCustomerId(
           effect.params,
           Boolean(awaitedPaymentIntentId),
+          effectIdempotencyKey,
         );
 
         const capture = () =>
@@ -1217,6 +1292,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const paymentCustomerId = await resolvePaymentCustomerId(
           effect.params,
           Boolean(awaitedPaymentIntentId),
+          effectIdempotencyKey,
         );
 
         const primaryPaymentIntentId = asString(context.paymentIntentId);

@@ -40,6 +40,7 @@ const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodObject
       .object({
         holdBufferPercent: z.number().finite().min(0).max(500).optional(),
         autoProvisionCustomer: z.boolean().optional(),
+        savePaymentMethod: z.boolean().optional(),
       })
       .strict(),
     CAPTURE_PAYMENT: z
@@ -325,15 +326,55 @@ function isReference(text: string): boolean {
   return REFERENCE_REGEX.test(text) && !text.split(/[-_:/#]/).some(isCurrencyCode);
 }
 
-/** `reason` that starts with a number: "100", "1 dollar", "$1.00", "US$5", "(1.00)", "-1,00 €". */
-const LEADING_AMOUNT_REGEX = /^[(["'“‘]*\s*[+-]?\s*(?:[A-Za-z]{0,3}\p{Sc}\s*)?[+-]?[.,]?\p{N}/u;
+/** `reason` that starts with a number: "1 dollar", "$1.00", "US$5", "(1.00)", "~5", not "#4821". */
+const LEADING_AMOUNT_REGEX = /^[^\p{L}\p{N}#]*(?:[A-Za-z]{1,3}\p{Sc}[^\p{L}\p{N}#]*)?\p{N}/u;
 
 /** `reason` that is only an amount after a currency code: "USD 100", "usd 100", "EUR 1.00 €". */
 const CODE_BEFORE_AMOUNT_REGEX =
   /^(?:[A-Z]{3}(?:\s+[+-]?)?|[a-z]{3}\s+[+-]?)(?:\p{Sc}\s*)?[.,]?\p{N}[\p{N}\s.,'_]*(?:\p{Sc}|[A-Z]{3})?$/u;
 
-/** `reason` that starts with a real currency code in capitals and a number: "USD-1.00 refund". */
-const LEADING_CODE_REGEX = /^([A-Z]{3})\P{L}*?\p{N}/u;
+/** The word before the first number, when no other word is between them: "Usd: 1.00 refund". */
+const LEADING_CURRENCY_REGEX =
+  /^[^\p{L}\p{N}]*(?:[Uu][Ss]\s+(?=\p{L}))?([Ss]\/|\p{L}{1,7})(?=\P{L}*?\p{N})/u;
+
+/** Common ways to write a currency without its ISO code; the list cannot be complete. */
+const CURRENCY_ABBREVIATIONS: ReadonlySet<string> = new Set(
+  (
+    'rs kr zł zl fr sfr ft kč kc lei leu rm rp s/ rmb ntd tl tk dh dhs ksh лв руб грн ' +
+    'euro euros dollar dollars bucks cent cents pound pounds quid rupee rupees yen peso pesos ' +
+    'franc francs krona kronor krone kroner dirham dirhams baht rand lira zloty złoty'
+  ).split(' '),
+);
+
+/** Currency codes and abbreviations that also start sentences: "Try 2 failed", "All 3 stops". */
+const AMBIGUOUS_CURRENCIES: ReadonlySet<string> = new Set(
+  'all bam bob bs cop cup gel mad mop pen r ron sos stn top try us'.split(' '),
+);
+
+/** After an ambiguous currency: only the amount, or one with a symbol, cents or three digits. */
+const CLEAR_AMOUNT_REGEX = /^\P{L}*$|^\P{L}*?(?:\p{Sc}|\p{N}[.,]?\p{N}{2})/u;
+
+/** "R50 back" is an amount in rand, "R2 was late" is not. */
+const RAND_AMOUNT_REGEX = /^\P{L}*?\p{N}{2}/u;
+
+/** True for a text that starts with a currency and a number, in any letter case. */
+function startsWithCurrency(text: string): boolean {
+  // NFKC turns full-width letters into plain ones and joins "c" and its accent in "Kč". Only the
+  // start is normalized, because a long run of accents takes quadratic time.
+  const normalized = text.slice(0, 32).normalize('NFKC') + text.slice(32);
+  const match = LEADING_CURRENCY_REGEX.exec(normalized);
+  const currency = match?.[1];
+  if (!match || !currency) {
+    return false;
+  }
+  const name = currency.toLowerCase();
+  // In capitals a real code is taken as one, even if it is also a word.
+  if (AMBIGUOUS_CURRENCIES.has(name) && !/^[A-Z]{3}$/.test(currency)) {
+    const rest = normalized.slice(match[0].length);
+    return CLEAR_AMOUNT_REGEX.test(rest) || (name === 'r' && RAND_AMOUNT_REGEX.test(rest));
+  }
+  return CURRENCY_ABBREVIATIONS.has(name) || isCurrencyCode(currency);
+}
 
 const LEADING_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(?!\d)/;
 
@@ -356,7 +397,7 @@ function mayBeAmount(key: string, value: unknown): boolean {
       !LEADING_DATE_REGEX.test(text) &&
       (LEADING_AMOUNT_REGEX.test(text) ||
         CODE_BEFORE_AMOUNT_REGEX.test(text) ||
-        isCurrencyCode(LEADING_CODE_REGEX.exec(text)?.[1] ?? ''))
+        startsWithCurrency(text))
     );
   }
   return !isReference(text);

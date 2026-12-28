@@ -858,7 +858,11 @@ describe('session metadata tags racing a transition (rideshare-test-5 #139)', ()
     let busy = false;
     t.storage.compareAndSaveSession = async (tenantId, next, expectedRevision, options) => {
       const isClaim =
-        !busy && next.pendingTransition?.event === 'PAY' && next.currentState === 'Cart';
+        !busy &&
+        next.pendingTransition?.event === 'PAY' &&
+        next.currentState === 'Cart' &&
+        // The checkpoint of the payment customer follows a claim that was already won.
+        !Object.hasOwn(next.pendingTransition.outcome.context, '__kinetikPaymentCustomer');
       if (isClaim && next.pendingTransition?.nextEffectIndex === 0) {
         claims += 1;
         busy = true;
