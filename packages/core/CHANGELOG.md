@@ -1,5 +1,16 @@
 # @maetek/kinetik-core
 
+## 0.14.0
+
+### Minor Changes
+
+- be0a578: - **Malformed conditions are refused:** a rule's `conditions` or a transition's `guard` that Kinetik would misread now fails with `MALFORMED_CONDITION` when it is published, in `kinetik validate`, `simulate` and `chaos`, and in the MCP tools. Before, a condition without its `all`/`any`/`not` wrapper, or with an unknown operator, was dropped without a message and **always matched**: the rule applied to every order, and the guard let every allowed role pass. Unknown keys in a condition or group and `{}` inside a group are refused too. `{}` at the top level still means "always".
+  - **Stored versions keep working:** stored rulesets and workflows are read as before, so prices and sessions under way do not change. New in core: `validateStoredRuleSet`, `StoredRuleSetSchema`, `StoredConditionGroupSchema`, `auditRuleSetPublishRules`, `findConditionIssues`, `isUnconditional`. `evaluatePricing` accepts stored rulesets, so it does not report malformed conditions; call `validateRuleSet` first.
+  - **Audit:** `server.auditStoredDefinitions(tenantId)` now covers rulesets as well (`kind: 'ruleset'`). Earlier releases stored an unwrapped condition as `{}`, which looks like an intended "always": the audit reports such guards as `GUARD_ALWAYS_MATCHES`, and such rules as `RULE_ALWAYS_MATCHES` with `{ includeUnconditionalRules: true }`. After upgrading, run the audit and run `kinetik validate` on your source files.
+- 1ee8b18: Time slots can no longer be oversold by respelling their time (behaviour change): `formatSlotSku` now builds one SKU per instant, so `2026-03-07T18:00:00Z`, `2026-03-07T18:00:00.000Z` and `2026-03-07T10:00:00-08:00` all give `slot:<productId>:2026-03-07T18:00:00.000Z`. Times without a zone keep their clock time, and text that is not a date with a time, such as a slot ID, is only trimmed as before. Build slot SKUs with `formatSlotSku` or `canonicalStockSku` instead of by hand.
+
+  Custom storage adapters should implement the new optional `StorageAdapter.mergeStockSpellings?(tenantId, sku)`, which moves stock and reservations stored under other spellings onto the new key. Without it, units sold before the upgrade no longer count towards the capacity of their slot. The helpers `canonicalStockSku`, `datedSlotSkuPrefix`, `DATED_SLOT_SKU_PATTERN` and `planStockMerge` do most of the work.
+
 ## 0.13.1
 
 ### Patch Changes

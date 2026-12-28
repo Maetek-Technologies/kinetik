@@ -1,5 +1,17 @@
 # @maetek/kinetik-adapter-memory
 
+## 0.9.0
+
+### Minor Changes
+
+- 1ee8b18: Implement `mergeStockSpellings`, which atomically moves the stock and reservations of all spellings of a slot's time onto its canonical SKU. Sold units stay sold, and no schema change is needed.
+
+### Patch Changes
+
+- Updated dependencies [be0a578]
+- Updated dependencies [1ee8b18]
+  - @maetek/kinetik-core@0.14.0
+
 ## 0.8.6
 
 ### Patch Changes
