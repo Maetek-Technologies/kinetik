@@ -218,10 +218,12 @@ function renderInline(
 
 export interface MarkdownContentProps {
   markdown: string;
+  /** SVG of mermaid blocks, keyed by their source. Blocks without one are shown as code. */
+  diagrams?: Record<string, string>;
   onNavigateSlug?: (slug: string) => void;
 }
 
-export function MarkdownContent({ markdown, onNavigateSlug }: MarkdownContentProps) {
+export function MarkdownContent({ markdown, diagrams, onNavigateSlug }: MarkdownContentProps) {
   const blocks = parseBlocks(markdown);
 
   return (
@@ -249,8 +251,20 @@ export function MarkdownContent({ markdown, onNavigateSlug }: MarkdownContentPro
                 {renderInline(block.text, onNavigateSlug, key)}
               </h4>
             );
-          case 'code':
+          case 'code': {
+            const svg = block.language === 'mermaid' ? diagrams?.[block.code] : undefined;
+            if (svg) {
+              return (
+                <div
+                  key={key}
+                  className="md-diagram"
+                  // biome-ignore lint/security/noDangerouslySetInnerHtml: drawn from our own guide at build time
+                  dangerouslySetInnerHTML={{ __html: svg }}
+                />
+              );
+            }
             return <CodeBlock key={key} code={block.code} language={block.language} />;
+          }
           case 'table':
             return (
               <div className="md-table-wrap" key={key}>

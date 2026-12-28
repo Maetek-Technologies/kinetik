@@ -162,6 +162,17 @@ describe('@maetek/kinetik-web (kinetik.build)', () => {
     expect(screen.getByRole('link', { name: 'Adding Kinetik to a Next.js App' })).toBeTruthy();
   });
 
+  it('draws every mermaid block in the docs as an SVG', () => {
+    const blocks = DOC_PAGES.flatMap((page) => page.markdown.match(/^```mermaid$/gm) ?? []);
+    expect(DOC_PAGES.flatMap((page) => Object.keys(page.diagrams))).toHaveLength(blocks.length);
+
+    window.history.replaceState(null, '', '/docs/concepts/architecture');
+    render(<App />);
+    const diagram = screen.getByRole('img', { name: 'Kinetik architecture' });
+    expect(diagram.textContent).toContain('Pluggable Adapters');
+    expect(screen.queryByText('flowchart TB', { exact: false })).toBeNull();
+  });
+
   it('generates llms.txt with all 19 canonical URLs and zero internal VPS details', () => {
     const llms = readFileSync(resolve(process.cwd(), 'public/llms.txt'), 'utf8');
     expect(llms).toContain('# Kinetik');

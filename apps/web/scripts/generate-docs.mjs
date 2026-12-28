@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import mermaid from 'mermaid';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -274,7 +275,18 @@ function extractHeadings(markdown) {
   return headings;
 }
 
-export function buildGeneratedArtifacts(guideMarkdown) {
+/** Draws every mermaid block of a page as SVG, keyed by its source. Needs no browser. */
+async function renderDiagrams(markdown, slug) {
+  const diagrams = {};
+  for (const [, source] of markdown.matchAll(/^```mermaid\n([\s\S]*?)\n```$/gm)) {
+    const id = `diagram-${slugifyHeading(slug)}-${Object.keys(diagrams).length + 1}`;
+    diagrams[source] = (await mermaid.render(id, source)).svg;
+  }
+  return diagrams;
+}
+
+export async function buildGeneratedArtifacts(guideMarkdown) {
+  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });
   const { h2Sections, h3Sections } = parseSections(guideMarkdown);
 
   const pages = PAGE_SPECS.map((spec) => {
@@ -306,6 +318,9 @@ export function buildGeneratedArtifacts(guideMarkdown) {
       markdown,
     };
   });
+  for (const page of pages) {
+    page.diagrams = await renderDiagrams(page.markdown, page.slug);
+  }
 
   const tsLines = [
     '// Auto-generated from docs/DEVELOPERS_GUIDE.md by scripts/generate-docs.mjs.',
@@ -331,6 +346,8 @@ export function buildGeneratedArtifacts(guideMarkdown) {
     '  summary: string;',
     '  headings: DocHeading[];',
     '  markdown: string;',
+    '  /** SVG of each mermaid block in `markdown`, keyed by its source. */',
+    '  diagrams: Record<string, string>;',
     '}',
     '',
     `export const DEFAULT_DOC_SLUG = 'quickstart';`,
@@ -392,10 +409,10 @@ export function buildGeneratedArtifacts(guideMarkdown) {
   };
 }
 
-function main() {
+async function main() {
   const isCheck = process.argv.includes('--check');
   const guideMarkdown = readFileSync(GUIDE_PATH, 'utf8');
-  const { pages, generatedTs, llmsTxt } = buildGeneratedArtifacts(guideMarkdown);
+  const { pages, generatedTs, llmsTxt } = await buildGeneratedArtifacts(guideMarkdown);
 
   if (isCheck) {
     const existingTs = readFileSync(OUT_TS_PATH, 'utf8');
@@ -419,5 +436,5 @@ function main() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === __filename) {
-  main();
+  await main();
 }

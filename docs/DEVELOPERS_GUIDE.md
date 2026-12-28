@@ -44,7 +44,10 @@ Traditional e-commerce platforms assume static SKUs and linear one-step carts. K
 Because `@maetek/kinetik-core` has zero Node-only or I/O dependencies (only `zod`), it runs identically inside Node.js, Bun, Cloudflare Workers, browsers, and Tauri v2 WebViews.
 
 ```mermaid
-flowchart LR
+flowchart TB
+  accTitle: Kinetik architecture
+  accDescr: The customer, operator and Studio apps use the UI, React and client SDKs. The client calls the Kinetik server over HTTP and SSE. The server uses the core engine and the memory, PostgreSQL and Stripe adapters. Studio also calls the core engine directly for its local preview, and the operator app uses the Rust offline queue plugin.
+
   subgraph Clients["Clients (Web & Tauri v2)"]
     CUST["@maetek/kinetik-customer-app\n(build.kinetik.customer)"]
     OP["@maetek/kinetik-operator-app\n(build.kinetik.operator)"]
