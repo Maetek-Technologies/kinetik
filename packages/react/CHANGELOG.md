@@ -1,5 +1,16 @@
 # @maetek/kinetik-react
 
+## 0.9.3
+
+### Patch Changes
+
+- f33821d: `useCheckoutSession().latestTelemetry` is cleared when the session's operator is replaced or unassigned (`#169`). Before, a customer kept seeing the first driver's position, next to the new driver's name, until the new driver reported one. The hook learns of the change from the transition event, a snapshot, a reload, or the answer of `dispatchEvent()` / `confirmPayment()`, and ignores positions of the previous operator that arrive late.
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+  - @maetek/kinetik-core@0.13.0
+  - @maetek/kinetik-client@0.9.4
+
 ## 0.9.2
 
 ### Patch Changes

@@ -1,5 +1,18 @@
 # @maetek/kinetik-ui
 
+## 0.8.4
+
+### Patch Changes
+
+- f33821d: `DynamicProductConfigurator` shows the `label` from `fulfillmentConfig.serviceTiers` instead of the tier code in the options of `vehicleTier`, `serviceTier` and any `enum` field with `'x-kinetik-widget': 'tier_select'` (`#168`). The submitted value is still the `enum` value, and a value without a matching tier is shown as before.
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+- Updated dependencies [f33821d]
+  - @maetek/kinetik-core@0.13.0
+  - @maetek/kinetik-react@0.9.3
+  - @maetek/kinetik-client@0.9.4
+
 ## 0.8.3
 
 ### Patch Changes
