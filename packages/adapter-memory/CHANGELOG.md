@@ -1,5 +1,12 @@
 # @maetek/kinetik-adapter-memory
 
+## 0.8.6
+
+### Patch Changes
+
+- Updated dependencies [6da7cc8]
+  - @maetek/kinetik-core@0.13.1
+
 ## 0.8.5
 
 ### Patch Changes
