@@ -149,6 +149,12 @@ const workflow: CheckoutWorkflow = {
           effects: [{ type: 'ASSIGN_OPERATOR' }],
         },
         {
+          event: 'REPLACE',
+          target: 'PreAuthHold',
+          allowedActors: ['admin'],
+          effects: [{ type: 'ASSIGN_OPERATOR' }],
+        },
+        {
           event: 'COMPLETE',
           target: 'Done',
           allowedActors: ['operator', 'system'],
@@ -373,6 +379,43 @@ describe('@maetek/kinetik-react hooks', () => {
       expect(result.current.session?.currentState).toBe('Done');
       expect(result.current.session?.status).toBe('completed');
     });
+  });
+
+  it('drops the position of an operator who was replaced', async () => {
+    const { adminClient, customerClient, operatorClient, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    await customerClient.dispatchEvent(session.id, {
+      event: 'AUTHORIZE',
+      payload: { paymentMethodId: 'pm_card' },
+    });
+    await operatorClient.dispatchEvent(session.id, { event: 'CLAIM' });
+    const { result } = renderHook(() => useCheckoutSession(session.id), { wrapper });
+    await waitFor(() => {
+      expect(result.current.connectionState).toBe('open');
+      expect(result.current.session?.operatorId).toBe('u_op');
+    });
+    await act(async () => {
+      await operatorClient.publishTelemetry(session.id, { coordinates: PICKUP });
+    });
+    await waitFor(() => {
+      expect(result.current.latestTelemetry?.data.actorId).toBe('u_op');
+    });
+
+    await act(async () => {
+      await adminClient.dispatchEvent(session.id, {
+        event: 'REPLACE',
+        payload: { operatorId: 'u_op_2' },
+      });
+    });
+    await waitFor(() => {
+      expect(result.current.session?.operatorId).toBe('u_op_2');
+    });
+    expect(result.current.latestTelemetry).toBeNull();
   });
 
   it('refreshes session.metadata and revision when a back-office tag arrives as session.metadata_updated', async () => {

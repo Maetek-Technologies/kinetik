@@ -256,6 +256,97 @@ describe('@maetek/kinetik-ui components', () => {
     });
   });
 
+  describe('service tier options', () => {
+    const optionsOf = (label: RegExp) =>
+      [...(screen.getByLabelText(label) as HTMLSelectElement).options].map((o) => [
+        o.value,
+        o.text,
+      ]);
+
+    const withProperties = (
+      properties: OnDemandService['inputSchema']['properties'],
+    ): OnDemandService => ({ ...rideProduct, inputSchema: { type: 'object', properties } });
+
+    it.each(['vehicleTier', 'serviceTier'])(
+      'shows tier labels for %s without a widget hint and submits the enum value',
+      (field) => {
+        const onChange = vi.fn();
+        render(
+          <DynamicProductConfigurator
+            product={withProperties({
+              [field]: { type: 'string', title: 'Ride type', enum: ['standard', 'xl'] },
+            })}
+            onChange={onChange}
+          />,
+        );
+
+        expect(optionsOf(/Ride type/)).toEqual([
+          ['', 'Select Ride type'],
+          ['standard', 'Standard'],
+          ['xl', 'XL'],
+        ]);
+        fireEvent.change(screen.getByLabelText(/Ride type/), { target: { value: 'xl' } });
+        expect(onChange).toHaveBeenCalledWith({ [field]: 'xl' });
+      },
+    );
+
+    it('shows tier labels for any enum field marked tier_select, and the value when no tier matches', () => {
+      render(
+        <DynamicProductConfigurator
+          product={withProperties({
+            rideClass: {
+              type: 'string',
+              title: 'Class',
+              enum: ['xl', 'lux'],
+              'x-kinetik-widget': 'tier_select',
+            },
+          })}
+        />,
+      );
+
+      expect(optionsOf(/Class/)).toEqual([
+        ['', 'Select Class'],
+        ['xl', 'XL'],
+        ['lux', 'lux'],
+      ]);
+    });
+
+    it('leaves other enum fields alone, including numeric ones', () => {
+      const onChange = vi.fn();
+      render(
+        <DynamicProductConfigurator
+          product={withProperties({
+            bagSize: { type: 'string', title: 'Bag size', enum: ['standard', 'xl'] },
+            stops: { type: 'integer', title: 'Stops', enum: [1, 2] },
+          })}
+          onChange={onChange}
+        />,
+      );
+
+      expect(optionsOf(/Bag size/).slice(1)).toEqual([
+        ['standard', 'standard'],
+        ['xl', 'xl'],
+      ]);
+      expect(optionsOf(/Stops/).slice(1)).toEqual([
+        ['1', '1'],
+        ['2', '2'],
+      ]);
+      fireEvent.change(screen.getByLabelText(/Stops/), { target: { value: '2' } });
+      expect(onChange).toHaveBeenCalledWith({ stops: 2 });
+    });
+
+    it('keeps the enum values when the product has no service tiers', () => {
+      const { serviceTiers: _serviceTiers, ...fulfillmentConfig } = rideProduct.fulfillmentConfig;
+      render(<DynamicProductConfigurator product={{ ...rideProduct, fulfillmentConfig }} />);
+
+      expect(optionsOf(/Vehicle Tier/)).toEqual([
+        ['', 'Select Vehicle Tier'],
+        ['standard', 'standard'],
+        ['xl', 'xl'],
+      ]);
+    });
+  });
+
   it('renders QuoteReceiptCard with itemized lines, surge badge, and rejections', () => {
     const breakdown: QuoteResult = {
       eligible: true,

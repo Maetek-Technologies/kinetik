@@ -39,6 +39,7 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
         let closed = false;
         const pendingQueue: SharedTenantEventEnvelope[] = [];
         let checking = false;
+        let lookupFailed = false;
 
         const drainQueue = async () => {
           if (checking || closed) {
@@ -57,9 +58,15 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
                 try {
                   // One read per position, shared by every viewer of this ride.
                   latest = await envelope.getSession();
-                } catch {
-                  // Fail closed so stale operator telemetry is never leaked on lookup failure.
-                  latest = null;
+                  lookupFailed = false;
+                } catch (error) {
+                  // Fail closed so stale operator telemetry is never leaked on lookup failure. The
+                  // next position replaces this one, so the stream stays open for other events, and
+                  // an outage is reported once instead of for every position.
+                  if (!closed && !lookupFailed) {
+                    deps.streams.reportStreamError(c, auth, error);
+                  }
+                  lookupFailed = true;
                 }
                 if (closed) {
                   return;
@@ -125,6 +132,15 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
       let draining = false;
       let lastAuthorizedSession: CheckoutSession = session;
 
+      // A failed check is not a refusal: nothing is said about the ride, and the client reconnects.
+      const fail = (error: unknown) => {
+        if (closed) {
+          return;
+        }
+        deps.streams.reportStreamError(c, auth, error);
+        writer.close();
+      };
+
       const closeRevoked = async (event: KinetikStreamEvent, latest: CheckoutSession | null) => {
         if (closed) {
           return;
@@ -138,8 +154,9 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
               latest,
               workflowCache,
             );
-          } catch {
-            unavailable = null;
+          } catch (error) {
+            fail(error);
+            return;
           }
         }
         if (closed) {
@@ -151,17 +168,16 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
           deps.config.operatorSessionAccess !== 'tenant_wide' &&
           event.type !== 'session.transitioned'
         ) {
-          let authorized = true;
-          if (deps.config.authorizeSession) {
-            try {
-              authorized = await deps.config.authorizeSession({
-                auth,
-                session: lastAuthorizedSession,
-                action: 'stream',
-              });
-            } catch {
-              authorized = false;
-            }
+          let authorized = false;
+          try {
+            authorized = await deps.access.askSessionHook({
+              auth,
+              session: lastAuthorizedSession,
+              action: 'stream',
+            });
+          } catch (error) {
+            fail(error);
+            return;
           }
           if (authorized) {
             unavailable = {
@@ -209,8 +225,9 @@ export function registerStreamRoutes(app: KinetikApp, deps: ServerDependencies):
               if (latest) {
                 allowed = await deps.access.canAccessSession(auth, latest, 'stream', workflowCache);
               }
-            } catch {
-              allowed = false;
+            } catch (error) {
+              fail(error);
+              return;
             }
             if (closed) {
               return;

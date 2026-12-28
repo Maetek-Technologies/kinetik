@@ -293,6 +293,7 @@ function createMeteredServerFixture(options: {
   autoIncrementAuthorization?: boolean;
   allowOvercapture?: boolean;
   onExceededHold?: 'capture_authorized' | 'fail';
+  collectShortfall?: boolean;
 }) {
   const storage = new MemoryStorageAdapter();
   const payments = new StripePaymentAdapter({
@@ -392,6 +393,14 @@ function createMeteredServerFixture(options: {
               { type: 'ASSIGN_OPERATOR' },
               { type: 'RECALCULATE_FINAL_QUOTE' },
               { type: 'CAPTURE_PAYMENT' },
+              ...(options.collectShortfall
+                ? [
+                    {
+                      type: 'COLLECT_PAYMENT_SHORTFALL' as const,
+                      params: { onFailure: 'record_shortfall' },
+                    },
+                  ]
+                : []),
             ],
           },
         ],
@@ -1458,8 +1467,8 @@ describe('StripePaymentAdapter error sanitization', () => {
             statusCode: 400,
           },
         ),
-      'PAYMENT_FAILED',
-      402,
+      'PAYMENT_INDETERMINATE',
+      503,
     ],
     [
       'StripeAPIError',
@@ -1776,4 +1785,368 @@ describe('StripePaymentAdapter error sanitization', () => {
       'pi_leak_succeeded',
     );
   });
+});
+
+/**
+ * Applies Stripe's reuse rule to the mock: a card that paid once without being saved cannot pay
+ * again, and saving needs a customer.
+ */
+function enforceSingleUseCards(client: StripeClientLike): Set<string> {
+  const saved = new Set<string>();
+  const used = new Set<string>();
+  const create = client.paymentIntents.create;
+  client.paymentIntents.create = vi.fn(async (params, reqOptions) => {
+    const reuseKey = `${params.customer}:${params.payment_method}`;
+    if (used.has(String(params.payment_method)) && !saved.has(reuseKey)) {
+      throw stripeHttpError(
+        'The provided PaymentMethod was previously used with a PaymentIntent without Customer attachment.',
+        { type: 'StripeInvalidRequestError', code: 'payment_method_unexpected', statusCode: 400 },
+      );
+    }
+    const created = await create(params, reqOptions);
+    used.add(String(params.payment_method));
+    if (params.customer && params.setup_future_usage === 'off_session') {
+      saved.add(reuseKey);
+    }
+    return created;
+  });
+  return saved;
+}
+
+describe('StripePaymentAdapter saving the card for a later shortfall charge', () => {
+  const holdInput = {
+    tenantId: 'tnt_1',
+    sessionId: 'sess_1',
+    amountMinor: 1000,
+    currency: 'USD' as const,
+    paymentMethodId: 'pm_1',
+    idempotencyKey: 'sess_1:1:a1:CREATE_PAYMENT_HOLD:0',
+  };
+
+  async function startRide(client: StripeClientLike) {
+    const { server, setRole } = await createMeteredServerFixture({
+      client,
+      collectShortfall: true,
+    }).setup();
+    const post = async (path: string, body: unknown) => {
+      const res = await server.app.request(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      // biome-ignore lint/suspicious/noExplicitAny: loosely typed JSON body
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const quote = await post('/v1/quotes', {
+      productSlug: 'ride-standard',
+      metrics: { distanceMiles: 3 },
+    });
+    const created = await post('/v1/checkout/sessions', { quoteId: quote.body.data.quote.id });
+    const events = `/v1/checkout/sessions/${created.body.data.session.id}/events`;
+    return {
+      authorize: () =>
+        post(events, { event: 'AUTHORIZE', payload: { paymentMethodId: 'pm_new_card' } }),
+      complete: () => {
+        setRole('operator');
+        return post(events, { event: 'COMPLETE', payload: { actualDistanceMiles: 6 } });
+      },
+    };
+  }
+
+  it('asks Stripe to save the card only when requested and a customer is known', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: true,
+      allowOvercapture: true,
+    });
+    const { idempotencyKey: _key, ...input } = holdInput;
+    await adapter.createHold({ ...input, paymentCustomerId: 'cus_1', savePaymentMethod: true });
+    await adapter.createHold({ ...input, savePaymentMethod: true });
+    await adapter.createHold({ ...input, paymentCustomerId: 'cus_1' });
+
+    const sent = vi.mocked(client.paymentIntents.create).mock.calls.map(([params]) => params);
+    expect(sent[0]).toMatchObject({
+      customer: 'cus_1',
+      setup_future_usage: 'off_session',
+      payment_method_options: {
+        card: {
+          request_incremental_authorization: 'if_available',
+          request_overcapture: 'if_available',
+        },
+      },
+    });
+    expect(sent[1]).not.toHaveProperty('setup_future_usage');
+    expect(sent[2]).not.toHaveProperty('setup_future_usage');
+  });
+
+  it('collects the full fare from a card that was not saved beforehand', async () => {
+    const { client } = createMockStripeClient();
+    enforceSingleUseCards(client);
+    const ride = await startRide(client);
+    expect((await ride.authorize()).status).toBe(200);
+
+    // Quoted and held: 1000. Final: 400 + 6 * 200 = 1600.
+    const done = await ride.complete();
+    expect(done.status).toBe(200);
+    expect(done.body.data.session.context).toMatchObject({
+      capturedAmountMinor: 1600,
+      paymentShortfallMinor: 0,
+    });
+    const [hold, shortfall] = vi
+      .mocked(client.paymentIntents.create)
+      .mock.calls.map(([params]) => params);
+    expect(hold?.customer).toMatch(/^cus_stripe_/);
+    expect(shortfall).toMatchObject({
+      amount: 600,
+      customer: hold?.customer,
+      payment_method: hold?.payment_method,
+    });
+  });
+
+  it('reads back a hold that was sent without setup_future_usage before an upgrade', async () => {
+    const { client, intents } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({ client });
+    const before = await adapter.createHold({ ...holdInput, paymentCustomerId: 'cus_1' });
+    const after = await adapter.createHold({
+      ...holdInput,
+      paymentCustomerId: 'cus_1',
+      savePaymentMethod: true,
+    });
+    expect(after.id).toBe(before.id);
+    expect(intents.size).toBe(1);
+  });
+
+  it('never makes a second hold when an interrupted one is resumed after an upgrade', async () => {
+    const { client, intents } = createMockStripeClient();
+    const create = client.paymentIntents.create;
+    let interrupted = false;
+    client.paymentIntents.create = vi.fn(async (params, reqOptions) => {
+      if (!interrupted) {
+        interrupted = true;
+        // The old version sent no setup_future_usage, and lost the answer.
+        const { setup_future_usage: _sent, ...oldParams } = params;
+        await create(oldParams, reqOptions);
+        throw stripeHttpError('socket hang up', {
+          type: 'StripeConnectionError',
+          code: 'connection_error',
+          statusCode: 0,
+        });
+      }
+      return create(params, reqOptions);
+    });
+    const ride = await startRide(client);
+    expect((await ride.authorize()).status).toBe(503);
+    const resumed = await ride.authorize();
+    expect(resumed.status).toBe(200);
+    expect(intents.size).toBe(1);
+    expect(resumed.body.data.session.context.paymentIntentId).toBe([...intents.keys()][0]);
+  });
+
+  it('keeps the outcome unknown when a key was used with parameters it cannot reproduce', async () => {
+    const { client, intents } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({ client });
+    await adapter.createHold(holdInput);
+    await expect(
+      adapter.createHold({ ...holdInput, paymentCustomerId: 'cus_1', savePaymentMethod: true }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    expect(intents.size).toBe(1);
+  });
+
+  // The SDK uses the same error class for a key that a concurrent request holds, with status 409.
+  const keyInUse = () =>
+    stripeHttpError('There is currently another in-progress request using this key', {
+      type: 'StripeIdempotencyError',
+      code: 'idempotency_key_in_use',
+      statusCode: 409,
+    });
+
+  it('does not drop setup_future_usage because the key is in use by another request', async () => {
+    const { client } = createMockStripeClient();
+    vi.mocked(client.paymentIntents.create).mockRejectedValueOnce(keyInUse());
+    const adapter = new StripePaymentAdapter({ client });
+    await expect(
+      adapter.createHold({ ...holdInput, paymentCustomerId: 'cus_1', savePaymentMethod: true }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    expect(client.paymentIntents.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells a customer key in use from one used with other details', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({ client });
+    const customer = { tenantId: 'tnt_1', customerId: 'cust_1', idempotencyKey: 'key_customer' };
+    await adapter.ensureCustomer({ ...customer, email: 'old@example.com' });
+    await expect(
+      adapter.ensureCustomer({ ...customer, email: 'new@example.com' }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_FAILED' });
+    client.customers = {
+      create: async () => {
+        throw keyInUse();
+      },
+    };
+    await expect(
+      new StripePaymentAdapter({ client }).ensureCustomer(customer),
+    ).rejects.toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+  });
+});
+
+describe('StripePaymentAdapter rate limits', () => {
+  const holdInput = {
+    tenantId: 'tnt_1',
+    sessionId: 'sess_1',
+    amountMinor: 1000,
+    currency: 'USD' as const,
+    paymentMethodId: 'pm_1',
+    idempotencyKey: 'key_1',
+  };
+  const rateLimited = () =>
+    stripeHttpError('Too many requests', {
+      type: 'StripeRateLimitError',
+      code: 'rate_limit',
+      statusCode: 429,
+    });
+
+  it('repeats a rate-limited request with the same idempotency key', async () => {
+    const { client, intents } = createMockStripeClient();
+    vi.mocked(client.paymentIntents.create)
+      .mockRejectedValueOnce(rateLimited())
+      .mockRejectedValueOnce(rateLimited());
+    const adapter = new StripePaymentAdapter({ client, rateLimitRetryDelaysMs: [0, 0] });
+    expect((await adapter.createHold(holdInput)).status).toBe('authorized');
+    const calls = vi.mocked(client.paymentIntents.create).mock.calls;
+    expect(calls.map(([, options]) => options)).toEqual(Array(3).fill({ idempotencyKey: 'key_1' }));
+    expect(calls[2]?.[0]).toEqual(calls[0]?.[0]);
+    expect(intents.size).toBe(1);
+  });
+
+  it('stops after the configured delays and leaves the outcome unknown', async () => {
+    const { client } = createMockStripeClient();
+    client.paymentIntents.create = vi.fn(async () => {
+      throw rateLimited();
+    });
+    const adapter = new StripePaymentAdapter({ client, rateLimitRetryDelaysMs: [0, 0] });
+    await expect(adapter.createHold(holdInput)).rejects.toMatchObject({
+      code: 'PAYMENT_INDETERMINATE',
+    });
+    expect(client.paymentIntents.create).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits longer before each repetition by default', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = createMockStripeClient();
+      client.paymentIntents.create = vi.fn(async () => {
+        throw rateLimited();
+      });
+      const outcome = new StripePaymentAdapter({ client }).createHold(holdInput).catch((e) => e);
+      const sentAfter = async (ms: number) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        return vi.mocked(client.paymentIntents.create).mock.calls.length;
+      };
+      expect(await sentAfter(499)).toBe(1);
+      expect(await sentAfter(1)).toBe(2);
+      expect(await sentAfter(1000)).toBe(3);
+      expect(await sentAfter(2000)).toBe(4);
+      expect(await outcome).toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops repeating about 10 seconds after the first try', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = createMockStripeClient();
+      client.paymentIntents.create = vi.fn(async () => {
+        // A try that spends its time on timeouts inside the SDK.
+        await new Promise((resolve) => setTimeout(resolve, 6000));
+        throw rateLimited();
+      });
+      const outcome = new StripePaymentAdapter({ client }).createHold(holdInput).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await outcome).toMatchObject({ code: 'PAYMENT_INDETERMINATE' });
+      expect(client.paymentIntents.create).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not repeat a write that has no idempotency key', async () => {
+    const { client } = createMockStripeClient();
+    vi.mocked(client.paymentIntents.create).mockRejectedValueOnce(rateLimited());
+    const adapter = new StripePaymentAdapter({ client, rateLimitRetryDelaysMs: [0] });
+    const { idempotencyKey: _key, ...input } = holdInput;
+    await expect(adapter.createHold(input)).rejects.toMatchObject({
+      code: 'PAYMENT_INDETERMINATE',
+    });
+    expect(client.paymentIntents.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('repeats reads, and only the rate-limited step of an increment and capture', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({
+      client,
+      autoIncrementAuthorization: true,
+      rateLimitRetryDelaysMs: [0],
+    });
+    const hold = await adapter.createHold(holdInput);
+    vi.mocked(client.paymentIntents.retrieve).mockRejectedValueOnce(rateLimited());
+    vi.mocked(client.paymentIntents.capture).mockRejectedValueOnce(rateLimited());
+    const captured = await adapter.capture({
+      ...holdInput,
+      paymentIntentId: hold.id,
+      amountMinor: 1500,
+      idempotencyKey: 'key_2',
+    });
+    expect(captured).toMatchObject({ status: 'captured', capturedAmountMinor: 1500 });
+    expect(captured.shortfallMinor).toBeUndefined();
+    expect(client.paymentIntents.incrementAuthorization).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(client.paymentIntents.capture).mock.calls.map(([, , options]) => options),
+    ).toEqual([{ idempotencyKey: 'key_2' }, { idempotencyKey: 'key_2' }]);
+  });
+
+  // The SDK repeats a dropped connection once even with maxNetworkRetries: 0, so a 429 that reaches
+  // the adapter does not show that Stripe ignored the request.
+  it.each([
+    [[], 'PAYMENT_INDETERMINATE'],
+    [[0], 'authorized'],
+  ])(
+    'treats a 429 after a hidden SDK retry as unknown (delays %j -> %s)',
+    async (rateLimitRetryDelaysMs, expected) => {
+      const keys: unknown[] = [];
+      const fakeFetch = async (_url: unknown, init?: RequestInit): Promise<Response> => {
+        keys.push(new Headers(init?.headers).get('Idempotency-Key'));
+        if (keys.length === 1) {
+          // Stripe made the hold, but the answer was lost.
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        }
+        if (keys.length === 2) {
+          return Response.json({ error: { type: 'invalid_request_error' } }, { status: 429 });
+        }
+        return Response.json({
+          id: 'pi_1',
+          amount: 1000,
+          amount_received: 0,
+          currency: 'usd',
+          status: 'requires_capture',
+          payment_method: 'pm_1',
+          created: 1766390400,
+        });
+      };
+      const adapter = new StripePaymentAdapter({
+        client: new Stripe('sk_test_fake', {
+          maxNetworkRetries: 0,
+          httpClient: Stripe.createFetchHttpClient(fakeFetch),
+        }) as unknown as StripeClientLike,
+        rateLimitRetryDelaysMs,
+      });
+      const outcome = await adapter.createHold(holdInput).then(
+        (record) => record.status,
+        (error: KinetikError) => error.code,
+      );
+      expect(outcome).toBe(expected);
+      expect(keys).toEqual(Array(2 + rateLimitRetryDelaysMs.length).fill('key_1'));
+    },
+  );
 });

@@ -100,6 +100,11 @@ export interface StripePaymentAdapterBaseOptions {
   onExceededHold?: StripeExceededHoldPolicy;
   /** Signing secret (whsec_...) of the Stripe webhook endpoint for /v1/webhooks/payments. */
   webhookSecret?: string;
+  /**
+   * Waits before each repetition of a request that Stripe rate-limited (HTTP 429), with the same
+   * idempotency key. Defaults to [500, 1000, 2000]; [] turns repetition off.
+   */
+  rateLimitRetryDelaysMs?: readonly number[];
   now?: () => string;
 }
 

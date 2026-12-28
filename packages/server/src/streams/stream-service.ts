@@ -1,5 +1,6 @@
 import type { CheckoutSession, CheckoutWorkflow, KinetikStreamEvent } from '@maetek/kinetik-core';
 import type { ServerBase } from '../dependencies';
+import { HookFaultError } from '../errors';
 import type { AppContext } from '../http/app-types';
 import { parseEventTypesQuery } from '../http/request-parsing';
 import {
@@ -36,14 +37,33 @@ const SNAPSHOT_SESSION_LIMIT = 200;
 
 const SNAPSHOT_MAX_PAGE_SCANS = 10;
 
+/** A snapshot gives up when `authorizeSession` fails this often before its first answer. */
+const MAX_UNANSWERED_CHECKS = 3;
+
+/**
+ * How long a feed that failed before its first frame stays open. Clients published before this rule reconnect 250 ms
+ * after every end of a 200 response, so an immediate end would make them hammer a failing server.
+ */
+const FAILED_OPEN_MIN_MS = 2000;
+const FAILED_OPEN_SPREAD_MS = 2000;
+
+/** State of one open tenant or operator feed. */
+interface FeedState {
+  closed: boolean;
+  /** The last session `authorizeSession` answered for; asking again shows if it still works. */
+  lastAnswered?: CheckoutSession;
+  /** Tells `onError` about a failure that the feed survives. */
+  report: (error: unknown) => void;
+}
+
 /** What the stream machinery needs from the rest of the server. */
 export type StreamServiceDependencies = Pick<
   ServerBase,
-  'config' | 'now' | 'generateId' | 'settings'
+  'config' | 'now' | 'generateId' | 'settings' | 'notifyOnError'
 > & {
   workflows: Pick<WorkflowLookup, 'resolveWorkflowCached'>;
   quotes: Pick<QuoteService, 'hydrateSessionQuoteSummaries'>;
-  access: Pick<SessionAccess, 'canAccessSession'>;
+  access: Pick<SessionAccess, 'canAccessSession' | 'askSessionHook'>;
 };
 
 /** Shared event-bus hubs, credential-bound SSE streams, and the tenant and operator feeds. */
@@ -269,12 +289,77 @@ export class StreamService {
     });
   }
 
+  /** Tells `onError` about a failure behind an open stream, which has no response to carry it. */
+  reportStreamError(c: AppContext, auth: KinetikAuthContext, error: unknown): void {
+    this.deps.notifyOnError(error instanceof HookFaultError ? error.cause : error, {
+      method: c.req.method,
+      path: c.req.path,
+      tenantId: auth.tenantId,
+    });
+  }
+
+  private canStreamSession(
+    auth: KinetikAuthContext,
+    session: CheckoutSession,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+    feed: FeedState,
+  ): Promise<boolean> {
+    return this.deps.access.canAccessSession(auth, session, 'stream', workflowCache, undefined, {
+      answered: () => {
+        feed.lastAnswered = session;
+      },
+    });
+  }
+
+  /**
+   * Decides what goes out in place of an event whose check failed. While `authorizeSession` still
+   * answers for the last session it answered for, the event is checked once more and then skipped:
+   * ending the feed would make every client reconnect to the same failure for ever. Otherwise a
+   * new snapshot takes the place of the event, or throws and so ends the feed.
+   */
+  private async recoverFromHookFault(
+    auth: KinetikAuthContext,
+    error: unknown,
+    sessionId: string,
+    workflowCache: Map<string, CheckoutWorkflow | null>,
+    feed: FeedState,
+    check: () => Promise<KinetikStreamEvent | null>,
+  ): Promise<KinetikStreamEvent | null> {
+    if (!(error instanceof HookFaultError)) {
+      throw error;
+    }
+    const known = feed.lastAnswered;
+    feed.lastAnswered = undefined;
+    try {
+      if (known && known.id !== sessionId) {
+        await this.canStreamSession(auth, known, workflowCache, feed);
+      }
+      if (feed.lastAnswered) {
+        return await check();
+      }
+    } catch (repeated) {
+      if (!(repeated instanceof HookFaultError)) {
+        throw repeated;
+      }
+      if (feed.lastAnswered) {
+        feed.report(repeated);
+        return null;
+      }
+    }
+    return this.buildCompactTenantSnapshot(auth, 'truncated', 'operator', workflowCache, feed, {
+      sessionId,
+      error,
+    });
+  }
+
   private async buildCompactTenantSnapshot(
     auth: KinetikAuthContext,
     reason: 'initial' | 'truncated',
     mode: 'admin' | 'operator',
     workflowCache: Map<string, CheckoutWorkflow | null>,
-    isClosed: () => boolean,
+    feed: FeedState,
+    /** The failed event this snapshot replaces, to be reported with the sessions left out. */
+    replaced?: { sessionId: string; error: unknown },
   ): Promise<KinetikStreamEvent | null> {
     const visibleSessions: CheckoutSession[] = [];
     let hasMore = false;
@@ -283,15 +368,16 @@ export class StreamService {
       const page = await this.deps.config.storage.listSessionsPage(auth.tenantId, {
         limit: SNAPSHOT_SESSION_LIMIT,
       });
-      if (isClosed()) {
+      if (feed.closed) {
         return null;
       }
       visibleSessions.push(...page.sessions);
       hasMore = page.nextCursor !== null;
     } else {
+      const failures = new Map<string, unknown>();
       let pageCursor: string | undefined;
       for (let scan = 0; scan < SNAPSHOT_MAX_PAGE_SCANS; scan += 1) {
-        if (isClosed()) {
+        if (feed.closed) {
           return null;
         }
         const page = await this.deps.config.storage.listSessionsPage(auth.tenantId, {
@@ -299,10 +385,22 @@ export class StreamService {
           cursor: pageCursor,
         });
         for (const session of page.sessions) {
-          if (isClosed()) {
+          if (feed.closed) {
             return null;
           }
-          if (await this.deps.access.canAccessSession(auth, session, 'stream', workflowCache)) {
+          let allowed = false;
+          try {
+            allowed = await this.canStreamSession(auth, session, workflowCache, feed);
+          } catch (error) {
+            if (!(error instanceof HookFaultError)) {
+              throw error;
+            }
+            failures.set(session.id, error);
+            if (!feed.lastAnswered && failures.size >= MAX_UNANSWERED_CHECKS) {
+              throw error;
+            }
+          }
+          if (allowed) {
             if (visibleSessions.length < SNAPSHOT_SESSION_LIMIT) {
               visibleSessions.push(session);
             } else {
@@ -319,16 +417,27 @@ export class StreamService {
         }
         pageCursor = page.nextCursor;
       }
+
+      const [firstFailure] = failures.values();
+      if (firstFailure && !feed.lastAnswered) {
+        throw firstFailure;
+      }
+      if (replaced && !failures.has(replaced.sessionId)) {
+        failures.set(replaced.sessionId, replaced.error);
+      }
+      for (const error of failures.values()) {
+        feed.report(error);
+      }
     }
 
-    if (isClosed()) {
+    if (feed.closed) {
       return null;
     }
     const hydratedSessions = await this.deps.quotes.hydrateSessionQuoteSummaries(
       auth.tenantId,
       visibleSessions,
     );
-    if (isClosed()) {
+    if (feed.closed) {
       return null;
     }
     const compactSessions = hydratedSessions.map((session) =>
@@ -404,16 +513,9 @@ export class StreamService {
         };
       }
 
-      try {
-        const preAuthorized = await this.deps.config.authorizeSession({
-          auth,
-          session: preSession,
-          action: 'stream',
-        });
-        if (!preAuthorized) {
-          return null;
-        }
-      } catch {
+      if (
+        !(await this.deps.access.askSessionHook({ auth, session: preSession, action: 'stream' }))
+      ) {
         return null;
       }
     }
@@ -436,6 +538,7 @@ export class StreamService {
     auth: KinetikAuthContext,
     envelope: SharedTenantEventEnvelope,
     workflowCache: Map<string, CheckoutWorkflow | null>,
+    feed: FeedState,
   ): Promise<KinetikStreamEvent | null> {
     const { event } = envelope;
     if (event.tenantId !== auth.tenantId || event.type === 'tenant.snapshot') {
@@ -455,7 +558,7 @@ export class StreamService {
     if (!session) {
       return null;
     }
-    const allowed = await this.deps.access.canAccessSession(auth, session, 'stream', workflowCache);
+    const allowed = await this.canStreamSession(auth, session, workflowCache, feed);
     if (allowed) {
       if (
         isStaleOperatorTelemetryEvent(
@@ -484,7 +587,14 @@ export class StreamService {
     const lastEventId = c.req.header('Last-Event-ID')?.trim() || undefined;
 
     return this.openAuthBoundSseStream(c, auth, '*', (writer) => {
-      let closed = false;
+      const feed: FeedState = {
+        closed: false,
+        report: (error) => {
+          if (!feed.closed) {
+            this.reportStreamError(c, auth, error);
+          }
+        },
+      };
       let phase: 'buffering' | 'live' = 'buffering';
       const bufferedLive: SharedTenantEventEnvelope[] = [];
       const seenIds = new Set<string>();
@@ -495,44 +605,93 @@ export class StreamService {
       const matchesFilter = (event: KinetikStreamEvent): boolean =>
         !allowedTypes || allowedTypes.has(event.type);
 
+      let sentFrame = false;
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      const send = (event: KinetikStreamEvent) => {
+        sentFrame = true;
+        writer.sendEvent(event);
+      };
+
+      const release = () => {
+        feed.closed = true;
+        bufferedLive.length = 0;
+        operatorQueue.length = 0;
+        seenIds.clear();
+        unsubBus();
+      };
+
+      // Ending the stream makes the client reconnect and get what it missed, from the replay or a
+      // new snapshot. The failed event was not sent, so `Last-Event-ID` is still before it.
+      const fail = (error: unknown) => {
+        if (feed.closed) {
+          return;
+        }
+        feed.report(error);
+        release();
+        if (sentFrame) {
+          writer.close();
+          return;
+        }
+        closeTimer = setTimeout(
+          writer.close,
+          FAILED_OPEN_MIN_MS + Math.random() * FAILED_OPEN_SPREAD_MS,
+        );
+        (closeTimer as { unref?: () => void }).unref?.();
+      };
+
       const processOperatorQueue = async () => {
-        if (operatorDraining || closed) {
+        if (operatorDraining || feed.closed) {
           return;
         }
         operatorDraining = true;
         try {
-          while (!closed && operatorQueue.length > 0) {
+          while (!feed.closed && operatorQueue.length > 0) {
             const next = operatorQueue.shift();
             if (!next) {
               continue;
             }
             let outgoing: KinetikStreamEvent | null = null;
+            const check = () => this.filterOperatorStreamEvent(auth, next, workflowCache, feed);
             try {
-              outgoing = await this.filterOperatorStreamEvent(auth, next, workflowCache);
-            } catch {
-              // Fail closed on lookup failures so unauthorized data is never emitted.
-              outgoing = null;
+              outgoing = await check().catch((error) =>
+                this.recoverFromHookFault(
+                  auth,
+                  error,
+                  next.event.sessionId,
+                  workflowCache,
+                  feed,
+                  check,
+                ),
+              );
+            } catch (error) {
+              fail(error);
+              return;
             }
-            if (closed || !outgoing || !matchesFilter(outgoing)) {
+            // A snapshot is sent whatever `?types=` says, as when the feed opens.
+            if (
+              feed.closed ||
+              !outgoing ||
+              (outgoing.type !== 'tenant.snapshot' && !matchesFilter(outgoing))
+            ) {
               continue;
             }
-            writer.sendEvent(outgoing);
+            send(outgoing);
           }
         } finally {
           operatorDraining = false;
-          if (!closed && operatorQueue.length > 0) {
+          if (!feed.closed && operatorQueue.length > 0) {
             void processOperatorQueue();
           }
         }
       };
 
       const dispatchEvent = (envelope: SharedTenantEventEnvelope) => {
-        if (closed) {
+        if (feed.closed) {
           return;
         }
         if (mode === 'admin') {
           if (matchesFilter(envelope.event)) {
-            writer.sendEvent(envelope.event);
+            send(envelope.event);
           }
           return;
         }
@@ -542,7 +701,7 @@ export class StreamService {
 
       // Subscribe before replay/snapshot so live arrivals during async fetches are buffered without gaps.
       const unsubBus = this.subscribeTenantShared(auth.tenantId, (envelope) => {
-        if (closed) {
+        if (feed.closed) {
           return;
         }
         if (phase === 'buffering') {
@@ -571,7 +730,7 @@ export class StreamService {
                 replay = { events: [], truncated: true };
               }
             }
-            if (closed) {
+            if (feed.closed) {
               return;
             }
             if (replay.truncated) {
@@ -580,15 +739,15 @@ export class StreamService {
                 'truncated',
                 mode,
                 workflowCache,
-                () => closed,
+                feed,
               );
-              if (closed || !snapshot) {
+              if (feed.closed || !snapshot) {
                 return;
               }
-              writer.sendEvent(snapshot);
+              send(snapshot);
             } else {
               for (const event of replay.events) {
-                if (closed) {
+                if (feed.closed) {
                   return;
                 }
                 if (seenIds.has(event.id)) {
@@ -604,15 +763,15 @@ export class StreamService {
               'initial',
               mode,
               workflowCache,
-              () => closed,
+              feed,
             );
-            if (closed || !snapshot) {
+            if (feed.closed || !snapshot) {
               return;
             }
-            writer.sendEvent(snapshot);
+            send(snapshot);
           }
 
-          while (!closed && bufferedLive.length > 0) {
+          while (!feed.closed && bufferedLive.length > 0) {
             const batch = bufferedLive.splice(0, bufferedLive.length);
             for (const envelope of batch) {
               if (seenIds.has(envelope.event.id)) {
@@ -624,17 +783,14 @@ export class StreamService {
           }
           phase = 'live';
           seenIds.clear();
-        } catch {
-          // Swallow stream initialization failures after disconnect/errors without unhandled rejections.
+        } catch (error) {
+          fail(error);
         }
       })();
 
       return () => {
-        closed = true;
-        bufferedLive.length = 0;
-        operatorQueue.length = 0;
-        seenIds.clear();
-        unsubBus();
+        release();
+        clearTimeout(closeTimer);
       };
     });
   }

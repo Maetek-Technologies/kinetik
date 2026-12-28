@@ -50,6 +50,22 @@ function getFieldLabel(key: string, schema: JsonSchemaProperty): string {
     .replace(/^./, (c) => c.toUpperCase());
 }
 
+function getEnumOptionLabel(
+  product: Product,
+  key: string,
+  widget: string | undefined,
+  option: unknown,
+): string {
+  const isTierField = key === 'vehicleTier' || key === 'serviceTier' || widget === 'tier_select';
+  if (isTierField && product.archetype === 'on_demand_service') {
+    const tier = product.fulfillmentConfig.serviceTiers?.find(({ code }) => code === option);
+    if (tier) {
+      return tier.label;
+    }
+  }
+  return String(option);
+}
+
 function buildInitialState(
   product: Product,
   initialValues?: Record<string, unknown>,
@@ -282,7 +298,7 @@ export function DynamicProductConfigurator({
                 <option value="">Select {label}</option>
                 {schema.enum.map((opt) => (
                   <option key={String(opt)} value={String(opt)}>
-                    {String(opt)}
+                    {getEnumOptionLabel(product, key, widget, opt)}
                   </option>
                 ))}
               </select>

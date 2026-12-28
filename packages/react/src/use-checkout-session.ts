@@ -28,6 +28,7 @@ export interface UseCheckoutSessionResult {
   /** Set while a payment waits for the customer to authenticate. */
   pendingPayment: PendingPayment | null;
   quoteSummary: SessionQuoteSummary | null;
+  /** The latest position; null again once the session's operator changes or is unassigned. */
   latestTelemetry: KinetikStreamEvent | null;
   streamEvents: KinetikStreamEvent[];
   connectionState: StreamConnectionState;
@@ -72,6 +73,12 @@ function telemetryEventFromSession(
   };
 }
 
+function isEarlier(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  return Number.isFinite(aMs) && Number.isFinite(bMs) ? aMs < bMs : a < b;
+}
+
 function mergeHydratedTelemetry(
   prev: KinetikStreamEvent | null,
   incomingSession: CheckoutSession,
@@ -87,12 +94,73 @@ function mergeHydratedTelemetry(
   if (!prev) {
     return hydrated;
   }
-  const prevMs = Date.parse(prev.timestamp);
-  const nextMs = Date.parse(hydrated.timestamp);
-  if (Number.isFinite(prevMs) && Number.isFinite(nextMs)) {
-    return nextMs > prevMs ? hydrated : prev;
+  return isEarlier(prev.timestamp, hydrated.timestamp) ? hydrated : prev;
+}
+
+/** Who the hook last knew to be the operator of a session, and how recent that knowledge is. */
+interface KnownOperator {
+  sessionId: string;
+  operatorId: string | undefined;
+  /** Operators this hook knows to have lost the session. */
+  former: ReadonlySet<string>;
+  revision: number | undefined;
+  transitionedAt: string | undefined;
+}
+
+function operatorIdOf(session: CheckoutSession): string | undefined {
+  const operatorId = session.operatorId ?? session.context?.operatorId;
+  return typeof operatorId === 'string' && operatorId.length > 0 ? operatorId : undefined;
+}
+
+interface OperatorChange {
+  operatorId: string | undefined;
+  /** Operators who lost the session in this transition. */
+  lost: string[];
+}
+
+/** The operator change made by a `session.transitioned` event, or null if it made none. */
+function operatorChangeFromEvent(event: KinetikStreamEvent): OperatorChange | null {
+  const effects = Array.isArray(event.data.effectsExecuted) ? event.data.effectsExecuted : [];
+  const lost: string[] = [];
+  let change: OperatorChange | null = null;
+  for (const effect of effects) {
+    if (effect?.status !== 'executed') {
+      continue;
+    }
+    if (effect.type === 'UNASSIGN_OPERATOR') {
+      change = { operatorId: undefined, lost };
+    } else if (
+      effect.type === 'ASSIGN_OPERATOR' &&
+      typeof effect.details?.operatorId === 'string'
+    ) {
+      change = { operatorId: effect.details.operatorId, lost };
+    } else {
+      continue;
+    }
+    if (typeof effect.details?.previousOperatorId === 'string') {
+      lost.push(effect.details.previousOperatorId);
+    }
   }
-  return hydrated.timestamp > prev.timestamp ? hydrated : prev;
+  return change;
+}
+
+/**
+ * Whether a position comes from an operator who does not have the session. The server filters these
+ * too, but a frame can still be on its way when a response already told the hook of the change.
+ */
+function isStaleOperatorTelemetry(
+  telemetry: KinetikStreamEvent,
+  known: KnownOperator | null,
+): boolean {
+  if (known?.sessionId !== telemetry.sessionId || telemetry.data.actorRole !== 'operator') {
+    return false;
+  }
+  const { actorId } = telemetry.data;
+  if (known.operatorId !== undefined) {
+    return actorId !== known.operatorId;
+  }
+  // Nobody is assigned: with `tenant_wide` access an operator may report before being assigned.
+  return typeof actorId === 'string' && known.former.has(actorId);
 }
 
 function isSnapshotNewerThanLoaded(
@@ -142,6 +210,98 @@ export function useCheckoutSession(
   const inFlightLoadRef = useRef<number | null>(null);
   const pendingSnapshotRef = useRef<{ state: string; revision: number | undefined } | null>(null);
   const activeSessionIdRef = useRef<string | null | undefined>(sessionId);
+  const knownOperatorRef = useRef<KnownOperator | null>(null);
+  /** Counts changes learned from events, which do not carry the session's revision. */
+  const operatorEventSeqRef = useRef(0);
+
+  /** Records the session's operator and drops a position that is not theirs. */
+  const learnOperator = useCallback((next: Omit<KnownOperator, 'former'>, lost: string[] = []) => {
+    const known =
+      knownOperatorRef.current?.sessionId === next.sessionId ? knownOperatorRef.current : null;
+    const changed = known !== null && known.operatorId !== next.operatorId;
+    const former = new Set([...(known?.former ?? []), ...lost]);
+    if (changed && known.operatorId !== undefined) {
+      former.add(known.operatorId);
+    }
+    const learned = { ...next, former };
+    knownOperatorRef.current = learned;
+    setLatestTelemetry((prev) => {
+      if (!prev || prev.sessionId !== next.sessionId) {
+        return prev;
+      }
+      // Like the server, a change also drops positions sent by the back office. The new operator's
+      // own position stays: it can arrive before the news that they were assigned.
+      const isFromNewOperator =
+        prev.data.actorRole === 'operator' && prev.data.actorId === next.operatorId;
+      return (changed && !isFromNewOperator) || isStaleOperatorTelemetry(prev, learned)
+        ? null
+        : prev;
+    });
+  }, []);
+
+  /** Returns false for a session read before a change of operator the hook already knows of. */
+  const learnOperatorFromSession = useCallback(
+    (incoming: CheckoutSession): boolean => {
+      const known = knownOperatorRef.current;
+      const operatorId = operatorIdOf(incoming);
+      if (
+        known?.sessionId === incoming.id &&
+        known.revision !== undefined &&
+        incoming.revision !== undefined &&
+        incoming.revision < known.revision
+      ) {
+        return operatorId === known.operatorId;
+      }
+      learnOperator({
+        sessionId: incoming.id,
+        operatorId,
+        revision: incoming.revision,
+        transitionedAt: incoming.history?.[incoming.history.length - 1]?.timestamp,
+      });
+      return true;
+    },
+    [learnOperator],
+  );
+
+  const learnOperatorFromEvent = useCallback(
+    (event: KinetikStreamEvent) => {
+      const change = operatorChangeFromEvent(event);
+      const known =
+        knownOperatorRef.current?.sessionId === event.sessionId ? knownOperatorRef.current : null;
+      if (!change) {
+        return;
+      }
+      if (known?.transitionedAt && isEarlier(event.timestamp, known.transitionedAt)) {
+        // Already part of the session we hold; it only tells who had the session before.
+        learnOperator(known, change.lost);
+        return;
+      }
+      operatorEventSeqRef.current += 1;
+      learnOperator(
+        {
+          sessionId: event.sessionId,
+          operatorId: change.operatorId,
+          revision: known?.revision,
+          transitionedAt: event.timestamp,
+        },
+        change.lost,
+      );
+    },
+    [learnOperator],
+  );
+
+  const applySessionTelemetry = useCallback(
+    (incoming: CheckoutSession, snapshotEventId?: string) => {
+      if (learnOperatorFromSession(incoming)) {
+        const known = knownOperatorRef.current;
+        setLatestTelemetry((prev) => {
+          const merged = mergeHydratedTelemetry(prev, incoming, snapshotEventId);
+          return merged && isStaleOperatorTelemetry(merged, known) ? null : merged;
+        });
+      }
+    },
+    [learnOperatorFromSession],
+  );
 
   const loadSession = useCallback(
     async (
@@ -196,7 +356,7 @@ export function useCheckoutSession(
           setAvailableTransitions(res.availableTransitions);
           setPendingPayment(res.pendingPayment);
           setQuoteSummary(res.quoteSummary ?? null);
-          setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, res.session));
+          applySessionTelemetry(res.session);
 
           const pending = pendingSnapshotRef.current;
           pendingSnapshotRef.current = null;
@@ -225,7 +385,7 @@ export function useCheckoutSession(
 
       return succeeded;
     },
-    [client, sessionId],
+    [applySessionTelemetry, client, sessionId],
   );
 
   useEffect(() => {
@@ -282,7 +442,7 @@ export function useCheckoutSession(
           if (snapshotSession.quoteSummary !== undefined) {
             setQuoteSummary(snapshotSession.quoteSummary);
           }
-          setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, snapshotSession, event.id));
+          applySessionTelemetry(snapshotSession, event.id);
 
           const incoming = {
             state: snapshotSession.currentState,
@@ -298,7 +458,13 @@ export function useCheckoutSession(
             void loadSession(controller.signal, { preserveActionError: true });
           }
         } else if (event.type === 'session.telemetry') {
-          setLatestTelemetry(event);
+          if (!isStaleOperatorTelemetry(event, knownOperatorRef.current)) {
+            setLatestTelemetry((prev) =>
+              prev?.sessionId === event.sessionId && isEarlier(event.timestamp, prev.timestamp)
+                ? prev
+                : event,
+            );
+          }
         } else if (
           event.type === 'session.transitioned' ||
           // A back-office tag changed `session.metadata` and the revision; read both again.
@@ -306,6 +472,9 @@ export function useCheckoutSession(
           (event.type === 'payment.updated' &&
             (event.data.status === 'requires_action' || event.data.status === 'failed'))
         ) {
+          if (event.type === 'session.transitioned') {
+            learnOperatorFromEvent(event);
+          }
           void loadSession(controller.signal, { preserveActionError: true });
         }
         onEventRef.current?.(event);
@@ -323,7 +492,15 @@ export function useCheckoutSession(
       subscription.close();
       controller.abort();
     };
-  }, [client, sessionId, stream, loadSession, reconnectSeq]);
+  }, [
+    applySessionTelemetry,
+    client,
+    learnOperatorFromEvent,
+    loadSession,
+    reconnectSeq,
+    sessionId,
+    stream,
+  ]);
 
   const dispatchEvent = useCallback(
     async (
@@ -341,6 +518,7 @@ export function useCheckoutSession(
       setError(null);
 
       try {
+        const operatorEventSeq = operatorEventSeqRef.current;
         const res = await client.dispatchEvent(sessionId, { event, payload }, reqOptions);
         lastLoadedRef.current = {
           state: res.session.currentState,
@@ -351,6 +529,10 @@ export function useCheckoutSession(
         setCurrentStep(res.currentStep);
         setAvailableTransitions(res.availableTransitions);
         setPendingPayment(null);
+        // The answer may predate an event that arrived meanwhile; its reload settles who has the ride.
+        if (operatorEventSeq === operatorEventSeqRef.current) {
+          learnOperatorFromSession(res.session);
+        }
         return res;
       } catch (err) {
         const normalized = err instanceof Error ? err : new Error(String(err));
@@ -368,7 +550,7 @@ export function useCheckoutSession(
         setIsTransitioning(false);
       }
     },
-    [client, sessionId, loadSession],
+    [client, learnOperatorFromSession, loadSession, sessionId],
   );
 
   const confirmPayment = useCallback(
@@ -383,6 +565,7 @@ export function useCheckoutSession(
       setError(null);
 
       try {
+        const operatorEventSeq = operatorEventSeqRef.current;
         const res = await client.confirmPayment(sessionId, reqOptions);
         lastLoadedRef.current = {
           state: res.session.currentState,
@@ -394,7 +577,9 @@ export function useCheckoutSession(
         setAvailableTransitions(res.availableTransitions);
         setPendingPayment(res.pendingPayment);
         setQuoteSummary(res.quoteSummary ?? null);
-        setLatestTelemetry((prev) => mergeHydratedTelemetry(prev, res.session));
+        if (operatorEventSeq === operatorEventSeqRef.current) {
+          applySessionTelemetry(res.session);
+        }
         return res;
       } catch (err) {
         const normalized = err instanceof Error ? err : new Error(String(err));
@@ -407,7 +592,7 @@ export function useCheckoutSession(
         setIsTransitioning(false);
       }
     },
-    [client, sessionId, loadSession],
+    [applySessionTelemetry, client, loadSession, sessionId],
   );
 
   const refetch = useCallback(async () => {

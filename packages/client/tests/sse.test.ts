@@ -10,7 +10,7 @@ import {
   validateWorkflow,
 } from '@maetek/kinetik-core';
 import { createKinetikServer } from '@maetek/kinetik-server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type FetchLike,
   type StreamConnectionState,
@@ -529,5 +529,148 @@ describe('reconnect after the server ends a stream with stream.auth_expired', ()
       'session.snapshot',
     ]);
     expect(states).toEqual(['connecting', 'open', 'reconnecting', 'open', 'closed']);
+  });
+});
+
+describe('reconnect delay after a server-side close (rideshare-test-7 #163)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    // No jitter: the delay is at its longest.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Delays before each new attempt, when every response is a 200 that ends after `holdMs`. */
+  async function delays(
+    holdMs: number,
+    end: (controller: ReadableStreamDefaultController<Uint8Array>, frame: Uint8Array) => void = (
+      controller,
+    ) => controller.close(),
+    options: { idleTimeoutMs?: number } = {},
+  ) {
+    const encoder = new TextEncoder();
+    const starts: number[] = [];
+    const subscription = subscribeToSessionStream({
+      url: 'https://kinetik.test/v1/operator/events/stream',
+      fetchImpl: async () => {
+        starts.push(Date.now());
+        const attempt = starts.length;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(': connected\n\n'));
+            setTimeout(() => {
+              try {
+                end(controller, encoder.encode(makeSnapshotFrame(`evt_${attempt}`, 'Searching')));
+              } catch {
+                // The client has cancelled the stream already.
+              }
+            }, holdMs);
+          },
+        });
+        return new Response(stream, { status: 200 });
+      },
+      buildHeaders: async () => ({}),
+      options: { ...options, onEvent: () => {} },
+    });
+    while (starts.length < 7) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    subscription.close();
+    await subscription.done;
+    const lasted = Math.min(holdMs, options.idleTimeoutMs ?? holdMs);
+    return starts.slice(1).map((start, index) => {
+      const delay = start - (starts[index] ?? 0) - lasted;
+      return Math.round(delay / 50) * 50;
+    });
+  }
+
+  const GROWING = [250, 500, 1000, 2000, 4000, 5000];
+  const SHORTEST = [250, 250, 250, 250, 250, 250];
+
+  it('grows while streams end before their first frame, also after the longest server wait', async () => {
+    expect(await delays(0)).toEqual(GROWING);
+    expect(await delays(4000)).toEqual(GROWING);
+    expect(await delays(4000, (controller) => controller.error(new Error('cut')))).toEqual(GROWING);
+  });
+
+  it('starts from the shortest delay again after a frame', async () => {
+    expect(
+      await delays(0, (controller, frame) => {
+        controller.enqueue(frame);
+        controller.close();
+      }),
+    ).toEqual(SHORTEST);
+  });
+
+  it('starts from the shortest delay again when a quiet connection that lasted is cut', async () => {
+    expect(await delays(12_000)).toEqual(SHORTEST);
+    expect(await delays(12_000, (controller) => controller.error(new Error('cut')))).toEqual(
+      SHORTEST,
+    );
+  });
+
+  it('keeps growing when the idle watchdog ended the connection', async () => {
+    expect(await delays(60_000, undefined, { idleTimeoutMs: 15_000 })).toEqual(GROWING);
+  });
+
+  it('shortens the delay by up to a quarter at random', async () => {
+    vi.mocked(Math.random).mockReturnValue(0.9999);
+    expect((await delays(0)).slice(2)).toEqual([750, 1500, 3000, 3750]);
+  });
+
+  it('gets a fresh snapshot, then live events, once the database is back', async () => {
+    const storage = new MemoryStorageAdapter();
+    const eventBus = new MemoryEventBusAdapter();
+    const reported: unknown[] = [];
+    const down = new Error('database away');
+    let away = true;
+    const listSessionsPage = storage.listSessionsPage.bind(storage);
+    storage.listSessionsPage = async (...args) => {
+      if (away) {
+        throw down;
+      }
+      return listSessionsPage(...args);
+    };
+    const server = createKinetikServer({
+      storage,
+      payments: new MemoryPaymentAdapter(),
+      eventBus,
+      onError: (error) => {
+        reported.push(error);
+      },
+      auth: { verifyRequest: () => ({ userId: 'u', role: 'admin', tenantId: 'tnt_test' }) },
+    });
+    const received: string[] = [];
+    const subscription = createKinetikClient({
+      baseUrl: 'http://kinetik.test',
+      fetch: async (input, init) => server.fetch(new Request(input, init)),
+    }).subscribeTenantEvents({
+      initialRetryDelayMs: 10,
+      onEvent: (event) => {
+        received.push(event.type);
+      },
+    });
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(received).toEqual([]);
+    expect(new Set(reported)).toEqual(new Set([down]));
+    expect(reported.length).toBeLessThanOrEqual(5);
+    away = false;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(received).toEqual(['tenant.snapshot']);
+    await eventBus.publish({
+      id: 'evt_ride',
+      type: 'session.transitioned',
+      tenantId: 'tnt_test',
+      sessionId: 'sess_1',
+      timestamp: '2026-12-24T16:00:00Z',
+      data: {},
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    subscription.close();
+    await subscription.done;
+    expect(received).toEqual(['tenant.snapshot', 'session.transitioned']);
   });
 });

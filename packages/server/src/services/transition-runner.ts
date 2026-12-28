@@ -334,7 +334,7 @@ export class TransitionRunner {
         ),
       },
     };
-    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending));
+    return this.run(tenantId, await this.claim(tenantId, session, sanitizedPending), true);
   }
 
   /**
@@ -406,9 +406,14 @@ export class TransitionRunner {
     return claimed;
   }
 
-  private async run(tenantId: string, claimed: CheckoutSession): Promise<TransitionRunResult> {
+  private async run(
+    tenantId: string,
+    claimed: CheckoutSession,
+    isResume = false,
+  ): Promise<TransitionRunResult> {
     let current = claimed;
     let pending = claimed.pendingTransition as PendingTransition;
+    const resumedEffectIndex = isResume ? pending.nextEffectIndex : undefined;
     const pendingEvents: KinetikStreamEvent[] = [];
     let committed: CheckoutSession;
 
@@ -422,6 +427,7 @@ export class TransitionRunner {
             session: applyOutcome(current, pending.outcome),
             effects: [effect],
             firstEffectIndex: index,
+            mayHaveRun: index === resumedEffectIndex,
             awaitedPaymentIntentId: pending.awaitingPayment?.paymentIntentId,
             awaitedPayment: pending.awaitingPayment,
             payload: pending.payload,

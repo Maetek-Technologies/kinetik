@@ -1503,7 +1503,7 @@ describe('checkout workflow state machine', () => {
       onEnterEffects: [
         {
           type: 'CREATE_PAYMENT_HOLD',
-          params: { holdBufferPercent: 500, autoProvisionCustomer: true },
+          params: { holdBufferPercent: 500, autoProvisionCustomer: true, savePaymentMethod: false },
         },
         { type: 'RESERVE_INVENTORY', params: { ttlSeconds: 0, slotStart: '2026-12-26T10:00:00Z' } },
         { type: 'UNASSIGN_OPERATOR' },
@@ -1591,6 +1591,7 @@ describe('checkout workflow state machine', () => {
         { type: 'RESERVE_INVENTORY', params: { ttlSeconds: -1 } },
         { type: 'RELEASE_INVENTORY', params: { sku: 'ABC' } },
         { type: 'COMMIT_INVENTORY', params: { sku: 'ABC' } },
+        { type: 'CREATE_PAYMENT_HOLD', params: { savePaymentMethod: 'yes' } },
       ],
     });
 
@@ -1656,6 +1657,10 @@ describe('checkout workflow state machine', () => {
         expect.objectContaining({
           code: 'INVALID_EFFECT_PARAMS',
           path: 'states.Open.transitions[0].effects[9].params.sku',
+        }),
+        expect.objectContaining({
+          code: 'INVALID_EFFECT_PARAMS',
+          path: 'states.Open.transitions[0].effects[10].params.savePaymentMethod',
         }),
       ]),
     );
@@ -2345,6 +2350,145 @@ describe('rideshare-test-5 remediation: refund payload rule, stored workflows, e
     ]) {
       expect(findRefundPayloadProblem({ reason })).toBeNull();
     }
+  });
+
+  it('164: reason that starts with a currency in any letter case and a number is an amount', () => {
+    const flagged = (reason: string) => findRefundPayloadProblem({ reason })?.key === 'reason';
+    const amounts = [
+      // Currency codes
+      'Usd 100',
+      'uSD 100',
+      'usd100',
+      'Usd100',
+      'Usd: 100',
+      'Usd -1.00',
+      'Usd $1.00',
+      'usd 1.00 refund',
+      'Eur 5 back to the rider',
+      'Usd\u00a0100',
+      'Usd １００',
+      'Ｕｓｄ １００',
+      '(USD 1.00)',
+      '"Usd 100"',
+      '-USD 1.00',
+      // Abbreviations and names
+      'Rs 100',
+      'rs.100',
+      'RS 100',
+      '₨ 100',
+      'kr 100',
+      'Kr. 100',
+      'R$ 100',
+      'r$100',
+      'zł 100',
+      'ZŁ 100',
+      'Fr 100',
+      'fr. 100',
+      'Ft 100',
+      'Kč 100',
+      'Kč 100'.normalize('NFD'),
+      'lei 100',
+      'RM 100',
+      'rm100',
+      'Rp 100.000',
+      'S/ 100',
+      's/. 100',
+      'Rmb 100',
+      'Euro 100',
+      'dollars 5',
+      // The currency after the amount
+      '100 Usd',
+      '100 kr',
+      '100 zł',
+      '100Rs.',
+      // Codes that are also words: when nothing but the amount follows, or it has cents
+      'Try 100',
+      'TRY 100 refund',
+      'try 100.00 refund',
+      'All 1,50 back',
+      'R100',
+      'R 100.00 refund',
+      'R100 refund',
+      'R50 back',
+      'Try 100 refund',
+      'Try 1,000 refund',
+      'Cop 50.000 back',
+      'Try $5 refund',
+      // "US" apart from the symbol or the name
+      'US $100',
+      'us $ 5 back',
+      'US 100',
+      'US dollars 100',
+      // Signs, quotes and marks before the amount
+      '−$5',
+      '−1.00',
+      '–$5',
+      '~100',
+      '≈ $100',
+      '*100*',
+      '„100“',
+      '«100»',
+      '\u200b100',
+      '\u200bUsd 100',
+      '−Usd 100',
+      // Names
+      ...['yen', 'Peso', 'pesos', 'Francs', 'krona', 'kronor', 'krone', 'Kroner', 'dirhams'],
+      ...['baht', 'Rand', 'lira', 'zloty', 'złoty', 'bucks', 'quid'],
+    ].map((reason) => (/\p{N}/u.test(reason) ? reason : `${reason} 100`));
+    expect(amounts.filter((reason) => !flagged(reason))).toEqual([]);
+    expect(findRefundPayloadProblem({ reason: 'Usd 100', fullRefund: true })).toBeNull();
+    expect(findRefundPayloadProblem({ reason: 'Usd 100', refundAmountMinor: 100 })).toBeNull();
+
+    const sentences = [
+      'Try 2 failed',
+      'try 2 failed',
+      'All 3 stops missed',
+      'Top 5 customer',
+      'Car 12 was late',
+      'Cop 2 stopped the car',
+      'Bob 2 hours late',
+      'Stn 4 was closed',
+      'Bus 4',
+      'Car 12',
+      'R2 was late',
+      'Try 10 failed',
+      '#4821 duplicate',
+      'The $5 fee was wrong',
+      'US driver 2 left',
+      'Ride 4821 was a duplicate',
+      'Friday 12 pickup missed',
+      'Rider 2 left',
+      'S/N 123 broken',
+      'ref123',
+      'TKT-48213',
+      'refund USD 100',
+      'Usd refund, see ride 4821',
+      '2026-12-26 ride',
+    ];
+    expect(sentences.filter(flagged)).toEqual([]);
+  });
+
+  it('164: a long reason is checked in linear time', () => {
+    const n = 100_000;
+    const started = performance.now();
+    for (const reason of [
+      `(${' '.repeat(n)}x1`,
+      `Usd${' '.repeat(n)}x1`,
+      `Try ${'1 '.repeat(n)}x`,
+      `Try ${'1.'.repeat(n)}x`,
+      `USD ${'1'.repeat(n)}x`,
+      `${'-'.repeat(n)}x1`,
+      `${'a'.repeat(n)}1`,
+      `${'rs '.repeat(n)}1`,
+      `A${'\u0301\u0327'.repeat(n / 2)}1`,
+      `US${' '.repeat(n)}x1`,
+      `US${' $'.repeat(n / 2)}x1`,
+      `Try ${'1,'.repeat(n / 2)}x`,
+      `R${' '.repeat(n)}x1`,
+    ]) {
+      findRefundPayloadProblem({ reason });
+    }
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   it('154: findRefundPayloadWarnings names back-office refunds that accept any payload', () => {

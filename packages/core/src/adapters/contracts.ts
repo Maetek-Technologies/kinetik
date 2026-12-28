@@ -412,6 +412,11 @@ export interface CreatePaymentHoldInput {
   currency: CurrencyCode;
   paymentMethodId: string;
   paymentCustomerId?: string;
+  /**
+   * Save the payment method to paymentCustomerId, so that a later charge (such as a shortfall) can
+   * use it without the customer. Has no effect without paymentCustomerId.
+   */
+  savePaymentMethod?: boolean;
   idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
