@@ -318,7 +318,7 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
                   data-testid="hero-logo"
                 />
                 <div className="hero-eyebrow">The order-to-fulfillment framework</div>
-                <h1>Checkout for when the price isn&apos;t final yet.</h1>
+                <h1>From first quote to final charge.</h1>
                 <p>
                   Quote by rules, hold the payment, do the work, charge the right amount. Kinetik is
                   an open-source TypeScript framework for rides, deliveries and bookings that runs
@@ -614,8 +614,9 @@ export function App({ initialView, initialDocSlug }: WebAppProps) {
             height={18}
           />
           <span>
-            Kinetik · MIT License · <a href="https://kinetik.build">kinetik.build</a> ·{' '}
-            <a href="https://github.com/Maetek-Technologies/kinetik">Maetek-Technologies/kinetik</a>
+            © 2026 Maetek Technologies · MIT License ·{' '}
+            <a href="https://kinetik.build">kinetik.build</a> ·{' '}
+            <a href="https://github.com/Maetek-Technologies/kinetik">GitHub</a>
           </span>
         </footer>
       </div>

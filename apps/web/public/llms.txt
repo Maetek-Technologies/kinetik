@@ -1,6 +1,6 @@
 # Kinetik
 
-> An open-source MIT TypeScript framework for checkout when the price is not final yet: quote by rules, hold the payment, do the work, charge the right amount.
+> An open-source MIT TypeScript framework that takes orders from first quote to final charge: quote by rules, hold the payment, do the work, charge the right amount.
 
 - Website: https://kinetik.build
 - Docs: https://docs.kinetik.build/docs/quickstart
