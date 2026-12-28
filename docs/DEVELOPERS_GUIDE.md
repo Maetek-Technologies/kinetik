@@ -693,9 +693,25 @@ Then reserve before paying in the workflow. For most shops this is enough:
 - **Only workflows with `RESERVE_INVENTORY` are protected.** Tracked products are not reserved automatically.
 - **Quantity comes from the quote.** Make sure your pricing rules multiply by it.
 - **Variants** such as sizes need a product and SKU each.
-- **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` using canonical slot SKUs (`formatSlotSku(productId, slotStart)` = `slot:<productId>:<slotStart>`). Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
+- **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` per slot. Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
 
-`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }`. Callers without credentials under `publicCatalog` always get `inventory: null` (see [Trust Model](#trust-model)).
+#### Time slots
+
+The slot is read from the `slotStart` effect param, then `inputs.slotStart`, `inputs.slotId` and `inputs.startTime`. `formatSlotSku(productId, slotStart)` turns it into the stock key `slot:<productId>:<slot>`:
+
+| `slotStart` | Stock key |
+| --- | --- |
+| A date and time with a zone: `2026-03-07T18:00:00Z`, `2026-03-07T10:00:00-08:00`, `Sat, 07 Mar 2026 18:00:00 GMT` | The instant in UTC with milliseconds: `slot:room:2026-03-07T18:00:00.000Z`. All spellings share one capacity. |
+| A date and time without a zone: `2026-03-07T10:00` | The clock time: `slot:room:2026-03-07T10:00:00.000`. It is a different slot from any time with a zone, even if the product has a `timezone`. |
+| Anything else: `morning`, `2026-03-07` | The trimmed text. |
+
+The catalog route and the admin inventory routes use the same key, so any spelling works there: `client.admin.setStock('slot:room:2026-03-07T18:00:00Z', 0)` closes that slot.
+
+**Kinetik does not know your timetable.** Every slot it has not seen gets the full capacity, including times in the past, times between two slots and made-up text. `advanceBookingMinMinutes`, `advanceBookingMaxDays`, `slotDurationMinutes` and `timezone` are not enforced. Customers choose `slotStart`, so check it on the server: return a metric from `resolvePricingContext` that says whether the slot is open, and reject the quote with an `eligibility` rule if it is not.
+
+**Upgrading from 0.13 or earlier:** older versions used the text as it was sent, so one slot can have stock under several keys. `StorageAdapter.mergeStockSpellings?()` moves the stock and reservations of such keys onto the new one when the slot is next reserved or looked up, or its reservation changes. Sold units stay sold, and `available` is `0` if the slot was oversold. If the keys had different capacities, the lowest counts. The memory and PostgreSQL adapters implement this method; a custom adapter must add it, or units sold under old keys no longer count.
+
+`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` (URL-encoded, because of the `+` in offsets) returns `inventory: { inStock, available, capacity, sku }`. Callers without credentials under `publicCatalog` always get `inventory: null` (see [Trust Model](#trust-model)).
 
 ### REST & SSE Endpoint Reference
 

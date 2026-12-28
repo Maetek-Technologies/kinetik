@@ -301,10 +301,16 @@ export {
   type InventoryReservation,
   type ReservationStatus,
   type StockLevel,
-  formatSlotSku,
   isReservationActive,
   planReservation,
 } from './inventory/reservations';
+export {
+  DATED_SLOT_SKU_PATTERN,
+  canonicalStockSku,
+  datedSlotSkuPrefix,
+  formatSlotSku,
+  planStockMerge,
+} from './inventory/slot-sku';
 export type {
   ExpiringHoldItem,
   ReconciledTransitionItem,

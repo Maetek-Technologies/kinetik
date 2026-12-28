@@ -314,6 +314,14 @@ export interface StorageAdapter {
   setStockOnHand(tenantId: string, sku: string, onHand: number): Promise<void>;
   /** Atomically initializes on-hand stock for a SKU only if no stock row exists yet. */
   ensureStockOnHand(tenantId: string, sku: string, initialOnHand: number): Promise<void>;
+  /**
+   * For a slot SKU built by formatSlotSku() from a time: atomically moves the stock and all
+   * reservations of every other spelling of it (canonicalStockSku() equals `sku`) onto `sku`, with
+   * the on-hand stock decided by planStockMerge(). Does nothing for other SKUs, and does not create
+   * stock if none exists. Without this method, units sold under keys that core 0.13 and earlier
+   * stored do not count towards the slot's capacity.
+   */
+  mergeStockSpellings?(tenantId: string, sku: string): Promise<void>;
   /** Atomically adds to on-hand stock. Returns false without writing if it would drop below 0. */
   adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean>;
 

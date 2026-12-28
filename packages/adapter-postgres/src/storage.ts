@@ -5,6 +5,7 @@ import {
   type Customer,
   type CustomerIdentity,
   type CustomerPage,
+  DATED_SLOT_SKU_PATTERN,
   type IdempotencyRecord,
   type InventoryReservation,
   KinetikError,
@@ -28,6 +29,8 @@ import {
   type StorageHealthResult,
   type StoredQuote,
   type SummarizeSessionsOptions,
+  canonicalStockSku,
+  datedSlotSkuPrefix,
   decodeKeysetCursor,
   encodeKeysetCursor,
   isValidSessionMetadataKey,
@@ -36,6 +39,7 @@ import {
   planProductVersion,
   planReservation,
   planRuleSetVersion,
+  planStockMerge,
   planWorkflowVersion,
 } from '@maetek/kinetik-core';
 import {
@@ -1477,6 +1481,95 @@ export class PostgresStorageAdapter implements StorageAdapter {
       .insert(kinetikStock)
       .values({ tenantId, sku, onHand: initialOnHand, updatedAt: new Date() })
       .onConflictDoNothing();
+  }
+
+  async mergeStockSpellings(tenantId: string, sku: string): Promise<void> {
+    const prefix = datedSlotSkuPrefix(sku);
+    if (!prefix) {
+      return;
+    }
+    // SKUs of other times are left out here, so that only old spellings and slot IDs are fetched.
+    const candidates = await this.db
+      .select({ sku: kinetikStock.sku })
+      .from(kinetikStock)
+      .where(
+        and(
+          eq(kinetikStock.tenantId, tenantId),
+          sql`starts_with(${kinetikStock.sku}, ${prefix})`,
+          sql`${kinetikStock.sku} !~ ${DATED_SLOT_SKU_PATTERN}`,
+        ),
+      );
+    const others = candidates.map((row) => row.sku).filter((key) => canonicalStockSku(key) === sku);
+    if (others.length === 0) {
+      return;
+    }
+
+    const lockStock = (tx: KinetikPostgresDb, skus: string[]) =>
+      tx
+        .select({ sku: kinetikStock.sku, onHand: kinetikStock.onHand })
+        .from(kinetikStock)
+        .where(and(eq(kinetikStock.tenantId, tenantId), inArray(kinetikStock.sku, skus)))
+        .orderBy(asc(kinetikStock.sku))
+        .for('update');
+    // Read committed, so that the reads after the row locks see what earlier holders of them wrote.
+    await this.db.transaction(
+      async (tx) => {
+        const levels = await lockStock(tx, others);
+        const [first] = levels;
+        if (!first) {
+          return; // Another process has just merged them.
+        }
+        const created = await tx
+          .insert(kinetikStock)
+          .values({ tenantId, sku, onHand: first.onHand })
+          .onConflictDoNothing()
+          .returning({ sku: kinetikStock.sku });
+        if (created.length === 0) {
+          levels.push(...(await lockStock(tx, [sku])));
+        }
+
+        const mergedSkus = levels.map((level) => level.sku);
+        const sold = await tx
+          .select({
+            sku: kinetikReservations.sku,
+            units: sql<number>`sum(${kinetikReservations.quantity})::int`,
+          })
+          .from(kinetikReservations)
+          .where(
+            and(
+              eq(kinetikReservations.tenantId, tenantId),
+              inArray(kinetikReservations.sku, mergedSkus),
+              eq(kinetikReservations.status, 'committed'),
+            ),
+          )
+          .groupBy(kinetikReservations.sku);
+        const onHand = planStockMerge(
+          levels.map((level) => ({
+            onHand: level.onHand,
+            committed: sold.find((row) => row.sku === level.sku)?.units ?? 0,
+          })),
+        );
+
+        const oldSkus = mergedSkus.filter((key) => key !== sku);
+        await tx
+          .update(kinetikReservations)
+          .set({ sku })
+          .where(
+            and(
+              eq(kinetikReservations.tenantId, tenantId),
+              inArray(kinetikReservations.sku, oldSkus),
+            ),
+          );
+        await tx
+          .delete(kinetikStock)
+          .where(and(eq(kinetikStock.tenantId, tenantId), inArray(kinetikStock.sku, oldSkus)));
+        await tx
+          .update(kinetikStock)
+          .set({ onHand, updatedAt: new Date() })
+          .where(and(eq(kinetikStock.tenantId, tenantId), eq(kinetikStock.sku, sku)));
+      },
+      { isolationLevel: 'read committed' },
+    );
   }
 
   async adjustStockOnHand(tenantId: string, sku: string, delta: number): Promise<boolean> {

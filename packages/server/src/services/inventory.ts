@@ -4,6 +4,7 @@ import {
   type Product,
   type StorageAdapter,
   type StoredQuote,
+  canonicalStockSku,
   formatSlotSku,
   isReservationActive,
 } from '@maetek/kinetik-core';
@@ -172,7 +173,14 @@ export class SessionInventory {
     return this.require({ ...existing, status: 'released', expiresAt: null });
   }
 
-  private get(): Promise<InventoryReservation | null> {
+  /** Moves a reservation made under another spelling of its slot onto the canonical SKU first. */
+  private async get(): Promise<InventoryReservation | null> {
+    const found = await this.storage.getReservation(this.tenantId, this.sessionId);
+    const sku = found && canonicalStockSku(found.sku);
+    if (!sku || sku === found.sku || !this.storage.mergeStockSpellings) {
+      return found;
+    }
+    await this.storage.mergeStockSpellings(this.tenantId, sku);
     return this.storage.getReservation(this.tenantId, this.sessionId);
   }
 

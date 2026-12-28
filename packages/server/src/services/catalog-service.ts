@@ -38,8 +38,15 @@ export type CatalogServiceDependencies = Pick<ServerBase, 'config' | 'now'>;
 export class CatalogService {
   constructor(private readonly deps: CatalogServiceDependencies) {}
 
+  /** Stock by canonical SKU, including what was stored under other spellings of a slot's time. */
+  async findStock(tenantId: string, sku: string): Promise<StockLevel | null> {
+    const { storage } = this.deps.config;
+    await storage.mergeStockSpellings?.(tenantId, sku);
+    return storage.getStockLevel(tenantId, sku, this.deps.now());
+  }
+
   async loadStock(tenantId: string, sku: string): Promise<StockLevel> {
-    const stock = await this.deps.config.storage.getStockLevel(tenantId, sku, this.deps.now());
+    const stock = await this.findStock(tenantId, sku);
     if (!stock) {
       throw new HttpError(404, 'STOCK_NOT_FOUND', `No stock has been set for SKU "${sku}"`);
     }
