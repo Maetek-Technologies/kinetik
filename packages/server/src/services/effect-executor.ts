@@ -2274,6 +2274,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           break;
         }
         if (target.kind === 'time_slot') {
+          await storage.mergeStockSpellings?.(tenantId, target.sku);
           await storage.ensureStockOnHand(tenantId, target.sku, target.initialCapacity);
         }
         const reservation = await inventory.reserve(

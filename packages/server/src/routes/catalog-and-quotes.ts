@@ -43,7 +43,7 @@ export function registerCatalogAndQuoteRoutes(app: KinetikApp, deps: ServerDepen
       const slotStart = c.req.query('slotStart')?.trim();
       if (slotStart) {
         const slotSku = formatSlotSku(product.id, slotStart);
-        const stock = await deps.config.storage.getStockLevel(auth.tenantId, slotSku, deps.now());
+        const stock = await deps.catalog.findStock(auth.tenantId, slotSku);
         const capacity = product.fulfillmentConfig.capacityPerSlot;
         const available = stock ? stock.available : capacity;
         inventory = { inStock: available > 0, available, capacity, sku: slotSku };

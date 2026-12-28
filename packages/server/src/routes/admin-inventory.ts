@@ -1,3 +1,4 @@
+import { canonicalStockSku } from '@maetek/kinetik-core';
 import type { ServerDependencies } from '../dependencies';
 import { HttpError } from '../errors';
 import type { KinetikApp } from '../http/app-types';
@@ -18,15 +19,18 @@ export function registerInventoryRoutes(app: KinetikApp, deps: ServerDependencie
     const auth = c.get('auth');
     requireAdminRead(auth);
     return c.json(
-      success({ stock: await deps.catalog.loadStock(auth.tenantId, c.req.param('sku')) }),
+      success({
+        stock: await deps.catalog.loadStock(auth.tenantId, canonicalStockSku(c.req.param('sku'))),
+      }),
     );
   });
 
   app.put('/v1/admin/inventory/:sku', async (c) => {
     const auth = c.get('auth');
     requireAdmin(auth);
-    const sku = c.req.param('sku');
+    const sku = canonicalStockSku(c.req.param('sku'));
     const onHand = requireStockInteger(await readJsonBody(c), 'onHand', 0);
+    await deps.config.storage.mergeStockSpellings?.(auth.tenantId, sku);
     await deps.config.storage.setStockOnHand(auth.tenantId, sku, onHand);
     return c.json(success({ stock: await deps.catalog.loadStock(auth.tenantId, sku) }));
   });
@@ -34,8 +38,9 @@ export function registerInventoryRoutes(app: KinetikApp, deps: ServerDependencie
   app.post('/v1/admin/inventory/:sku/adjust', async (c) => {
     const auth = c.get('auth');
     requireAdmin(auth);
-    const sku = c.req.param('sku');
+    const sku = canonicalStockSku(c.req.param('sku'));
     const delta = requireStockInteger(await readJsonBody(c), 'delta', -MAX_STOCK);
+    await deps.config.storage.mergeStockSpellings?.(auth.tenantId, sku);
     if (!(await deps.config.storage.adjustStockOnHand(auth.tenantId, sku, delta))) {
       throw new HttpError(
         409,
