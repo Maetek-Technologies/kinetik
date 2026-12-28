@@ -1,5 +1,13 @@
 # @maetek/kinetik-adapter-postgres
 
+## 0.10.1
+
+### Patch Changes
+
+- fe05570: Name Maetek Technologies alongside Kinetik Contributors in the MIT `LICENSE` copyright line. The license terms are unchanged.
+- Updated dependencies [fe05570]
+  - @maetek/kinetik-core@0.14.1
+
 ## 0.10.0
 
 ### Minor Changes
