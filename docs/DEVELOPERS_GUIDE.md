@@ -1584,8 +1584,17 @@ pnpm release           # Build all packages & publish to npm
 
 On GitHub:
 - `.github/workflows/ci.yml` verifies every push/PR to `main`.
-- `.github/workflows/release.yml` automates version bumps and npm publishing when `NPM_TOKEN` is configured. `scripts/publish-packages.mjs` publishes dependencies first and waits until npm serves them; `scripts/verify-published.mjs` then installs the release into an empty project. `node scripts/publish-packages.mjs --dry-run` prints the order.
+- `.github/workflows/release.yml` automates version bumps and npm publishing. It authenticates with [npm trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC), so there is no npm token to store or renew. `scripts/publish-packages.mjs` publishes dependencies first and waits until npm serves them; `scripts/verify-published.mjs` then installs the release into an empty project. `node scripts/publish-packages.mjs --dry-run` prints the order.
 - `.github/workflows/tauri-release.yml` builds macOS, Linux, and Windows Tauri v2 desktop installers for `customer-app`, `operator-app`, and `studio-app` on `desktop-v*` tags (creating a draft GitHub Release) or manual `workflow_dispatch`.
+
+Each package on npm must trust `release.yml` in this repository. A new package has to be published once by hand first. Then, with npm 11.15 or later and two-factor authentication on your npm account:
+
+```bash
+npm login
+npm trust github @maetek/kinetik-<name> --file release.yml --repo Maetek-Technologies/kinetik --allow-publish
+```
+
+npm drops a new trust configuration that has not published within 2 days, so release the package straight away. Renaming `release.yml` or moving the repository means configuring every package again.
 
 For self-hosting Docker images, environment variables, Traefik routing, and operational runbooks, see [deploy/README.md](../deploy/README.md).
 
