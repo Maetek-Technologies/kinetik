@@ -1,5 +1,14 @@
 # @maetek/kinetik-react
 
+## 0.9.7
+
+### Patch Changes
+
+- 7b38664: Publish from GitHub Actions with npm trusted publishing, which adds a provenance attestation to each package.
+- Updated dependencies [7b38664]
+  - @maetek/kinetik-client@0.9.8
+  - @maetek/kinetik-core@0.14.2
+
 ## 0.9.6
 
 ### Patch Changes

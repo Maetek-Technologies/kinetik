@@ -1,5 +1,11 @@
 # @maetek/kinetik-tokens
 
+## 0.2.3
+
+### Patch Changes
+
+- 7b38664: Publish from GitHub Actions with npm trusted publishing, which adds a provenance attestation to each package.
+
 ## 0.2.2
 
 ### Patch Changes
