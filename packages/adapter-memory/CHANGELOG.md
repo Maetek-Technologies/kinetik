@@ -1,5 +1,13 @@
 # @maetek/kinetik-adapter-memory
 
+## 0.9.2
+
+### Patch Changes
+
+- 7b38664: Publish from GitHub Actions with npm trusted publishing, which adds a provenance attestation to each package.
+- Updated dependencies [7b38664]
+  - @maetek/kinetik-core@0.14.2
+
 ## 0.9.1
 
 ### Patch Changes

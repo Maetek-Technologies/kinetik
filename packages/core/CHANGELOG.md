@@ -1,5 +1,11 @@
 # @maetek/kinetik-core
 
+## 0.14.2
+
+### Patch Changes
+
+- 7b38664: Publish from GitHub Actions with npm trusted publishing, which adds a provenance attestation to each package.
+
 ## 0.14.1
 
 ### Patch Changes
