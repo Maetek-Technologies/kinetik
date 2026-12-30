@@ -158,7 +158,11 @@ const rideWorkflow: CheckoutWorkflow = {
   },
 };
 
-async function createCheckout(requiresAction = false, authorizeLabel?: string) {
+async function createCheckout(
+  requiresAction = false,
+  authorizeLabel?: string,
+  baseWorkflow: CheckoutWorkflow = rideWorkflow,
+) {
   const storage = new MemoryStorageAdapter();
   const payments = new MemoryPaymentAdapter({
     now: () => '2026-12-22T08:00:00Z',
@@ -181,7 +185,7 @@ async function createCheckout(requiresAction = false, authorizeLabel?: string) {
             },
           },
         }
-      : rideWorkflow;
+      : baseWorkflow;
   await storage.saveProduct('tnt_ui', rideProduct);
   await storage.saveRuleSet('tnt_ui', rideRuleSet);
   await storage.saveWorkflow('tnt_ui', workflowToSave);
@@ -1414,5 +1418,85 @@ describe('@maetek/kinetik-ui components', () => {
       );
     });
     unmountRefunded();
+  });
+});
+
+describe('CheckoutOrchestrator installments', () => {
+  const pay = (event: string, target: string, label: string, params: Record<string, unknown>) => ({
+    event,
+    label,
+    target,
+    allowedActors: ['customer' as const],
+    effects: [{ type: 'COLLECT_INSTALLMENT' as const, params }],
+  });
+  const installmentWorkflow: CheckoutWorkflow = {
+    ...rideWorkflow,
+    initialState: 'Review',
+    states: {
+      Review: {
+        id: 'Review',
+        label: 'Review',
+        terminal: false,
+        uiStepSchema: { stepType: 'payment_authorization', title: 'Book' },
+        transitions: [
+          pay('PAY_DEPOSIT', 'DepositPaid', 'Pay deposit', { installment: 'deposit', percent: 25 }),
+          pay('PAY_FULL', 'Paid', 'Pay in full', { installment: 'full', remainder: true }),
+        ],
+      },
+      DepositPaid: {
+        id: 'DepositPaid',
+        label: 'Deposit paid',
+        terminal: false,
+        uiStepSchema: { stepType: 'payment_authorization', title: 'Pay the balance' },
+        transitions: [
+          pay('PAY_BALANCE', 'Paid', 'Pay balance', { installment: 'balance', remainder: true }),
+        ],
+      },
+      Paid: {
+        id: 'Paid',
+        label: 'Paid',
+        terminal: true,
+        uiStepSchema: { stepType: 'receipt', title: 'All paid' },
+        transitions: [],
+      },
+    },
+  };
+  const shownAmounts = (container: HTMLElement) =>
+    [...container.querySelectorAll('[data-kinetik-amount]')].map((node) => node.textContent);
+
+  it('shows what each installment charges, which is what the server collects', async () => {
+    const { client, session, payments } = await createCheckout(
+      false,
+      undefined,
+      installmentWorkflow,
+    );
+    const { container } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} defaultPaymentMethodId="pm_card" />
+      </KinetikProvider>,
+    );
+    const depositButton = await screen.findByRole('button', { name: 'Pay deposit' });
+    expect(shownAmounts(container)).toEqual(['Pay deposit: $5.92', 'Pay in full: $23.68']);
+
+    fireEvent.click(depositButton);
+    expect(await screen.findByText('Pay the balance')).toBeTruthy();
+    expect(shownAmounts(container)).toEqual(['Amount: $17.76']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pay balance' }));
+    expect(await screen.findByText('All paid')).toBeTruthy();
+    expect(payments.listIntents('tnt_ui').map((intent) => intent.capturedAmountMinor)).toEqual([
+      592, 1776,
+    ]);
+  });
+
+  it('still shows the quoted total on a ride payment step', async () => {
+    const { client, session } = await createCheckout();
+    const { container } = render(
+      <KinetikProvider client={client} tenantId="tnt_ui">
+        <CheckoutOrchestrator sessionId={session.id} defaultPaymentMethodId="pm_card" />
+      </KinetikProvider>,
+    );
+    await screen.findByText('Confirm Ride');
+    expect(shownAmounts(container)).toEqual(['Amount: $23.68']);
   });
 });
