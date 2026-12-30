@@ -113,6 +113,7 @@ This document tracks implementation progress across the **Kinetik (`@maetek/kine
 - [x] **7.3L — Project Plan Sync (PR #45, 2026-12-29)** — Brought this plan in line with the merged PRs and npm releases (7.3D–7.3K), and added the rule to `CLAUDE.md` that every push and PR updates it. Documentation only.
 - [ ] **7.4 — Ship First Desktop Installers (`desktop-v0.1.0`)** — Trigger `.github/workflows/tauri-release.yml` for macOS, Windows, and Linux bundles (`studio-app`, `customer-app`, `operator-app`) and link GitHub Release downloads on `kinetik.build`.
 - [ ] **7.5 — Second Domain Vertical Reference App** — Dogfood `kinetik generate screen`, `validate --json`, and `simulate --json` to build a second vertical (Time-Slot Booking or Physical Retail with Inventory Holds & 3-D Secure).
+- [ ] **7.6 — Installments in Core ([plan](./superpowers/plans/2026-12-28-core-installments.md), PR #42, plan approved 2026-12-29)** — New `COLLECT_INSTALLMENT` effect that collects a quoted total in parts (for example a deposit and a later balance) in one session, without changing ride behaviour. Guests pay the balance themselves; automatic charging is out of scope. Nothing is implemented yet.
 
 ---
 
