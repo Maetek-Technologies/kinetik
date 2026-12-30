@@ -827,3 +827,69 @@ describe('CLI chaos simulation, invariants, replay, and new MCP tools', () => {
     expect(okOut.join('')).toContain('singleCharge=true');
   });
 });
+
+describe('installment workflows', () => {
+  const collect = (params: Record<string, unknown>) => ({ type: 'COLLECT_INSTALLMENT', params });
+  const card = { paymentMethodId: 'pm_card' };
+  const guest = { id: 'guest_1', role: 'customer' as const };
+  const buildWorkflow = (balanceEffects: unknown[]) => ({
+    id: 'wf_installments',
+    tenantId: 'tnt_chaos',
+    name: 'Deposit and balance',
+    version: 1,
+    initialState: 'Review',
+    states: {
+      Review: {
+        id: 'Review',
+        label: 'Review',
+        uiStepSchema: { stepType: 'payment_authorization' },
+        transitions: [
+          {
+            event: 'PAY_DEPOSIT',
+            target: 'DepositPaid',
+            allowedActors: ['customer'],
+            effects: [collect({ installment: 'deposit', percent: 50 })],
+          },
+        ],
+      },
+      DepositPaid: {
+        id: 'DepositPaid',
+        label: 'Deposit paid',
+        uiStepSchema: { stepType: 'payment_authorization' },
+        transitions: [
+          {
+            event: 'PAY_BALANCE',
+            target: 'Paid',
+            allowedActors: ['customer'],
+            effects: balanceEffects,
+          },
+        ],
+      },
+      Paid: { id: 'Paid', label: 'Paid', terminal: true, uiStepSchema: { stepType: 'receipt' } },
+    },
+  });
+  const buildInput = (workflow: unknown) => ({
+    product: PRODUCT,
+    ruleSet: RULESET,
+    cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 1.5 } },
+    workflow,
+    faults: [{ operation: 'capture', mode: 'indeterminate_after', times: 2 }],
+    events: [
+      { event: 'PAY_DEPOSIT', actor: guest, payload: card },
+      { event: 'PAY_BALANCE', actor: guest, payload: card },
+    ],
+  });
+
+  it('charges each installment once when the answers to payments are lost', async () => {
+    const workflow = buildWorkflow([collect({ installment: 'balance', remainder: true })]);
+    const res = await runChaosSimulation(buildInput(workflow));
+    expect(res).toMatchObject({ ok: true, finalState: 'Paid', retriesPerformed: 2 });
+    expect(res.paymentIntents.map((intent) => intent.capturedAmountMinor)).toEqual([188, 187]);
+  });
+
+  it('refuses a workflow that mixes installments with a single payment', async () => {
+    const res = await runChaosSimulation(buildInput(buildWorkflow([{ type: 'CAPTURE_PAYMENT' }])));
+    expect(res.stage).toBe('input');
+    expect(res.error?.issues?.map((issue) => issue.code)).toEqual(['INSTALLMENT_MIXED_PAYMENT']);
+  });
+});

@@ -27,6 +27,7 @@ const EXTERNAL_EFFECTS: ReadonlySet<WorkflowEffect['type']> = new Set([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
   'COLLECT_PAYMENT_SHORTFALL',
+  'COLLECT_INSTALLMENT',
   'RELEASE_PAYMENT_HOLD',
   'APPLY_CANCELLATION_POLICY',
   'REFUND_PAYMENT',
@@ -152,6 +153,8 @@ const PAYMENT_LEDGER_CONTEXT_KEYS = [
   'paymentShortfallMinor',
   'currency',
   'paymentIntents',
+  'paymentInstallments',
+  'installmentBalanceMinor',
 ] as const;
 
 function mirrorPaymentLedger(

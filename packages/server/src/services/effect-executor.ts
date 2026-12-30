@@ -20,7 +20,10 @@ import {
   type WorkflowActorRole,
   type WorkflowEffect,
   evaluatePricing,
+  findInstallmentMixIssues,
   findRefundPayloadProblem,
+  planInstallment,
+  readInstallments,
 } from '@maetek/kinetik-core';
 import {
   type CustomEffectHandler,
@@ -867,6 +870,19 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
     );
   };
 
+  /** Repeats the publish-time rule for a stored workflow, before anything is charged. */
+  const assertInstallmentWorkflow = async (): Promise<void> => {
+    const workflow = await storage.getWorkflowVersion(
+      tenantId,
+      input.session.workflowId,
+      input.session.workflowVersion,
+    );
+    const issue = workflow ? findInstallmentMixIssues(workflow)[0] : undefined;
+    if (issue) {
+      throw new KinetikError(issue.code, issue.message, { path: issue.path });
+    }
+  };
+
   for (let offset = 0; offset < effects.length; offset += 1) {
     const effect = effects[offset];
     const i = firstEffectIndex + offset;
@@ -1450,6 +1466,113 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             paymentIntentId: intent.id,
             capturedAmountMinor: intent.capturedAmountMinor,
             remainingShortfallMinor: remainingShortfall,
+          },
+        });
+        break;
+      }
+
+      case 'COLLECT_INSTALLMENT': {
+        requireAmount(context.quotedTotalMinor);
+        const plan = planInstallment(context, effect.params);
+        if (!plan) {
+          throw new KinetikError(
+            'INVALID_EFFECT_PARAMS',
+            'COLLECT_INSTALLMENT requires "installment" and exactly one of "percent" (above 0, up to 100) or "remainder: true"',
+            { params: effect.params },
+          );
+        }
+        if (plan.skipReason) {
+          context.installmentBalanceMinor = plan.balanceMinor;
+          effectsExecuted.push({
+            type: effect.type,
+            status: 'skipped',
+            details: { installment: plan.id, reason: plan.skipReason },
+          });
+          break;
+        }
+        await assertInstallmentWorkflow();
+
+        const paymentMethodId =
+          asString(context.paymentMethodId) ?? asString(payload.paymentMethodId);
+        if (!paymentMethodId) {
+          throw new KinetikError(
+            'MISSING_PAYMENT_METHOD',
+            'COLLECT_INSTALLMENT requires paymentMethodId in session context or event payload',
+          );
+        }
+        const currency = (asString(context.currency) ?? 'USD') as CurrencyCode;
+        const paymentCustomerId = await resolvePaymentCustomerId(
+          effect.params,
+          Boolean(awaitedPaymentIntentId),
+          effectIdempotencyKey,
+        );
+
+        // Each installment is a payment of its own, so no existing paymentIntentId is passed.
+        const charge = () =>
+          payments.capture({
+            tenantId,
+            sessionId: input.session.id,
+            paymentMethodId,
+            ...(paymentCustomerId ? { paymentCustomerId } : {}),
+            amountMinor: plan.amountMinor,
+            currency,
+            idempotencyKey: effectIdempotencyKey,
+            metadata: {
+              quoteId: input.session.quoteId,
+              effectIndex: i,
+              installment: plan.id,
+            },
+          });
+        // A payment that already waits for the customer keeps its lock, and its deadline.
+        if (hasReservation() && !awaitedPaymentIntentId) {
+          await inventory.lockForPayment(false);
+        }
+        const intent = await obtainPayment(
+          input,
+          'capture',
+          'captured',
+          awaitedPaymentIntentId,
+          charge,
+        );
+
+        // Not a kind of its own: older servers drop entries of an unknown kind when refunding.
+        upsertPaymentEntry(context, entryFromIntent(intent, 'direct'));
+        syncAggregatePaymentFields(context);
+        context.paymentInstallments = [
+          ...readInstallments(context),
+          { id: plan.id, paymentIntentId: intent.id, amountMinor: intent.capturedAmountMinor },
+        ];
+        context.installmentBalanceMinor = plan.balanceMinor;
+        // The first installment secures the stock. For later ones this changes nothing.
+        if (hasReservation()) {
+          await inventory.commit();
+          context.inventoryReservedUntil = undefined;
+        }
+
+        await eventBus.publish({
+          id: generateId('evt'),
+          type: 'payment.updated',
+          tenantId,
+          sessionId: input.session.id,
+          timestamp,
+          data: {
+            paymentIntentId: intent.id,
+            status: intent.status,
+            capturedAmountMinor: intent.capturedAmountMinor,
+            currency: intent.currency,
+            installment: plan.id,
+            installmentBalanceMinor: plan.balanceMinor,
+          },
+        });
+
+        effectsExecuted.push({
+          type: effect.type,
+          status: 'executed',
+          details: {
+            paymentIntentId: intent.id,
+            capturedAmountMinor: intent.capturedAmountMinor,
+            installment: plan.id,
+            installmentBalanceMinor: plan.balanceMinor,
           },
         });
         break;

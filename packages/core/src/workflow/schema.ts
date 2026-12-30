@@ -7,6 +7,7 @@ import {
 } from '../pricing/schema';
 import { JsonSchemaObjectSchema, validateAgainstJsonSchema } from '../primitives/json-schema';
 import { CurrencyCodeSchema } from '../primitives/money';
+import { findInstallmentMixIssues } from './installments';
 
 export const WorkflowActorRoleSchema = z.enum(['customer', 'operator', 'system', 'admin']);
 
@@ -16,6 +17,7 @@ export const WorkflowEffectTypeSchema = z.enum([
   'CREATE_PAYMENT_HOLD',
   'CAPTURE_PAYMENT',
   'COLLECT_PAYMENT_SHORTFALL',
+  'COLLECT_INSTALLMENT',
   'RELEASE_PAYMENT_HOLD',
   'APPLY_CANCELLATION_POLICY',
   'REFUND_PAYMENT',
@@ -61,6 +63,17 @@ const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodObject
         autoProvisionCustomer: z.boolean().optional(),
       })
       .strict(),
+    COLLECT_INSTALLMENT: z
+      .object({
+        installment: z.string().min(1),
+        percent: z.number().finite().positive().max(100).optional(),
+        remainder: z.literal(true).optional(),
+        autoProvisionCustomer: z.boolean().optional(),
+      })
+      .strict()
+      .refine((params) => (params.percent === undefined) !== (params.remainder === undefined), {
+        message: 'set exactly one of "percent" or "remainder: true"',
+      }),
     RELEASE_PAYMENT_HOLD: z
       .object({
         reason: z.string().min(1).optional(),
@@ -678,8 +691,8 @@ export function transitionHasRefundPayment(
 }
 
 /**
- * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rules 11
- * and 12 are publish-time rules: they run by default, and are skipped with
+ * Validates a checkout workflow state graph. Rules 1-11 are structural and always run. Rules 12
+ * and 13 are publish-time rules: they run by default, and are skipped with
  * `{ rules: 'structural' }`, which is how an already stored workflow version is re-checked so that a rule added later cannot stop the
  * sessions that use it (see `auditWorkflowPublishRules`).
  *
@@ -693,10 +706,12 @@ export function transitionHasRefundPayment(
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
  * 9. built-in effect params match their strict schemas across onEnterEffects, onExitEffects, and transitions
  * 10. APPLY_CANCELLATION_POLICY.params.referenceState (when provided) exists in states
- * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) declare
+ * 11. a workflow with COLLECT_INSTALLMENT uses no payment effect that assumes a single payment or a
+ *     metered total (see `findInstallmentMixIssues`)
+ * 12. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) declare
  *     refundAmountMinor, or only string/boolean payload properties (and none of
  *     AMBIGUOUS_REFUND_PAYLOAD_KEYS)
- * 12. transition guards are well-formed condition trees (see `findConditionIssues`)
+ * 13. transition guards are well-formed condition trees (see `findConditionIssues`)
  */
 export function validateWorkflowGraph(
   workflow: {
@@ -853,6 +868,8 @@ export function validateWorkflowGraph(
       }
     }
   }
+
+  issues.push(...findInstallmentMixIssues(workflow));
 
   if (terminalStates.length === 0) {
     issues.push({
@@ -1031,6 +1048,8 @@ export const RESERVED_CONTEXT_KEYS = [
   'inventoryReservedUntil',
   'paymentCustomerId',
   'paymentIntents',
+  'paymentInstallments',
+  'installmentBalanceMinor',
   'operatorId',
 ] as const;
 

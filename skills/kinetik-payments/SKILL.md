@@ -14,9 +14,27 @@ Payments are workflow effects. The app never calls Stripe to charge: it sends an
 | Price is final, delivered now or booked far ahead | `CAPTURE_PAYMENT` with no hold |
 | Price is final, work happens within about 7 days | `CREATE_PAYMENT_HOLD`, later `CAPTURE_PAYMENT` |
 | Price changes with usage | `CREATE_PAYMENT_HOLD` with `holdBufferPercent`, then `RECALCULATE_FINAL_QUOTE`, `CAPTURE_PAYMENT`, `COLLECT_PAYMENT_SHORTFALL` |
+| Price is final, paid in parts (deposit, then balance) | `COLLECT_INSTALLMENT` for each part |
 | Limited stock | Put `RESERVE_INVENTORY` before the payment effect |
 
 A card hold usually lasts about 7 days and cannot be extended. If the work may start later, capture up front and refund, or take the hold closer to the date.
+
+## Deposit and balance
+
+One session collects the quoted total in parts:
+
+```json
+{
+  "deposit": { "type": "COLLECT_INSTALLMENT", "params": { "installment": "deposit", "percent": 50 } },
+  "balance": { "type": "COLLECT_INSTALLMENT", "params": { "installment": "balance", "remainder": true } }
+}
+```
+
+- The customer pays the balance themselves. It is not charged automatically, so remind them, and give the state a timeout if an unpaid balance should cancel the order.
+- What is still owed is in `context.installmentBalanceMinor`. To show the amount before payment, use `planInstallment(session.context, effect.params)`; do not calculate it yourself.
+- Do not mix this with holds or metered prices. Validation refuses it with `INSTALLMENT_MIXED_PAYMENT`.
+- `REFUND_PAYMENT` refunds all parts, newest first.
+- Needs core 0.15 and server 0.16 on **every** server before you publish such a workflow.
 
 ## Charge more than the hold
 

@@ -4,12 +4,13 @@ import type {
   RequestOptions,
   StreamConnectionState,
 } from '@maetek/kinetik-client';
-import type {
-  CheckoutSession,
-  KinetikStreamEvent,
-  UiStep,
-  UiStepType,
-  WorkflowTransition,
+import {
+  type CheckoutSession,
+  type KinetikStreamEvent,
+  type UiStep,
+  type UiStepType,
+  type WorkflowTransition,
+  planInstallment,
 } from '@maetek/kinetik-core';
 import { useCheckoutSession } from '@maetek/kinetik-react';
 import { type ComponentType, type ReactNode, useEffect, useRef, useState } from 'react';
@@ -108,6 +109,19 @@ function resolveStateLabel(stateName: string, labels?: CheckoutOrchestratorLabel
   return override ?? humanizeEvent(stateName);
 }
 
+/** What each installment transition of a step charges, or `null` if the step has none. */
+function getInstallmentAmounts(
+  session: CheckoutSession,
+  transitions: WorkflowTransition[],
+): Array<{ transition: WorkflowTransition; amountMinor: number }> | null {
+  const amounts = transitions.flatMap((transition) => {
+    const effect = transition.effects?.find(({ type }) => type === 'COLLECT_INSTALLMENT');
+    const plan = effect && planInstallment(session.context, effect.params);
+    return plan ? [{ transition, amountMinor: plan.amountMinor }] : [];
+  });
+  return amounts.length > 0 ? amounts : null;
+}
+
 function PaymentActionPrompt({
   payment,
   disabled,
@@ -190,6 +204,7 @@ function DefaultPaymentAuthorizationStep({
   const quotedTotal =
     typeof session.context.quotedTotalMinor === 'number' ? session.context.quotedTotalMinor : null;
   const currency = typeof session.context.currency === 'string' ? session.context.currency : 'USD';
+  const installments = getInstallmentAmounts(session, availableTransitions);
   const hasPendingPayment = Boolean(pendingPayment);
   const paymentControlsDisabled = isTransitioning || hasPendingPayment;
 
@@ -199,7 +214,16 @@ function DefaultPaymentAuthorizationStep({
         {currentStep.title ?? labels?.stepTitles?.payment_authorization ?? 'Payment Authorization'}
       </h3>
       {currentStep.description ? <p>{currentStep.description}</p> : null}
-      {quotedTotal !== null ? (
+      {installments ? (
+        installments.map(({ transition, amountMinor }) => (
+          <p key={transition.event} data-kinetik-amount="true">
+            {installments.length > 1
+              ? resolveTransitionLabel(transition, labels)
+              : (labels?.amountPrefix ?? 'Amount')}
+            : {formatMinorUnits(amountMinor, currency, locale)}
+          </p>
+        ))
+      ) : quotedTotal !== null ? (
         <p data-kinetik-amount="true">
           {labels?.amountPrefix ?? 'Amount'}: {formatMinorUnits(quotedTotal, currency, locale)}
         </p>
