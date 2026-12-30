@@ -60,4 +60,25 @@ describe.skipIf(!hasTestKey)('StripePaymentAdapter live test-mode verification',
     expect(captured.capturedAmountMinor).toBe(2000);
     expect(captured.shortfallMinor).toBe(1000);
   });
+
+  it('charges two installments of one session with different cards', async () => {
+    const adapter = new StripePaymentAdapter({ apiKey: testKey as string });
+    const sessionId = `sess_installments_${Date.now()}`;
+    const charge = (installment: string, paymentMethodId: string, amountMinor: number) =>
+      adapter.capture({
+        tenantId: 'tnt_live_test',
+        sessionId,
+        amountMinor,
+        currency: 'USD',
+        paymentMethodId,
+        idempotencyKey: `${sessionId}:${installment}`,
+        metadata: { installment },
+      });
+
+    const deposit = await charge('deposit', 'pm_card_visa', 1001);
+    const balance = await charge('balance', 'pm_card_mastercard', 1000);
+    expect((await charge('balance', 'pm_card_mastercard', 1000)).id).toBe(balance.id);
+    expect(balance.id).not.toBe(deposit.id);
+    expect([deposit.capturedAmountMinor, balance.capturedAmountMinor]).toEqual([1001, 1000]);
+  });
 });

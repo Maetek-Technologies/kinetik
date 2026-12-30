@@ -2345,3 +2345,39 @@ describe('StripePaymentAdapter rate limits', () => {
     });
   });
 });
+
+describe('StripePaymentAdapter installments', () => {
+  it('charges two independent payments for one session, each with its own card', async () => {
+    const { client } = createMockStripeClient();
+    const adapter = new StripePaymentAdapter({ client });
+    const charge = (installment: string, paymentMethodId: string, amountMinor: number) =>
+      adapter.capture({
+        tenantId: 'tnt_1',
+        sessionId: 'sess_stay',
+        amountMinor,
+        currency: 'USD',
+        paymentMethodId,
+        idempotencyKey: `sess_stay:${installment}`,
+        metadata: { installment },
+      });
+
+    const deposit = await charge('deposit', 'pm_card_visa', 43211);
+    const balance = await charge('balance', 'pm_card_mastercard', 43210);
+    const repeated = await charge('balance', 'pm_card_mastercard', 43210);
+    expect(balance.id).not.toBe(deposit.id);
+    expect(repeated.id).toBe(balance.id);
+    expect([deposit, balance]).toMatchObject([
+      { status: 'captured', capturedAmountMinor: 43211, paymentMethodId: 'pm_card_visa' },
+      { status: 'captured', capturedAmountMinor: 43210, paymentMethodId: 'pm_card_mastercard' },
+    ]);
+
+    await adapter.refund({
+      tenantId: 'tnt_1',
+      sessionId: 'sess_stay',
+      paymentIntentId: balance.id,
+      amountMinor: 43210,
+    });
+    expect((await adapter.getPaymentIntent('tnt_1', balance.id))?.refundedAmountMinor).toBe(43210);
+    expect((await adapter.getPaymentIntent('tnt_1', deposit.id))?.refundedAmountMinor).toBe(0);
+  });
+});

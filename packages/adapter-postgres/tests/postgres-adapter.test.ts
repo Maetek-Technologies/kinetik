@@ -3995,3 +3995,112 @@ describe('PostGIS SQL helpers', () => {
     expect(() => stWithinRadiusKmSql(point, center, -5)).toThrow(RangeError);
   });
 });
+
+describe('installments on PostgreSQL', () => {
+  it('keeps the deposit between payments and charges a balance paid twice at once only once', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+      const payments = new MemoryPaymentAdapter();
+      const pay = (event: string, target: string, params: Record<string, unknown>) => ({
+        event,
+        target,
+        allowedActors: ['customer' as const],
+        effects: [{ type: 'COLLECT_INSTALLMENT' as const, params }],
+      });
+      await storage.saveProduct('tnt_1', { ...sampleProductA, defaultWorkflowId: 'wf_parts' });
+      await storage.saveRuleSet('tnt_1', {
+        ...sampleRuleSet,
+        rules: sampleRuleSet.rules.map((rule) => ({
+          ...rule,
+          actions: [{ type: 'add_fixed', code: 'BASE', label: 'Base', amountMinor: 501 }],
+        })),
+      });
+      await storage.saveWorkflow('tnt_1', {
+        ...sampleWorkflow,
+        id: 'wf_parts',
+        initialState: 'Review',
+        states: {
+          Review: {
+            id: 'Review',
+            label: 'Review',
+            terminal: false,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [
+              pay('PAY_DEPOSIT', 'DepositPaid', { installment: 'deposit', percent: 50 }),
+            ],
+          },
+          DepositPaid: {
+            id: 'DepositPaid',
+            label: 'Deposit paid',
+            terminal: false,
+            uiStepSchema: { stepType: 'payment_authorization' },
+            transitions: [pay('PAY_BALANCE', 'Paid', { installment: 'balance', remainder: true })],
+          },
+          Paid: {
+            id: 'Paid',
+            label: 'Paid',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+            transitions: [],
+          },
+        },
+      });
+      const server = createKinetikServer({
+        storage,
+        payments,
+        eventBus: new MemoryEventBusAdapter(),
+        auth: {
+          verifyRequest: () => ({ userId: 'guest_1', role: 'customer', tenantId: 'tnt_1' }),
+        },
+      });
+      const post = async (path: string, body: unknown) => {
+        const res = await server.app.request(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const json = (await res.json()) as {
+          data: { quote: { id: string }; session: CheckoutSession };
+        };
+        return { status: res.status, data: json.data };
+      };
+
+      const { quote } = (await post('/v1/quotes', { productId: 'prod_a' })).data;
+      const { id } = (await post('/v1/checkout/sessions', { quoteId: quote.id })).data.session;
+      const events = `/v1/checkout/sessions/${id}/events`;
+      const deposit = await post(events, {
+        event: 'PAY_DEPOSIT',
+        payload: { paymentMethodId: 'pm_1' },
+      });
+      expect(deposit.status).toBe(200);
+      expect((await storage.getSessionById('tnt_1', id))?.context).toMatchObject({
+        capturedAmountMinor: 251,
+        installmentBalanceMinor: 250,
+        paymentInstallments: [{ id: 'deposit', amountMinor: 251 }],
+      });
+
+      const replies = await Promise.all(
+        ['pm_1', 'pm_2'].map((paymentMethodId) =>
+          post(events, { event: 'PAY_BALANCE', payload: { paymentMethodId } }),
+        ),
+      );
+      expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+      const session = await storage.getSessionById('tnt_1', id);
+      expect(session?.currentState).toBe('Paid');
+      expect(session?.context).toMatchObject({
+        capturedAmountMinor: 501,
+        installmentBalanceMinor: 0,
+      });
+      expect(payments.listIntents('tnt_1').map((intent) => intent.capturedAmountMinor)).toEqual([
+        251, 250,
+      ]);
+      const report = await storage.summarizeSessions('tnt_1', {});
+      expect(report.byCurrency.USD).toMatchObject({ capturedMinor: 501, shortfallMinor: 0 });
+    } finally {
+      await client.close();
+    }
+  });
+});
