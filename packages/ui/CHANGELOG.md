@@ -1,5 +1,18 @@
 # @maetek/kinetik-ui
 
+## 0.9.0
+
+### Minor Changes
+
+- 8433057: `<CheckoutOrchestrator />` shows the amount due on payment steps that collect an installment, instead of the full quoted total. Other payment steps are unchanged.
+
+### Patch Changes
+
+- Updated dependencies [8433057]
+  - @maetek/kinetik-core@0.15.0
+  - @maetek/kinetik-client@0.9.9
+  - @maetek/kinetik-react@0.9.8
+
 ## 0.8.8
 
 ### Patch Changes

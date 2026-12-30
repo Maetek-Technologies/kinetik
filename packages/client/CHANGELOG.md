@@ -1,5 +1,12 @@
 # @maetek/kinetik-client
 
+## 0.9.9
+
+### Patch Changes
+
+- Updated dependencies [8433057]
+  - @maetek/kinetik-core@0.15.0
+
 ## 0.9.8
 
 ### Patch Changes
