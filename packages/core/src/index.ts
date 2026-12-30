@@ -156,6 +156,15 @@ export {
   compareRuleSetRegression,
 } from './pricing/invariants';
 
+// Installments
+export {
+  findInstallmentMixIssues,
+  type InstallmentPlan,
+  planInstallment,
+  readInstallments,
+  type SessionInstallment,
+} from './workflow/installments';
+
 // Checkout Workflow State Machine
 export {
   AMBIGUOUS_REFUND_PAYLOAD_KEYS,
