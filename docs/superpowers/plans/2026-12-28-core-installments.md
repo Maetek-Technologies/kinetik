@@ -1,6 +1,6 @@
 # Installments in Kinetik Core: Implementation Plan
 
-**Status:** approved approach, nothing implemented. Installments go in core, and guests pay the balance themselves in this version. Checked against `Maetek-Technologies/kinetik` `main` at `ab496a5` (2026-12-28).
+**Status (2026-12-29):** tasks 0 to 5 are implemented on `feat/core-installments`, except the live Stripe run. Not released; task 6 has not started. Approach: Installments go in core, and guests pay the balance themselves in this version. Checked against `Maetek-Technologies/kinetik` `main` at `ab496a5` (2026-12-28).
 
 **Goal:** let one checkout session collect a quoted total in scheduled parts (for example a 50% deposit and a later balance), without changing how the ride share scenario (MetroRide) behaves.
 
@@ -98,37 +98,38 @@ Each task starts with a failing test and ends with that package's tests, `pnpm t
 
 ### Task 0: lock ride behaviour first
 
-- [ ] Add `examples/rideshare-reference/tests/payment-golden.test.ts` and its snapshot, generated from **unmodified** `main`, covering the scenarios in the golden comparison above.
-- [ ] Normalize IDs and sort sessions by creation order. List order varies between runs when timestamps tie.
-- [ ] Commit this alone. Any later change to the snapshot blocks the merge.
+- [x] Add `examples/rideshare-reference/tests/payment-golden.test.ts` and its snapshot, generated from **unmodified** `main`, covering the scenarios in the golden comparison above.
+- [x] Normalize IDs and sort sessions by creation order. List order varies between runs when timestamps tie.
+- [x] Commit this alone. Any later change to the snapshot blocks the merge.
 
 ### Task 1: core
 
-- [ ] `packages/core/src/workflow/schema.ts`: effect type, strict params, both reserved keys, both publish rules.
-- [ ] New pure helper `planInstallment(context, params)` returning the amount due. Server and UI both use it, so the displayed and charged amounts cannot differ.
-- [ ] Tests in `packages/core/tests/workflow.test.ts`: rounding, odd totals, percent sums over 100, repeated ids, mixed effects rejected, MetroRide's effect combination still accepted.
+- [x] `packages/core/src/workflow/schema.ts`: effect type, strict params, both reserved keys, both publish rules.
+- [x] New pure helper `planInstallment(context, params)` returning the amount due. Server and UI both use it, so the displayed and charged amounts cannot differ.
+- [x] Tests in `packages/core/tests/workflow.test.ts`: rounding, odd totals, percent sums over 100, repeated ids, mixed effects rejected, MetroRide's effect combination still accepted.
 
 ### Task 2: server
 
-- [ ] `packages/server/src/services/effect-executor.ts`: new case only. Publish `payment.updated` with `installment` and `installmentBalanceMinor`.
-- [ ] `packages/server/src/services/transition-runner.ts`: add the effect to `EXTERNAL_EFFECTS` and the keys to `PAYMENT_LEDGER_CONTEXT_KEYS`.
-- [ ] New `packages/server/tests/installments.test.ts`: the prototype scenarios, plus crash between charge and commit, state timeout while 3-D Secure is waiting, webhook completion, and reconciliation.
+- [x] `packages/server/src/services/effect-executor.ts`: new case only. Publish `payment.updated` with `installment` and `installmentBalanceMinor`.
+- [x] `packages/server/src/services/transition-runner.ts`: add the effect to `EXTERNAL_EFFECTS` and the keys to `PAYMENT_LEDGER_CONTEXT_KEYS`.
+- [x] New `packages/server/tests/installments.test.ts`: the prototype scenarios, plus crash between charge and commit, state timeout while 3-D Secure is waiting, webhook completion, and reconciliation.
 
 ### Task 3: adapters (tests only)
 
-- [ ] `adapter-postgres`: installment lifecycle and concurrent balance payments on PGlite.
-- [ ] `payment-stripe`: two independent intents, second one with a different card. Run the live Stripe suite with a test key.
+- [x] `adapter-postgres`: installment lifecycle and concurrent balance payments on PGlite.
+- [x] `payment-stripe`: two independent intents, second one with a different card.
+- [ ] Run the live Stripe suite with a test key. The installment test is in `stripe-live.test.ts`; it is skipped without `STRIPE_TEST_SECRET_KEY`.
 
 ### Task 4: UI
 
-- [ ] `packages/ui/src/checkout-orchestrator.tsx`: the payment step always shows `quotedTotalMinor`, so a guest paying a deposit would see the full price. Show the amount due when the step offers installments; otherwise leave the output unchanged.
-- [ ] Test both cases, including a ride step.
+- [x] `packages/ui/src/checkout-orchestrator.tsx`: the payment step always shows `quotedTotalMinor`, so a guest paying a deposit would see the full price. Show the amount due when the step offers installments; otherwise leave the output unchanged.
+- [x] Test both cases, including a ride step.
 
 ### Task 5: tooling, docs, release
 
-- [ ] `skills/kinetik-workflows/references/effects.md` (required by `skills.test.ts`), `docs/DEVELOPERS_GUIDE.md`, then `generate:docs`; update `CLAUDE.md`.
-- [ ] CLI: validate, simulate and chaos scenarios for a deposit and balance workflow.
-- [ ] Changesets: minor for `core`, `server`, `ui` and `cli`, with the upgrade order.
+- [x] `skills/kinetik-workflows/references/effects.md` (required by `skills.test.ts`), `docs/DEVELOPERS_GUIDE.md`, then `generate:docs`; update `CLAUDE.md`.
+- [x] CLI: validation and chaos scenarios for a deposit and balance workflow. No CLI source change was needed; plain `simulate` does not run payment effects.
+- [x] Changesets: minor for `core`, `server` and `ui`, with the upgrade order. `cli` gets its automatic dependency bump.
 
 ### Task 6: move the resort to one session
 

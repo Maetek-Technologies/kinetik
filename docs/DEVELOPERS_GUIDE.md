@@ -354,7 +354,7 @@ The check runs when a definition is published, in `kinetik validate`, `simulate`
 
 ### C. Checkout Workflow State Machines
 
-`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **10 structural rules** (1–10) and **2 publish-time rules** (11–12):
+`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **11 structural rules** (1–11) and **2 publish-time rules** (12–13):
 1. `initialState` exists in `states`.
 2. Every key in `states` matches its node `id`.
 3. Every transition `target` exists in `states`.
@@ -365,12 +365,13 @@ The check runs when a definition is published, in `kinetik validate`, `simulate`
 8. Every non-terminal state can reach at least one terminal state (reverse BFS — prevents inescapable loops).
 9. Built-in workflow effect `params` match their strict schemas across `onEnterEffects`, `onExitEffects`, and `transitions` (unknown or misspelled keys fail with `INVALID_EFFECT_PARAMS`; the message lists the params that effect accepts, see [Built-in effect params](#built-in-effect-params)).
 10. `APPLY_CANCELLATION_POLICY.params.referenceState`, when provided, exists in `states` (fails with `UNKNOWN_EFFECT_REFERENCE_STATE`).
-11. *Publish-time rule.* A transition invoking `REFUND_PAYMENT` (directly or via target `onEnterEffects`) must declare `refundAmountMinor` in its `payloadSchema`, or only `string`/`boolean` properties (such as `reason` or `fullRefund`); a number, object, list or untyped property without it fails with `REFUND_PAYLOAD_AMOUNT_KEY`, because an amount under any other name is never read. (The legacy names `amountMinor`, `amount`, `refundAmount`, `refundMinor` are flagged whatever their type.)
-12. *Publish-time rule.* Every `guard` is a well-formed condition group (see [Condition Shape](#condition-shape)); otherwise it fails with `MALFORMED_CONDITION`, because a guard that is misread usually lets everyone in `allowedActors` pass.
+11. A workflow with `COLLECT_INSTALLMENT` uses none of `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT`, `COLLECT_PAYMENT_SHORTFALL`, `RELEASE_PAYMENT_HOLD`, `RECALCULATE_FINAL_QUOTE` and `APPLY_CANCELLATION_POLICY`, which assume a single payment or a metered total (fails with `INSTALLMENT_MIXED_PAYMENT`).
+12. *Publish-time rule.* A transition invoking `REFUND_PAYMENT` (directly or via target `onEnterEffects`) must declare `refundAmountMinor` in its `payloadSchema`, or only `string`/`boolean` properties (such as `reason` or `fullRefund`); a number, object, list or untyped property without it fails with `REFUND_PAYLOAD_AMOUNT_KEY`, because an amount under any other name is never read. (The legacy names `amountMinor`, `amount`, `refundAmount`, `refundMinor` are flagged whatever their type.)
+13. *Publish-time rule.* Every `guard` is a well-formed condition group (see [Condition Shape](#condition-shape)); otherwise it fails with `MALFORMED_CONDITION`, because a guard that is misread usually lets everyone in `allowedActors` pass.
 
 Zod v4 `CheckoutWorkflowSchema.superRefine` preserves these workflow graph error codes on `ZodError.issues`.
 
-**Stored versions are checked against the structural rules only.** Publish-time rules run when a workflow is published (`POST /v1/admin/workflows`, `POST /v1/admin/definitions/publish`) and in `kinetik validate`. A workflow version already in storage is re-checked with rules 1–10 only (`validateStoredWorkflow`, `StoredCheckoutWorkflowSchema`, or `validateWorkflowGraph(workflow, { rules: 'structural' })`), so a rule added in a later release never stops sessions on a version that was valid when it was published. A refund transition always accepts `refundAmountMinor` and `fullRefund` in its payload, even when the pinned `payloadSchema` does not list them. `auditWorkflowPublishRules(workflow)` returns what a stored version would fail if it were published today:
+**Stored versions are checked against the structural rules only.** Publish-time rules run when a workflow is published (`POST /v1/admin/workflows`, `POST /v1/admin/definitions/publish`) and in `kinetik validate`. A workflow version already in storage is re-checked with rules 1–11 only (`validateStoredWorkflow`, `StoredCheckoutWorkflowSchema`, or `validateWorkflowGraph(workflow, { rules: 'structural' })`), so a rule added in a later release never stops sessions on a version that was valid when it was published. A refund transition always accepts `refundAmountMinor` and `fullRefund` in its payload, even when the pinned `payloadSchema` does not list them. `auditWorkflowPublishRules(workflow)` returns what a stored version would fail if it were published today:
 
 ```ts
 import { auditWorkflowPublishRules, type CheckoutWorkflow } from '@maetek/kinetik-core';
@@ -395,13 +396,14 @@ To find the rest, run `kinetik validate` on the source files the definitions wer
 
 #### Built-in effect params
 
-Every param is optional. Anything not listed fails rule 9. `getBuiltInEffectParamKeys(type)` from `@maetek/kinetik-core` returns the same list (`undefined` for the open effect types).
+Every param is optional, except those of `COLLECT_INSTALLMENT`. Anything not listed fails rule 9. `getBuiltInEffectParamKeys(type)` from `@maetek/kinetik-core` returns the same list (`undefined` for the open effect types).
 
 | Effect | Accepted `params` |
 | --- | --- |
 | `CREATE_PAYMENT_HOLD` | `holdBufferPercent` (number, `0`–`500`), `autoProvisionCustomer` (boolean), `savePaymentMethod` (boolean; by default on when the workflow contains `COLLECT_PAYMENT_SHORTFALL`) |
 | `CAPTURE_PAYMENT` | `autoProvisionCustomer` (boolean) |
 | `COLLECT_PAYMENT_SHORTFALL` | `onFailure` (`'fail'` \| `'record_shortfall'`), `onRequiresAction` (`'wait'` \| `'record_shortfall'`), `requiresActionTimeoutSeconds` (number > 0), `autoProvisionCustomer` (boolean) |
+| `COLLECT_INSTALLMENT` | `installment` (string, required), exactly one of `percent` (number, above `0` up to `100`) or `remainder` (`true`), `autoProvisionCustomer` (boolean) |
 | `RELEASE_PAYMENT_HOLD` | `reason` (string) |
 | `APPLY_CANCELLATION_POLICY` | `mode` (`'cancel'` \| `'no_show'`), `chargeActors` (actor roles), `referenceState` (state id), `freeWindowSeconds`, `feeMinor`, `noShowFeeMinor`, `noShowWaitSeconds` (integers ≥ 0), `onEarlyNoShow` (`'release'` \| `'reject'`), `waitTimeSource` (`'server'` \| `'client_bounded'`), `maxClockDriftSeconds` (integer, `0`–`300`), `reason` (string) |
 | `REFUND_PAYMENT` | `amountMinor` (integer > 0), `reason` (string) |
@@ -787,6 +789,36 @@ All `/v1/*` routes except `GET /v1/health`, `GET /v1/health/live`, `POST /v1/quo
   - `502` `PAYMENT_CONFIGURATION_ERROR`
   - `503` `PAYMENT_INDETERMINATE` (retry the same event) / `PAYMENT_RATE_LIMITED` (the payment provider was too busy, nothing was changed, any event may follow) / `STORAGE_UNHEALTHY` (returned by `GET /v1/health` with `details.missingTables` / `details.missingColumns` when required tables or columns are missing, with a timeout message after `healthCheckTimeoutMs`, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`)
 
+### Installments
+
+`COLLECT_INSTALLMENT` collects a quoted total in parts within one session, for example a deposit now and the balance later:
+
+```ts
+import type { WorkflowEffect } from '@maetek/kinetik-core';
+
+// Review -> DepositPaid
+export const deposit: WorkflowEffect = {
+  type: 'COLLECT_INSTALLMENT',
+  params: { installment: 'deposit', percent: 50 },
+};
+// DepositPaid -> PaidInFull
+export const balance: WorkflowEffect = {
+  type: 'COLLECT_INSTALLMENT',
+  params: { installment: 'balance', remainder: true },
+};
+```
+
+- `percent` is a share of the quoted total, rounded half up and never more than what is outstanding. `remainder: true` charges the total minus everything captured so far, so the parts add up exactly: 86,421 becomes 43,211 and 43,210. Clients never supply an amount.
+- An installment that was already collected is skipped, and so is one with nothing outstanding. The event still moves the session to its target state.
+- Each part is a separate payment and can use another card. The customer has to be there to pay it: **the balance is not charged automatically.** Give the state a `timeout` if an unpaid balance should cancel the order.
+- The server writes `context.paymentInstallments` (`[{ id, paymentIntentId, amountMinor }]`) and `context.installmentBalanceMinor` (still to collect). Both are reserved: clients cannot send them.
+- The first installment marks reserved stock as sold. A later payment that fails does not give it back; put `RELEASE_INVENTORY` on the cancel transition.
+- `REFUND_PAYMENT` works across all parts, newest first. A refund does not reopen the balance, so a goodwill refund before the balance is not billed again.
+- `planInstallment(session.context, effect.params)` from `@maetek/kinetik-core` returns the amount that will be charged. `<CheckoutOrchestrator />` uses it to show the amount due on payment steps.
+- Not for metered totals: see validation rule 11.
+
+**Upgrade order:** run the new release on every server before you publish a workflow with this effect, because older servers refuse it. Before a rollback, let open installment sessions finish; an older server cannot continue them.
+
 ### Built-in & Custom Effect Execution
 
 The server automatically runs emitted workflow effects sequentially and buffers emitted SSE events until the session state commit (or `onContextProgress` checkpoint) succeeds:
@@ -795,6 +827,7 @@ The server automatically runs emitted workflow effects sequentially and buffers 
 - `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`
 - `APPLY_CANCELLATION_POLICY` — enforces `product.fulfillmentConfig.cancellationPolicy` (`mode: 'cancel' | 'no_show'`, `noShowFeeMinor`, `noShowWaitSeconds`, `onEarlyNoShow?: 'release' | 'reject'`, `waitTimeSource?: 'server' | 'client_bounded'` defaulting to `'server'`, `maxClockDriftSeconds?: number` defaulting to `60`, `chargeActors`, `referenceState`). Rejects early no-show attempts with `422 NO_SHOW_WAIT_NOT_ELAPSED` when `onEarlyNoShow: 'reject'` fires before `noShowWaitSeconds`; otherwise writes the server-reserved `cancellationFeeMinor` and `cancellationFeeBasis` (`'client_bounded'` when a charged fee rested on phone timestamps, else `'server'`) and syncs `paymentIntents` (see [Recipe: Cancellation Fees](#recipe-cancellation-fees)).
 - `COLLECT_PAYMENT_SHORTFALL` — charges any positive `paymentShortfallMinor` using a second `PaymentIntent` recorded in the multi-intent `context.paymentIntents` ledger. Supports 3-D Secure resumption and `params.onFailure?: 'fail' | 'record_shortfall'` (default `'fail'`). When `onRequiresAction: 'wait'` and `onFailure: 'record_shortfall'`, `requiresActionTimeoutSeconds` defaults to `900` seconds and timed-out challenges resolve safely under CAS lease.
+- `COLLECT_INSTALLMENT` — charges one part of `context.quotedTotalMinor` as a payment of its own (see [Installments](#installments)).
 - `REFUND_PAYMENT` — refunds across the `context.paymentIntents` ledger in LIFO order with per-intent CAS progress checkpoints (`__kinetikRefundProgress`). Partial refunds use `refundAmountMinor` in back-office event payloads (or `effect.params.amountMinor`). A payload without an amount refunds everything (or the effect's `amountMinor`), so an `admin`/`system` payload must make its intent clear: if it has no `refundAmountMinor` and any value is a number, a text with a digit in it (`"100"`, `"USD $1.00"`, `"see ride 4821"`), an object or a list, it is refused with `422 INVALID_TRANSITION_PAYLOAD` before anything runs. Send `fullRefund: true` to refund everything regardless of the other fields, for example with `ticketId: "48213"` or `note: "see ride 4821"`; it also overrides the effect's `amountMinor`, and cannot be combined with `refundAmountMinor`. Dates, UUIDs and references made of parts (`"TKT-48213"`, `"pm_1Nab"`, but not `"USD-100"`) need no flag. `reason` holds sentences, so there only an amount at the start counts: `"duplicate of ride 4821"` is fine; `"1 dollar"`, `"~100"`, `"Usd 100"` and `"Rs 100"` are not. A currency code (any letter case), or a common abbreviation or name, before the first number counts as an amount. Codes that are also words count only in capitals, or when the amount stands alone or has a symbol, cents or at least three digits: `"Try 2 failed"` is fine, `"Try 100 refund"` is not. Some plain sentences are refused too (`"Rm 204 was not ready"`, `"Euro 2024 trip"`); send `fullRefund: true` with them. The list of currency names is not complete. A spelled-out amount (`"one dollar"`), or one in the middle of `reason`, is not recognised, so always declare `refundAmountMinor`. Publishing and `kinetik validate` fail with `REFUND_PAYLOAD_AMOUNT_KEY` unless its `payloadSchema` declares `refundAmountMinor`, or only `string`/`boolean` properties; for a back-office refund transition without `refundAmountMinor`, `kinetik validate` also warns with `REFUND_PAYLOAD_SCHEMA` when it accepts any payload and with `REFUND_PAYLOAD_TEXT_KEY` for each free-text property other than `reason`. Amounts sent by customers and operators are ignored.
 - `RECALCULATE_FINAL_QUOTE` — preserves `context.finalMetrics`, optionally merges operator metrics (`allowOperatorMetrics`) and server-computed `resolveFinalMetrics`, re-evaluates pricing with the quoted ruleset version and the quoted environment (skipping eligibility by default; pass `params: { enforceEligibility: true }` to enforce), and adds `tipMinor`. Metered usage is read from three payload keys only: `actualDistanceMiles` (sets `metrics.distanceMiles`), `actualDurationMinutes` (sets `metrics.durationMinutes`) and `actualMetrics` (an object merged into `metrics`). Any other name, such as `distanceMiles`, is ignored and the estimate is charged. The effect result reports `operatorMetricsApplied` and `operatorMetricsKeys`, and `kinetik validate` warns with `OPERATOR_METRICS_PAYLOAD_KEYS` (failing `--strict`) when a transition with `allowOperatorMetrics: true` declares a `payloadSchema` with none of the three.
 - `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
