@@ -100,3 +100,15 @@ Pushing to `main` triggers `.github/workflows/deploy.yml` only **after `CI` pass
 ## Further reading
 
 `docs/DEVELOPERS_GUIDE.md` is the detailed reference for the API, trust model, 3-D Secure, inventory and adapters. `docs/AGENT_FIRST_ARCHITECTURE.md` covers tokens, adaptive primitives and layout archetypes.
+
+## Project plan (required)
+
+This project must always have a `docs/PROJECT_PLAN.md`. It is a living document: the place where the
+plan is tracked and changed.
+
+- **Keep it.** Never delete it or let it go stale.
+- **Update it with every push and every PR.** Before pushing or opening a PR, bring it in line with the
+  work and include the edit in that same push or PR. Even a small change that alters no status gets a
+  brief dated note of what changed.
+- **Change the plan when the plan changes.** When scope, priorities, or decisions shift, edit it right
+  away and note what changed and why. Keep it honest about what is and is not done.
