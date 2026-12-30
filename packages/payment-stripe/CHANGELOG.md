@@ -1,5 +1,12 @@
 # @maetek/kinetik-payment-stripe
 
+## 0.6.4
+
+### Patch Changes
+
+- Updated dependencies [8433057]
+  - @maetek/kinetik-core@0.15.0
+
 ## 0.6.3
 
 ### Patch Changes

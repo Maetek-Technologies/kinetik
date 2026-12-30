@@ -1,5 +1,16 @@
 # @maetek/kinetik-operator-app
 
+## 0.1.20
+
+### Patch Changes
+
+- Updated dependencies [8433057]
+- Updated dependencies [8433057]
+  - @maetek/kinetik-core@0.15.0
+  - @maetek/kinetik-ui@0.9.0
+  - @maetek/kinetik-client@0.9.9
+  - @maetek/kinetik-react@0.9.8
+
 ## 0.1.19
 
 ### Patch Changes
