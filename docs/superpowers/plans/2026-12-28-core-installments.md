@@ -1,6 +1,6 @@
 # Installments in Kinetik Core: Implementation Plan
 
-**Status (2026-12-29):** tasks 0 to 5 are implemented on `feat/core-installments`, except the live Stripe run. Not released; task 6 has not started. Approach: Installments go in core, and guests pay the balance themselves in this version. Checked against `Maetek-Technologies/kinetik` `main` at `ab496a5` (2026-12-28).
+**Status (2026-12-30):** tasks 0 to 5 are merged (#46), deployed and released as `core@0.15.0`, `server@0.16.0` and `ui@0.9.0`, except the live Stripe run. Gate B is still open: the live Stripe tests and a MetroRide trip on the deployed API have not been run. Task 6 has not started. Approach: installments go in core, and guests pay the balance themselves in this version. Checked against `Maetek-Technologies/kinetik` `main` at `ab496a5` (2026-12-28).
 
 **Goal:** let one checkout session collect a quoted total in scheduled parts (for example a 50% deposit and a later balance), without changing how the ride share scenario (MetroRide) behaves.
 
